@@ -6,7 +6,7 @@ open task inputs and seal results. Both clients must use the same namespace.
 Keep a separate client for workloads that use ordinary Avro payloads.
 
 Use a released Python SDK that includes `PayloadProtection` and a Native Server
-release that advertises `payload_protection_v1` in cluster info. Start a local
+release that advertises `protected_signal_validation_v1` in cluster info. Start a local
 [Native Server](https://github.com/durable-workflow/server#run-server) and use
 the SDK's `protection` extra to install its authenticated encryption dependency.
 
