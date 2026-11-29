@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import sys
+import textwrap
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 import pytest
 
-from durable_workflow import Client, PayloadProtection, PayloadProtectionError, ScheduleAction, ScheduleSpec, serializer
+from durable_workflow import (
+    Client,
+    PayloadProtection,
+    PayloadProtectionError,
+    PreparedPayloadCommand,
+    ScheduleAction,
+    ScheduleSpec,
+    serializer,
+)
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import WorkflowStreamAppendItem
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
@@ -201,3 +212,139 @@ async def test_unsupported_calls_refuse_before_transport():
         ):
             with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
                 await call
+
+
+async def test_prepared_signal_retries_after_process_restart_without_a_writer_key(tmp_path):
+    sent = []
+    captured_record = tmp_path / "signal.json"
+
+    def lost_response(request):
+        assert request.method == "POST"
+        sent.append(request.content)
+        raise httpx.ReadError("the admission response was lost", request=request)
+
+    async with protected_client(lost_response) as client:
+        prepared = await client.prepare_signal("workflow", "resume", args=["private input"], run_id="old-run")
+        captured_record.write_text(json.dumps(prepared.to_dict()), encoding="utf-8")
+        assert sent == []
+        with pytest.raises(httpx.ReadError) as caught:
+            await client.send_prepared_command(prepared)
+        assert caught.value.request_id == prepared.request_id
+
+    assert len(sent) == 3 and sent[0] == sent[1] == sent[2]
+    record = captured_record.read_text(encoding="utf-8")
+    assert "private input" not in record
+    assert bytes(range(32)).hex() not in record
+    assert json.loads(record)["boundary_kind"] == "signal_input"
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", textwrap.dedent('''
+            import asyncio
+            import json
+            import sys
+            from pathlib import Path
+
+            import httpx
+            from durable_workflow import Client, PayloadProtection, PreparedPayloadCommand
+
+            async def main():
+                record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+                command = PreparedPayloadCommand.from_dict(record)
+
+                def respond(request):
+                    assert request.method == "POST"
+                    assert request.url.path == "/api/workflows/workflow/runs/old-run/signal/resume"
+                    assert request.headers["x-namespace"] == command.namespace
+                    print(request.content.hex())
+                    return httpx.Response(202, json={"request_id": command.request_id, "retained": True})
+
+                async with Client("https://server.test", namespace=command.namespace,
+                                  payload_protection=PayloadProtection({})) as client:
+                    await client._http.aclose()
+                    client._http = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(respond))
+                    receipt = await client.send_prepared_command(command)
+                    assert receipt["retained"] is True
+
+            asyncio.run(main())
+        '''), str(captured_record), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    assert process.returncode == 0, stderr.decode()
+    assert bytes.fromhex(stdout.decode()) == sent[0]
+
+
+async def test_restored_prepared_update_preserves_the_original_provider_reference(tmp_path):
+    storage = LocalFilesystemExternalStorage(tmp_path)
+    seen = []
+
+    def respond(request):
+        assert request.url.path == "/api/workflows/wf/update/change"
+        body = json.loads(request.content)
+        seen.append(body)
+        return httpx.Response(200, json={
+            "request_id": body["request_id"], "update_status": "completed",
+            "result_envelope": protected({"success": True}, "update_result"),
+        })
+
+    async with protected_client(respond, external_storage=storage, external_storage_threshold_bytes=1) as client:
+        prepared = await client.prepare_update(
+            "wf", "change", args=[None, 2**63 - 1], wait_for="completed", wait_timeout_seconds=20,
+        )
+    record = json.loads(json.dumps(prepared.to_dict()))
+    stored = record["input"]["external_storage"]
+    payload = storage.get(stored["uri"])
+    assert len(payload) == stored["size_bytes"]
+    assert hashlib.sha256(payload).hexdigest() == stored["sha256"]
+    assert WRITER.open(payload.decode("ascii"), ProtectionContext(NAMESPACE, "update_input")) == [None, 2**63 - 1]
+    assert seen == []
+
+    reader = PayloadProtection({"test": bytes(range(32))})
+    async with protected_client(respond, configuration=reader) as new_client:
+        receipt = await new_client.send_prepared_command(PreparedPayloadCommand.from_dict(record))
+    assert receipt["result"] == {"success": True}
+    assert len(seen) == 1
+    assert seen[0] == {
+        "input": record["input"], "request_id": prepared.request_id,
+        "wait_for": "completed", "wait_timeout_seconds": 20,
+    }
+
+
+async def test_prepared_command_rejects_wrong_authority_and_nonprotected_records():
+    def unexpected_http(request):
+        pytest.fail(f"unexpected {request.method} {request.url.path}")
+
+    async with protected_client(unexpected_http) as client:
+        command = await client.prepare_signal("wf", "wake", args=[True])
+        record = command.to_dict()
+        with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
+            PreparedPayloadCommand.from_dict(record | {"input": serializer.envelope([True])})
+        with pytest.raises(ValueError, match="boundary does not match"):
+            PreparedPayloadCommand.from_dict(record | {"boundary_kind": "query_input"})
+        with pytest.raises(ValueError, match="unsupported prepared payload command record"):
+            PreparedPayloadCommand.from_dict(record | {"token": "must never be accepted"})
+        with pytest.raises(ValueError, match="nonempty path segment"):
+            await client.prepare_signal("wf", "..", args=[True])
+        client.namespace = "different"
+        with pytest.raises(PayloadProtectionError, match="^payload_authentication_failed$"):
+            await client.send_prepared_command(command)
+
+
+async def test_prepared_signal_transport_never_retries_under_a_changed_namespace():
+    namespaces = []
+
+    def lose_response(request):
+        namespaces.append(request.headers["x-namespace"])
+        client.namespace = "changed-after-admission"
+        raise httpx.ReadError("response lost", request=request)
+
+    async with protected_client(lose_response) as client:
+        command = await client.prepare_signal("wf", "wake")
+        with pytest.raises(PayloadProtectionError, match="^payload_authentication_failed$") as caught:
+            await client.send_prepared_command(command)
+        assert caught.value.request_id == command.request_id
+    assert namespaces == [NAMESPACE]

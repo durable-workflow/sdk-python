@@ -223,6 +223,7 @@ from .nexus import (
     NEXUS_OPERATION_RESULT_VERSION,
     NexusOperationResult,
 )
+from .prepared_payload import PreparedPayloadCommand
 from .replay_verify import (
     CaseReport as ReplayCaseReport,
 )
@@ -431,6 +432,7 @@ __all__ = [
     "RuntimeExternalPayloadReference",
     "PayloadProtection",
     "PayloadProtectionError",
+    "PreparedPayloadCommand",
     "PrometheusMetrics",
     "PayloadSizeWarningConfig",
     "PayloadSizeWarningContext",

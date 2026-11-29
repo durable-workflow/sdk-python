@@ -136,18 +136,12 @@ class PayloadProtection:
 
     def open(self, blob: str, context: ProtectionContext) -> Any:
         """Open a v1 envelope, using the named key and the exact context."""
-        try:
-            raw = base64.b64decode(blob, validate=True)
-        except (ValueError, TypeError):
-            raise PayloadProtectionError("payload_envelope_unsupported") from None
+        raw = _decode_frame(blob)
         if raw.startswith(_PLAIN_FRAME):
             if not self._allow_plaintext:
                 raise PayloadProtectionError("payload_protection_required")
             return _avro.decode(blob)
-        if not raw.startswith(_PROTECTED_FRAME) or base64.b64encode(raw).decode("ascii") != blob:
-            raise PayloadProtectionError("payload_envelope_unsupported")
-
-        key_id, nonce, ciphertext = _parse_envelope(raw)
+        key_id, nonce, ciphertext = _read_protected_frame(blob, raw)
         key = self._keys.get(key_id)
         if key is None:
             raise PayloadProtectionError("payload_key_unavailable")
@@ -169,6 +163,24 @@ class BoundPayloadProtection:
 
     configuration: PayloadProtection
     context: ProtectionContext
+
+
+def check_protected_frame(blob: str) -> None:
+    """Check an already encoded protected request without using any key."""
+    _read_protected_frame(blob, _decode_frame(blob))
+
+
+def _decode_frame(blob: str) -> bytes:
+    try:
+        return base64.b64decode(blob, validate=True)
+    except (ValueError, TypeError):
+        raise PayloadProtectionError("payload_envelope_unsupported") from None
+
+
+def _read_protected_frame(blob: str, raw: bytes) -> tuple[str, bytes, bytes]:
+    if not raw.startswith(_PROTECTED_FRAME) or base64.b64encode(raw).decode("ascii") != blob:
+        raise PayloadProtectionError("payload_envelope_unsupported")
+    return _parse_envelope(raw)
 
 
 def _parse_envelope(raw: bytes) -> tuple[str, bytes, bytes]:

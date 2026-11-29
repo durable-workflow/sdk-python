@@ -10,7 +10,8 @@ from typing import Any
 import httpx
 import pytest
 
-from durable_workflow import Replayer, Worker, serializer, workflow
+from durable_workflow import PayloadProtection, PreparedPayloadCommand, Replayer, Worker, serializer, workflow
+from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import Client
 from durable_workflow.errors import (
     ExternalPayloadError,
@@ -295,6 +296,7 @@ def runtime_client(
     *,
     cache: ExternalPayloadCache | None = None,
     retry_policy: TransportRetryPolicy | None = None,
+    payload_protection: PayloadProtection | None = None,
 ) -> Client:
     client = Client(
         "https://runtime.example",
@@ -302,12 +304,48 @@ def runtime_client(
         namespace="billing",
         external_storage_cache=cache,
         retry_policy=retry_policy,
+        payload_protection=payload_protection,
     )
     client._http = httpx.AsyncClient(
         base_url=client.base_url,
         transport=httpx.MockTransport(server.handler),
     )
     return client
+
+
+async def test_restored_protected_command_reuses_the_original_runtime_payload_reference() -> None:
+    pytest.importorskip("nacl.bindings")
+    server = FakeRuntimePayloadServer()
+    writer = PayloadProtection({"unit-test": bytes(range(32))}, active_key_id="unit-test")
+    path = "/api/workflows/wf/update/change"
+    value = ["opaque business value", None, -(2**63)]
+
+    def lose_response(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("admission response lost", request=request)
+
+    server.responses[("POST", path)] = lose_response
+    async with runtime_client(
+        server, payload_protection=writer, retry_policy=TransportRetryPolicy(max_attempts=1),
+    ) as client:
+        command = await client.prepare_update("wf", "change", args=value, request_id="lost-update")
+        persisted = json.dumps(command.to_dict())
+        assert server.requests == []
+        with pytest.raises(httpx.ReadError):
+            await client.send_prepared_command(command)
+
+    server.responses[("POST", path)] = {"request_id": "lost-update", "update_status": "accepted", "retained": True}
+    async with runtime_client(server, payload_protection=PayloadProtection({})) as client:
+        restored = PreparedPayloadCommand.from_dict(json.loads(persisted))
+        result = await client.send_prepared_command(restored)
+    assert result["retained"] is True
+    assert server.upload_count == 1 and server.fetch_count == 0
+    assert len(server.requests) == 2
+    assert server.requests[0] == server.requests[1]
+    body = server.requests[0][2]
+    assert body["input"] == json.loads(persisted)["input"]
+    reference = body["input"]["external_payload"]
+    blob = server.payloads[reference["reference_id"]].decode("ascii")
+    assert writer.open(blob, ProtectionContext("billing", "update_input")) == value
 
 
 def runtime_envelope(server: FakeRuntimePayloadServer, value: Any) -> dict[str, Any]:

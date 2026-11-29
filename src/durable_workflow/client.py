@@ -107,6 +107,12 @@ from .external_storage import (
 )
 from .metrics import CLIENT_REQUEST_DURATION_SECONDS, CLIENT_REQUESTS, NOOP_METRICS, MetricsRecorder
 from .nexus import NexusOperationResult, nexus_request_payload
+from .prepared_payload import (
+    PreparedOperation,
+    PreparedPayloadCommand,
+    _parse_prepared_input,
+    _validate_prepared_target,
+)
 from .retry_policy import TransportRetryPolicy, response_retry_after
 from .telemetry import ExecutionTelemetry, current_execution_telemetry
 from .telemetry_carrier import supported as observability_supported
@@ -2280,6 +2286,7 @@ class Client:
         raise_for_status: Callable[..., None] = _raise_for_status,
         worker_protocol_version: str | None = None,
         protected_payload_slots: tuple[tuple[str, ...], ...] = (),
+        expected_namespace: str | None = None,
     ) -> Any:
         if worker and not discovery:
             self._refuse_unprotected_payload_operation()
@@ -2342,6 +2349,8 @@ class Client:
 
         async def _do_request() -> httpx.Response:
             nonlocal request_started
+            if expected_namespace is not None and self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
             request_started = time.monotonic()
             request_timeout = self.timeout if timeout is None else timeout
             if worker and activity_authority is not None and activity_authority.governs(self, self.namespace, path):
@@ -5160,6 +5169,129 @@ class Client:
         )
         return BridgeAdapterOutcome.from_dict(data)
 
+    async def prepare_signal(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+    ) -> PreparedPayloadCommand:
+        """Protect a signal once for later submission with :meth:`send_prepared_command`."""
+        return await self._prepare_payload_command("signal", workflow_id, signal_name, args, request_id, run_id=run_id)
+
+    async def prepare_update(
+        self,
+        workflow_id: str,
+        update_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        wait_for: str | None = None,
+        wait_timeout_seconds: int | None = None,
+    ) -> PreparedPayloadCommand:
+        """Protect an update once for later submission with :meth:`send_prepared_command`."""
+        return await self._prepare_payload_command(
+            "update", workflow_id, update_name, args, request_id,
+            wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+        )
+
+    async def _prepare_payload_command(
+        self,
+        operation: PreparedOperation,
+        workflow_id: str,
+        name: str,
+        args: list[Any] | None,
+        request_id: str | None,
+        *,
+        run_id: str | None = None,
+        wait_for: str | None = None,
+        wait_timeout_seconds: int | None = None,
+    ) -> PreparedPayloadCommand:
+        if self._payload_protection is None:
+            raise PayloadProtectionError("payload_protection_required")
+        namespace = self.namespace
+        key = _command_request_id(request_id, operation)
+        try:
+            _validate_prepared_target(
+                operation, namespace, workflow_id, name, key, run_id, wait_for, wait_timeout_seconds,
+            )
+            if operation == "update":
+                await self._require_update_wait_stage(wait_for or "accepted")
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            envelope = self._payload_envelope(
+                args if args is not None else [],
+                kind=operation,
+                workflow_id=workflow_id,
+                run_id=run_id,
+                signal_name=name if operation == "signal" else None,
+                update_name=name if operation == "update" else None,
+            )
+            body = await self._prepare_protected_control_payloads({"input": envelope}, (("input",),))
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            return PreparedPayloadCommand(
+                operation=operation, namespace=namespace, workflow_id=workflow_id, name=name, request_id=key,
+                _input=_parse_prepared_input(body["input"]), run_id=run_id,
+                wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+            )
+        except Exception as exc:
+            _attach_request_id(exc, key)
+            raise
+
+    async def send_prepared_command(self, command: PreparedPayloadCommand) -> dict[str, Any]:
+        """Submit a prepared signal or update with the original protected bytes or reference.
+
+        Persist the command before calling this method. After an uncertain
+        transport outcome, restore that record and resend it to the same
+        runtime and namespace. The runtime's command retention determines
+        whether a repeated submission returns the original admission receipt.
+        """
+        if not isinstance(command, PreparedPayloadCommand):
+            raise TypeError("command must be a PreparedPayloadCommand")
+        key = command.request_id
+        try:
+            if self._payload_protection is None:
+                raise PayloadProtectionError("payload_protection_required")
+            if self.namespace != command.namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if command.operation == "update":
+                await self._require_update_wait_stage(command.wait_for or "accepted")
+
+            envelope = command._input_envelope()
+            if "external_storage" in envelope:
+                await self._require_direct_external_storage_support()
+            path = f"/workflows/{quote(command.workflow_id, safe='')}"
+            if command.run_id is not None:
+                path += f"/runs/{quote(command.run_id, safe='')}"
+            path += f"/{command.operation}/{quote(command.name, safe='')}"
+            body: dict[str, Any] = {"input": envelope, "request_id": key}
+            if command.wait_for is not None:
+                body["wait_for"] = command.wait_for
+            if command.wait_timeout_seconds is not None:
+                body["wait_timeout_seconds"] = command.wait_timeout_seconds
+            response: object = await self._request(
+                "POST", path, json=self._with_observability_context(body), context=command.workflow_id,
+                expected_namespace=command.namespace,
+            )
+            if self.namespace != command.namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if not isinstance(response, dict):
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            self._validate_payload_response_namespace(response)
+            if response.get("request_id") not in (None, key):
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            receipt = self._open_update_result(response) if command.operation == "update" else response
+            receipt["request_id"] = key
+            return receipt
+        except Exception as exc:
+            failure = _command_request_failure(exc, command=command.operation, request_id=key)
+            if failure is exc:
+                raise
+            raise failure from exc
+
     async def signal_workflow(
         self,
         workflow_id: str,
@@ -5189,6 +5321,11 @@ class Client:
         A runtime without that retention can record repeated signals. Keep
         business-event processing idempotent and reconcile uncertain delivery.
 
+        For protected arguments that you may need to resend after this call
+        ends, persist a :meth:`prepare_signal` result before using
+        :meth:`send_prepared_command`. Each new signal call protects its
+        arguments with a fresh nonce.
+
         Returns the Server's admission receipt. ``request_id`` is always
         present (the key that was sent); a Server that retains command keys
         also reports ``retained`` (``True`` when an earlier admission was
@@ -5206,15 +5343,20 @@ class Client:
         """
         if run_id is not None and (not isinstance(run_id, str) or not run_id):
             raise ValueError("run_id must be a non-empty string when provided")
+        if self._payload_protection is not None:
+            prepared = await self.prepare_signal(
+                workflow_id, signal_name, args=args, request_id=request_id, run_id=run_id,
+            )
+            return await self.send_prepared_command(prepared)
         path = f"/workflows/{quote(workflow_id, safe='')}"
         if run_id is not None:
             path += f"/runs/{quote(run_id, safe='')}"
         path += f"/signal/{quote(signal_name, safe='')}"
         key = _command_request_id(request_id, "signal")
         body: dict[str, Any] = {}
-        if args or self._payload_protection is not None:
+        if args:
             body["input"] = self._payload_envelope(
-                args if args is not None else [],
+                args,
                 kind="signal",
                 workflow_id=workflow_id,
                 run_id=run_id,
@@ -5225,7 +5367,6 @@ class Client:
             data = await self._request(
                 "POST", path,
                 json=self._with_observability_context(body), context=workflow_id,
-                protected_payload_slots=(("input",),),
             )
         except Exception as exc:
             failure = _command_request_failure(exc, command="signal", request_id=key)
@@ -5567,6 +5708,11 @@ class Client:
         admitting a second update. The returned response always carries the
         ``request_id`` that was sent.
 
+        For protected arguments that you may need to resend after this call
+        ends, persist a :meth:`prepare_update` result before using
+        :meth:`send_prepared_command`. Each new update call protects its
+        arguments with a fresh nonce.
+
         Raises :class:`~durable_workflow.errors.UpdateRejected` when the
         workflow's validator rejects the update, or
         :class:`~durable_workflow.errors.UpdateValidationFailed` when the
@@ -5581,12 +5727,18 @@ class Client:
         ``True`` and ``intent_verified`` ``False``. Every exception raised after the key was chosen,
         including transport errors, carries it as ``request_id``.
         """
+        if self._payload_protection is not None:
+            prepared = await self.prepare_update(
+                workflow_id, update_name, args=args, request_id=request_id,
+                wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+            )
+            return await self.send_prepared_command(prepared)
         await self._require_update_wait_stage(wait_for or "accepted")
         key = _command_request_id(request_id, "update")
         body: dict[str, Any] = {}
-        if args or self._payload_protection is not None:
+        if args:
             body["input"] = self._payload_envelope(
-                args if args is not None else [],
+                args,
                 kind="update",
                 workflow_id=workflow_id,
                 update_name=update_name,
@@ -5601,12 +5753,7 @@ class Client:
             data = await self._request(
                 "POST", path,
                 json=self._with_observability_context(body), context=workflow_id,
-                protected_payload_slots=(("input",),),
             )
-            if self._payload_protection is not None:
-                if not isinstance(data, dict):
-                    raise PayloadProtectionError("payload_envelope_unsupported")
-                data = self._open_update_result(data)
         except Exception as exc:
             failure = _command_request_failure(exc, command="update", request_id=key)
             if failure is exc:

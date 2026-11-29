@@ -37,6 +37,7 @@ from .client import (
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .metrics import MetricsRecorder
+from .prepared_payload import PreparedPayloadCommand
 from .retry_policy import TransportRetryPolicy
 
 _T = TypeVar("_T")
@@ -566,6 +567,37 @@ class Client:
     def describe_workflow_run(self, workflow_id: str, run_id: str) -> WorkflowRun:
         result: WorkflowRun = self._runner.run(self._async.describe_workflow_run(workflow_id, run_id))
         return result
+
+    def prepare_signal(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+    ) -> PreparedPayloadCommand:
+        return self._runner.run(
+            self._async.prepare_signal(workflow_id, signal_name, args=args, request_id=request_id, run_id=run_id)
+        )
+
+    def prepare_update(
+        self,
+        workflow_id: str,
+        update_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        wait_for: str | None = None,
+        wait_timeout_seconds: int | None = None,
+    ) -> PreparedPayloadCommand:
+        return self._runner.run(self._async.prepare_update(
+            workflow_id, update_name, args=args, request_id=request_id,
+            wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+        ))
+
+    def send_prepared_command(self, command: PreparedPayloadCommand) -> dict[str, Any]:
+        return self._runner.run(self._async.send_prepared_command(command))
 
     def signal_workflow(
         self,
