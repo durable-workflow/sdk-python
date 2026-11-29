@@ -14,7 +14,7 @@ from durable_workflow import serializer, workflow
 from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError, TypedValueError
 from durable_workflow.replay_clock_math import canonical_milliseconds, from_canonical_milliseconds
 from durable_workflow.workflow import WorkflowContext, query_state, replay
-from tests.business_clock_workflows import clock_text
+from tests.business_clock_workflows import ParallelTimerBusinessClockWorkflow, clock_text
 from tests.test_business_replay_clock import result
 
 START = "2026-01-01T00:00:00.000000+00:00"
@@ -151,6 +151,52 @@ class ParallelProbe:
     @workflow.query("body-clock")
     def body_clock(self) -> str | None:
         return self.time
+
+
+def timer_group_history(order: tuple[int, int] = (0, 1), times: list[str] | None = None) -> list[dict[str, Any]]:
+    rows = history(times, order=order)
+    for row in rows[1:]:
+        sequence = row["payload"]["sequence"]
+        path = [{**group_path(1, 2, sequence - 1)[0], "parallel_group_id": "parallel-timers:1:2",
+                 "parallel_group_kind": "timer"}]
+        row["event_type"] = "TimerScheduled" if row["event_type"] == "ActivityScheduled" else "TimerFired"
+        row["payload"] = {"timer_id": f"timer-{sequence}", "sequence": sequence, "delay_seconds": sequence,
+                          **path[0], "parallel_group_path": path}
+    return rows
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_timer_group_uses_the_first_authored_timer_on_a_canonical_tie(order: tuple[int, int]) -> None:
+    rows = timer_group_history(order)
+    rows.append({"event_type": "WorkflowTaskCompleted", "recorded_at": "2099-01-01T00:00:00Z", "payload": {}})
+    original = deepcopy(rows)
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], FIRST, FIRST]
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], FIRST, FIRST]
+    assert query_state(ParallelTimerBusinessClockWorkflow, rows, [], "body-clock", payload_codec="avro") is None
+    assert rows == original
+
+
+def test_timer_group_selects_the_later_timer_even_when_it_was_recorded_first() -> None:
+    later = "2026-01-01T00:00:03.123500+00:00"
+    rows = timer_group_history((1, 0), [FIRST, later])
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], later, later]
+
+
+def test_exported_timer_history_supplies_the_same_clock_as_worker_history() -> None:
+    rows = timer_group_history()
+    for row in rows[1:]:
+        row["timestamp"] = row.pop("recorded_at")
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], FIRST, FIRST]
+    rows[-1]["recorded_at"] = "2099-01-01T00:00:00Z"
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], None, None]
+
+
+@pytest.mark.parametrize("field,value", [("timer_id", "different-timer"), ("timer_kind", "unexpected"),
+                                         ("reused_recorded_at", FIRST)])
+def test_unproved_timer_group_keeps_its_results_without_certifying_time(field: str, value: str) -> None:
+    rows = timer_group_history()
+    rows[-1]["payload"][field] = value
+    assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], None, None]
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
