@@ -344,6 +344,47 @@ async def test_prepared_command_rejects_wrong_authority_and_nonprotected_records
             await client.send_prepared_command(command)
 
 
+async def test_prepared_signal_with_start_recovers_the_two_sealed_inputs_after_a_lost_reply():
+    captured = []
+
+    def lost(request):
+        assert request.url.path == "/api/workflows/wf/signal-with-start/receive"
+        captured.append(json.loads(request.content))
+        raise httpx.ReadError("lost response", request=request)
+
+    def retained(request):
+        assert request.url.path == "/api/workflows/wf/signal-with-start/receive"
+        captured.append(json.loads(request.content))
+        return httpx.Response(201, json={"retained": True, "namespace": NAMESPACE})
+
+    async with protected_client(lost) as writer:
+        command = await writer.prepare_signal_with_start(
+            "wf", "receive", workflow_type="echo", task_queue="q", input=[-(2**63), None, "private λ"],
+            request_id="atomic", closed_run_policy="start_new_run", business_key="business-1",
+        )
+        persisted = json.dumps(command.to_dict())
+        assert "private" not in persisted
+        with pytest.raises(httpx.ReadError) as caught:
+            await writer.send_prepared_command(command)
+        assert caught.value.request_id == "atomic"
+
+    restored = PreparedPayloadCommand.from_dict(json.loads(persisted))
+    async with protected_client(retained, PayloadProtection({"test": bytes(range(32))})) as reader:
+        assert (await reader.send_prepared_command(restored))["retained"] is True
+        request_count = len(captured)
+        swapped = json.loads(persisted)
+        swapped["signal_input"] = swapped["input"]
+        with pytest.raises(PayloadProtectionError, match="payload_authentication_failed"):
+            await reader.send_prepared_command(PreparedPayloadCommand.from_dict(swapped))
+        assert len(captured) == request_count
+
+    assert captured[0] == captured[-1]
+    assert open_request(captured[-1]["input"], "workflow_input") == [-(2**63), None, "private λ"]
+    assert open_request(captured[-1]["signal_input"], "signal_input") == []
+    assert captured[-1]["closed_run_policy"] == "start_new_run"
+    assert captured[-1]["business_key"] == "business-1"
+
+
 async def test_prepared_signal_transport_never_retries_under_a_changed_namespace():
     namespaces = []
 

@@ -599,6 +599,14 @@ class Client:
     def send_prepared_command(self, command: PreparedPayloadCommand) -> dict[str, Any]:
         return self._runner.run(self._async.send_prepared_command(command))
 
+    def prepare_signal_with_start(
+        self, workflow_id: str, signal_name: str, *, workflow_type: str, task_queue: str, **options: Any,
+    ) -> PreparedPayloadCommand:
+        """Prepare both protected inputs for a recoverable atomic intake."""
+        return self._runner.run(self._async.prepare_signal_with_start(
+            workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, **options,
+        ))
+
     def signal_workflow(
         self,
         workflow_id: str,

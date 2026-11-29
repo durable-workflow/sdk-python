@@ -109,9 +109,11 @@ from .errors import (
 from .external_storage import (
     RUNTIME_EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,
     ExternalPayloadCache,
+    ExternalPayloadReference,
     ExternalPayloadStoragePolicy,
     ExternalStorageDriver,
     RuntimeExternalPayloadReference,
+    fetch_external_payload,
 )
 from .metrics import CLIENT_REQUEST_DURATION_SECONDS, CLIENT_REQUESTS, NOOP_METRICS, MetricsRecorder
 from .nexus import NexusOperationResult, nexus_request_payload
@@ -5334,7 +5336,7 @@ class Client:
             raise
 
     async def send_prepared_command(self, command: PreparedPayloadCommand) -> dict[str, Any]:
-        """Submit a prepared signal or update with the original protected bytes or reference.
+        """Submit a prepared command with the original protected bytes or references.
 
         Persist the command before calling this method. After an uncertain
         transport outcome, restore that record and resend it to the same
@@ -5353,13 +5355,19 @@ class Client:
                 await self._require_update_wait_stage(command.wait_for or "accepted")
 
             envelope = command._input_envelope()
-            if "external_storage" in envelope:
+            body: dict[str, Any] = {"input": envelope, "request_id": key}
+            if command.operation == "signal-with-start":
+                await self._require_signal_with_start()
+                signal = command._signal_envelope()
+                await self._verify_prepared_atomic_input(envelope, "workflow_input", command.namespace)
+                await self._verify_prepared_atomic_input(signal, "signal_input", command.namespace)
+                body.update(command._start_options(), signal_input=signal)
+            elif "external_storage" in envelope:
                 await self._require_direct_external_storage_support()
             path = f"/workflows/{quote(command.workflow_id, safe='')}"
             if command.run_id is not None:
                 path += f"/runs/{quote(command.run_id, safe='')}"
             path += f"/{command.operation}/{quote(command.name, safe='')}"
-            body: dict[str, Any] = {"input": envelope, "request_id": key}
             if command.wait_for is not None:
                 body["wait_for"] = command.wait_for
             if command.wait_timeout_seconds is not None:
@@ -5383,6 +5391,38 @@ class Client:
             if failure is exc:
                 raise
             raise failure from exc
+
+    async def _verify_prepared_atomic_input(
+        self, envelope: dict[str, Any], boundary: BoundaryKind, namespace: str,
+    ) -> None:
+        if self.namespace != namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
+        if "external_payload" in envelope:
+            transport = await self._runtime_external_payload_transport()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if transport is None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            envelope = await self._resolve_runtime_payloads(envelope, worker=False, transport=transport)
+        if "external_storage" in envelope:
+            await self._require_direct_external_storage_support()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if self.external_storage is None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            reference = ExternalPayloadReference.from_dict(envelope["external_storage"])
+            data = fetch_external_payload(self.external_storage, reference, cache=self.external_storage_cache)
+            try:
+                blob = data.decode("ascii")
+            except UnicodeDecodeError:
+                raise PayloadProtectionError("payload_envelope_unsupported") from None
+        else:
+            blob = envelope["blob"]
+        check_protected_frame(blob)
+        protection = self._payload_protection
+        assert protection is not None
+        if not isinstance(protection.open(blob, ProtectionContext(namespace, boundary)), list):
+            raise PayloadProtectionError("payload_envelope_unsupported")
 
     async def signal_workflow(
         self,
@@ -5523,6 +5563,8 @@ class Client:
         retry resends it. A retry with the same key, signal name, arguments
         and workflow type returns the original receipt with ``retained``
         ``True``, even after the run closed or continued, and starts nothing.
+        With payload protection, persist :meth:`prepare_signal_with_start`
+        before sending so a new process can reuse the exact encrypted inputs.
 
         Returns the Server's receipt: the signal's ``command_id``,
         ``command_sequence``, ``run_id`` and ``outcome``, the start's
@@ -5539,6 +5581,56 @@ class Client:
             raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
         await self._require_signal_with_start()
         key = _command_request_id(request_id, "signal-with-start")
+        body = self._atomic_signal_body(
+            workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key,
+            input=input, signal_args=signal_args, duplicate_policy=duplicate_policy,
+            closed_run_policy=closed_run_policy,
+            execution_timeout_seconds=execution_timeout_seconds, run_timeout_seconds=run_timeout_seconds,
+            memo=memo, search_attributes=search_attributes, business_key=business_key, priority=priority,
+            fairness_key=fairness_key, fairness_weight=fairness_weight,
+        )
+        path = (
+            f"/workflows/{quote(workflow_id, safe='')}"
+            f"/signal-with-start/{quote(signal_name, safe='')}"
+        )
+        try:
+            data = await self._request(
+                "POST", path,
+                json=self._with_observability_context(body), context=workflow_id,
+                protected_payload_slots=(("input",), ("signal_input",)),
+            )
+        except Exception as exc:
+            failure = _command_request_failure(exc, command="signal-with-start", request_id=key)
+            if failure is exc:
+                raise
+            raise failure from exc
+        receipt: dict[str, Any] = data if isinstance(data, dict) else {}
+        receipt.setdefault("request_id", key)
+        return receipt
+
+    def _atomic_signal_body(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        workflow_type: str,
+        task_queue: str,
+        key: str,
+        input: list[Any] | None = None,
+        signal_args: list[Any] | None = None,
+        duplicate_policy: str | None = None,
+        closed_run_policy: str | None = None,
+        execution_timeout_seconds: int = 3600,
+        run_timeout_seconds: int = 600,
+        memo: dict[str, Any] | None = None,
+        search_attributes: dict[str, Any] | None = None,
+        business_key: str | None = None,
+        priority: int | None = None,
+        fairness_key: str | None = None,
+        fairness_weight: int | None = None,
+    ) -> dict[str, Any]:
+        if closed_run_policy is not None and closed_run_policy not in _CLOSED_RUN_POLICIES:
+            raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
         body: dict[str, Any] = {
             "workflow_type": workflow_type,
             "task_queue": task_queue,
@@ -5577,24 +5669,51 @@ class Client:
                 task_queue=task_queue,
             )
             body["search_attributes"] = search_attributes
-        path = (
-            f"/workflows/{quote(workflow_id, safe='')}"
-            f"/signal-with-start/{quote(signal_name, safe='')}"
-        )
+        return body
+
+    async def prepare_signal_with_start(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        workflow_type: str,
+        task_queue: str,
+        request_id: str | None = None,
+        **options: Any,
+    ) -> PreparedPayloadCommand:
+        """Seal both arguments to an atomic start and signal for later admission.
+
+        Takes the options from :meth:`signal_with_start`. Save the returned
+        record and send it with :meth:`send_prepared_command` so retries use
+        the original request key, both inputs, and the same start options.
+        """
+        if self._payload_protection is None:
+            raise PayloadProtectionError("payload_protection_required")
+        namespace = self.namespace
+        key = _command_request_id(request_id, "signal-with-start")
+        _validate_prepared_target("signal-with-start", namespace, workflow_id, signal_name, key, None, None, None)
         try:
-            data = await self._request(
-                "POST", path,
-                json=self._with_observability_context(body), context=workflow_id,
-                protected_payload_slots=(("input",), ("signal_input",)),
+            await self._require_signal_with_start()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            body = self._atomic_signal_body(
+                workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key, **options,
+            )
+            body = await self._prepare_protected_payloads(
+                body, (("input",), ("signal_input",)), expected_namespace=namespace,
+            )
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            body.pop("request_id")
+            return PreparedPayloadCommand(
+                operation="signal-with-start", namespace=namespace, workflow_id=workflow_id,
+                name=signal_name, request_id=key, _input=_parse_prepared_input(body.pop("input")),
+                _signal_input=_parse_prepared_input(body.pop("signal_input")),
+                _start=json.dumps(body, allow_nan=False),
             )
         except Exception as exc:
-            failure = _command_request_failure(exc, command="signal-with-start", request_id=key)
-            if failure is exc:
-                raise
-            raise failure from exc
-        receipt: dict[str, Any] = data if isinstance(data, dict) else {}
-        receipt.setdefault("request_id", key)
-        return receipt
+            _attach_request_id(exc, key)
+            raise
 
     async def append_message_stream(
         self,
