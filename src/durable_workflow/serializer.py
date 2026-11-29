@@ -477,6 +477,8 @@ def decode_envelope(
     decoder. Untagged raw durable payload blobs are rejected. External payload
     references require an *external_storage* driver and verify size/hash before decode.
     """
+    if protection is not None and not isinstance(value, (dict, str)):
+        raise PayloadProtectionError("payload_protection_required")
     if isinstance(value, dict) and "codec" in value:
         _validate_payload_codec(value["codec"])
     if protection is not None and isinstance(value, dict):

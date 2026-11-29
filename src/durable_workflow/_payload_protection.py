@@ -165,6 +165,20 @@ class BoundPayloadProtection:
     context: ProtectionContext
 
 
+@dataclass(frozen=True)
+class NamespacePayloadProtection:
+    """Bind one configuration to the workflow's authoritative namespace."""
+
+    configuration: PayloadProtection
+    namespace: str
+
+    def __post_init__(self) -> None:
+        ProtectionContext(self.namespace, "workflow_input")
+
+    def bind(self, kind: BoundaryKind) -> BoundPayloadProtection:
+        return BoundPayloadProtection(self.configuration, ProtectionContext(self.namespace, kind))
+
+
 def check_protected_frame(blob: str) -> None:
     """Check an already encoded protected request without using any key."""
     _read_protected_frame(blob, _decode_frame(blob))

@@ -51,6 +51,7 @@ from ._cooperative_cancellation import CancellationDelivery, read_cancellation_h
 from ._failure_reporting import exception_message
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
+from ._payload_protection import BoundaryKind, BoundPayloadProtection, NamespacePayloadProtection, PayloadProtection
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from .cancellation import (
     CancellationContext,
@@ -73,6 +74,7 @@ from .errors import (
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
+    PayloadProtectionError,
     QueryFailed,
     ReplayClockUnavailable,
     SagaCompensationFailed,
@@ -512,6 +514,7 @@ def _payload_envelope(
     warning_context: PayloadWarningContext,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_threshold_bytes: int | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> dict[str, Any]:
     if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
         assert external_storage is not None
@@ -523,12 +526,14 @@ def _payload_envelope(
             codec=payload_codec,
             size_warning=size_warning,
             warning_context=warning_context,
+            protection=protection,
         )
     return serializer.envelope(
         value,
         codec=payload_codec,
         size_warning=size_warning,
         warning_context=warning_context,
+        protection=protection,
     )
 
 
@@ -568,6 +573,7 @@ def _payload_blob_or_external_envelope(
     warning_context: PayloadWarningContext,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_threshold_bytes: int | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> str | dict[str, Any]:
     if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
         assert external_storage is not None
@@ -579,6 +585,7 @@ def _payload_blob_or_external_envelope(
             codec=payload_codec,
             size_warning=size_warning,
             warning_context=warning_context,
+            protection=protection,
         )
         if "external_storage" in envelope:
             return envelope
@@ -590,6 +597,7 @@ def _payload_blob_or_external_envelope(
         codec=payload_codec,
         size_warning=size_warning,
         warning_context=warning_context,
+        protection=protection,
     )
 
 
@@ -2058,6 +2066,14 @@ Command = (
     | CancelDurableOperation | SignalExternalWorkflow | _ResolveConditionWait
 )
 
+_COMMAND_PAYLOAD_BOUNDARIES: Mapping[str, BoundaryKind] = {
+    "schedule_activity": "activity_input",
+    "start_child_workflow": "workflow_input",
+    "continue_as_new": "workflow_input",
+    "complete_workflow": "workflow_result",
+    "complete_update": "update_result",
+}
+
 
 def _apply_parallel_group_metadata(
     command: Command,
@@ -2086,13 +2102,19 @@ def commands_to_server_commands(
     warning_context: PayloadWarningContext = None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_threshold_bytes: int | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert workflow commands to the server wire shape with batched payload encoding."""
+    """Encode the next commands at the admission boundary, outside workflow replay."""
     server_commands: list[dict[str, Any]] = []
     envelope_jobs: list[tuple[int, str, Any, dict[str, str]]] = []
     encode_jobs: list[tuple[int, str, Any, dict[str, str]]] = []
 
     for command in commands:
+        if payload_protection is not None and (
+            isinstance(command, RecordLocalActivity | NexusServiceCall | SignalExternalWorkflow)
+            or isinstance(command, RecordSideEffect) and command.workflow_stream is not None
+        ):
+            raise PayloadProtectionError("payload_envelope_unsupported")
         if isinstance(command, ScheduleActivity):
             command._validate_cancellation_policy()
             queue = command.queue or task_queue
@@ -2247,7 +2269,29 @@ def commands_to_server_commands(
             warning_context=warning_context,
         ))
 
-    if envelope_jobs:
+    if payload_protection is not None:
+        for index, key, value, context in envelope_jobs:
+            boundary = _COMMAND_PAYLOAD_BOUNDARIES[server_commands[index]["type"]]
+            server_commands[index][key] = _payload_envelope(
+                value,
+                payload_codec=payload_codec,
+                size_warning=size_warning,
+                warning_context=context,
+                external_storage=external_storage,
+                external_storage_threshold_bytes=external_storage_threshold_bytes,
+                protection=payload_protection.bind(boundary),
+            )
+        for index, key, value, context in encode_jobs:
+            server_commands[index][key] = _payload_blob_or_external_envelope(
+                value,
+                payload_codec=payload_codec,
+                size_warning=size_warning,
+                warning_context=context,
+                external_storage=external_storage,
+                external_storage_threshold_bytes=external_storage_threshold_bytes,
+                protection=payload_protection.bind("side_effect_result"),
+            )
+    elif envelope_jobs:
         envelopes = _payload_envelopes(
             [value for _, _, value, _ in envelope_jobs],
             payload_codec=payload_codec,
@@ -2259,7 +2303,7 @@ def commands_to_server_commands(
         for (index, key, _, _), envelope_value in zip(envelope_jobs, envelopes, strict=True):
             server_commands[index][key] = envelope_value
 
-    if encode_jobs:
+    if payload_protection is None and encode_jobs:
         blobs = _payload_blobs_or_external_envelopes(
             [value for _, _, value, _ in encode_jobs],
             payload_codec=payload_codec,
@@ -2520,10 +2564,12 @@ class WorkflowContext:
         cancel_requested: bool = False,
         allow_cancellation_scope_authoring: bool = False,
         _allow_wall_clock: bool = True,
+        _protected_payloads: bool = False,
         allow_continue_as_new_target_build: bool = False,
     ) -> None:
         self._workflow_id = workflow_id
         self._run_id = run_id
+        self._protected_payloads = _protected_payloads
         self._current_time = current_time
         if self._current_time is None and _allow_wall_clock:
             self._current_time = datetime.now(timezone.utc)
@@ -2619,12 +2665,17 @@ class WorkflowContext:
 
     def message_stream(self, name: str) -> MessageStream:
         """Open an instance-scoped durable input stream by its portable name."""
+        self._require_unprotected_payloads()
         if not isinstance(name, str) or not name or len(name) > 128:
             raise ValueError("message stream name must contain 1-128 characters")
         allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
         if any(character not in allowed for character in name):
             raise ValueError("message stream name contains unsupported characters")
         return MessageStream(self, name)
+
+    def _require_unprotected_payloads(self) -> None:
+        if self._protected_payloads:
+            raise PayloadProtectionError("payload_envelope_unsupported")
 
     def _message_stream_pending(self, name: str) -> bool:
         return bool(self._message_stream_messages.get(name))
@@ -2833,6 +2884,7 @@ class WorkflowContext:
         cancellation_policy: str | CancellationPolicy | None = None,
     ) -> RecordLocalActivity:
         """Yield an activity executed in this workflow worker process."""
+        self._require_unprotected_payloads()
         return RecordLocalActivity(
             activity_type,
             list(arguments),
@@ -2956,6 +3008,7 @@ class WorkflowContext:
         workflow command identity is used to derive stable per-item idempotency
         keys.
         """
+        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if not items:
@@ -3031,6 +3084,7 @@ class WorkflowContext:
         error_reason: str | None,
         retention_seconds: int | None,
     ) -> RecordSideEffect:
+        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if retention_seconds is not None and retention_seconds < 1:
@@ -3116,6 +3170,7 @@ class WorkflowContext:
         ``target_namespace`` addresses a service in another namespace and
         participates in the durable call identity and replay checks.
         """
+        self._require_unprotected_payloads()
         if target_namespace is not None and not target_namespace.strip():
             raise ValueError("target_namespace must be nonempty")
         args = list(arguments) if arguments is not None else []
@@ -3204,6 +3259,7 @@ class WorkflowContext:
         The command must be yielded on its own, not in a parallel group or
         selection.
         """
+        self._require_unprotected_payloads()
         return SignalExternalWorkflow(
             workflow_id=workflow_id,
             signal_name=signal_name,
@@ -3463,9 +3519,25 @@ class Replayer:
     server-exported history list or a dictionary containing an ``events`` key.
     If the history includes a ``WorkflowStarted`` event, the replayer can infer
     the workflow type and start input from that event.
+
+    To open protected history, supply the process-local ``payload_protection``
+    and the workflow's authoritative ``namespace``. Replay reads recorded
+    envelopes with their original keys and does not encrypt payloads.
     """
 
-    def __init__(self, *, workflows: Iterable[type]) -> None:
+    def __init__(
+        self,
+        *,
+        workflows: Iterable[type],
+        payload_protection: PayloadProtection | None = None,
+        namespace: str | None = None,
+    ) -> None:
+        if payload_protection is not None and namespace is None:
+            raise ValueError("protected replay requires the workflow namespace")
+        self._payload_protection = (
+            NamespacePayloadProtection(payload_protection, namespace)
+            if payload_protection is not None and namespace is not None else None
+        )
         self._workflows: dict[str, type] = {}
         for workflow_cls in workflows:
             _workflow_handler_registries(workflow_cls)
@@ -3506,6 +3578,7 @@ class Replayer:
                 payload_codec=payload_codec,
                 external_storage=external_storage,
                 external_storage_cache=external_storage_cache,
+                protection=self._payload_protection.bind("workflow_input") if self._payload_protection else None,
             )
         )
         return replay(
@@ -3517,6 +3590,7 @@ class Replayer:
             payload_codec=payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            payload_protection=self._payload_protection,
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
             parallel_group_policies=parallel_group_policies,
@@ -3656,6 +3730,7 @@ def _decode_history_result(
     *,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> Any:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
     value = payload["result"] if "result" in payload else payload.get("output")
@@ -3665,6 +3740,7 @@ def _decode_history_result(
         codec=codec,
         external_storage=external_storage,
         external_storage_cache=external_storage_cache,
+        protection=protection,
     )
 
 
@@ -3682,6 +3758,7 @@ def _decode_signal_args(
     *,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
     raw = payload.get("value")
@@ -3690,12 +3767,15 @@ def _decode_signal_args(
     if raw is None:
         raw = payload.get("arguments")
     if raw is None:
+        if protection is not None:
+            raise PayloadProtectionError("payload_protection_required")
         return []
     decoded = serializer.decode_envelope(
         raw,
         codec=codec,
         external_storage=external_storage,
         external_storage_cache=external_storage_cache,
+        protection=protection,
     )
     if isinstance(decoded, list):
         return decoded
@@ -3708,16 +3788,20 @@ def _decode_update_args(
     *,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
     raw = payload.get("arguments")
     if raw is None:
+        if protection is not None:
+            raise PayloadProtectionError("payload_protection_required")
         return []
     decoded = serializer.decode_envelope(
         raw,
         codec=codec,
         external_storage=external_storage,
         external_storage_cache=external_storage_cache,
+        protection=protection,
     )
     if isinstance(decoded, list):
         return decoded
@@ -3795,19 +3879,25 @@ def _start_input_from_history(
     payload_codec: str | None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     for event in events:
         if event.get("event_type") != "WorkflowStarted":
             continue
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
-            return []
+            break
         codec = _validated_replay_payload_codec(payload, payload_codec)
         for key in ("input_envelope", "input", "arguments"):
             raw = payload.get(key)
             if raw is None:
                 continue
-            if isinstance(raw, Mapping) and "codec" in raw:
+            if protection is not None:
+                decoded = serializer.decode_envelope(
+                    raw, codec=codec, external_storage=external_storage,
+                    external_storage_cache=external_storage_cache, protection=protection,
+                )
+            elif isinstance(raw, Mapping) and "codec" in raw:
                 decoded = serializer.decode_envelope(
                     raw,
                     external_storage=external_storage,
@@ -3822,7 +3912,9 @@ def _start_input_from_history(
             if isinstance(decoded, list):
                 return decoded
             return [decoded]
-        return []
+        break
+    if protection is not None:
+        raise PayloadProtectionError("payload_protection_required")
     return []
 
 
@@ -3836,6 +3928,7 @@ def _decode_receiver_args(
     payload_codec: str | None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
 ) -> list[Any]:
     payload = event.get("payload") or {}
     if not isinstance(payload, Mapping):
@@ -3851,15 +3944,17 @@ def _decode_receiver_args(
                 payload_codec,
                 external_storage=external_storage,
                 external_storage_cache=external_storage_cache,
+                protection=payload_protection.bind("signal_input") if payload_protection else None,
             )
         return _decode_update_args(
             dict(payload),
             payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            protection=payload_protection.bind("update_input") if payload_protection else None,
         )
     except Exception as exc:
-        payload_head = _history_payload_head(payload, receiver_kind)
+        payload_head = None if payload_protection else _history_payload_head(payload, receiver_kind)
         context = {
             "workflow_id": workflow_id,
             "run_id": run_id or None,
@@ -3899,6 +3994,7 @@ def replay(
     payload_codec: str | None = None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
@@ -3938,6 +4034,7 @@ def replay(
         payload_codec=payload_codec,
         external_storage=external_storage,
         external_storage_cache=external_storage_cache,
+        payload_protection=payload_protection,
         cancel_requested=cancel_requested,
         cancellation_request=cancellation_request,
         local_activity_executor=local_activity_executor,
@@ -3974,6 +4071,7 @@ def _prepare_query_state(
     payload_codec: str | None = None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
@@ -3993,6 +4091,7 @@ def _prepare_query_state(
             payload_codec=payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            payload_protection=payload_protection,
             stop_at_uncommitted_cancellation=True,
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
@@ -4092,6 +4191,7 @@ def apply_update(
     payload_codec: str | None = None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
@@ -4118,6 +4218,7 @@ def apply_update(
             payload_codec=payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            payload_protection=payload_protection,
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
@@ -4167,6 +4268,7 @@ def apply_update(
             payload_codec=payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            payload_protection=payload_protection,
         )
     except Exception as exc:
         return _fail_update_from_exception(update_id, "update argument decode failed", exc)
@@ -4206,6 +4308,7 @@ class _UpdateValidationReplayOptions:
     payload_codec: str | None = None
     external_storage: ExternalStorageDriver | None = None
     external_storage_cache: ExternalPayloadCache | None = None
+    payload_protection: NamespacePayloadProtection | None = None
     prepare_local_activities: bool = False
     prepare_local_activity_groups: bool = False
     local_activity_cancellation_policies: tuple[str, ...] = ()
@@ -4281,6 +4384,7 @@ def _prepare_update_validation(
             payload_codec=replay_options.payload_codec,
             external_storage=replay_options.external_storage,
             external_storage_cache=replay_options.external_storage_cache,
+            payload_protection=replay_options.payload_protection,
             prepare_local_activities=replay_options.prepare_local_activities,
             prepare_local_activity_groups=replay_options.prepare_local_activity_groups,
             local_activity_cancellation_policies=replay_options.local_activity_cancellation_policies,
@@ -5552,6 +5656,7 @@ def _replay_state(
     payload_codec: str | None = None,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
@@ -5905,6 +6010,7 @@ def _replay_state(
         cancel_requested=cancel_requested,
         allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
         _allow_wall_clock=not events,
+        _protected_payloads=payload_protection is not None,
         allow_continue_as_new_target_build=can_author_target,
     )
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
@@ -5943,6 +6049,7 @@ def _replay_state(
             payload_codec=payload_codec,
             external_storage=external_storage,
             external_storage_cache=external_storage_cache,
+            payload_protection=payload_protection,
         )
         if (
             len(arguments) == 1
@@ -6524,12 +6631,15 @@ def _replay_state(
         if etype == "CancellationScopeOpened":
             _append_resolved_result(payload["scope_id"], "cancellation scope", ev)
         elif etype == "ActivityCompleted":
+            if payload_protection is not None and payload.get("execution_mode") == "local":
+                raise PayloadProtectionError("payload_envelope_unsupported")
             _append_resolved_result(
                 _decode_history_result(
                     payload,
                     payload_codec,
                     external_storage=external_storage,
                     external_storage_cache=external_storage_cache,
+                    protection=payload_protection.bind("activity_result") if payload_protection else None,
                 ),
                 "activity",
                 ev,
@@ -6631,12 +6741,14 @@ def _replay_state(
             _append_resolved_result(external_signal, "external signal", ev)
         elif etype in ("SideEffectRecorded", "ChildRunCompleted"):
             shape = "side effect" if etype == "SideEffectRecorded" else "child workflow"
+            result_boundary: BoundaryKind = "side_effect_result" if etype == "SideEffectRecorded" else "workflow_result"
             _append_resolved_result(
                 _decode_history_result(
                     payload,
                     payload_codec,
                     external_storage=external_storage,
                     external_storage_cache=external_storage_cache,
+                    protection=payload_protection.bind(result_boundary) if payload_protection else None,
                 ),
                 shape,
                 ev,
@@ -6764,6 +6876,7 @@ def _replay_state(
                         payload_codec=payload_codec,
                         external_storage=external_storage,
                         external_storage_cache=external_storage_cache,
+                        payload_protection=payload_protection,
                     ),
                     condition_wait_id=condition_wait_id,
                     receipt_sequence=receipt_sequence,
@@ -6801,6 +6914,7 @@ def _replay_state(
                         payload_codec=payload_codec,
                         external_storage=external_storage,
                         external_storage_cache=external_storage_cache,
+                        payload_protection=payload_protection,
                     ),
                     condition_wait_id=condition_wait_id,
                     receipt_sequence=receipt_sequence,
@@ -8473,6 +8587,11 @@ def _replay_state(
                         "requires a capable server and worker",
                     )
                 cmd = list(cmd.operations)
+            if payload_protection is not None and (
+                _contains_local_activity(cmd) or isinstance(cmd, NexusServiceCall | SignalExternalWorkflow)
+                or isinstance(cmd, RecordSideEffect) and cmd.workflow_stream is not None
+            ):
+                raise PayloadProtectionError("payload_envelope_unsupported")
             _validate_local_activity_policies(cmd)
             if recorded_failure_order is None and requested_parallel_policy is None and _ordinary_all_group(cmd):
                 recorded_failure_order = _resolve_failure_order()
