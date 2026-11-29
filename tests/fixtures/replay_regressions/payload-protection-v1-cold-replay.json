@@ -1,0 +1,87 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "payload-protection-v1-cold-replay",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "protected-replay",
+    "namespace": "workflow-test",
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "protected-replay",
+        "input": {
+          "codec": "avro",
+          "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZgZvbGQwMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzSLcCM0avpAOClqw5wlXIPLRc+7eUiLq5oxCVdc61K7PdPXestA=="
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "SideEffectRecorded",
+      "payload": {
+        "sequence": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZgZvbGQwNDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0TsDHxI2OCfkZnKDVaoxZJKQcsfsqbmnl9fSE0z0CuZnGhpLT2zuJ2Q=="
+        }
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 2,
+        "activity_type": "activity"
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 2,
+        "result": {
+          "codec": "avro",
+          "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZgZvbGQwNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1Sn9fk4NFl2kJgLTJXcR8E02EBV+lSkujN4aoRoJP5Gij3d4E/fI="
+        }
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "ChildRunCompleted",
+      "payload": {
+        "sequence": 3,
+        "workflow_type": "child",
+        "output": {
+          "codec": "avro",
+          "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZgZvbGQwNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2bhvuhx/zxBAETPVseE+ykDAhkpqpBq34ttRtc+zO2jTs4mPKxHFv3iRtRXsp1P1Ar81K0mR2+lo="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": [
+          "café",
+          {
+            "recorded": null
+          },
+          -9223372036854775808,
+          {
+            "amount": 9223372036854775807,
+            "ready": true
+          }
+        ]
+      }
+    ]
+  }
+}
