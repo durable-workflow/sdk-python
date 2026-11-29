@@ -129,7 +129,6 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           path: .release-candidate
-          archive: false
 
       - name: Verify reviewed bytes before extracting distributions
         if: steps.release_source.outputs.publish == 'true'
