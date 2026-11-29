@@ -5,13 +5,13 @@ values before sending them to Server. A `Worker` uses its client's key ring to
 open task inputs and seal results. Both clients must use the same namespace.
 Keep a separate client for workloads that use ordinary Avro payloads.
 
-Use a released Python SDK that includes `PayloadProtection` and a Native Server
-release that advertises `protected_signal_validation_v1` in cluster info. Start a local
-[Native Server](https://github.com/durable-workflow/server#run-server) and use
-the SDK's `protection` extra to install its authenticated encryption dependency.
+Use Python SDK 2.27.0 or later and Native Server 3.33.0 or later. The example
+uses `protected_signal_validation_v1`, advertised in Native Server's cluster
+info. Start a local [Native Server](https://github.com/durable-workflow/server#run-server)
+and install the SDK with its `protection` extra.
 
 ```bash
-python -m pip install 'durable-workflow[protection]'
+python -m pip install 'durable-workflow[protection]==2.27.0'
 export SERVER_URL=http://localhost:8080
 export WORKFLOW_NAMESPACE=default
 export WORKFLOW_PROTECTION_KEY_V1="$(python -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
