@@ -107,7 +107,6 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           path: .release-candidate
-          archive: false
       - name: Verify candidate archive and distribution bytes
         if: inputs.retry_cap_artifact_source == 'candidate'
         run: python .github/scripts/promote_release.py extract --version 2.21.0
