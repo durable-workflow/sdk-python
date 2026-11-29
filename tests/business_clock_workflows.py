@@ -162,6 +162,18 @@ class ParallelFailureBusinessClockWorkflow:
         raise AssertionError("expected the recorded group failure")
 
 
+@workflow.defn(name="tests.replay.business-clock-parallel-timer")
+class ParallelTimerBusinessClockWorkflow:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        values = yield [ctx.sleep(1), ctx.sleep(2)]
+        self.time = clock_text(ctx)
+        return [values, self.time, clock_text(ctx)]
+
+    @workflow.query("body-clock")
+    def body_clock(self) -> str | None:
+        return self.time
+
+
 @workflow.defn(name="tests.replay.tolerant-entry-clock")
 class TolerantEntryWorkflow:
     """Catches unavailability at entry, so a carrier-less rebuild would build other state."""

@@ -8965,10 +8965,10 @@ def _replay_state(
                         except StopIteration as stop:
                             return _terminal_state(stop.value, include_pending=False)
                     if all(isinstance(leaf, ScheduleActivity) for leaf in cmd):
-                        ctx._business_clock.observe_activity_group(
+                        ctx._business_clock.observe_parallel_group(
                             [(step.history_index, step.workflow_sequence, leaf.activity_type, leaf._parallel_group_path)
                              for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            None, reconstruction=reconstruction_only,
+                            None, family="activity", reconstruction=reconstruction_only,
                         )
                     else:
                         ctx._business_clock.unavailable()
@@ -9018,10 +9018,17 @@ def _replay_state(
                             (offset for offset, value in enumerate(vals) if failed is not None and value is failed),
                             None,
                         )
-                        ctx._business_clock.observe_activity_group(
+                        ctx._business_clock.observe_parallel_group(
                             [(step.history_index, step.workflow_sequence, leaf.activity_type, leaf._parallel_group_path)
                              for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            selected_failure, reconstruction=reconstruction_only,
+                            selected_failure, family="activity", reconstruction=reconstruction_only,
+                        )
+                    elif (group_typed_failure is None and failed is None
+                          and all(isinstance(leaf, StartTimer) for leaf in cmd)):
+                        ctx._business_clock.observe_parallel_group(
+                            [(step.history_index, step.workflow_sequence, leaf.delay_seconds, leaf._parallel_group_path)
+                             for step, leaf in zip(consumed_steps, cmd, strict=True)],
+                            None, family="timer", reconstruction=reconstruction_only,
                         )
                     else:
                         ctx._business_clock.unavailable()

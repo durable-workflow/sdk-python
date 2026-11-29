@@ -33,7 +33,7 @@ _GROUP_FIELDS = ("parallel_group_id", "parallel_group_kind", "parallel_group_bas
                  "parallel_group_size", "parallel_group_index")
 _SELECTION_FIELDS = ("selection_member_key", "selection_member_index", "selection_member_base_sequence",
                      "selection_member_size", "selection_member_kind")
-_GroupMember = tuple[int | None, int, str, Sequence[Mapping[str, Any]] | None]
+_GroupMember = tuple[int | None, int, str | int, Sequence[Mapping[str, Any]] | None]
 ENTRY_SCHEMA = "durable-workflow.worker-replay-clock/v1"
 _ENTRY_SOURCES = frozenset({"run_started_at", "redrive_replayed_started_at"})
 _ENTRY_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
@@ -234,8 +234,11 @@ def _group_payload_matches(payload: Mapping[str, Any], expected: Sequence[Mappin
     ) for field in _GROUP_FIELDS)
 
 
-def _group_event_time(event: Mapping[str, Any]) -> datetime | None:
-    # Core's Activity-all path uses these model fields, not RedriveReplayClock.
+def _group_event_time(event: Mapping[str, Any], *, public_timer_history: bool = False) -> datetime | None:
+    # Core's settled all-group paths use these model fields.
+    if public_timer_history and "recorded_at" not in event and "created_at" not in event:
+        # Native's public history exports the same recorded timer instant as timestamp.
+        return _time(event.get("timestamp"))
     value = event.get("recorded_at")
     time = _time(event.get("created_at") if value is None else value)
     if "timestamp" in event and _time(event["timestamp"]) != time:
@@ -243,15 +246,17 @@ def _group_event_time(event: Mapping[str, Any]) -> datetime | None:
     return time
 
 
-def _activity_group_time(events: Sequence[Mapping[str, Any]], failed_member: int | None) -> datetime | None:
+def _group_time(
+    events: Sequence[Mapping[str, Any]], failed_member: int | None, success_kind: str,
+) -> datetime | None:
     candidates: list[tuple[int, datetime, int]] = []
     for offset, event in enumerate(events):
-        failed = _kind(event) != "ActivityCompleted"
+        failed = _kind(event) != success_kind
         if failed != (failed_member is not None):
             if failed:
                 return None
             continue  # Successful siblings do not choose the failure clock.
-        time = _group_event_time(event)
+        time = _group_event_time(event, public_timer_history=success_kind == "TimerFired")
         milliseconds = canonical_milliseconds(time) if time is not None else None
         if time is None or milliseconds is None:
             return None
@@ -280,6 +285,7 @@ class BusinessReplayClock:
         self._by_sequence: dict[int, list[int]] = {}
         self._child_calls: dict[str, list[int]] = {}
         self._activity_executions: dict[str, list[int]] = {}
+        self._timer_ids: dict[str, list[int]] = {}
         self._source_run: str | None = None
         self._resume_step: int | None = None
         self._redrive_inserted: datetime | None = None
@@ -339,6 +345,9 @@ class BusinessReplayClock:
         execution = payload.get("activity_execution_id")
         if _identity(execution):
             self._activity_executions.setdefault(execution, []).append(index)
+        timer = payload.get("timer_id")
+        if _identity(timer) and _kind(event) in {"TimerScheduled", "TimerFired", "TimerCancelled"}:
+            self._timer_ids.setdefault(timer, []).append(index)
 
     def _start_prefix(self, index: int, payload: Mapping[str, Any]) -> bool:
         if index == 0:
@@ -404,8 +413,8 @@ class BusinessReplayClock:
         self._pending = self._current
         self._pending_entry = self._current_entry
 
-    def observe_activity_group(
-        self, members: Sequence[_GroupMember], failed_member: int | None, *, reconstruction: bool,
+    def observe_parallel_group(
+        self, members: Sequence[_GroupMember], failed_member: int | None, *, family: str, reconstruction: bool,
     ) -> None:
         self._pending = (None, None)
         # Core's successful query group-send supplies no new time. Body and
@@ -414,25 +423,29 @@ class BusinessReplayClock:
             return
         root = members[0][3][0]
         if (root.get("parallel_group_base_sequence") != members[0][1]
-            or root.get("parallel_group_size") != len(members)):
+            or root.get("parallel_group_size") != len(members) or root.get("parallel_group_kind") != family):
             return
+        timer_group = family == "timer"
+        boundary = self._timer_group_boundary if timer_group else self._activity_group_boundary
+        identity_field = "timer_id" if timer_group else "activity_execution_id"
         events: list[Mapping[str, Any]] = []
-        executions: set[str] = set()
+        identities: set[str] = set()
         for offset, member in enumerate(members):
             path = member[3]
             expected_root = {**root, "parallel_group_index": offset}
             if (not path or not _group_entry_matches(path[0], expected_root)
                 or member[1] != members[0][1] + offset):
                 return
-            event = self._activity_group_boundary(member)
+            event = boundary(member)
             if event is None:
                 return
-            execution = event["payload"]["activity_execution_id"]
-            if execution in executions:
+            identity = event["payload"][identity_field]
+            if identity in identities:
                 return
-            executions.add(execution)
+            identities.add(identity)
             events.append(event)
-        self._pending = (None, _activity_group_time(events, failed_member))
+        success_kind = "TimerFired" if timer_group else "ActivityCompleted"
+        self._pending = (None, _group_time(events, failed_member, success_kind))
 
     def observe_propagated_activity_failure(self, member: _GroupMember, *, reconstruction: bool) -> None:
         """Use only the qualified first-recorded failure of an explicit group."""
@@ -466,6 +479,29 @@ class BusinessReplayClock:
                 or body.get("activity_type") != activity_type or not _group_payload_matches(body, path)):
                 return None
         return event
+
+    def _timer_group_boundary(self, member: _GroupMember) -> Mapping[str, Any] | None:
+        index, sequence, delay, path = member
+        indices = self._by_sequence.get(sequence, [])
+        if (index is None or not path or type(delay) is not int or delay < 0
+            or len(indices) != 2 or indices[-1] != index
+            or self._redrive_declared and (self._resume_step is None or sequence < self._resume_step)):
+            return None
+        opening, fired = (self.events[position] for position in indices)
+        if _kind(opening) != "TimerScheduled" or _kind(fired) != "TimerFired":
+            return None
+        identity = opening["payload"].get("timer_id")
+        if not _identity(identity) or self._timer_ids.get(identity) != indices:
+            return None
+        for row in (opening, fired):
+            body = row["payload"]
+            if (_sequence(body) != sequence or body.get("timer_id") != identity
+                or type(body.get("delay_seconds")) is not int or body["delay_seconds"] != delay
+                or body.get("timer_kind") is not None or row.get("timer_kind") is not None
+                or any(key in body for key in ("condition_wait_id", "signal_wait_id", *_REUSE_FIELDS))
+                or not _group_payload_matches(body, path)):
+                return None
+        return fired
 
     def observe(self, index: int | None, family: str, sequence: int) -> None:
         self._pending = (None, None)
