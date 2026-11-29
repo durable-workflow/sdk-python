@@ -83,6 +83,7 @@ nav:
   - SDK reference: sdk-reference.md
   - Execution telemetry: telemetry.md
   - Sticky execution: guides/sticky-execution.md
+  - Payload protection and key rotation: guides/payload-protection.md
   - Separate worker processes: guides/separate-workers.md
   - Worker readiness and liveness: guides/worker-health.md
   - Query deadlines: query-task-authority.md
