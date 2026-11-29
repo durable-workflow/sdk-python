@@ -172,6 +172,7 @@ log = logging.getLogger("durable_workflow.worker")
 
 QUERY_TASKS_CAPABILITY = "query_tasks"
 _PROTECTED_QUERY_TASKS_CAPABILITY = "protected_query_tasks_v1"
+_PROTECTED_UPDATE_TASKS_CAPABILITY = "protected_update_tasks_v1"
 WORKFLOW_HISTORY_PAGE_SIZE = 500
 UPDATE_VALIDATION_TASKS_CAPABILITY = "update_validation_tasks"
 WORKFLOW_UPDATES_CAPABILITY = "workflow_updates"
@@ -1170,7 +1171,7 @@ def _workflow_command_contract(cls: type) -> dict[str, Any]:
     return contract
 
 
-class _ProtectedQueryArgumentsError(ValueError):
+class _ProtectedCommandArgumentsError(ValueError):
     pass
 
 
@@ -1192,7 +1193,7 @@ def _command_array(value: Any) -> bool:
     return not any(integer_key(key) for key in value)
 
 
-def _protected_query_parameter_matches(parameter: dict[str, Any], value: Any) -> bool:
+def _protected_command_parameter_matches(parameter: dict[str, Any], value: Any) -> bool:
     if value is None:
         return parameter["allows_null"] is True
     types = (parameter["type"] or "mixed").split("|")
@@ -1205,13 +1206,13 @@ def _protected_query_parameter_matches(parameter: dict[str, Any], value: Any) ->
     ) for kind in types)
 
 
-def _protected_query_arguments(
+def _protected_command_arguments(
     values: Any, recorded: Any, local: dict[str, Any] | None,
 ) -> list[Any]:
-    # Protected SDK query requests carry positional arguments. Match the
+    # Protected SDK command requests carry positional arguments. Match the
     # durable contract before running any code from the workflow definition.
     if not isinstance(values, list) or (recorded is not None and recorded != local):
-        raise _ProtectedQueryArgumentsError("Protected query argument contract mismatch")
+        raise _ProtectedCommandArgumentsError("Protected argument contract mismatch")
     if recorded is None:
         return values
     normalized = []
@@ -1227,13 +1228,25 @@ def _protected_query_arguments(
             normalized.append(parameter["default"])
             continue
         else:
-            raise _ProtectedQueryArgumentsError("Missing protected query argument")
-        if not all(_protected_query_parameter_matches(parameter, value) for value in arguments):
-            raise _ProtectedQueryArgumentsError("Invalid protected query argument type")
+            raise _ProtectedCommandArgumentsError("Missing protected argument")
+        if not all(_protected_command_parameter_matches(parameter, value) for value in arguments):
+            raise _ProtectedCommandArgumentsError("Invalid protected argument type")
         normalized.extend(arguments)
     if consumed < len(values):
-        raise _ProtectedQueryArgumentsError("Too many protected query arguments")
+        raise _ProtectedCommandArgumentsError("Too many protected arguments")
     return normalized
+
+
+def _open_positional_protected_command(
+    envelope: Any, *, protection: BoundPayloadProtection | None, codec: str,
+) -> Any:
+    if protection is None:
+        raise PayloadProtectionError("payload_protection_required")
+    blob = envelope.get("blob") if isinstance(envelope, dict) else None
+    if not isinstance(blob, str):
+        raise PayloadProtectionError("payload_envelope_unsupported")
+    check_protected_frame(blob)
+    return serializer.decode_envelope(envelope, codec=codec, protection=protection)
 
 
 def _guard_worker_workflow_fingerprints(worker_id: str, fingerprints: dict[str, str]) -> None:
@@ -1876,8 +1889,18 @@ class Worker:
         has_update_validators = any(
             contract["update_validators"] for contract in self.workflow_command_contracts.values()
         )
+        has_updates = any(contract["updates"] for contract in self.workflow_command_contracts.values())
+        protection = getattr(self.client, "_payload_protection", None)
+        can_write_protected = isinstance(protection, PayloadProtection) and protection._active_key_id is not None
         server_supports_update_validation_tasks = _server_supports_update_validation_tasks(info)
-        self._update_validation_tasks_supported = has_update_validators and server_supports_update_validation_tasks
+        protected_updates = (
+            has_updates and can_write_protected and server_supports_update_validation_tasks
+            and isinstance(server_capabilities, Mapping)
+            and server_capabilities.get(_PROTECTED_UPDATE_TASKS_CAPABILITY) is True
+        )
+        self._update_validation_tasks_supported = (
+            has_update_validators and server_supports_update_validation_tasks or protected_updates
+        )
         if has_update_validators and not server_supports_update_validation_tasks:
             raise RuntimeError(
                 "Server compatibility error: this worker declares update validators, but the "
@@ -1895,18 +1918,20 @@ class Worker:
         capabilities = list(_WORKFLOW_COMMAND_CAPABILITIES)
         if self._query_tasks_supported:
             capabilities.append(QUERY_TASKS_CAPABILITY)
-            protection = getattr(self.client, "_payload_protection", None)
-            if isinstance(protection, PayloadProtection) and protection._active_key_id is not None:
+            if can_write_protected:
                 capabilities.append(_PROTECTED_QUERY_TASKS_CAPABILITY)
-        if has_update_validators:
+        if self._update_validation_tasks_supported:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
-        if any(contract["updates"] for contract in self.workflow_command_contracts.values()):
+        if protected_updates:
+            capabilities.append(_PROTECTED_UPDATE_TASKS_CAPABILITY)
+        if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
         if self._ordered_condition_inputs_supported:
             capabilities.append(_condition_input_order.CAPABILITY)
         capabilities.extend(
-            capability for capability in self.capabilities if capability != _PROTECTED_QUERY_TASKS_CAPABILITY
+            capability for capability in self.capabilities
+            if capability not in {_PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY}
         )
         if self._nexus_cooperative_cancellation_supported and "nexus_cooperative_cancellation" not in capabilities:
             capabilities.append("nexus_cooperative_cancellation")
@@ -4607,21 +4632,15 @@ class Worker:
                 protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             if isinstance(protected_query, dict):
-                raw_arguments = task.get("query_arguments")
-                if payload_protection is None or not isinstance(raw_arguments, dict):
-                    raise PayloadProtectionError("payload_protection_required")
-                blob = raw_arguments.get("blob")
-                if not isinstance(blob, str):
-                    raise PayloadProtectionError("payload_envelope_unsupported")
-                check_protected_frame(blob)
-                decoded = serializer.decode_envelope(
-                    raw_arguments, codec=codec, protection=payload_protection.bind("query_input"),
+                decoded = _open_positional_protected_command(
+                    task.get("query_arguments"), codec=codec,
+                    protection=payload_protection.bind("query_input") if payload_protection else None,
                 )
                 local_contract = next(
                     (entry for entry in self.workflow_command_contracts[wf_type]["query_contracts"]
                      if entry["name"] == query_name), None,
                 )
-                query_args = _protected_query_arguments(decoded, protected_query.get("contract"), local_contract)
+                query_args = _protected_command_arguments(decoded, protected_query.get("contract"), local_contract)
             else:
                 query_args = self._decode_list_payload(
                     task.get("query_arguments"),
@@ -4656,7 +4675,7 @@ class Worker:
             result = await authority.run(execute)
         except QueryTaskAuthorityLost:
             raise
-        except _ProtectedQueryArgumentsError:
+        except _ProtectedCommandArgumentsError:
             await fail_query_task(
                 "Protected query argument validation failed.",
                 reason="invalid_query_arguments",
@@ -5166,6 +5185,23 @@ class Worker:
             log.warning("received malformed update validation task: %r", task)
             return "failed"
 
+        protected_update = task.get("protected_update")
+
+        async def reject(reason: str, error: Exception) -> str:
+            if isinstance(protected_update, dict):
+                return await self._reject_update_validation_task(
+                    task_id, attempt, "Protected update validation failed.", reason=reason,
+                )
+            fallback = None if reason == "update_validation_worker_failed" else "update validator rejected the request"
+            return await self._reject_update_validation_task(
+                task_id, attempt, exception_message(error, fallback=fallback),
+                reason=reason,
+                failure_type=(error.exception_type if isinstance(error, UpdateRejected) else None)
+                or type(error).__name__,
+                validation_errors=error.validation_errors if isinstance(error, UpdateRejected) else None,
+                stack_trace=traceback.format_exc(),
+            )
+
         try:
             if workflow_type is None or update_name is None:
                 raise UpdateValidationFailed("update validation task is missing workflow type or update name")
@@ -5185,69 +5221,67 @@ class Worker:
                 context="workflow update validation start input",
                 protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
-            update_args = self._decode_list_payload(
-                task.get("update_arguments"),
-                codec=codec,
-                context="workflow update validation arguments",
-                protection=payload_protection.bind("update_input") if payload_protection else None,
-            )
-            invoke = _prepare_update_validation(
-                workflow_cls,
-                history,
-                start_input,
-                update_name,
-                update_args,
-                replay_options=_UpdateValidationReplayOptions(
-                    workflow_id=task.get("workflow_id"),
-                    run_id=task.get("run_id", ""),
-                    payload_codec=codec,
-                    external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
-                    payload_protection=payload_protection,
-                    prepare_local_activities=self._prepared_local_activities_supported,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
-                    local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                    parallel_group_policies=self._parallel_group_policies,
-                    replay_clock_entry=task.get("replay_clock"),
-                    replay_clock_attested="replay_clock" in task,
-                ),
-            )
-            result = invoke()
-            if inspect.isawaitable(result):
-                result = await result
-            if result is False:
-                raise UpdateRejected(
-                    f"update validator {update_name!r} returned false",
-                    exception_type="ValueError",
+            if isinstance(protected_update, dict):
+                decoded = _open_positional_protected_command(
+                    task.get("update_arguments"), codec=codec,
+                    protection=payload_protection.bind("update_input") if payload_protection else None,
                 )
-        except UpdateRejected as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc, fallback="update validator rejected the request"),
-                reason="update_validator_rejected",
-                failure_type=exc.exception_type or type(exc).__name__,
-                validation_errors=exc.validation_errors,
-                stack_trace=traceback.format_exc(),
+                declaration = self.workflow_command_contracts[workflow_type]
+                local_contract = next((entry for entry in declaration["update_contracts"]
+                                       if entry["name"] == update_name), None)
+                requires_validator = protected_update.get("require_validator")
+                if (local_contract is None or type(requires_validator) is not bool
+                        or requires_validator != (update_name in declaration["update_validators"])):
+                    raise UpdateValidationFailed("protected update validator declaration mismatch")
+                update_args = _protected_command_arguments(decoded, protected_update.get("contract"), local_contract)
+            else:
+                requires_validator = True
+                update_args = self._decode_list_payload(
+                    task.get("update_arguments"), codec=codec,
+                    context="workflow update validation arguments",
+                    protection=payload_protection.bind("update_input") if payload_protection else None,
+                )
+            if requires_validator:
+                invoke = _prepare_update_validation(
+                    workflow_cls,
+                    history,
+                    start_input,
+                    update_name,
+                    update_args,
+                    replay_options=_UpdateValidationReplayOptions(
+                        workflow_id=task.get("workflow_id"),
+                        run_id=task.get("run_id", ""),
+                        payload_codec=codec,
+                        external_storage=self.external_storage,
+                        external_storage_cache=self.external_storage_cache,
+                        payload_protection=payload_protection,
+                        prepare_local_activities=self._prepared_local_activities_supported,
+                        prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                        local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                        parallel_group_policies=self._parallel_group_policies,
+                        replay_clock_entry=task.get("replay_clock"),
+                        replay_clock_attested="replay_clock" in task,
+                    ),
+                )
+                result = invoke()
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is False:
+                    raise UpdateRejected(
+                        f"update validator {update_name!r} returned false",
+                        exception_type="ValueError",
+                    )
+        except _ProtectedCommandArgumentsError as error:
+            return await reject("invalid_update_arguments", error)
+        except UpdateValidationFailed as error:
+            return await reject("update_validation_worker_failed", error)
+        except PayloadProtectionError as error:
+            reason = (
+                "update_validation_worker_failed" if isinstance(protected_update, dict) else "update_validator_rejected"
             )
-        except UpdateValidationFailed as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc),
-                reason="update_validation_worker_failed",
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-            )
-        except Exception as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc, fallback="update validator rejected the request"),
-                reason="update_validator_rejected",
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-            )
+            return await reject(reason, error)
+        except Exception as error:
+            return await reject("update_validator_rejected", error)
 
         try:
             await self.client.approve_update_validation_task(
@@ -5307,7 +5341,7 @@ class Worker:
             log.warning("failed to reject update validation task %s: %s", task_id, exc)
             return "failed"
 
-        return "rejected" if reason == "update_validator_rejected" else "failed"
+        return "rejected" if reason in {"update_validator_rejected", "invalid_update_arguments"} else "failed"
 
     def _admit_update_validation_task(self, task: dict[str, Any]) -> asyncio.Task[Any]:
         return self._admit_workflow_work(task, "update_validation")
