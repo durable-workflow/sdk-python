@@ -32,6 +32,14 @@ class DurableWorkflowError(Exception):
     retry_after: float | None = None
 
 
+class PayloadProtectionError(DurableWorkflowError, ValueError):
+    """A protected payload could not be written or safely opened."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 class ContinueAsNewTargetUnsupported(DurableWorkflowError):
     """The current worker registration cannot send a continue-as-new target."""
 

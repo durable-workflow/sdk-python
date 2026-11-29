@@ -63,6 +63,15 @@ from ._failure_reporting import (
     prepare_failure_request,
 )
 from ._metric_routes import route_for_metrics as _route_for_metrics
+from ._payload_protection import (
+    PROTECTED_WORKFLOW_PAYLOADS,
+    BoundaryKind,
+    BoundPayloadProtection,
+    NamespacePayloadProtection,
+    PayloadProtection,
+    ProtectionContext,
+    check_protected_frame,
+)
 from ._poll_transport import ACCEPT as _POLL_ACCEPT
 from ._poll_transport import POLL_PATHS as _POLL_PATHS
 from ._poll_transport import unwrap_response as _unwrap_poll_response
@@ -80,6 +89,7 @@ from .errors import (
     ExternalPayloadUnavailable,
     ExternalPayloadUnsupported,
     NonDeterministicReplayError,
+    PayloadProtectionError,
     RuntimeCapabilityUnsupported,
     RuntimeDiscoveryUnavailable,
     ServerCapabilitiesDigestError,
@@ -99,12 +109,20 @@ from .errors import (
 from .external_storage import (
     RUNTIME_EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,
     ExternalPayloadCache,
+    ExternalPayloadReference,
     ExternalPayloadStoragePolicy,
     ExternalStorageDriver,
     RuntimeExternalPayloadReference,
+    fetch_external_payload,
 )
 from .metrics import CLIENT_REQUEST_DURATION_SECONDS, CLIENT_REQUESTS, NOOP_METRICS, MetricsRecorder
 from .nexus import NexusOperationResult, nexus_request_payload
+from .prepared_payload import (
+    PreparedOperation,
+    PreparedPayloadCommand,
+    _parse_prepared_input,
+    _validate_prepared_target,
+)
 from .retry_policy import TransportRetryPolicy, response_retry_after
 from .telemetry import ExecutionTelemetry, current_execution_telemetry
 from .telemetry_carrier import supported as observability_supported
@@ -1566,6 +1584,63 @@ _ARGUMENT_PAYLOAD_KINDS = frozenset({
     "workflow_input", "signal", "update", "query", "activity_input", "schedule_input",
 })
 
+_PROTECTED_WRITE_BOUNDARIES: Mapping[str, BoundaryKind] = {
+    "workflow_input": "workflow_input",
+    "schedule_input": "workflow_input",
+    "signal": "signal_input",
+    "update": "update_input",
+    "query": "query_input",
+    "activity_result": "activity_result",
+    "query_result": "query_result",
+}
+
+_WORKFLOW_METADATA_COMMANDS = frozenset({
+    "start_timer", "record_version_marker", "upsert_memo", "upsert_search_attributes", "open_condition_wait",
+    "resolve_condition_wait", "cancel_selection_operation", "fail_workflow", "fail_update",
+})
+
+
+@dataclass
+class _ProtectedWorkerCompletion:
+    """Keep one claim's prepared payloads for retries of the same outcome."""
+
+    namespace: str
+    activity_result: dict[str, Any] | None = None
+    payloads: dict[tuple[str | int, ...], Any] = dataclass_field(
+        default_factory=dict, repr=False,
+    )
+
+
+def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[tuple[str | int, ...], ...]:
+    slots: list[tuple[str | int, ...]] = []
+    for index, command in enumerate(commands):
+        kind = command.get("type")
+        if (
+            not isinstance(kind, str) or "workflow_stream" in command
+            or command.get("payload_codec", serializer.AVRO_CODEC) != serializer.AVRO_CODEC
+        ):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        payload = PROTECTED_WORKFLOW_PAYLOADS.get(kind)
+        field = payload[0] if payload is not None else None
+        if field is None and kind not in _WORKFLOW_METADATA_COMMANDS:
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if any(name in command and name != field for name in ("arguments", "result", "request_payload", "details")):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        for name in ("exception", "failure"):
+            diagnostics = command.get(name)
+            if isinstance(diagnostics, dict) and diagnostics.get("details") is not None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+        if field is not None:
+            envelope = command.get(field)
+            if kind == "record_side_effect" and isinstance(envelope, str):
+                check_protected_frame(envelope)
+            else:
+                protected_input = _parse_prepared_input(envelope)
+                if isinstance(protected_input, str):
+                    check_protected_frame(protected_input)
+            slots.append(("commands", index, field))
+    return tuple(slots)
+
 
 class WorkflowHandle:
     """Convenience wrapper for operating on one workflow ID."""
@@ -1933,6 +2008,10 @@ class Client:
 
     Static tokens must have no edge whitespace or control characters. Invalid
     values raise ``ValueError`` naming the option, without exposing its value.
+
+    ``payload_protection`` binds supported application payloads to this client's
+    namespace and logical payload boundary. Metadata such as identifiers, memo,
+    and search attributes follows the existing wire protocol.
     """
 
     def __init__(
@@ -1954,6 +2033,7 @@ class Client:
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
+        payload_protection: PayloadProtection | None = None,
         telemetry: ExecutionTelemetry | None = None,
         max_response_body_bytes: int = DEFAULT_MAX_RESPONSE_BODY_BYTES,
     ) -> None:
@@ -1970,6 +2050,11 @@ class Client:
         self.control_token = control_token
         self.worker_token = worker_token
         self.namespace = namespace
+        if payload_protection is not None:
+            if not isinstance(payload_protection, PayloadProtection):
+                raise TypeError("payload_protection must be a PayloadProtection configuration")
+            ProtectionContext(namespace, "workflow_input")
+        self._payload_protection = payload_protection
         self.telemetry = telemetry
         self._observability_capability = False
         self.timeout = timeout
@@ -2131,6 +2216,12 @@ class Client:
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
+        protection = None
+        if self._payload_protection is not None:
+            boundary = _PROTECTED_WRITE_BOUNDARIES.get(kind)
+            if boundary is None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            protection = self._bind_payload_protection(boundary)
         if kind in _ARGUMENT_PAYLOAD_KINDS and isinstance(value, list):
             # Dataclass and Enum arguments travel as their neutral values, the
             # bytes dataclasses.asdict() and .value give. The codec refuses
@@ -2164,13 +2255,58 @@ class Client:
                 codec=codec,
                 size_warning=self.payload_size_warning_config,
                 warning_context=warning_context,
+                protection=protection,
             )
         return serializer.envelope(
             value,
             codec=codec,
             size_warning=self.payload_size_warning_config,
             warning_context=warning_context,
+            protection=protection,
         )
+
+    def _bind_payload_protection(self, kind: BoundaryKind) -> BoundPayloadProtection | None:
+        if self._payload_protection is None:
+            return None
+        return BoundPayloadProtection(self._payload_protection, ProtectionContext(self.namespace, kind))
+
+    def _payload_protection_for_namespace(self) -> NamespacePayloadProtection | None:
+        if self._payload_protection is None:
+            return None
+        return NamespacePayloadProtection(self._payload_protection, self.namespace)
+
+    def _refuse_unprotected_payload_operation(self) -> None:
+        if self._payload_protection is not None:
+            raise PayloadProtectionError("payload_envelope_unsupported")
+
+    def _validate_payload_response_namespace(self, response: Mapping[str, Any]) -> None:
+        namespace = response.get("namespace")
+        if namespace is not None and namespace != self.namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
+
+    def _open_control_result(self, response: Any, kind: BoundaryKind) -> Any:
+        if not isinstance(response, dict):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        self._validate_payload_response_namespace(response)
+        projection = response.get("control_plane")
+        if response.get("result") is not None or (
+            isinstance(projection, dict) and projection.get("result") is not None
+        ):
+            raise PayloadProtectionError("payload_protection_required")
+        envelope = response.get("result_envelope")
+        if envelope is None:
+            raise PayloadProtectionError("payload_protection_required")
+        if not isinstance(envelope, dict):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        return {
+            **response,
+            "result": serializer.decode_envelope(
+                envelope,
+                external_storage=self.external_storage,
+                external_storage_cache=self.external_storage_cache,
+                protection=self._bind_payload_protection(kind),
+            ),
+        }
 
     def _warn_json_payload_size(
         self,
@@ -2213,11 +2349,16 @@ class Client:
         retry: bool = True,
         raise_for_status: Callable[..., None] = _raise_for_status,
         worker_protocol_version: str | None = None,
+        protected_payload_slots: tuple[tuple[str | int, ...], ...] = (),
+        expected_namespace: str | None = None,
+        protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         if worker and discovery:
             raise ValueError("a request cannot be both worker-plane and cluster discovery")
         if discovery and path != "/cluster/info":
             raise ValueError("cluster discovery credentials can only authorize /cluster/info")
+        if expected_namespace is not None and self.namespace != expected_namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
 
         query_poll = worker and path == "/worker/query-tasks/poll"
         activity_poll = worker and path == "/worker/activity-tasks/poll"
@@ -2230,14 +2371,21 @@ class Client:
         if worker and activity_authority is not None and activity_authority.governs(self, self.namespace, path):
             activity_authority.remaining()
         request_json = prepare_failure_request(path, json)
-        if (
+        if self._payload_protection is not None:
+            if protected_payload_slots:
+                request_json = await self._prepare_protected_payloads(
+                    request_json, protected_payload_slots, worker=worker, path=path,
+                    protected_completion=protected_completion, expected_namespace=expected_namespace,
+                )
+        elif (
             not discovery
             and json is not None
             and _contains_direct_external_storage_envelope(request_json)
         ):
             await self._require_direct_external_storage_support()
         if (
-            not discovery
+            self._payload_protection is None
+            and not discovery
             and json is not None
             and _contains_inline_payload_envelope(request_json)
         ):
@@ -2269,6 +2417,8 @@ class Client:
 
         async def _do_request() -> httpx.Response:
             nonlocal request_started
+            if expected_namespace is not None and self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
             request_started = time.monotonic()
             request_timeout = self.timeout if timeout is None else timeout
             if worker and activity_authority is not None and activity_authority.governs(self, self.namespace, path):
@@ -2414,7 +2564,8 @@ class Client:
                     result = await self._resolve_workflow_claim_payloads(
                         result, worker=worker, transport=transport, path=path, request_json=request_json,
                     )
-            result = self._hydrate_result_envelopes(result)
+            if self._payload_protection is None:
+                result = self._hydrate_result_envelopes(result)
             if activity_poll and activity_authority is not None:
                 activity_authority.remaining()
             if query_authority is not None:
@@ -2629,6 +2780,52 @@ class Client:
                 "the namespace runtime does not accept direct provider references; "
                 "use its runtime-mediated external payload transport",
             )
+
+    async def _prepare_protected_payloads(
+        self,
+        body: dict[str, Any],
+        slots: tuple[tuple[str | int, ...], ...],
+        *,
+        worker: bool = False,
+        path: str = "",
+        protected_completion: _ProtectedWorkerCompletion | None = None,
+        expected_namespace: str | None = None,
+    ) -> dict[str, Any]:
+        prepared = dict(body)
+        control_uploads: dict[tuple[str, str, int], RuntimeExternalPayloadReference] = {}
+        for slot in slots:
+            container: Any = prepared
+            for name in slot[:-1]:
+                container[name] = copy.copy(container[name])
+                container = container[name]
+            field = slot[-1]
+            if protected_completion is not None and slot in protected_completion.payloads:
+                container[field] = protected_completion.payloads[slot]
+                continue
+            envelope = container[field]
+            bare = isinstance(envelope, str)
+            if bare:
+                envelope = {"codec": serializer.AVRO_CODEC, "blob": envelope}
+            if _contains_direct_external_storage_envelope(envelope):
+                await self._require_direct_external_storage_support()
+            elif _contains_inline_payload_envelope(envelope):
+                transport = await self._runtime_external_payload_transport()
+                if expected_namespace is not None and self.namespace != expected_namespace:
+                    raise PayloadProtectionError("payload_authentication_failed")
+                if transport is not None:
+                    uploads = {} if protected_completion is not None else control_uploads
+                    completion = (
+                        _payload_completion_context(path, body) if worker and transport.completion_context else None
+                    )
+                    wire = await self._externalize_runtime_payloads(
+                        envelope, worker=worker, transport=transport, uploaded=uploads,
+                        completion=completion, slot=slot,
+                    )
+                    if not bare or "external_payload" in wire:
+                        container[field] = wire
+            if protected_completion is not None:
+                protected_completion.payloads[slot] = container[field]
+        return prepared
 
     async def _externalize_runtime_payloads(
         self,
@@ -3455,6 +3652,7 @@ class Client:
         ``target_namespace`` selects the service catalog and its payload
         storage. The caller identity and worker namespace are preserved.
         """
+        self._refuse_unprotected_payload_operation()
         execution_client = self._nexus_target_client(target_namespace)
         request_body = nexus_request_payload(
             arguments=list(arguments) if arguments is not None else [],
@@ -4224,6 +4422,7 @@ class Client:
             body["compatibility"] = compatibility
         data = await self._request(
             "POST", "/workflows", json=self._with_observability_context(body), context=workflow_id,
+            protected_payload_slots=(("input",),),
         )
         return WorkflowHandle(
             self,
@@ -4251,23 +4450,28 @@ class Client:
         input_val = data.get("input")
         output_val = data.get("output")
         output_from_envelope = False
-        envelope_jobs: list[tuple[str, Any]] = []
-        if data.get("input_envelope"):
-            envelope_jobs.append(("input", data["input_envelope"]))
-        if data.get("output_envelope"):
-            envelope_jobs.append(("output", data["output_envelope"]))
-        if envelope_jobs:
-            decoded = serializer.decode_envelopes(
-                [envelope for _, envelope in envelope_jobs],
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
-            )
-            for (field_name, _), value in zip(envelope_jobs, decoded, strict=True):
-                if field_name == "input":
-                    input_val = value
-                else:
-                    output_val = value
-                    output_from_envelope = True
+        if self._payload_protection is not None:
+            self._validate_payload_response_namespace(data)
+            input_val = self._open_workflow_description_payload(data, "input", "workflow_input")
+            output_val = self._open_workflow_description_payload(data, "output", "workflow_result")
+            output_from_envelope = data.get("output_envelope") is not None
+        else:
+            envelopes = [
+                (field, data[f"{field}_envelope"])
+                for field in ("input", "output") if data.get(f"{field}_envelope")
+            ]
+            if envelopes:
+                decoded = serializer.decode_envelopes(
+                    [envelope for _, envelope in envelopes],
+                    external_storage=self.external_storage,
+                    external_storage_cache=self.external_storage_cache,
+                )
+                for (field_name, _), value in zip(envelopes, decoded, strict=True):
+                    if field_name == "input":
+                        input_val = value
+                    else:
+                        output_val = value
+                        output_from_envelope = True
         execution = WorkflowExecution(
             workflow_id=data.get("workflow_id", workflow_id),
             run_id=data.get("run_id"),
@@ -4285,6 +4489,23 @@ class Client:
         )
         execution._output_from_envelope = output_from_envelope
         return execution
+
+    def _open_workflow_description_payload(
+        self, response: Mapping[str, Any], field: str, kind: BoundaryKind,
+    ) -> Any:
+        envelope = response.get(f"{field}_envelope")
+        if envelope is None:
+            if response.get(field) is not None:
+                raise PayloadProtectionError("payload_protection_required")
+            return None
+        if not isinstance(envelope, dict):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        return serializer.decode_envelope(
+            envelope,
+            external_storage=self.external_storage,
+            external_storage_cache=self.external_storage_cache,
+            protection=self._bind_payload_protection(kind),
+        )
 
     async def list_workflows(
         self,
@@ -4541,6 +4762,7 @@ class Client:
         Cancelling this coroutine, or setting ``cancel_event``, aborts the
         outstanding HTTP request.
         """
+        self._refuse_unprotected_payload_operation()
         if from_offset < 0:
             raise ValueError("from_offset must be non-negative")
         if not 1 <= max_items <= 500:
@@ -4683,6 +4905,7 @@ class Client:
         max_pending_items: int | None = None,
     ) -> WorkflowStreamAppendResult:
         """Append typed items, using configured external storage when selected."""
+        self._refuse_unprotected_payload_operation()
         if not items:
             raise ValueError("items must not be empty")
         body_items: list[dict[str, Any]] = []
@@ -4832,6 +5055,7 @@ class Client:
         having to know that the server records the work inside a host
         workflow run.
         """
+        self._refuse_unprotected_payload_operation()
         body: dict[str, Any] = {
             "activity_type": activity_type,
             "task_queue": task_queue,
@@ -4904,6 +5128,7 @@ class Client:
         envelope when the activity has completed; for not-yet-terminal
         activities it is ``None``.
         """
+        self._refuse_unprotected_payload_operation()
         data = await self._request(
             "GET", f"/activities/{quote(activity_id, safe='._:-')}", context=activity_id
         )
@@ -5018,6 +5243,7 @@ class Client:
         raising :class:`InvalidArgument`, while auth and unexpected server
         failures still use the normal SDK exception mapping.
         """
+        self._refuse_unprotected_payload_operation()
         body: dict[str, Any] = {
             "action": action,
             "idempotency_key": idempotency_key,
@@ -5034,6 +5260,169 @@ class Client:
             context=f"bridge adapter {adapter}",
         )
         return BridgeAdapterOutcome.from_dict(data)
+
+    async def prepare_signal(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+    ) -> PreparedPayloadCommand:
+        """Protect a signal once for later submission with :meth:`send_prepared_command`."""
+        return await self._prepare_payload_command("signal", workflow_id, signal_name, args, request_id, run_id=run_id)
+
+    async def prepare_update(
+        self,
+        workflow_id: str,
+        update_name: str,
+        *,
+        args: list[Any] | None = None,
+        request_id: str | None = None,
+        wait_for: str | None = None,
+        wait_timeout_seconds: int | None = None,
+    ) -> PreparedPayloadCommand:
+        """Protect an update once for later submission with :meth:`send_prepared_command`."""
+        return await self._prepare_payload_command(
+            "update", workflow_id, update_name, args, request_id,
+            wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+        )
+
+    async def _prepare_payload_command(
+        self,
+        operation: PreparedOperation,
+        workflow_id: str,
+        name: str,
+        args: list[Any] | None,
+        request_id: str | None,
+        *,
+        run_id: str | None = None,
+        wait_for: str | None = None,
+        wait_timeout_seconds: int | None = None,
+    ) -> PreparedPayloadCommand:
+        if self._payload_protection is None:
+            raise PayloadProtectionError("payload_protection_required")
+        namespace = self.namespace
+        key = _command_request_id(request_id, operation)
+        try:
+            _validate_prepared_target(
+                operation, namespace, workflow_id, name, key, run_id, wait_for, wait_timeout_seconds,
+            )
+            if operation == "update":
+                await self._require_update_wait_stage(wait_for or "accepted")
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            envelope = self._payload_envelope(
+                args if args is not None else [],
+                kind=operation,
+                workflow_id=workflow_id,
+                run_id=run_id,
+                signal_name=name if operation == "signal" else None,
+                update_name=name if operation == "update" else None,
+            )
+            body = await self._prepare_protected_payloads(
+                {"input": envelope}, (("input",),), expected_namespace=namespace,
+            )
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            return PreparedPayloadCommand(
+                operation=operation, namespace=namespace, workflow_id=workflow_id, name=name, request_id=key,
+                _input=_parse_prepared_input(body["input"]), run_id=run_id,
+                wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+            )
+        except Exception as exc:
+            _attach_request_id(exc, key)
+            raise
+
+    async def send_prepared_command(self, command: PreparedPayloadCommand) -> dict[str, Any]:
+        """Submit a prepared command with the original protected bytes or references.
+
+        Persist the command before calling this method. After an uncertain
+        transport outcome, restore that record and resend it to the same
+        runtime and namespace. The runtime's command retention determines
+        whether a repeated submission returns the original admission receipt.
+        """
+        if not isinstance(command, PreparedPayloadCommand):
+            raise TypeError("command must be a PreparedPayloadCommand")
+        key = command.request_id
+        try:
+            if self._payload_protection is None:
+                raise PayloadProtectionError("payload_protection_required")
+            if self.namespace != command.namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if command.operation == "update":
+                await self._require_update_wait_stage(command.wait_for or "accepted")
+
+            envelope = command._input_envelope()
+            body: dict[str, Any] = {"input": envelope, "request_id": key}
+            if command.operation == "signal-with-start":
+                await self._require_signal_with_start()
+                signal = command._signal_envelope()
+                await self._verify_prepared_atomic_input(envelope, "workflow_input", command.namespace)
+                await self._verify_prepared_atomic_input(signal, "signal_input", command.namespace)
+                body.update(command._start_options(), signal_input=signal)
+            elif "external_storage" in envelope:
+                await self._require_direct_external_storage_support()
+            path = f"/workflows/{quote(command.workflow_id, safe='')}"
+            if command.run_id is not None:
+                path += f"/runs/{quote(command.run_id, safe='')}"
+            path += f"/{command.operation}/{quote(command.name, safe='')}"
+            if command.wait_for is not None:
+                body["wait_for"] = command.wait_for
+            if command.wait_timeout_seconds is not None:
+                body["wait_timeout_seconds"] = command.wait_timeout_seconds
+            response: object = await self._request(
+                "POST", path, json=self._with_observability_context(body), context=command.workflow_id,
+                expected_namespace=command.namespace,
+            )
+            if self.namespace != command.namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if not isinstance(response, dict):
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            self._validate_payload_response_namespace(response)
+            if response.get("request_id") not in (None, key):
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            receipt = self._open_update_result(response) if command.operation == "update" else response
+            receipt["request_id"] = key
+            return receipt
+        except Exception as exc:
+            failure = _command_request_failure(exc, command=command.operation, request_id=key)
+            if failure is exc:
+                raise
+            raise failure from exc
+
+    async def _verify_prepared_atomic_input(
+        self, envelope: dict[str, Any], boundary: BoundaryKind, namespace: str,
+    ) -> None:
+        if self.namespace != namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
+        if "external_payload" in envelope:
+            transport = await self._runtime_external_payload_transport()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if transport is None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            envelope = await self._resolve_runtime_payloads(envelope, worker=False, transport=transport)
+        if "external_storage" in envelope:
+            await self._require_direct_external_storage_support()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            if self.external_storage is None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            reference = ExternalPayloadReference.from_dict(envelope["external_storage"])
+            data = fetch_external_payload(self.external_storage, reference, cache=self.external_storage_cache)
+            try:
+                blob = data.decode("ascii")
+            except UnicodeDecodeError:
+                raise PayloadProtectionError("payload_envelope_unsupported") from None
+        else:
+            blob = envelope["blob"]
+        check_protected_frame(blob)
+        protection = self._payload_protection
+        assert protection is not None
+        if not isinstance(protection.open(blob, ProtectionContext(namespace, boundary)), list):
+            raise PayloadProtectionError("payload_envelope_unsupported")
 
     async def signal_workflow(
         self,
@@ -5064,6 +5453,11 @@ class Client:
         A runtime without that retention can record repeated signals. Keep
         business-event processing idempotent and reconcile uncertain delivery.
 
+        For protected arguments that you may need to resend after this call
+        ends, persist a :meth:`prepare_signal` result before using
+        :meth:`send_prepared_command`. Each new signal call protects its
+        arguments with a fresh nonce.
+
         Returns the Server's admission receipt. ``request_id`` is always
         present (the key that was sent); a Server that retains command keys
         also reports ``retained`` (``True`` when an earlier admission was
@@ -5081,6 +5475,11 @@ class Client:
         """
         if run_id is not None and (not isinstance(run_id, str) or not run_id):
             raise ValueError("run_id must be a non-empty string when provided")
+        if self._payload_protection is not None:
+            prepared = await self.prepare_signal(
+                workflow_id, signal_name, args=args, request_id=request_id, run_id=run_id,
+            )
+            return await self.send_prepared_command(prepared)
         path = f"/workflows/{quote(workflow_id, safe='')}"
         if run_id is not None:
             path += f"/runs/{quote(run_id, safe='')}"
@@ -5164,6 +5563,8 @@ class Client:
         retry resends it. A retry with the same key, signal name, arguments
         and workflow type returns the original receipt with ``retained``
         ``True``, even after the run closed or continued, and starts nothing.
+        With payload protection, persist :meth:`prepare_signal_with_start`
+        before sending so a new process can reuse the exact encrypted inputs.
 
         Returns the Server's receipt: the signal's ``command_id``,
         ``command_sequence``, ``run_id`` and ``outcome``, the start's
@@ -5180,6 +5581,56 @@ class Client:
             raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
         await self._require_signal_with_start()
         key = _command_request_id(request_id, "signal-with-start")
+        body = self._atomic_signal_body(
+            workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key,
+            input=input, signal_args=signal_args, duplicate_policy=duplicate_policy,
+            closed_run_policy=closed_run_policy,
+            execution_timeout_seconds=execution_timeout_seconds, run_timeout_seconds=run_timeout_seconds,
+            memo=memo, search_attributes=search_attributes, business_key=business_key, priority=priority,
+            fairness_key=fairness_key, fairness_weight=fairness_weight,
+        )
+        path = (
+            f"/workflows/{quote(workflow_id, safe='')}"
+            f"/signal-with-start/{quote(signal_name, safe='')}"
+        )
+        try:
+            data = await self._request(
+                "POST", path,
+                json=self._with_observability_context(body), context=workflow_id,
+                protected_payload_slots=(("input",), ("signal_input",)),
+            )
+        except Exception as exc:
+            failure = _command_request_failure(exc, command="signal-with-start", request_id=key)
+            if failure is exc:
+                raise
+            raise failure from exc
+        receipt: dict[str, Any] = data if isinstance(data, dict) else {}
+        receipt.setdefault("request_id", key)
+        return receipt
+
+    def _atomic_signal_body(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        workflow_type: str,
+        task_queue: str,
+        key: str,
+        input: list[Any] | None = None,
+        signal_args: list[Any] | None = None,
+        duplicate_policy: str | None = None,
+        closed_run_policy: str | None = None,
+        execution_timeout_seconds: int = 3600,
+        run_timeout_seconds: int = 600,
+        memo: dict[str, Any] | None = None,
+        search_attributes: dict[str, Any] | None = None,
+        business_key: str | None = None,
+        priority: int | None = None,
+        fairness_key: str | None = None,
+        fairness_weight: int | None = None,
+    ) -> dict[str, Any]:
+        if closed_run_policy is not None and closed_run_policy not in _CLOSED_RUN_POLICIES:
+            raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
         body: dict[str, Any] = {
             "workflow_type": workflow_type,
             "task_queue": task_queue,
@@ -5193,9 +5644,9 @@ class Client:
             "run_timeout_seconds": run_timeout_seconds,
             "request_id": key,
         }
-        if signal_args:
+        if signal_args or self._payload_protection is not None:
             body["signal_input"] = self._payload_envelope(
-                signal_args,
+                signal_args if signal_args is not None else [],
                 kind="signal",
                 workflow_id=workflow_id,
                 signal_name=signal_name,
@@ -5218,23 +5669,51 @@ class Client:
                 task_queue=task_queue,
             )
             body["search_attributes"] = search_attributes
-        path = (
-            f"/workflows/{quote(workflow_id, safe='')}"
-            f"/signal-with-start/{quote(signal_name, safe='')}"
-        )
+        return body
+
+    async def prepare_signal_with_start(
+        self,
+        workflow_id: str,
+        signal_name: str,
+        *,
+        workflow_type: str,
+        task_queue: str,
+        request_id: str | None = None,
+        **options: Any,
+    ) -> PreparedPayloadCommand:
+        """Seal both arguments to an atomic start and signal for later admission.
+
+        Takes the options from :meth:`signal_with_start`. Save the returned
+        record and send it with :meth:`send_prepared_command` so retries use
+        the original request key, both inputs, and the same start options.
+        """
+        if self._payload_protection is None:
+            raise PayloadProtectionError("payload_protection_required")
+        namespace = self.namespace
+        key = _command_request_id(request_id, "signal-with-start")
+        _validate_prepared_target("signal-with-start", namespace, workflow_id, signal_name, key, None, None, None)
         try:
-            data = await self._request(
-                "POST", path,
-                json=self._with_observability_context(body), context=workflow_id,
+            await self._require_signal_with_start()
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            body = self._atomic_signal_body(
+                workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key, **options,
+            )
+            body = await self._prepare_protected_payloads(
+                body, (("input",), ("signal_input",)), expected_namespace=namespace,
+            )
+            if self.namespace != namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+            body.pop("request_id")
+            return PreparedPayloadCommand(
+                operation="signal-with-start", namespace=namespace, workflow_id=workflow_id,
+                name=signal_name, request_id=key, _input=_parse_prepared_input(body.pop("input")),
+                _signal_input=_parse_prepared_input(body.pop("signal_input")),
+                _start=json.dumps(body, allow_nan=False),
             )
         except Exception as exc:
-            failure = _command_request_failure(exc, command="signal-with-start", request_id=key)
-            if failure is exc:
-                raise
-            raise failure from exc
-        receipt: dict[str, Any] = data if isinstance(data, dict) else {}
-        receipt.setdefault("request_id", key)
-        return receipt
+            _attach_request_id(exc, key)
+            raise
 
     async def append_message_stream(
         self,
@@ -5245,6 +5724,7 @@ class Client:
         args: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Append repeated input without requiring workflow-authored cursor bookkeeping."""
+        self._refuse_unprotected_payload_operation()
         body: dict[str, Any] = {"message_id": message_id}
         if args is not None:
             body["input"] = self._payload_envelope(
@@ -5277,16 +5757,20 @@ class Client:
         """
         await self._require_query_support()
         body: dict[str, Any] = {}
-        if args:
+        if args or self._payload_protection is not None:
             body["input"] = self._payload_envelope(
-                args,
+                args if args is not None else [],
                 kind="query",
                 workflow_id=workflow_id,
                 query_name=query_name,
             )
-        return await self._request(
-            "POST", f"/workflows/{workflow_id}/query/{query_name}", json=body, context=workflow_id
+        path = f"/workflows/{quote(workflow_id, safe='')}/query/{quote(query_name, safe='')}"
+        response = await self._request(
+            "POST", path, json=body, context=workflow_id, protected_payload_slots=(("input",),),
         )
+        if self._payload_protection is not None:
+            return self._open_control_result(response, "query_result")
+        return response
 
     async def request_workflow_cancellation(
         self,
@@ -5435,6 +5919,11 @@ class Client:
         admitting a second update. The returned response always carries the
         ``request_id`` that was sent.
 
+        For protected arguments that you may need to resend after this call
+        ends, persist a :meth:`prepare_update` result before using
+        :meth:`send_prepared_command`. Each new update call protects its
+        arguments with a fresh nonce.
+
         Raises :class:`~durable_workflow.errors.UpdateRejected` when the
         workflow's validator rejects the update, or
         :class:`~durable_workflow.errors.UpdateValidationFailed` when the
@@ -5449,6 +5938,12 @@ class Client:
         ``True`` and ``intent_verified`` ``False``. Every exception raised after the key was chosen,
         including transport errors, carries it as ``request_id``.
         """
+        if self._payload_protection is not None:
+            prepared = await self.prepare_update(
+                workflow_id, update_name, args=args, request_id=request_id,
+                wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
+            )
+            return await self.send_prepared_command(prepared)
         await self._require_update_wait_stage(wait_for or "accepted")
         key = _command_request_id(request_id, "update")
         body: dict[str, Any] = {}
@@ -5464,9 +5959,10 @@ class Client:
         if wait_timeout_seconds is not None:
             body["wait_timeout_seconds"] = wait_timeout_seconds
         body["request_id"] = key
+        path = f"/workflows/{quote(workflow_id, safe='')}/update/{quote(update_name, safe='')}"
         try:
             data = await self._request(
-                "POST", f"/workflows/{workflow_id}/update/{update_name}",
+                "POST", path,
                 json=self._with_observability_context(body), context=workflow_id,
             )
         except Exception as exc:
@@ -5477,6 +5973,13 @@ class Client:
         if isinstance(data, dict):
             data.setdefault("request_id", key)
         return data
+
+    def _open_update_result(self, response: dict[str, Any]) -> dict[str, Any]:
+        if response.get("update_status") == "completed":
+            return cast(dict[str, Any], self._open_control_result(response, "update_result"))
+        if response.get("result") is not None or response.get("result_envelope") is not None:
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        return response
 
     async def update_outcome(
         self,
@@ -5608,6 +6111,8 @@ class Client:
                 update_id=update_id,
                 body=data,
             )
+        if self._payload_protection is not None:
+            return self._open_update_result(data)
         return cast(dict[str, Any], data)
 
     async def _run_terminal_outcome(
@@ -5629,11 +6134,15 @@ class Client:
                 etype = ev.get("event_type")
                 payload = ev.get("payload") or {}
                 if etype == "WorkflowCompleted":
+                    protection = self._bind_payload_protection("workflow_result")
+                    if protection is not None and payload.get("output") is None:
+                        raise PayloadProtectionError("payload_protection_required")
                     output = serializer.decode_envelope(
                         payload.get("output"),
                         codec=payload.get("payload_codec") or desc.payload_codec,
                         external_storage=self.external_storage,
                         external_storage_cache=self.external_storage_cache,
+                        protection=protection,
                     )
                     if result_type is None:
                         return "result", output
@@ -5712,6 +6221,8 @@ class Client:
                 if kind == "result":
                     return value
                 if kind == "no_terminal_event":
+                    if status == "completed" and self._payload_protection is not None:
+                        raise PayloadProtectionError("payload_protection_required")
                     return None
                 visited.add(run_id)
                 successor = value if isinstance(value, str) and value else (
@@ -5739,6 +6250,21 @@ class Client:
         """
         return ScheduleHandle(self, schedule_id=schedule_id)
 
+    def _schedule_action_payload(self, action: ScheduleAction, schedule_id: str | None) -> dict[str, Any]:
+        def encode_input(value: list[Any]) -> dict[str, Any]:
+            return self._payload_envelope(
+                value,
+                kind="schedule_input",
+                workflow_type=action.workflow_type,
+                schedule_id=schedule_id,
+                task_queue=action.task_queue,
+            )
+
+        body = action.to_dict(input_encoder=encode_input)
+        if action.input is None and self._payload_protection is not None:
+            body["input"] = encode_input([])
+        return body
+
     async def create_schedule(
         self,
         *,
@@ -5765,15 +6291,7 @@ class Client:
         """
         body: dict[str, Any] = {
             "spec": spec.to_dict(),
-            "action": action.to_dict(
-                input_encoder=lambda value: self._payload_envelope(
-                    value,
-                    kind="schedule_input",
-                    workflow_type=action.workflow_type,
-                    schedule_id=schedule_id,
-                    task_queue=action.task_queue,
-                )
-            ),
+            "action": self._schedule_action_payload(action, schedule_id),
         }
         if schedule_id is not None:
             body["schedule_id"] = schedule_id
@@ -5796,7 +6314,7 @@ class Client:
             body["paused"] = True
         if note is not None:
             body["note"] = note
-        data = await self._request("POST", "/schedules", json=body)
+        data = await self._request("POST", "/schedules", json=body, protected_payload_slots=(("action", "input"),))
         sid = data.get("schedule_id", schedule_id or "")
         return ScheduleHandle(self, schedule_id=sid)
 
@@ -5914,15 +6432,7 @@ class Client:
         if spec is not None:
             body["spec"] = spec.to_dict()
         if action is not None:
-            body["action"] = action.to_dict(
-                input_encoder=lambda value: self._payload_envelope(
-                    value,
-                    kind="schedule_input",
-                    workflow_type=action.workflow_type,
-                    schedule_id=schedule_id,
-                    task_queue=action.task_queue,
-                )
-            )
+            body["action"] = self._schedule_action_payload(action, schedule_id)
         if overlap_policy is not None:
             body["overlap_policy"] = overlap_policy
         if jitter_seconds is not None:
@@ -5940,7 +6450,10 @@ class Client:
             body["search_attributes"] = search_attributes
         if note is not None:
             body["note"] = note
-        await self._request("PUT", f"/schedules/{schedule_id}", json=body, context=schedule_id)
+        await self._request(
+            "PUT", f"/schedules/{schedule_id}", json=body, context=schedule_id,
+            protected_payload_slots=(("action", "input"),) if action is not None else (),
+        )
 
     async def pause_schedule(self, schedule_id: str, *, note: str | None = None) -> None:
         """Pause a schedule so it stops firing until resumed.
@@ -6442,6 +6955,7 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful execution of a workflow task with its emitted commands.
 
@@ -6450,6 +6964,15 @@ class Client:
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
         """
+        protected_slots: tuple[tuple[str | int, ...], ...] = ()
+        expected_namespace = None
+        if self._payload_protection is not None:
+            if message_stream_cursors or message_stream_waits:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            protected_slots = _protected_workflow_payload_slots(commands)
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
         if (message_stream_cursors or message_stream_waits) and not _worker_protocol_supports_message_streams():
             raise ValueError("message stream completion metadata requires worker protocol 1.15 or newer")
 
@@ -6495,6 +7018,9 @@ class Client:
             "POST", f"/worker/workflow-tasks/{task_id}/complete", worker=True, json=body,
             context="task_completion",
             worker_protocol_version=continuation_protocol,
+            protected_payload_slots=protected_slots,
+            protected_completion=_protected_completion,
+            expected_namespace=expected_namespace,
         )
 
     async def fail_workflow_task(
@@ -6966,8 +7492,14 @@ class Client:
         query_name: str | None = None,
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Submit a query result through the Avro payload envelope."""
+        expected_namespace = None
+        if self._payload_protection is not None:
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
         if codec != serializer.AVRO_CODEC:
             raise ValueError(
                 "unsupported_payload_codec: workflow payload codec "
@@ -6991,14 +7523,17 @@ class Client:
         }
         # The envelope is authoritative. The optional plain projection must
         # not impose a JSON-only restriction on valid Avro values such as bytes.
-        try:
-            json.dumps(result, allow_nan=False)
-        except (TypeError, ValueError):
-            pass
-        else:
-            body["result"] = result
+        if self._payload_protection is None:
+            try:
+                json.dumps(result, allow_nan=False)
+            except (TypeError, ValueError):
+                pass
+            else:
+                body["result"] = result
         return await self._request(
-            "POST", f"/worker/query-tasks/{query_task_id}/complete", worker=True, json=body
+            "POST", f"/worker/query-tasks/{query_task_id}/complete", worker=True, json=body,
+            protected_payload_slots=(("result_envelope",),), expected_namespace=expected_namespace,
+            protected_completion=_protected_completion,
         )
 
     async def fail_query_task(
@@ -7162,22 +7697,31 @@ class Client:
         activity_name: str | None = None,
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful activity execution and submit the encoded result."""
+        expected_namespace = None
+        if self._payload_protection is not None:
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+        envelope = _protected_completion.activity_result if _protected_completion else None
+        if envelope is None:
+            envelope = self._payload_envelope(
+                result, codec=codec, kind="activity_result", activity_name=activity_name,
+                external_storage=external_storage, external_storage_threshold_bytes=external_storage_threshold_bytes,
+            )
+            if _protected_completion is not None:
+                _protected_completion.activity_result = envelope
         body: dict[str, Any] = {
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,
-            "result": self._payload_envelope(
-                result,
-                codec=codec,
-                kind="activity_result",
-                activity_name=activity_name,
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
-            ),
+            "result": envelope,
         }
         return await self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/complete", worker=True, json=body
+            "POST", f"/worker/activity-tasks/{task_id}/complete", worker=True, json=body,
+            protected_payload_slots=(("result",),), protected_completion=_protected_completion,
+            expected_namespace=expected_namespace,
         )
 
     async def fail_activity_task(
@@ -7202,6 +7746,8 @@ class Client:
         not be fixed by retrying — the server then surfaces the failure to
         the workflow immediately instead of scheduling another attempt.
         """
+        if details is not None:
+            self._refuse_unprotected_payload_operation()
         failure: dict[str, Any] = {"message": message}
         if failure_type is not None:
             failure["type"] = failure_type
@@ -7371,6 +7917,7 @@ class Client:
         validate its original admission receipt, deadlines and canonical history.
         Every retry and payload transfer shares this total authority budget.
         """
+        self._refuse_unprotected_payload_operation()
         if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
             "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
         )):
@@ -7428,6 +7975,8 @@ class Client:
         for cancellation or :class:`~durable_workflow.errors.ActivityWorkerLost`
         with the original reason when execution cannot continue.
         """
+        if details is not None:
+            self._refuse_unprotected_payload_operation()
         body: dict[str, Any] = {
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,

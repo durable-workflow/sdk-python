@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from durable_workflow import serializer, workflow
+from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
+from durable_workflow._payload_protection import NamespacePayloadProtection
 from durable_workflow.errors import UpdateRejected, WorkflowPayloadDecodeError
 from durable_workflow.workflow import (
     CompleteUpdate,
@@ -111,6 +113,101 @@ class StatefulUpdateReceiver:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
         yield ctx.schedule_activity("wait", [])
         return self.count
+
+
+@pytest.mark.parametrize(("name", "args", "requires_validator", "outcome", "reason"), [
+    ("explode", [], False, "approved", None),
+    ("increment", ["private argument"], True, "rejected", "invalid_update_arguments"),
+    ("increment", [-1], True, "rejected", "update_validator_rejected"),
+    ("increment", [7], False, "failed", "update_validation_worker_failed"),
+])
+async def test_protected_pre_accept_validation(
+    monkeypatch, name, args, requires_validator, outcome, reason,
+):
+    pytest.importorskip("nacl")
+    import durable_workflow.worker as worker_module
+
+    config = PayloadProtection({"test": b"u" * 32}, active_key_id="test")
+    protected = NamespacePayloadProtection(config, "default")
+    async with Client("http://localhost", payload_protection=config) as client:
+        approve, reject = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(client, "approve_update_validation_task", approve)
+        monkeypatch.setattr(client, "reject_update_validation_task", reject)
+        validator = Mock(side_effect=UpdateRejected("private validator diagnostic"))
+        monkeypatch.setattr(worker_module, "_prepare_update_validation", Mock(return_value=validator))
+        worker = Worker(client, task_queue="test", worker_id="validator", workflows=[StatefulUpdateReceiver])
+        declarations = worker.workflow_command_contracts["stateful-update-receiver"]["update_contracts"]
+        contract = next(item for item in declarations if item["name"] == name)
+        task = {
+            "update_validation_task_id": "task",
+            "update_validation_attempt": 1,
+            "workflow_type": "stateful-update-receiver",
+            "namespace": "default",
+            "update_name": name,
+            "payload_codec": "avro",
+            "workflow_arguments": serializer.envelope([], protection=protected.bind("workflow_input")),
+            "update_arguments": serializer.envelope(args, protection=protected.bind("update_input")),
+            "protected_update": {"contract": contract, "require_validator": requires_validator},
+        }
+
+        assert await worker._run_update_validation_task(task) == outcome
+        assert validator.call_count == int(reason == "update_validator_rejected")
+        if reason is None:
+            approve.assert_awaited_once()
+            reject.assert_not_called()
+        else:
+            approve.assert_not_called()
+            actual = reject.await_args.kwargs
+            assert actual["reason"] == reason
+            assert actual["message"] == "Protected update validation failed."
+            assert actual["validation_errors"] is None
+            assert actual["stack_trace"] is None
+
+
+@pytest.mark.parametrize(("arguments", "boundary", "changes", "outcome", "reason"), [
+    ([2**63 - 1], "signal_input", {}, "approved", None),
+    (["private signal value"], "signal_input", {}, "rejected", "invalid_signal_arguments"),
+    ([], "signal_input", {}, "rejected", "invalid_signal_arguments"),
+    ([7], "signal_input", {"lease_owner": "other"}, "failed", "protected_signal_validation_failed"),
+    ([7], "signal_input", {"namespace": "other"}, "failed", "protected_signal_validation_failed"),
+    ([7], "update_input", {}, "failed", "protected_signal_validation_failed"),
+])
+async def test_protected_signal_validation_checks_arguments_without_running_workflow(
+    monkeypatch, arguments, boundary, changes, outcome, reason,
+):
+    pytest.importorskip("nacl")
+    config = PayloadProtection({"test": b"u" * 32}, active_key_id="test")
+    protected = NamespacePayloadProtection(config, "default")
+    async with Client("http://localhost", payload_protection=config) as client:
+        approve, reject = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(client, "approve_update_validation_task", approve)
+        monkeypatch.setattr(client, "reject_update_validation_task", reject)
+        worker = Worker(client, task_queue="test", worker_id="validator", workflows=[StatefulUpdateReceiver])
+        handler = Mock(side_effect=AssertionError("validation must not call the signal handler"))
+        monkeypatch.setattr(StatefulUpdateReceiver, "increment_signal", handler)
+        contract, = worker.workflow_command_contracts["stateful-update-receiver"]["signal_contracts"]
+        task = {
+            "update_validation_task_id": "claim", "update_validation_attempt": 2,
+            "workflow_type": "stateful-update-receiver", "signal_name": "increment",
+            "lease_owner": "validator", "namespace": "default", "payload_codec": "avro",
+            "signal_arguments": serializer.envelope(arguments, protection=protected.bind(boundary)),
+            "protected_signal": {"contract": contract}, **changes,
+        }
+
+        assert await worker._run_update_validation_task(task) == outcome
+        handler.assert_not_called()
+        if reason is None:
+            approve.assert_awaited_once_with(
+                update_validation_task_id="claim", lease_owner="validator", update_validation_attempt=2,
+            )
+            reject.assert_not_called()
+        else:
+            approve.assert_not_called()
+            actual = reject.await_args.kwargs
+            assert actual["reason"] == reason
+            assert "private signal value" not in repr(actual)
+            assert actual["validation_errors"] is None
+            assert actual["stack_trace"] is None
 
 
 def _signal_received_event(name: str, args: list[object]) -> dict[str, object]:

@@ -9,6 +9,7 @@ except PackageNotFoundError:  # source checkout without installed metadata
 from . import activity, sync, testing, workflow
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint
 from ._continue_as_new import ContinueAsNewTargetBuild
+from ._payload_protection import PayloadProtection
 from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo
 from .auth_composition import (
     AUTH_COMPOSITION_CONTRACT_SCHEMA,
@@ -98,6 +99,7 @@ from .errors import (
     NexusOperationFailed,
     NonDeterministicReplayError,
     NonRetryableError,
+    PayloadProtectionError,
     QueryFailed,
     QueryTaskAuthorityLost,
     ReplayClockUnavailable,
@@ -221,6 +223,7 @@ from .nexus import (
     NEXUS_OPERATION_RESULT_VERSION,
     NexusOperationResult,
 )
+from .prepared_payload import PreparedPayloadCommand
 from .replay_verify import (
     CaseReport as ReplayCaseReport,
 )
@@ -427,6 +430,9 @@ __all__ = [
     "RuntimeCapabilityUnsupported",
     "RuntimeDiscoveryUnavailable",
     "RuntimeExternalPayloadReference",
+    "PayloadProtection",
+    "PayloadProtectionError",
+    "PreparedPayloadCommand",
     "PrometheusMetrics",
     "PayloadSizeWarningConfig",
     "PayloadSizeWarningContext",

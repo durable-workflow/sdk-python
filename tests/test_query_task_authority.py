@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from durable_workflow import Client, Worker, serializer, workflow
+from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
+from durable_workflow._payload_protection import NamespacePayloadProtection
 from durable_workflow._query_task_authority import QueryTaskAuthority, current_query_authority
 from durable_workflow.errors import QueryTaskAuthorityLost
 
@@ -138,6 +139,66 @@ async def test_worker_checks_after_replay_before_handler(monkeypatch: pytest.Mon
     assert QueryWorkflow.calls == (0 if expire_after_replay else 1)
     assert client.complete_query_task.await_count == (0 if expire_after_replay else 1)
     client.fail_query_task.assert_not_called()
+
+
+@workflow.defn(name="protected-authority-query")
+class ProtectedQueryWorkflow:
+    calls = []
+
+    def run(self, ctx: workflow.WorkflowContext) -> None:
+        return None
+
+    @workflow.query("current")
+    def current(self, number: int, label: str = "default") -> list:
+        type(self).calls.append(number)
+        if number < 0:
+            raise ValueError("private handler detail")
+        return [number, label]
+
+
+@pytest.mark.parametrize(("arguments", "expected_reason", "expected_calls"), [
+    ([2**62 + 1], None, [2**62 + 1]),
+    (["private argument"], "invalid_query_arguments", []),
+    ([True], "invalid_query_arguments", []),
+    ([-1], "query_rejected", [-1]),
+])
+async def test_protected_query_validates_before_handler_and_scrubs_failure(
+    monkeypatch: pytest.MonkeyPatch, arguments: list, expected_reason: str | None, expected_calls: list,
+) -> None:
+    pytest.importorskip("nacl")
+    protection = PayloadProtection({"unit": b"x" * 32}, active_key_id="unit")
+    bound = NamespacePayloadProtection(protection, "billing")
+    async with Client("http://localhost", namespace="billing", payload_protection=protection) as client:
+        complete = AsyncMock(return_value={"outcome": "completed"})
+        fail = AsyncMock(return_value={"outcome": "failed"})
+        monkeypatch.setattr(client, "complete_query_task", complete)
+        monkeypatch.setattr(client, "fail_query_task", fail)
+        worker = Worker(client, worker_id="w1", task_queue="q1", workflows=[ProtectedQueryWorkflow])
+        contracts = worker.workflow_command_contracts["protected-authority-query"]["query_contracts"]
+        task = delivery(
+            workflow_type="protected-authority-query", namespace="billing",
+            workflow_arguments=serializer.envelope([], protection=bound.bind("workflow_input")),
+            query_arguments=serializer.envelope(arguments, protection=bound.bind("query_input")),
+            protected_query={"contract": contracts[0]},
+        )
+        monkeypatch.setattr(ProtectedQueryWorkflow, "calls", [])
+        token = current_query_authority.set(authority(task, client=client, observed=False))
+        try:
+            outcome = await worker._run_query_task(task)
+        finally:
+            current_query_authority.reset(token)
+
+        assert ProtectedQueryWorkflow.calls == expected_calls
+        if expected_reason is None:
+            assert outcome == "completed"
+            assert complete.await_args.kwargs["result"] == [2**62 + 1, "default"]
+            fail.assert_not_called()
+        else:
+            assert outcome == "failed"
+            complete.assert_not_called()
+            assert fail.await_args.kwargs["reason"] == expected_reason
+            assert fail.await_args.kwargs["message"] == "Protected query execution failed."
+            assert fail.await_args.kwargs["stack_trace"] is None
 
 
 async def test_dispatch_context_keeps_its_own_original_budget() -> None:
