@@ -4606,8 +4606,7 @@ class Worker:
                 context="workflow query start input",
                 protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
-            if protected:
-                assert isinstance(protected_query, dict)
+            if isinstance(protected_query, dict):
                 raw_arguments = task.get("query_arguments")
                 if payload_protection is None or not isinstance(raw_arguments, dict):
                     raise PayloadProtectionError("payload_protection_required")

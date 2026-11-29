@@ -181,7 +181,7 @@ async def test_protected_query_validates_before_handler_and_scrubs_failure(
             query_arguments=serializer.envelope(arguments, protection=bound.bind("query_input")),
             protected_query={"contract": contracts[0]},
         )
-        ProtectedQueryWorkflow.calls = []
+        monkeypatch.setattr(ProtectedQueryWorkflow, "calls", [])
         token = current_query_authority.set(authority(task, client=client, observed=False))
         try:
             outcome = await worker._run_query_task(task)
