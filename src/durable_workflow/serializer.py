@@ -29,7 +29,8 @@ from typing import Any, TypeGuard, cast
 from uuid import UUID
 
 from . import _avro
-from .errors import ExternalPayloadUnsupported
+from ._payload_protection import BoundPayloadProtection
+from .errors import ExternalPayloadUnsupported, PayloadProtectionError
 from .external_storage import (
     ExternalPayloadCache,
     ExternalPayloadReference,
@@ -196,6 +197,7 @@ def encode(
     *,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadSizeWarningContext | Mapping[str, Any] | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> str:
     """Encode a Python value as a payload blob for *codec*.
 
@@ -204,7 +206,10 @@ def encode(
     runtime dependency is missing from a broken or partial installation.
     """
     if codec == AVRO_CODEC:
-        blob = _avro.encode(value)
+        blob = (
+            _avro.encode(value) if protection is None
+            else protection.configuration.protect(value, protection.context)
+        )
     else:
         raise _unsupported_payload_codec(codec)
     warn_if_payload_near_limit(
@@ -222,6 +227,7 @@ def encode_many(
     *,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadWarningContexts = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[str]:
     """Encode several payload blobs through one codec hook.
 
@@ -232,7 +238,10 @@ def encode_many(
     """
     contexts = _warning_contexts_for_values(values, warning_context)
     if codec == AVRO_CODEC:
-        blobs = _avro.encode_many(list(values))
+        blobs = (
+            _avro.encode_many(list(values)) if protection is None
+            else [protection.configuration.protect(value, protection.context) for value in values]
+        )
     else:
         raise _unsupported_payload_codec(codec)
 
@@ -252,6 +261,7 @@ def envelope(
     *,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadSizeWarningContext | Mapping[str, Any] | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> dict[str, str]:
     """Wrap a value in a ``{codec, blob}`` payload envelope."""
     return {
@@ -261,6 +271,7 @@ def envelope(
             codec=codec,
             size_warning=size_warning,
             warning_context=warning_context,
+            protection=protection,
         ),
     }
 
@@ -273,6 +284,7 @@ def external_storage_envelope(
     codec: str = AVRO_CODEC,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadSizeWarningContext | Mapping[str, Any] | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> dict[str, Any]:
     """Wrap a value in a normal envelope or an external-payload reference.
 
@@ -289,6 +301,7 @@ def external_storage_envelope(
         codec=codec,
         size_warning=size_warning,
         warning_context=warning_context,
+        protection=protection,
     )
     data = blob.encode("utf-8")
     if len(data) <= threshold_bytes:
@@ -309,6 +322,7 @@ def external_storage_envelope_many(
     codec: str = AVRO_CODEC,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadWarningContexts = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[dict[str, Any]]:
     """Wrap several values, offloading payloads above *threshold_bytes*."""
     if threshold_bytes < 1:
@@ -320,6 +334,7 @@ def external_storage_envelope_many(
         codec=codec,
         size_warning=size_warning,
         warning_context=contexts,
+        protection=protection,
     )
     envelopes: list[dict[str, Any]] = []
     for blob in blobs:
@@ -344,6 +359,7 @@ def envelope_many(
     *,
     size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadWarningContexts = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[dict[str, str]]:
     """Wrap several values in ``{codec, blob}`` payload envelopes."""
     return [
@@ -353,6 +369,7 @@ def envelope_many(
             codec=codec,
             size_warning=size_warning,
             warning_context=warning_context,
+            protection=protection,
         )
     ]
 
@@ -451,6 +468,7 @@ def decode_envelope(
     *,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> Any:
     """Decode a value that may be a ``{codec, blob}`` envelope or a raw blob.
 
@@ -461,8 +479,12 @@ def decode_envelope(
     """
     if isinstance(value, dict) and "codec" in value:
         _validate_payload_codec(value["codec"])
+    if protection is not None and isinstance(value, dict):
+        representations = sum(field in value for field in ("blob", "external_storage", "external_payload"))
+        if representations != 1:
+            raise PayloadProtectionError("payload_envelope_unsupported")
     if isinstance(value, dict) and "codec" in value and "blob" in value:
-        return decode(value["blob"], codec=value["codec"])
+        return decode(value["blob"], codec=value["codec"], protection=protection)
     if isinstance(value, dict) and "external_storage" in value:
         if external_storage is None:
             raise ValueError("external payload reference requires an external storage driver")
@@ -470,13 +492,19 @@ def decode_envelope(
         envelope_codec = value.get("codec")
         if envelope_codec is not None and envelope_codec != reference.codec:
             raise ValueError("external payload reference codec does not match envelope codec")
-        blob = fetch_external_payload(external_storage, reference, cache=external_storage_cache).decode("utf-8")
-        return decode(blob, codec=reference.codec)
+        data = fetch_external_payload(external_storage, reference, cache=external_storage_cache)
+        try:
+            blob = data.decode("ascii" if protection is not None else "utf-8")
+        except UnicodeDecodeError:
+            if protection is None:
+                raise
+            raise PayloadProtectionError("payload_envelope_unsupported") from None
+        return decode(blob, codec=reference.codec, protection=protection)
     if isinstance(value, dict) and "external_payload" in value:
         raise ExternalPayloadUnsupported(
             "runtime external payload references must be resolved by Client before payload decode"
         )
-    return decode(value, codec=codec)
+    return decode(value, codec=codec, protection=protection)
 
 
 def decode_envelopes(
@@ -485,9 +513,10 @@ def decode_envelopes(
     *,
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
+    protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     """Decode several raw blobs or ``{codec, blob}`` envelopes in order."""
-    if external_storage is not None or any(
+    if protection is not None or external_storage is not None or any(
         isinstance(value, dict) and "external_storage" in value for value in values
     ):
         return [
@@ -496,6 +525,7 @@ def decode_envelopes(
                 codec=codec,
                 external_storage=external_storage,
                 external_storage_cache=external_storage_cache,
+                protection=protection,
             )
             for value in values
         ]
@@ -528,8 +558,16 @@ def decode_envelopes(
     return results
 
 
-def decode_many(blobs: Sequence[str | None], codec: str | None = None) -> list[Any]:
+def decode_many(
+    blobs: Sequence[str | None],
+    codec: str | None = None,
+    *,
+    protection: BoundPayloadProtection | None = None,
+) -> list[Any]:
     """Decode several payload blobs with one codec visit when possible."""
+    if protection is not None:
+        _validate_payload_codec(codec)
+        return [decode(blob, codec, protection=protection) for blob in blobs]
     if codec == AVRO_CODEC:
         decoded: list[Any] = [None] * len(blobs)
         avro_jobs: list[tuple[int, str]] = []
@@ -547,13 +585,23 @@ def decode_many(blobs: Sequence[str | None], codec: str | None = None) -> list[A
     raise _unsupported_payload_codec(codec)
 
 
-def decode(blob: str | None, codec: str | None = None) -> Any:
+def decode(
+    blob: str | None,
+    codec: str | None = None,
+    *,
+    protection: BoundPayloadProtection | None = None,
+) -> Any:
     """Decode a payload blob into a Python value.
 
     Raises ``ValueError`` for unknown codecs or malformed blobs, and
     :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
     runtime dependency is missing from a broken or partial installation.
     """
+    if protection is not None:
+        _validate_payload_codec(codec)
+        if blob is None:
+            raise PayloadProtectionError("payload_protection_required")
+        return protection.configuration.open(blob, protection.context)
     if blob is None and codec is None:
         return None
 

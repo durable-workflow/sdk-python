@@ -42,6 +42,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+protection = [
+    "PyNaCl>=1.6.2,<2",
+]
 telemetry = [
     "opentelemetry-api>=1.45.1,<2",
 ]
