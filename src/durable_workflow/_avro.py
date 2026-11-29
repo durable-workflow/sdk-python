@@ -17,7 +17,7 @@ import math
 from functools import lru_cache
 from typing import Any
 
-from .errors import AvroNotInstalledError
+from .errors import AvroNotInstalledError, PayloadProtectionError
 
 VALUE_SCHEMA_JSON = (
     '{"type":"record","name":"Value","namespace":"durable_workflow.protocol",'
@@ -34,6 +34,7 @@ VALUE_SCHEMA_JSON = (
 )
 VALUE_SCHEMA_FINGERPRINT_HEX = "e2a33dff55802237"
 VALUE_SCHEMA_FINGERPRINT = bytes.fromhex(VALUE_SCHEMA_FINGERPRINT_HEX)
+PROTECTED_VALUE_SCHEMA_FINGERPRINT = bytes.fromhex("0ba70c3fd6c311ca")
 SINGLE_OBJECT_MAGIC = b"\xC3\x01"
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -245,6 +246,8 @@ def _decode_base64(blob: str) -> bytes:
 
 
 def _schema_for_fingerprint(fingerprint: bytes) -> Any:
+    if fingerprint == PROTECTED_VALUE_SCHEMA_FINGERPRINT:
+        raise PayloadProtectionError("payload_envelope_unsupported")
     if fingerprint != VALUE_SCHEMA_FINGERPRINT:
         raise ValueError(
             "unsupported_payload_schema: unknown CRC-64-AVRO fingerprint "

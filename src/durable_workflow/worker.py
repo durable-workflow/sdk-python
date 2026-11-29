@@ -64,6 +64,12 @@ from ._activity_process import (
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import REQUEST_BYTES, exception_message, normalize_local_failure
+from ._payload_protection import (
+    BoundPayloadProtection,
+    NamespacePayloadProtection,
+    PayloadProtection,
+    check_protected_frame,
+)
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
@@ -86,6 +92,7 @@ from .client import (
     PROTOCOL_VERSION,
     Client,
     WorkflowExecution,
+    _ProtectedWorkerCompletion,
     _protocol_version_from_env,
     _supports_cooperative_cancellation_protocol,
     _worker_poll_http_timeout,
@@ -104,6 +111,7 @@ from .errors import (
     InvalidArgument,
     NonDeterministicReplayError,
     NonRetryableError,
+    PayloadProtectionError,
     QueryFailed,
     QueryTaskAuthorityLost,
     ServerError,
@@ -163,6 +171,9 @@ from .workflow import (
 log = logging.getLogger("durable_workflow.worker")
 
 QUERY_TASKS_CAPABILITY = "query_tasks"
+_PROTECTED_QUERY_TASKS_CAPABILITY = "protected_query_tasks_v1"
+_PROTECTED_UPDATE_TASKS_CAPABILITY = "protected_update_tasks_v1"
+_PROTECTED_SIGNAL_VALIDATION_CAPABILITY = "protected_signal_validation_v1"
 WORKFLOW_HISTORY_PAGE_SIZE = 500
 UPDATE_VALIDATION_TASKS_CAPABILITY = "update_validation_tasks"
 WORKFLOW_UPDATES_CAPABILITY = "workflow_updates"
@@ -1161,6 +1172,84 @@ def _workflow_command_contract(cls: type) -> dict[str, Any]:
     return contract
 
 
+class _ProtectedCommandArgumentsError(ValueError):
+    pass
+
+
+def _command_array(value: Any) -> bool:
+    if isinstance(value, list):
+        return True
+    if not isinstance(value, dict) or not value:
+        return False
+
+    def integer_key(key: str) -> bool:
+        if not key or len(key) > 20:
+            return False
+        try:
+            number = int(key)
+        except ValueError:
+            return False
+        return str(number) == key and -(2**63) <= number < 2**63
+
+    return not any(integer_key(key) for key in value)
+
+
+def _protected_command_parameter_matches(parameter: dict[str, Any], value: Any) -> bool:
+    if value is None:
+        return parameter["allows_null"] is True
+    types = (parameter["type"] or "mixed").split("|")
+    return any(kind == "mixed" or (
+        kind == "bool" and type(value) is bool
+        or kind == "int" and type(value) is int
+        or kind == "float" and type(value) in {int, float}
+        or kind == "string" and isinstance(value, str)
+        or kind == "array" and _command_array(value)
+    ) for kind in types)
+
+
+def _protected_command_arguments(
+    values: Any, recorded: Any, local: dict[str, Any] | None,
+) -> list[Any]:
+    # Protected SDK command requests carry positional arguments. Match the
+    # durable contract before running any code from the workflow definition.
+    if not isinstance(values, list) or (recorded is not None and recorded != local):
+        raise _ProtectedCommandArgumentsError("Protected argument contract mismatch")
+    if recorded is None:
+        return values
+    normalized = []
+    consumed = 0
+    for parameter in recorded["parameters"]:
+        if parameter["variadic"]:
+            arguments = values[consumed:]
+            consumed = len(values)
+        elif consumed < len(values):
+            arguments = values[consumed:consumed + 1]
+            consumed += 1
+        elif parameter["default_available"]:
+            normalized.append(parameter["default"])
+            continue
+        else:
+            raise _ProtectedCommandArgumentsError("Missing protected argument")
+        if not all(_protected_command_parameter_matches(parameter, value) for value in arguments):
+            raise _ProtectedCommandArgumentsError("Invalid protected argument type")
+        normalized.extend(arguments)
+    if consumed < len(values):
+        raise _ProtectedCommandArgumentsError("Too many protected arguments")
+    return normalized
+
+
+def _open_positional_protected_command(
+    envelope: Any, *, protection: BoundPayloadProtection | None, codec: str,
+) -> Any:
+    if protection is None:
+        raise PayloadProtectionError("payload_protection_required")
+    blob = envelope.get("blob") if isinstance(envelope, dict) else None
+    if not isinstance(blob, str):
+        raise PayloadProtectionError("payload_envelope_unsupported")
+    check_protected_frame(blob)
+    return serializer.decode_envelope(envelope, codec=codec, protection=protection)
+
+
 def _guard_worker_workflow_fingerprints(worker_id: str, fingerprints: dict[str, str]) -> None:
     for workflow_type, fingerprint in fingerprints.items():
         key = (worker_id, workflow_type)
@@ -1801,8 +1890,25 @@ class Worker:
         has_update_validators = any(
             contract["update_validators"] for contract in self.workflow_command_contracts.values()
         )
+        has_updates = any(contract["updates"] for contract in self.workflow_command_contracts.values())
+        protection = getattr(self.client, "_payload_protection", None)
+        can_write_protected = isinstance(protection, PayloadProtection) and protection._active_key_id is not None
         server_supports_update_validation_tasks = _server_supports_update_validation_tasks(info)
-        self._update_validation_tasks_supported = has_update_validators and server_supports_update_validation_tasks
+        protected_updates = (
+            has_updates and can_write_protected and server_supports_update_validation_tasks
+            and isinstance(server_capabilities, Mapping)
+            and server_capabilities.get(_PROTECTED_UPDATE_TASKS_CAPABILITY) is True
+        )
+        protected_signals = (
+            can_write_protected and server_supports_update_validation_tasks
+            and isinstance(server_capabilities, Mapping)
+            and server_capabilities.get(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY) is True
+            and any(contract["signal_contracts"] for contract in self.workflow_command_contracts.values())
+        )
+        self._update_validation_tasks_supported = (
+            has_update_validators and server_supports_update_validation_tasks
+            or protected_updates or protected_signals
+        )
         if has_update_validators and not server_supports_update_validation_tasks:
             raise RuntimeError(
                 "Server compatibility error: this worker declares update validators, but the "
@@ -1820,14 +1926,26 @@ class Worker:
         capabilities = list(_WORKFLOW_COMMAND_CAPABILITIES)
         if self._query_tasks_supported:
             capabilities.append(QUERY_TASKS_CAPABILITY)
-        if has_update_validators:
+            if can_write_protected:
+                capabilities.append(_PROTECTED_QUERY_TASKS_CAPABILITY)
+        if self._update_validation_tasks_supported:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
-        if any(contract["updates"] for contract in self.workflow_command_contracts.values()):
+        if protected_updates:
+            capabilities.append(_PROTECTED_UPDATE_TASKS_CAPABILITY)
+        if protected_signals:
+            capabilities.append(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY)
+        if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
         if self._ordered_condition_inputs_supported:
             capabilities.append(_condition_input_order.CAPABILITY)
-        capabilities.extend(self.capabilities)
+        capabilities.extend(
+            capability for capability in self.capabilities
+            if capability not in {
+                _PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY,
+                _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
+            }
+        )
         if self._nexus_cooperative_cancellation_supported and "nexus_cooperative_cancellation" not in capabilities:
             capabilities.append("nexus_cooperative_cancellation")
         # Timeout cleanup is delivered through cooperative cancellation (server#1201).
@@ -2235,6 +2353,7 @@ class Worker:
     async def _replay_workflow_claim(
         self, cls: type, task: dict[str, Any], history: list[dict[str, Any]], start_input: list[Any],
         *, payload_codec: str | None, execute_local: Callable[[RecordLocalActivity], Any],
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         pending_condition_input: tuple[int | None] | None = None
         if _condition_input_order.PENDING_INPUT in task:
@@ -2266,6 +2385,7 @@ class Worker:
                     ),
                     payload_codec=payload_codec, external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
+                    payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
                     prepare_local_activities=self._prepared_local_activities_supported,
@@ -3126,6 +3246,19 @@ class Worker:
                 handler = instrumented
         return await handler(context)
 
+    def _task_payload_protection(
+        self, task: Mapping[str, Any], *, client: Client | None = None,
+    ) -> NamespacePayloadProtection | None:
+        client = client or self.client
+        if not isinstance(getattr(client, "_payload_protection", None), PayloadProtection):
+            return None
+        protection = client._payload_protection_for_namespace()
+        assert protection is not None
+        namespace = task.get("namespace")
+        if namespace is not None and namespace != protection.namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
+        return protection
+
     async def _run_workflow_task_with_history(
         self, task: dict[str, Any], history: list[dict[str, Any]],
     ) -> list[dict[str, Any]] | None:
@@ -3137,12 +3270,14 @@ class Worker:
         codec = task.get("payload_codec")
         raw_args = task.get("arguments")
         try:
+            payload_protection = self._task_payload_protection(task)
             codec = _validate_payload_codec(codec)
             decoded = serializer.decode_envelope(
                 raw_args,
                 codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             if decoded is not None:
                 start_input = decoded if isinstance(decoded, list) else [decoded]
@@ -3211,6 +3346,7 @@ class Worker:
                     payload_codec=codec,
                     external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
+                    payload_protection=payload_protection,
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
@@ -3231,7 +3367,8 @@ class Worker:
                 except Exception as failure_error:
                     log.warning("failed to report update replay failure: %s", failure_error)
                 return None
-            command = update_command.to_server_command(
+            command, = commands_to_server_commands(
+                [update_command],
                 self.task_queue,
                 payload_codec=command_codec,
                 size_warning=self._payload_size_warning_config(),
@@ -3242,6 +3379,7 @@ class Worker:
                 ),
                 external_storage=self.external_storage,
                 external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+                payload_protection=payload_protection,
             )
             log.info(
                 "completing workflow update task %s for update %s with %s",
@@ -3256,6 +3394,7 @@ class Worker:
                     commands=[command],
                     sticky_cache=self._sticky_cache_claim(task, history, [command]),
                     lease_expires_at=task.get("lease_expires_at"),
+                    payload_protection=payload_protection,
                 )
             except Exception as e:
                 log.warning("failed to complete workflow update task %s: %s", task_id, e)
@@ -3278,6 +3417,7 @@ class Worker:
         try:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
+                payload_protection=payload_protection,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3433,6 +3573,7 @@ class Worker:
                 ),
                 external_storage=self.external_storage,
                 external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+                payload_protection=payload_protection,
             )
 
         try:
@@ -3471,6 +3612,7 @@ class Worker:
                 message_stream_waits=outcome.message_stream_waits,
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
+                payload_protection=payload_protection,
             )
         except ContinueAsNewTargetUnsupported as error:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
@@ -3511,6 +3653,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         try:
             await self._send_workflow_task_completion(
@@ -3521,6 +3664,7 @@ class Worker:
                 message_stream_waits=message_stream_waits,
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
+                payload_protection=payload_protection,
             )
         except WorkflowTaskCompletionTooLarge as error:
             if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
@@ -3534,11 +3678,14 @@ class Worker:
                         message_stream_waits=message_stream_waits,
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
+                        payload_protection=payload_protection,
                     )
                     return
                 except WorkflowTaskCompletionTooLarge as still_too_large:
                     error = still_too_large
-            await self._fail_run_for_oversized_completion(task_id, attempt, error)
+            await self._fail_run_for_oversized_completion(
+                task_id, attempt, error, payload_protection=payload_protection,
+            )
             raise error
 
     async def _fail_run_for_oversized_completion(
@@ -3546,6 +3693,8 @@ class Worker:
         task_id: str,
         attempt: int,
         error: WorkflowTaskCompletionTooLarge,
+        *,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         """Fail the run once with a structural-limit failure (.github#228).
 
@@ -3575,7 +3724,9 @@ class Worker:
             non_retryable=True,
         ).to_server_command(self.task_queue)
         try:
-            await self._send_workflow_task_completion(task_id=task_id, attempt=attempt, commands=[command])
+            await self._send_workflow_task_completion(
+                task_id=task_id, attempt=attempt, commands=[command], payload_protection=payload_protection,
+            )
         except Exception as fail_error:
             log.warning(
                 "failed to record the structural-limit failure for workflow task %s: %s",
@@ -3594,6 +3745,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
 
@@ -3612,9 +3764,12 @@ class Worker:
         started = time.monotonic()
         transient_failures = 0
         other_failures = 0
+        protected_completion = _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
         while True:
             try:
-                completion_kwargs = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                if protected_completion is not None:
+                    completion_kwargs["_protected_completion"] = protected_completion
                 await self.client.complete_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
@@ -3944,7 +4099,7 @@ class Worker:
         decoded = await self._decode_activity_arguments(task)
         if decoded is None:
             return "decode_error"
-        result_codec, args = decoded
+        result_codec, args, payload_protection = decoded
 
         fn = self.activities.get(activity_type)
         if fn is None:
@@ -4017,7 +4172,14 @@ class Worker:
             _set_context(None)
 
         result = to_payload_value(result)
-        log.info("completing activity task %s (%s) -> %r", task_id, activity_type, result)
+        completion_options = self._external_storage_completion_kwargs()
+        protected_completion = None
+        if payload_protection is not None:
+            log.info("completing activity task %s (%s)", task_id, activity_type)
+            protected_completion = _ProtectedWorkerCompletion(payload_protection.namespace)
+            completion_options["_protected_completion"] = protected_completion
+        else:
+            log.info("completing activity task %s (%s) -> %r", task_id, activity_type, result)
         try:
             await self._deliver_activity_outcome(
                 task_id, attempt_id, "completed", lambda: self.client.complete_activity_task(
@@ -4027,8 +4189,9 @@ class Worker:
                     result=result,
                     codec=result_codec,
                     activity_name=activity_type,
-                    **self._external_storage_completion_kwargs(),
+                    **completion_options,
                 ),
+                protected_completion=protected_completion,
             )
         except Exception as e:
             kept = _run_closed_completion_kept(e)
@@ -4078,15 +4241,25 @@ class Worker:
         )
         return "failed"
 
-    async def _decode_activity_arguments(self, task: dict[str, Any]) -> tuple[str, list[Any]] | None:
+    async def _decode_activity_arguments(
+        self, task: dict[str, Any],
+    ) -> tuple[str, list[Any], NamespacePayloadProtection | None] | None:
         task_id: str = task["task_id"]
         attempt_id: str = task.get("activity_attempt_id") or task.get("attempt_id", "")
         codec = task.get("payload_codec")
         try:
+            payload_protection = self._task_payload_protection(task)
+            if payload_protection is not None and (
+                task.get("local_activity") is True or task.get("execution_mode") not in (None, "remote")
+                or task.get("workflow_type") == "dw.standalone_activity"
+                or task.get("last_heartbeat_details") is not None
+            ):
+                raise PayloadProtectionError("payload_envelope_unsupported")
             codec = _validate_payload_codec(codec)
             args = serializer.decode_envelope(
                 task.get("arguments"), codec=codec, external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=payload_protection.bind("activity_input") if payload_protection else None,
             ) or []
         except AvroNotInstalledError as error:
             log.exception("activity %s arguments Avro decode failed (avro dependency unavailable)", task_id)
@@ -4108,7 +4281,7 @@ class Worker:
                 failure_code=_exception_code(error), stack_trace=traceback.format_exc(), non_retryable=True,
             )
             return None
-        return codec, args if isinstance(args, list) else [args]
+        return codec, args if isinstance(args, list) else [args], payload_protection
 
     def _activity_outcome_window(self, task_id: str) -> float | None:
         """Seconds of lease left for publishing this attempt's outcome, if known."""
@@ -4123,7 +4296,8 @@ class Worker:
         return _lease_seconds_left(expires)
 
     async def _deliver_activity_outcome(self, task_id: str, attempt_id: str, outcome: str,
-                                        publish: Callable[[], Awaitable[Any]]) -> None:
+                                        publish: Callable[[], Awaitable[Any]], *,
+                                        protected_completion: _ProtectedWorkerCompletion | None = None) -> None:
         """Publish an activity outcome, repeating it through transients while the lease lasts.
 
         A transient never turns the outcome into another one. A resend answered
@@ -4148,6 +4322,8 @@ class Worker:
                     if await self._refresh_payload_policy(
                         f"activity task {task_id} {outcome}", lambda: self._activity_outcome_window(task_id),
                     ):
+                        if protected_completion is not None:
+                            protected_completion.payloads.clear()
                         continue
                     raise
                 # The client's own transport retry can resend too, so this
@@ -4417,18 +4593,30 @@ class Worker:
         attempt: int = task.get("query_task_attempt", 1)
         wf_type: str = task.get("workflow_type", "")
         query_name: str = task.get("query_name", "")
+        protected_query = task.get("protected_query")
+        protected = isinstance(protected_query, dict)
+        private = protected or isinstance(getattr(client, "_payload_protection", None), PayloadProtection)
+
+        async def fail_query_task(
+            message: str, *, reason: str,
+            failure_type: str | None = None, stack_trace: str | None = None,
+        ) -> None:
+            if private:
+                message = "Protected query execution failed."
+                failure_type = None
+                stack_trace = None
+            await self._fail_query_task(query_task_id, attempt, message, reason=reason,
+                                        failure_type=failure_type, stack_trace=stack_trace, client=client)
+
         codec = task.get("payload_codec")
         try:
             codec = _validate_payload_codec(codec)
         except ValueError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"cannot decode query payload with codec {codec!r}: {e}.",
                 reason="query_payload_decode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
@@ -4441,27 +4629,38 @@ class Worker:
 
         cls = self.workflows.get(wf_type)
         if cls is None:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"no workflow registered for type {wf_type!r}",
                 reason="query_workflow_type_not_registered",
                 failure_type="WorkflowTypeNotRegistered",
-                client=client,
             )
             return "failed"
 
         try:
+            payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),
                 codec=codec,
                 context="workflow query start input",
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
-            query_args = self._decode_list_payload(
-                task.get("query_arguments"),
-                codec=codec,
-                context="workflow query arguments",
-            )
+            if isinstance(protected_query, dict):
+                decoded = _open_positional_protected_command(
+                    task.get("query_arguments"), codec=codec,
+                    protection=payload_protection.bind("query_input") if payload_protection else None,
+                )
+                local_contract = next(
+                    (entry for entry in self.workflow_command_contracts[wf_type]["query_contracts"]
+                     if entry["name"] == query_name), None,
+                )
+                query_args = _protected_command_arguments(decoded, protected_query.get("contract"), local_contract)
+            else:
+                query_args = self._decode_list_payload(
+                    task.get("query_arguments"),
+                    codec=codec,
+                    context="workflow query arguments",
+                    protection=payload_protection.bind("query_input") if payload_protection else None,
+                )
             invoke = _prepare_query_state(
                 cls,
                 history,
@@ -4473,6 +4672,7 @@ class Worker:
                 payload_codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                payload_protection=payload_protection,
                 prepare_local_activities=self._prepared_local_activities_supported,
                 prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
@@ -4488,10 +4688,22 @@ class Worker:
             result = await authority.run(execute)
         except QueryTaskAuthorityLost:
             raise
+        except _ProtectedCommandArgumentsError:
+            await fail_query_task(
+                "Protected query argument validation failed.",
+                reason="invalid_query_arguments",
+            )
+            return "failed"
+        except PayloadProtectionError as error:
+            await fail_query_task(
+                "Protected query payload could not be decoded." if protected else str(error),
+                reason="query_payload_decode_failed" if protected else "query_rejected",
+                failure_type=type(error).__name__,
+                stack_trace=None if private else traceback.format_exc(),
+            )
+            return "failed"
         except AvroNotInstalledError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 (
                     "cannot execute query with codec 'avro': "
                     f"{e}. Reinstall durable-workflow with its runtime dependencies."
@@ -4499,7 +4711,6 @@ class Worker:
                 reason="query_payload_decode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except QueryFailed as e:
@@ -4510,29 +4721,26 @@ class Worker:
                 reason = "query_workflow_state_unavailable"
             else:
                 reason = "query_rejected"
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 message,
                 reason=reason,
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except Exception as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query execution failed"),
                 reason="query_rejected",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
         try:
+            completion_options = self._external_storage_completion_kwargs()
+            if payload_protection is not None:
+                completion_options["_protected_completion"] = _ProtectedWorkerCompletion(payload_protection.namespace)
             await authority.run(lambda: client.complete_query_task(
                 query_task_id=query_task_id,
                 lease_owner=self.worker_id,
@@ -4542,7 +4750,7 @@ class Worker:
                 workflow_id=task.get("workflow_id"),
                 run_id=task.get("run_id"),
                 query_name=query_name,
-                **self._external_storage_completion_kwargs(),
+                **completion_options,
             ), observe=False, confirm_after=False)
         except QueryTaskAuthorityLost:
             raise
@@ -4558,20 +4766,15 @@ class Worker:
                 )
                 return "expired"
             server_reason = e.reason()
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query result completion was rejected by the server"),
                 reason=server_reason if server_reason else "query_result_completion_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except AvroNotInstalledError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 (
                     "cannot encode query result with codec 'avro': "
                     f"{e}. Reinstall durable-workflow with its runtime dependencies."
@@ -4579,41 +4782,37 @@ class Worker:
                 reason="query_result_encode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except (TypeError, ValueError) as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"cannot encode query result with codec {result_codec!r}: {e}",
                 reason="query_result_encode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except Exception as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query result completion failed"),
                 reason="query_result_completion_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
         return "completed"
 
-    def _decode_list_payload(self, raw: Any, *, codec: Any, context: str) -> list[Any]:
+    def _decode_list_payload(
+        self, raw: Any, *, codec: Any, context: str, protection: BoundPayloadProtection | None = None,
+    ) -> list[Any]:
         try:
             decoded = serializer.decode_envelope(
                 raw,
                 codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=protection,
             )
         except Exception:
             log.exception("%s decode failed", context)
@@ -4996,8 +5195,28 @@ class Worker:
         workflow_type = _string_or_none(task.get("workflow_type"))
         update_name = _string_or_none(task.get("update_name"))
         if task_id is None or not isinstance(attempt, int) or attempt < 1:
-            log.warning("received malformed update validation task: %r", task)
+            log.warning("received malformed validation task")
             return "failed"
+
+        if "protected_signal" in task:
+            return await self._run_protected_signal_validation(task, task_id, attempt)
+
+        protected_update = task.get("protected_update")
+
+        async def reject(reason: str, error: Exception) -> str:
+            if isinstance(protected_update, dict):
+                return await self._reject_update_validation_task(
+                    task_id, attempt, "Protected update validation failed.", reason=reason,
+                )
+            fallback = None if reason == "update_validation_worker_failed" else "update validator rejected the request"
+            return await self._reject_update_validation_task(
+                task_id, attempt, exception_message(error, fallback=fallback),
+                reason=reason,
+                failure_type=(error.exception_type if isinstance(error, UpdateRejected) else None)
+                or type(error).__name__,
+                validation_errors=error.validation_errors if isinstance(error, UpdateRejected) else None,
+                stack_trace=traceback.format_exc(),
+            )
 
         try:
             if workflow_type is None or update_name is None:
@@ -5006,6 +5225,7 @@ class Worker:
             if workflow_cls is None:
                 raise UpdateValidationFailed(f"no workflow registered for type {workflow_type!r}")
             codec = _validate_payload_codec(task.get("payload_codec"))
+            payload_protection = self._task_payload_protection(task)
             history = _query_history_events(
                 task.get("history_events", []),
                 task.get("history_export"),
@@ -5015,69 +5235,103 @@ class Worker:
                 task.get("workflow_arguments"),
                 codec=codec,
                 context="workflow update validation start input",
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
-            update_args = self._decode_list_payload(
-                task.get("update_arguments"),
-                codec=codec,
-                context="workflow update validation arguments",
-            )
-            invoke = _prepare_update_validation(
-                workflow_cls,
-                history,
-                start_input,
-                update_name,
-                update_args,
-                replay_options=_UpdateValidationReplayOptions(
-                    workflow_id=task.get("workflow_id"),
-                    run_id=task.get("run_id", ""),
-                    payload_codec=codec,
-                    external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
-                    prepare_local_activities=self._prepared_local_activities_supported,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
-                    local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                    parallel_group_policies=self._parallel_group_policies,
-                    replay_clock_entry=task.get("replay_clock"),
-                    replay_clock_attested="replay_clock" in task,
-                ),
-            )
-            result = invoke()
-            if inspect.isawaitable(result):
-                result = await result
-            if result is False:
-                raise UpdateRejected(
-                    f"update validator {update_name!r} returned false",
-                    exception_type="ValueError",
+            if isinstance(protected_update, dict):
+                decoded = _open_positional_protected_command(
+                    task.get("update_arguments"), codec=codec,
+                    protection=payload_protection.bind("update_input") if payload_protection else None,
                 )
-        except UpdateRejected as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc, fallback="update validator rejected the request"),
-                reason="update_validator_rejected",
-                failure_type=exc.exception_type or type(exc).__name__,
-                validation_errors=exc.validation_errors,
-                stack_trace=traceback.format_exc(),
+                declaration = self.workflow_command_contracts[workflow_type]
+                local_contract = next((entry for entry in declaration["update_contracts"]
+                                       if entry["name"] == update_name), None)
+                requires_validator = protected_update.get("require_validator")
+                if (local_contract is None or type(requires_validator) is not bool
+                        or requires_validator != (update_name in declaration["update_validators"])):
+                    raise UpdateValidationFailed("protected update validator declaration mismatch")
+                update_args = _protected_command_arguments(decoded, protected_update.get("contract"), local_contract)
+            else:
+                requires_validator = True
+                update_args = self._decode_list_payload(
+                    task.get("update_arguments"), codec=codec,
+                    context="workflow update validation arguments",
+                    protection=payload_protection.bind("update_input") if payload_protection else None,
+                )
+            if requires_validator:
+                invoke = _prepare_update_validation(
+                    workflow_cls,
+                    history,
+                    start_input,
+                    update_name,
+                    update_args,
+                    replay_options=_UpdateValidationReplayOptions(
+                        workflow_id=task.get("workflow_id"),
+                        run_id=task.get("run_id", ""),
+                        payload_codec=codec,
+                        external_storage=self.external_storage,
+                        external_storage_cache=self.external_storage_cache,
+                        payload_protection=payload_protection,
+                        prepare_local_activities=self._prepared_local_activities_supported,
+                        prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                        local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                        parallel_group_policies=self._parallel_group_policies,
+                        replay_clock_entry=task.get("replay_clock"),
+                        replay_clock_attested="replay_clock" in task,
+                    ),
+                )
+                result = invoke()
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is False:
+                    raise UpdateRejected(
+                        f"update validator {update_name!r} returned false",
+                        exception_type="ValueError",
+                    )
+        except _ProtectedCommandArgumentsError as error:
+            return await reject("invalid_update_arguments", error)
+        except UpdateValidationFailed as error:
+            return await reject("update_validation_worker_failed", error)
+        except PayloadProtectionError as error:
+            reason = (
+                "update_validation_worker_failed" if isinstance(protected_update, dict) else "update_validator_rejected"
             )
-        except UpdateValidationFailed as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc),
-                reason="update_validation_worker_failed",
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-            )
-        except Exception as exc:
-            return await self._reject_update_validation_task(
-                task_id,
-                attempt,
-                exception_message(exc, fallback="update validator rejected the request"),
-                reason="update_validator_rejected",
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-            )
+            return await reject(reason, error)
+        except Exception as error:
+            return await reject("update_validator_rejected", error)
 
+        return await self._approve_update_validation_task(task_id, attempt)
+
+    async def _run_protected_signal_validation(
+        self, task: dict[str, Any], task_id: str, attempt: int,
+    ) -> str:
+        try:
+            protection = self._task_payload_protection(task)
+            signal = task["protected_signal"]
+            name = task.get("signal_name")
+            declaration = self.workflow_command_contracts.get(task.get("workflow_type", ""), {})
+            local = next((entry for entry in declaration.get("signal_contracts", ())
+                          if entry["name"] == name), None)
+            if (protection is None or task.get("namespace") != protection.namespace
+                    or task.get("lease_owner") != self.worker_id
+                    or "protected_update" in task or "update_arguments" in task
+                    or not isinstance(signal, dict) or local is None or signal.get("contract") is None):
+                raise PayloadProtectionError("payload_authentication_failed")
+            codec = _validate_payload_codec(task.get("payload_codec"))
+            arguments = _open_positional_protected_command(
+                task.get("signal_arguments"), codec=codec, protection=protection.bind("signal_input"),
+            )
+            _protected_command_arguments(arguments, signal["contract"], local)
+        except _ProtectedCommandArgumentsError:
+            return await self._reject_update_validation_task(
+                task_id, attempt, "Protected signal argument validation failed.", reason="invalid_signal_arguments",
+            )
+        except Exception:
+            return await self._reject_update_validation_task(
+                task_id, attempt, "Protected signal validation failed.", reason="protected_signal_validation_failed",
+            )
+        return await self._approve_update_validation_task(task_id, attempt)
+
+    async def _approve_update_validation_task(self, task_id: str, attempt: int) -> str:
         try:
             await self.client.approve_update_validation_task(
                 update_validation_task_id=task_id,
@@ -5136,7 +5390,9 @@ class Worker:
             log.warning("failed to reject update validation task %s: %s", task_id, exc)
             return "failed"
 
-        return "rejected" if reason == "update_validator_rejected" else "failed"
+        return "rejected" if reason in {
+            "update_validator_rejected", "invalid_update_arguments", "invalid_signal_arguments",
+        } else "failed"
 
     def _admit_update_validation_task(self, task: dict[str, Any]) -> asyncio.Task[Any]:
         return self._admit_workflow_work(task, "update_validation")
@@ -5179,6 +5435,7 @@ class Worker:
             external_storage=self.external_storage,
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             external_storage_cache=self.external_storage_cache,
+            payload_protection=self.client._payload_protection,
             telemetry=self.client.telemetry,
         )
         client._cluster_info = self.client._cluster_info

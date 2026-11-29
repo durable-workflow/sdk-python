@@ -795,6 +795,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     assert isinstance(workflow, dict)
     workflow_type = workflow.get("type")
     assert isinstance(workflow_type, str) and workflow_type
+    if workflow_type == "protected-replay":
+        from tests.test_protected_workflow_replay import READER, ProtectedReplay
+
+        outcome = Replayer(
+            workflows=[ProtectedReplay], payload_protection=READER, namespace=workflow["namespace"],
+        ).replay(fixture["history"], payload_codec=workflow["payload_codec"])
+        commands = _command_documents(outcome.commands)
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     if workflow_type == "sdk.observed-worker-replay":
         return _execute_observed_worker_replay(fixture)
     if workflow_type == "sdk.sticky-suffix":
