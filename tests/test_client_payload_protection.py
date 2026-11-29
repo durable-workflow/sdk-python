@@ -208,7 +208,17 @@ async def test_unsupported_calls_refuse_before_transport():
             client.subscribe_workflow_stream("wf", "r1", "stream"),
             client.start_activity(activity_type="work", task_queue="q"),
             client.send_webhook_bridge_event("alert", action="signal", idempotency_key="id-1", target={}),
-            client.complete_activity_task(task_id="t", activity_attempt_id="a", lease_owner="w", result="secret"),
+            client.heartbeat_activity_task(task_id="t", activity_attempt_id="a", lease_owner="w", details={"value": 1}),
+            client.fail_activity_task(
+                task_id="t", activity_attempt_id="a", lease_owner="w", message="failed", details=1,
+            ),
+            client.complete_workflow_task(
+                task_id="t", lease_owner="w", workflow_task_attempt=1,
+                commands=[{"type": "complete_workflow", "result": serializer.envelope("plain")}],
+            ),
+            client.prepared_local_activity_operation(
+                task_id="t", lease_owner="w", workflow_task_attempt=1, operation="prepare",
+            ),
         ):
             with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
                 await call

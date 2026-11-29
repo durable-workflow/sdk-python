@@ -4,13 +4,15 @@ import asyncio
 import gc
 import hashlib
 import json
+import logging
 import weakref
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from durable_workflow import PayloadProtection, PreparedPayloadCommand, Replayer, Worker, serializer, workflow
+from durable_workflow import PayloadProtection, PreparedPayloadCommand, Replayer, Worker, activity, serializer, workflow
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import Client
 from durable_workflow.errors import (
@@ -30,7 +32,12 @@ from durable_workflow.external_storage import (
     ExternalPayloadCache,
 )
 from durable_workflow.retry_policy import TransportRetryPolicy
-from durable_workflow.workflow import CompleteWorkflow, LocalActivityExecutionAborted, WorkflowContext
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    LocalActivityExecutionAborted,
+    WorkflowContext,
+    commands_to_server_commands,
+)
 
 
 @workflow.defn(name="runtime-payload-replay")
@@ -346,6 +353,101 @@ async def test_restored_protected_command_reuses_the_original_runtime_payload_re
     reference = body["input"]["external_payload"]
     blob = server.payloads[reference["reference_id"]].decode("ascii")
     assert writer.open(blob, ProtectionContext("billing", "update_input")) == value
+
+
+@pytest.mark.parametrize("kind", ["workflow", "activity"])
+async def test_worker_replays_identical_protected_completion_after_lost_response(
+    kind: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    pytest.importorskip("nacl.bindings")
+    server = CompletionPayloadServer()
+    writer = PayloadProtection({"unit-test": bytes(range(32))}, active_key_id="unit-test")
+    path = f"/api/worker/{kind}-tasks/task/complete"
+    value = "private completion value"
+
+    @activity.defn(name="private-result")
+    async def protected_activity(argument: str) -> str:
+        assert argument == "activity input"
+        return value
+
+    def lose_first_response(request: httpx.Request) -> dict[str, Any]:
+        if len(server.requests) == 1:
+            raise httpx.ReadError("completion response lost", request=request)
+        return {"accepted": True}
+
+    server.responses[("POST", path)] = lose_first_response
+    async with runtime_client(
+        server, payload_protection=writer, retry_policy=TransportRetryPolicy(max_attempts=1),
+    ) as client:
+        worker = Worker(client, task_queue="billing", worker_id="worker", activities=[protected_activity])
+        monkeypatch.setattr(worker, "_sleep_before_retry", AsyncMock())
+        scope = client._payload_protection_for_namespace()
+        assert scope is not None
+        with caplog.at_level(logging.INFO):
+            if kind == "workflow":
+                commands = commands_to_server_commands([CompleteWorkflow(value)], "billing", payload_protection=scope)
+                await worker._send_workflow_task_completion(
+                    task_id="task", attempt=2, commands=commands, payload_protection=scope,
+                )
+            else:
+                task = {
+                    "task_id": "task", "activity_attempt_id": "attempt", "activity_type": "private-result",
+                    "namespace": "billing", "payload_codec": "avro",
+                    "arguments": serializer.envelope(["activity input"], protection=scope.bind("activity_input")),
+                }
+                assert await worker._run_activity_task(task) == "completed"
+
+    assert value not in caplog.text
+    assert len(server.requests) == 2 and server.requests[0] == server.requests[1]
+    assert server.upload_count == 1
+    first, bound = server.upload_requests
+    assert first.content == bound.content
+    claim = json.loads(bound.headers["X-Durable-Workflow-Payload-Completion"])
+    assert claim["lease_owner"] == "worker" and claim["task_id"] == "task" and claim["kind"] == kind
+    expected_slot = ["commands", 0, "result"] if kind == "workflow" else ["result"]
+    assert claim["slot"] == expected_slot
+    binding = scope.bind("workflow_result" if kind == "workflow" else "activity_result")
+    assert writer.open(bound.content.decode("ascii"), binding.context) == value
+
+
+async def test_protected_query_completion_omits_plaintext_projection() -> None:
+    pytest.importorskip("nacl.bindings")
+    server = CompletionPayloadServer()
+    writer = PayloadProtection({"unit-test": bytes(range(32))}, active_key_id="unit-test")
+    result = {"private": "query answer", "number": 2**63 - 1}
+    async with runtime_client(server, payload_protection=writer) as client:
+        await client.complete_query_task(
+            query_task_id="task", lease_owner="worker", query_task_attempt=2, result=result,
+        )
+    _, _, body = server.requests[0]
+    assert "result" not in body
+    assert server.upload_count == 1 and "external_payload" in body["result_envelope"]
+    _, bound = server.upload_requests
+    assert writer.open(bound.content.decode("ascii"), ProtectionContext("billing", "query_result")) == result
+
+
+@pytest.mark.parametrize("unsupported", [
+    {"workflow_type": "dw.standalone_activity"}, {"last_heartbeat_details": {"cursor": 1}},
+])
+async def test_worker_refuses_unmapped_activity_payload_paths(unsupported: dict[str, Any]) -> None:
+    pytest.importorskip("nacl.bindings")
+    server = FakeRuntimePayloadServer()
+    writer = PayloadProtection({"unit-test": bytes(range(32))}, active_key_id="unit-test")
+    async with runtime_client(server, payload_protection=writer) as client:
+        worker = Worker(client, task_queue="billing", worker_id="worker")
+        scope = client._payload_protection_for_namespace()
+        assert scope is not None
+        task = {
+            "task_id": "task", "activity_attempt_id": "attempt", "activity_type": "private-result",
+            "namespace": "billing", "payload_codec": "avro",
+            "arguments": serializer.envelope(["private argument"], protection=scope.bind("activity_input")),
+            **unsupported,
+        }
+        assert await worker._run_activity_task(task) == "decode_error"
+    assert server.upload_count == 0
+    method, path, body = server.requests[0]
+    assert (method, path) == ("POST", "/api/worker/activity-tasks/task/fail")
+    assert "payload_envelope_unsupported" in body["failure"]["message"]
 
 
 def runtime_envelope(server: FakeRuntimePayloadServer, value: Any) -> dict[str, Any]:

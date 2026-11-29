@@ -51,7 +51,13 @@ from ._cooperative_cancellation import CancellationDelivery, read_cancellation_h
 from ._failure_reporting import exception_message
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
-from ._payload_protection import BoundaryKind, BoundPayloadProtection, NamespacePayloadProtection, PayloadProtection
+from ._payload_protection import (
+    PROTECTED_WORKFLOW_PAYLOADS,
+    BoundaryKind,
+    BoundPayloadProtection,
+    NamespacePayloadProtection,
+    PayloadProtection,
+)
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from .cancellation import (
     CancellationContext,
@@ -2066,15 +2072,6 @@ Command = (
     | CancelDurableOperation | SignalExternalWorkflow | _ResolveConditionWait
 )
 
-_COMMAND_PAYLOAD_BOUNDARIES: Mapping[str, BoundaryKind] = {
-    "schedule_activity": "activity_input",
-    "start_child_workflow": "workflow_input",
-    "continue_as_new": "workflow_input",
-    "complete_workflow": "workflow_result",
-    "complete_update": "update_result",
-}
-
-
 def _apply_parallel_group_metadata(
     command: Command,
     server_command: dict[str, Any],
@@ -2271,7 +2268,7 @@ def commands_to_server_commands(
 
     if payload_protection is not None:
         for index, key, value, context in envelope_jobs:
-            boundary = _COMMAND_PAYLOAD_BOUNDARIES[server_commands[index]["type"]]
+            _, boundary = PROTECTED_WORKFLOW_PAYLOADS[server_commands[index]["type"]]
             server_commands[index][key] = _payload_envelope(
                 value,
                 payload_codec=payload_codec,

@@ -63,7 +63,15 @@ from ._failure_reporting import (
     prepare_failure_request,
 )
 from ._metric_routes import route_for_metrics as _route_for_metrics
-from ._payload_protection import BoundaryKind, BoundPayloadProtection, PayloadProtection, ProtectionContext
+from ._payload_protection import (
+    PROTECTED_WORKFLOW_PAYLOADS,
+    BoundaryKind,
+    BoundPayloadProtection,
+    NamespacePayloadProtection,
+    PayloadProtection,
+    ProtectionContext,
+    check_protected_frame,
+)
 from ._poll_transport import ACCEPT as _POLL_ACCEPT
 from ._poll_transport import POLL_PATHS as _POLL_PATHS
 from ._poll_transport import unwrap_response as _unwrap_poll_response
@@ -1580,7 +1588,56 @@ _PROTECTED_WRITE_BOUNDARIES: Mapping[str, BoundaryKind] = {
     "signal": "signal_input",
     "update": "update_input",
     "query": "query_input",
+    "activity_result": "activity_result",
+    "query_result": "query_result",
 }
+
+_WORKFLOW_METADATA_COMMANDS = frozenset({
+    "start_timer", "record_version_marker", "upsert_memo", "upsert_search_attributes", "open_condition_wait",
+    "resolve_condition_wait", "cancel_selection_operation", "fail_workflow", "fail_update",
+})
+
+
+@dataclass
+class _ProtectedWorkerCompletion:
+    """Keep one claim's prepared payloads for retries of the same outcome."""
+
+    namespace: str
+    activity_result: dict[str, Any] | None = None
+    payloads: dict[tuple[str | int, ...], Any] = dataclass_field(
+        default_factory=dict, repr=False,
+    )
+
+
+def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[tuple[str | int, ...], ...]:
+    slots: list[tuple[str | int, ...]] = []
+    for index, command in enumerate(commands):
+        kind = command.get("type")
+        if (
+            not isinstance(kind, str) or "workflow_stream" in command
+            or command.get("payload_codec", serializer.AVRO_CODEC) != serializer.AVRO_CODEC
+        ):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        payload = PROTECTED_WORKFLOW_PAYLOADS.get(kind)
+        field = payload[0] if payload is not None else None
+        if field is None and kind not in _WORKFLOW_METADATA_COMMANDS:
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if any(name in command and name != field for name in ("arguments", "result", "request_payload", "details")):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        for name in ("exception", "failure"):
+            diagnostics = command.get(name)
+            if isinstance(diagnostics, dict) and diagnostics.get("details") is not None:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+        if field is not None:
+            envelope = command.get(field)
+            if kind == "record_side_effect" and isinstance(envelope, str):
+                check_protected_frame(envelope)
+            else:
+                protected_input = _parse_prepared_input(envelope)
+                if isinstance(protected_input, str):
+                    check_protected_frame(protected_input)
+            slots.append(("commands", index, field))
+    return tuple(slots)
 
 
 class WorkflowHandle:
@@ -2211,6 +2268,11 @@ class Client:
             return None
         return BoundPayloadProtection(self._payload_protection, ProtectionContext(self.namespace, kind))
 
+    def _payload_protection_for_namespace(self) -> NamespacePayloadProtection | None:
+        if self._payload_protection is None:
+            return None
+        return NamespacePayloadProtection(self._payload_protection, self.namespace)
+
     def _refuse_unprotected_payload_operation(self) -> None:
         if self._payload_protection is not None:
             raise PayloadProtectionError("payload_envelope_unsupported")
@@ -2285,15 +2347,16 @@ class Client:
         retry: bool = True,
         raise_for_status: Callable[..., None] = _raise_for_status,
         worker_protocol_version: str | None = None,
-        protected_payload_slots: tuple[tuple[str, ...], ...] = (),
+        protected_payload_slots: tuple[tuple[str | int, ...], ...] = (),
         expected_namespace: str | None = None,
+        protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
-        if worker and not discovery:
-            self._refuse_unprotected_payload_operation()
         if worker and discovery:
             raise ValueError("a request cannot be both worker-plane and cluster discovery")
         if discovery and path != "/cluster/info":
             raise ValueError("cluster discovery credentials can only authorize /cluster/info")
+        if expected_namespace is not None and self.namespace != expected_namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
 
         query_poll = worker and path == "/worker/query-tasks/poll"
         activity_poll = worker and path == "/worker/activity-tasks/poll"
@@ -2308,7 +2371,10 @@ class Client:
         request_json = prepare_failure_request(path, json)
         if self._payload_protection is not None:
             if protected_payload_slots:
-                request_json = await self._prepare_protected_control_payloads(request_json, protected_payload_slots)
+                request_json = await self._prepare_protected_payloads(
+                    request_json, protected_payload_slots, worker=worker, path=path,
+                    protected_completion=protected_completion, expected_namespace=expected_namespace,
+                )
         elif (
             not discovery
             and json is not None
@@ -2713,26 +2779,50 @@ class Client:
                 "use its runtime-mediated external payload transport",
             )
 
-    async def _prepare_protected_control_payloads(
-        self, body: dict[str, Any], slots: tuple[tuple[str, ...], ...],
+    async def _prepare_protected_payloads(
+        self,
+        body: dict[str, Any],
+        slots: tuple[tuple[str | int, ...], ...],
+        *,
+        worker: bool = False,
+        path: str = "",
+        protected_completion: _ProtectedWorkerCompletion | None = None,
+        expected_namespace: str | None = None,
     ) -> dict[str, Any]:
         prepared = dict(body)
-        uploaded: dict[tuple[str, str, int], RuntimeExternalPayloadReference] = {}
+        control_uploads: dict[tuple[str, str, int], RuntimeExternalPayloadReference] = {}
         for slot in slots:
-            container = prepared
+            container: Any = prepared
             for name in slot[:-1]:
-                container[name] = dict(container[name])
+                container[name] = copy.copy(container[name])
                 container = container[name]
             field = slot[-1]
+            if protected_completion is not None and slot in protected_completion.payloads:
+                container[field] = protected_completion.payloads[slot]
+                continue
             envelope = container[field]
+            bare = isinstance(envelope, str)
+            if bare:
+                envelope = {"codec": serializer.AVRO_CODEC, "blob": envelope}
             if _contains_direct_external_storage_envelope(envelope):
                 await self._require_direct_external_storage_support()
             elif _contains_inline_payload_envelope(envelope):
                 transport = await self._runtime_external_payload_transport()
+                if expected_namespace is not None and self.namespace != expected_namespace:
+                    raise PayloadProtectionError("payload_authentication_failed")
                 if transport is not None:
-                    container[field] = await self._externalize_runtime_payloads(
-                        envelope, worker=False, transport=transport, uploaded=uploaded, slot=slot,
+                    uploads = {} if protected_completion is not None else control_uploads
+                    completion = (
+                        _payload_completion_context(path, body) if worker and transport.completion_context else None
                     )
+                    wire = await self._externalize_runtime_payloads(
+                        envelope, worker=worker, transport=transport, uploaded=uploads,
+                        completion=completion, slot=slot,
+                    )
+                    if not bare or "external_payload" in wire:
+                        container[field] = wire
+            if protected_completion is not None:
+                protected_completion.payloads[slot] = container[field]
         return prepared
 
     async def _externalize_runtime_payloads(
@@ -5229,7 +5319,9 @@ class Client:
                 signal_name=name if operation == "signal" else None,
                 update_name=name if operation == "update" else None,
             )
-            body = await self._prepare_protected_control_payloads({"input": envelope}, (("input",),))
+            body = await self._prepare_protected_payloads(
+                {"input": envelope}, (("input",),), expected_namespace=namespace,
+            )
             if self.namespace != namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
             return PreparedPayloadCommand(
@@ -6744,6 +6836,7 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful execution of a workflow task with its emitted commands.
 
@@ -6752,6 +6845,15 @@ class Client:
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
         """
+        protected_slots: tuple[tuple[str | int, ...], ...] = ()
+        expected_namespace = None
+        if self._payload_protection is not None:
+            if message_stream_cursors or message_stream_waits:
+                raise PayloadProtectionError("payload_envelope_unsupported")
+            protected_slots = _protected_workflow_payload_slots(commands)
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
         if (message_stream_cursors or message_stream_waits) and not _worker_protocol_supports_message_streams():
             raise ValueError("message stream completion metadata requires worker protocol 1.15 or newer")
 
@@ -6797,6 +6899,9 @@ class Client:
             "POST", f"/worker/workflow-tasks/{task_id}/complete", worker=True, json=body,
             context="task_completion",
             worker_protocol_version=continuation_protocol,
+            protected_payload_slots=protected_slots,
+            protected_completion=_protected_completion,
+            expected_namespace=expected_namespace,
         )
 
     async def fail_workflow_task(
@@ -7268,8 +7373,14 @@ class Client:
         query_name: str | None = None,
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Submit a query result through the Avro payload envelope."""
+        expected_namespace = None
+        if self._payload_protection is not None:
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
         if codec != serializer.AVRO_CODEC:
             raise ValueError(
                 "unsupported_payload_codec: workflow payload codec "
@@ -7293,14 +7404,17 @@ class Client:
         }
         # The envelope is authoritative. The optional plain projection must
         # not impose a JSON-only restriction on valid Avro values such as bytes.
-        try:
-            json.dumps(result, allow_nan=False)
-        except (TypeError, ValueError):
-            pass
-        else:
-            body["result"] = result
+        if self._payload_protection is None:
+            try:
+                json.dumps(result, allow_nan=False)
+            except (TypeError, ValueError):
+                pass
+            else:
+                body["result"] = result
         return await self._request(
-            "POST", f"/worker/query-tasks/{query_task_id}/complete", worker=True, json=body
+            "POST", f"/worker/query-tasks/{query_task_id}/complete", worker=True, json=body,
+            protected_payload_slots=(("result_envelope",),), expected_namespace=expected_namespace,
+            protected_completion=_protected_completion,
         )
 
     async def fail_query_task(
@@ -7464,22 +7578,31 @@ class Client:
         activity_name: str | None = None,
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful activity execution and submit the encoded result."""
+        expected_namespace = None
+        if self._payload_protection is not None:
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+        envelope = _protected_completion.activity_result if _protected_completion else None
+        if envelope is None:
+            envelope = self._payload_envelope(
+                result, codec=codec, kind="activity_result", activity_name=activity_name,
+                external_storage=external_storage, external_storage_threshold_bytes=external_storage_threshold_bytes,
+            )
+            if _protected_completion is not None:
+                _protected_completion.activity_result = envelope
         body: dict[str, Any] = {
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,
-            "result": self._payload_envelope(
-                result,
-                codec=codec,
-                kind="activity_result",
-                activity_name=activity_name,
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
-            ),
+            "result": envelope,
         }
         return await self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/complete", worker=True, json=body
+            "POST", f"/worker/activity-tasks/{task_id}/complete", worker=True, json=body,
+            protected_payload_slots=(("result",),), protected_completion=_protected_completion,
+            expected_namespace=expected_namespace,
         )
 
     async def fail_activity_task(
@@ -7504,7 +7627,8 @@ class Client:
         not be fixed by retrying — the server then surfaces the failure to
         the workflow immediately instead of scheduling another attempt.
         """
-        self._refuse_unprotected_payload_operation()
+        if details is not None:
+            self._refuse_unprotected_payload_operation()
         failure: dict[str, Any] = {"message": message}
         if failure_type is not None:
             failure["type"] = failure_type
@@ -7674,6 +7798,7 @@ class Client:
         validate its original admission receipt, deadlines and canonical history.
         Every retry and payload transfer shares this total authority budget.
         """
+        self._refuse_unprotected_payload_operation()
         if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
             "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
         )):
@@ -7731,6 +7856,8 @@ class Client:
         for cancellation or :class:`~durable_workflow.errors.ActivityWorkerLost`
         with the original reason when execution cannot continue.
         """
+        if details is not None:
+            self._refuse_unprotected_payload_operation()
         body: dict[str, Any] = {
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,

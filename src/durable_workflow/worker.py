@@ -64,6 +64,7 @@ from ._activity_process import (
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import REQUEST_BYTES, exception_message, normalize_local_failure
+from ._payload_protection import BoundPayloadProtection, NamespacePayloadProtection, PayloadProtection
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
@@ -86,6 +87,7 @@ from .client import (
     PROTOCOL_VERSION,
     Client,
     WorkflowExecution,
+    _ProtectedWorkerCompletion,
     _protocol_version_from_env,
     _supports_cooperative_cancellation_protocol,
     _worker_poll_http_timeout,
@@ -104,6 +106,7 @@ from .errors import (
     InvalidArgument,
     NonDeterministicReplayError,
     NonRetryableError,
+    PayloadProtectionError,
     QueryFailed,
     QueryTaskAuthorityLost,
     ServerError,
@@ -2235,6 +2238,7 @@ class Worker:
     async def _replay_workflow_claim(
         self, cls: type, task: dict[str, Any], history: list[dict[str, Any]], start_input: list[Any],
         *, payload_codec: str | None, execute_local: Callable[[RecordLocalActivity], Any],
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         pending_condition_input: tuple[int | None] | None = None
         if _condition_input_order.PENDING_INPUT in task:
@@ -2266,6 +2270,7 @@ class Worker:
                     ),
                     payload_codec=payload_codec, external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
+                    payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
                     prepare_local_activities=self._prepared_local_activities_supported,
@@ -3126,6 +3131,19 @@ class Worker:
                 handler = instrumented
         return await handler(context)
 
+    def _task_payload_protection(
+        self, task: Mapping[str, Any], *, client: Client | None = None,
+    ) -> NamespacePayloadProtection | None:
+        client = client or self.client
+        if not isinstance(getattr(client, "_payload_protection", None), PayloadProtection):
+            return None
+        protection = client._payload_protection_for_namespace()
+        assert protection is not None
+        namespace = task.get("namespace")
+        if namespace is not None and namespace != protection.namespace:
+            raise PayloadProtectionError("payload_authentication_failed")
+        return protection
+
     async def _run_workflow_task_with_history(
         self, task: dict[str, Any], history: list[dict[str, Any]],
     ) -> list[dict[str, Any]] | None:
@@ -3137,12 +3155,14 @@ class Worker:
         codec = task.get("payload_codec")
         raw_args = task.get("arguments")
         try:
+            payload_protection = self._task_payload_protection(task)
             codec = _validate_payload_codec(codec)
             decoded = serializer.decode_envelope(
                 raw_args,
                 codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             if decoded is not None:
                 start_input = decoded if isinstance(decoded, list) else [decoded]
@@ -3211,6 +3231,7 @@ class Worker:
                     payload_codec=codec,
                     external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
+                    payload_protection=payload_protection,
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
@@ -3231,7 +3252,8 @@ class Worker:
                 except Exception as failure_error:
                     log.warning("failed to report update replay failure: %s", failure_error)
                 return None
-            command = update_command.to_server_command(
+            command, = commands_to_server_commands(
+                [update_command],
                 self.task_queue,
                 payload_codec=command_codec,
                 size_warning=self._payload_size_warning_config(),
@@ -3242,6 +3264,7 @@ class Worker:
                 ),
                 external_storage=self.external_storage,
                 external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+                payload_protection=payload_protection,
             )
             log.info(
                 "completing workflow update task %s for update %s with %s",
@@ -3256,6 +3279,7 @@ class Worker:
                     commands=[command],
                     sticky_cache=self._sticky_cache_claim(task, history, [command]),
                     lease_expires_at=task.get("lease_expires_at"),
+                    payload_protection=payload_protection,
                 )
             except Exception as e:
                 log.warning("failed to complete workflow update task %s: %s", task_id, e)
@@ -3278,6 +3302,7 @@ class Worker:
         try:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
+                payload_protection=payload_protection,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3433,6 +3458,7 @@ class Worker:
                 ),
                 external_storage=self.external_storage,
                 external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+                payload_protection=payload_protection,
             )
 
         try:
@@ -3471,6 +3497,7 @@ class Worker:
                 message_stream_waits=outcome.message_stream_waits,
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
+                payload_protection=payload_protection,
             )
         except ContinueAsNewTargetUnsupported as error:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
@@ -3511,6 +3538,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         try:
             await self._send_workflow_task_completion(
@@ -3521,6 +3549,7 @@ class Worker:
                 message_stream_waits=message_stream_waits,
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
+                payload_protection=payload_protection,
             )
         except WorkflowTaskCompletionTooLarge as error:
             if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
@@ -3534,11 +3563,14 @@ class Worker:
                         message_stream_waits=message_stream_waits,
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
+                        payload_protection=payload_protection,
                     )
                     return
                 except WorkflowTaskCompletionTooLarge as still_too_large:
                     error = still_too_large
-            await self._fail_run_for_oversized_completion(task_id, attempt, error)
+            await self._fail_run_for_oversized_completion(
+                task_id, attempt, error, payload_protection=payload_protection,
+            )
             raise error
 
     async def _fail_run_for_oversized_completion(
@@ -3546,6 +3578,8 @@ class Worker:
         task_id: str,
         attempt: int,
         error: WorkflowTaskCompletionTooLarge,
+        *,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         """Fail the run once with a structural-limit failure (.github#228).
 
@@ -3575,7 +3609,9 @@ class Worker:
             non_retryable=True,
         ).to_server_command(self.task_queue)
         try:
-            await self._send_workflow_task_completion(task_id=task_id, attempt=attempt, commands=[command])
+            await self._send_workflow_task_completion(
+                task_id=task_id, attempt=attempt, commands=[command], payload_protection=payload_protection,
+            )
         except Exception as fail_error:
             log.warning(
                 "failed to record the structural-limit failure for workflow task %s: %s",
@@ -3594,6 +3630,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
+        payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
 
@@ -3612,9 +3649,12 @@ class Worker:
         started = time.monotonic()
         transient_failures = 0
         other_failures = 0
+        protected_completion = _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
         while True:
             try:
-                completion_kwargs = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                if protected_completion is not None:
+                    completion_kwargs["_protected_completion"] = protected_completion
                 await self.client.complete_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
@@ -3944,7 +3984,7 @@ class Worker:
         decoded = await self._decode_activity_arguments(task)
         if decoded is None:
             return "decode_error"
-        result_codec, args = decoded
+        result_codec, args, payload_protection = decoded
 
         fn = self.activities.get(activity_type)
         if fn is None:
@@ -4017,7 +4057,14 @@ class Worker:
             _set_context(None)
 
         result = to_payload_value(result)
-        log.info("completing activity task %s (%s) -> %r", task_id, activity_type, result)
+        completion_options = self._external_storage_completion_kwargs()
+        protected_completion = None
+        if payload_protection is not None:
+            log.info("completing activity task %s (%s)", task_id, activity_type)
+            protected_completion = _ProtectedWorkerCompletion(payload_protection.namespace)
+            completion_options["_protected_completion"] = protected_completion
+        else:
+            log.info("completing activity task %s (%s) -> %r", task_id, activity_type, result)
         try:
             await self._deliver_activity_outcome(
                 task_id, attempt_id, "completed", lambda: self.client.complete_activity_task(
@@ -4027,8 +4074,9 @@ class Worker:
                     result=result,
                     codec=result_codec,
                     activity_name=activity_type,
-                    **self._external_storage_completion_kwargs(),
+                    **completion_options,
                 ),
+                protected_completion=protected_completion,
             )
         except Exception as e:
             kept = _run_closed_completion_kept(e)
@@ -4078,15 +4126,25 @@ class Worker:
         )
         return "failed"
 
-    async def _decode_activity_arguments(self, task: dict[str, Any]) -> tuple[str, list[Any]] | None:
+    async def _decode_activity_arguments(
+        self, task: dict[str, Any],
+    ) -> tuple[str, list[Any], NamespacePayloadProtection | None] | None:
         task_id: str = task["task_id"]
         attempt_id: str = task.get("activity_attempt_id") or task.get("attempt_id", "")
         codec = task.get("payload_codec")
         try:
+            payload_protection = self._task_payload_protection(task)
+            if payload_protection is not None and (
+                task.get("local_activity") is True or task.get("execution_mode") not in (None, "remote")
+                or task.get("workflow_type") == "dw.standalone_activity"
+                or task.get("last_heartbeat_details") is not None
+            ):
+                raise PayloadProtectionError("payload_envelope_unsupported")
             codec = _validate_payload_codec(codec)
             args = serializer.decode_envelope(
                 task.get("arguments"), codec=codec, external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=payload_protection.bind("activity_input") if payload_protection else None,
             ) or []
         except AvroNotInstalledError as error:
             log.exception("activity %s arguments Avro decode failed (avro dependency unavailable)", task_id)
@@ -4108,7 +4166,7 @@ class Worker:
                 failure_code=_exception_code(error), stack_trace=traceback.format_exc(), non_retryable=True,
             )
             return None
-        return codec, args if isinstance(args, list) else [args]
+        return codec, args if isinstance(args, list) else [args], payload_protection
 
     def _activity_outcome_window(self, task_id: str) -> float | None:
         """Seconds of lease left for publishing this attempt's outcome, if known."""
@@ -4123,7 +4181,8 @@ class Worker:
         return _lease_seconds_left(expires)
 
     async def _deliver_activity_outcome(self, task_id: str, attempt_id: str, outcome: str,
-                                        publish: Callable[[], Awaitable[Any]]) -> None:
+                                        publish: Callable[[], Awaitable[Any]], *,
+                                        protected_completion: _ProtectedWorkerCompletion | None = None) -> None:
         """Publish an activity outcome, repeating it through transients while the lease lasts.
 
         A transient never turns the outcome into another one. A resend answered
@@ -4148,6 +4207,8 @@ class Worker:
                     if await self._refresh_payload_policy(
                         f"activity task {task_id} {outcome}", lambda: self._activity_outcome_window(task_id),
                     ):
+                        if protected_completion is not None:
+                            protected_completion.payloads.clear()
                         continue
                     raise
                 # The client's own transport retry can resend too, so this
@@ -4452,15 +4513,18 @@ class Worker:
             return "failed"
 
         try:
+            payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),
                 codec=codec,
                 context="workflow query start input",
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             query_args = self._decode_list_payload(
                 task.get("query_arguments"),
                 codec=codec,
                 context="workflow query arguments",
+                protection=payload_protection.bind("query_input") if payload_protection else None,
             )
             invoke = _prepare_query_state(
                 cls,
@@ -4473,6 +4537,7 @@ class Worker:
                 payload_codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                payload_protection=payload_protection,
                 prepare_local_activities=self._prepared_local_activities_supported,
                 prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
@@ -4533,6 +4598,9 @@ class Worker:
             return "failed"
 
         try:
+            completion_options = self._external_storage_completion_kwargs()
+            if payload_protection is not None:
+                completion_options["_protected_completion"] = _ProtectedWorkerCompletion(payload_protection.namespace)
             await authority.run(lambda: client.complete_query_task(
                 query_task_id=query_task_id,
                 lease_owner=self.worker_id,
@@ -4542,7 +4610,7 @@ class Worker:
                 workflow_id=task.get("workflow_id"),
                 run_id=task.get("run_id"),
                 query_name=query_name,
-                **self._external_storage_completion_kwargs(),
+                **completion_options,
             ), observe=False, confirm_after=False)
         except QueryTaskAuthorityLost:
             raise
@@ -4607,13 +4675,16 @@ class Worker:
 
         return "completed"
 
-    def _decode_list_payload(self, raw: Any, *, codec: Any, context: str) -> list[Any]:
+    def _decode_list_payload(
+        self, raw: Any, *, codec: Any, context: str, protection: BoundPayloadProtection | None = None,
+    ) -> list[Any]:
         try:
             decoded = serializer.decode_envelope(
                 raw,
                 codec=codec,
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
+                protection=protection,
             )
         except Exception:
             log.exception("%s decode failed", context)
@@ -5006,6 +5077,7 @@ class Worker:
             if workflow_cls is None:
                 raise UpdateValidationFailed(f"no workflow registered for type {workflow_type!r}")
             codec = _validate_payload_codec(task.get("payload_codec"))
+            payload_protection = self._task_payload_protection(task)
             history = _query_history_events(
                 task.get("history_events", []),
                 task.get("history_export"),
@@ -5015,11 +5087,13 @@ class Worker:
                 task.get("workflow_arguments"),
                 codec=codec,
                 context="workflow update validation start input",
+                protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             update_args = self._decode_list_payload(
                 task.get("update_arguments"),
                 codec=codec,
                 context="workflow update validation arguments",
+                protection=payload_protection.bind("update_input") if payload_protection else None,
             )
             invoke = _prepare_update_validation(
                 workflow_cls,
@@ -5033,6 +5107,7 @@ class Worker:
                     payload_codec=codec,
                     external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
+                    payload_protection=payload_protection,
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
@@ -5179,6 +5254,7 @@ class Worker:
             external_storage=self.external_storage,
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             external_storage_cache=self.external_storage_cache,
+            payload_protection=self.client._payload_protection,
             telemetry=self.client.telemetry,
         )
         client._cluster_info = self.client._cluster_info

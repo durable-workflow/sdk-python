@@ -19,6 +19,14 @@ BoundaryKind = Literal[
     "workflow_input", "workflow_result", "activity_input", "activity_result", "signal_input",
     "update_input", "update_result", "query_input", "query_result", "side_effect_result",
 ]
+PROTECTED_WORKFLOW_PAYLOADS: Mapping[str, tuple[str, BoundaryKind]] = MappingProxyType({
+    "schedule_activity": ("arguments", "activity_input"),
+    "start_child_workflow": ("arguments", "workflow_input"),
+    "continue_as_new": ("arguments", "workflow_input"),
+    "complete_workflow": ("result", "workflow_result"),
+    "complete_update": ("result", "update_result"),
+    "record_side_effect": ("result", "side_effect_result"),
+})
 _BOUNDARY_KINDS = frozenset(get_args(BoundaryKind))
 _VERSION = 1
 _ALGORITHM = "xchacha20poly1305-ietf"
