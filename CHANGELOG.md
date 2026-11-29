@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.28.0]
+
+### Added
+
+- `ctx.replay_now()` returns the recorded time after an ordinary parallel group
+  of plain durable timers. It picks the latest member by canonical milliseconds
+  and keeps the first authored member's full timestamp on a tie. Exported
+  Native Server history supplies the same time as worker replay.
+  (durable-workflow/.github#215)
+
 ## [2.27.0]
 
 ### Added
