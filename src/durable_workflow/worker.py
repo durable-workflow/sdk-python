@@ -64,7 +64,12 @@ from ._activity_process import (
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import REQUEST_BYTES, exception_message, normalize_local_failure
-from ._payload_protection import BoundPayloadProtection, NamespacePayloadProtection, PayloadProtection
+from ._payload_protection import (
+    BoundPayloadProtection,
+    NamespacePayloadProtection,
+    PayloadProtection,
+    check_protected_frame,
+)
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
@@ -166,6 +171,7 @@ from .workflow import (
 log = logging.getLogger("durable_workflow.worker")
 
 QUERY_TASKS_CAPABILITY = "query_tasks"
+_PROTECTED_QUERY_TASKS_CAPABILITY = "protected_query_tasks_v1"
 WORKFLOW_HISTORY_PAGE_SIZE = 500
 UPDATE_VALIDATION_TASKS_CAPABILITY = "update_validation_tasks"
 WORKFLOW_UPDATES_CAPABILITY = "workflow_updates"
@@ -1164,6 +1170,72 @@ def _workflow_command_contract(cls: type) -> dict[str, Any]:
     return contract
 
 
+class _ProtectedQueryArgumentsError(ValueError):
+    pass
+
+
+def _command_array(value: Any) -> bool:
+    if isinstance(value, list):
+        return True
+    if not isinstance(value, dict) or not value:
+        return False
+
+    def integer_key(key: str) -> bool:
+        if not key or len(key) > 20:
+            return False
+        try:
+            number = int(key)
+        except ValueError:
+            return False
+        return str(number) == key and -(2**63) <= number < 2**63
+
+    return not any(integer_key(key) for key in value)
+
+
+def _protected_query_parameter_matches(parameter: dict[str, Any], value: Any) -> bool:
+    if value is None:
+        return parameter["allows_null"] is True
+    types = (parameter["type"] or "mixed").split("|")
+    return any(kind == "mixed" or (
+        kind == "bool" and type(value) is bool
+        or kind == "int" and type(value) is int
+        or kind == "float" and type(value) in {int, float}
+        or kind == "string" and isinstance(value, str)
+        or kind == "array" and _command_array(value)
+    ) for kind in types)
+
+
+def _protected_query_arguments(
+    values: Any, recorded: Any, local: dict[str, Any] | None,
+) -> list[Any]:
+    # Protected SDK query requests carry positional arguments. Match the
+    # durable contract before running any code from the workflow definition.
+    if not isinstance(values, list) or (recorded is not None and recorded != local):
+        raise _ProtectedQueryArgumentsError("Protected query argument contract mismatch")
+    if recorded is None:
+        return values
+    normalized = []
+    consumed = 0
+    for parameter in recorded["parameters"]:
+        if parameter["variadic"]:
+            arguments = values[consumed:]
+            consumed = len(values)
+        elif consumed < len(values):
+            arguments = values[consumed:consumed + 1]
+            consumed += 1
+        elif parameter["default_available"]:
+            normalized.append(parameter["default"])
+            continue
+        else:
+            raise _ProtectedQueryArgumentsError("Missing protected query argument")
+        if not all(_protected_query_parameter_matches(parameter, value) for value in arguments):
+            raise _ProtectedQueryArgumentsError("Invalid protected query argument type")
+        normalized.extend(arguments)
+    if consumed < len(values):
+        raise _ProtectedQueryArgumentsError("Too many protected query arguments")
+    return normalized
+
+
 def _guard_worker_workflow_fingerprints(worker_id: str, fingerprints: dict[str, str]) -> None:
     for workflow_type, fingerprint in fingerprints.items():
         key = (worker_id, workflow_type)
@@ -1823,6 +1895,9 @@ class Worker:
         capabilities = list(_WORKFLOW_COMMAND_CAPABILITIES)
         if self._query_tasks_supported:
             capabilities.append(QUERY_TASKS_CAPABILITY)
+            protection = getattr(self.client, "_payload_protection", None)
+            if isinstance(protection, PayloadProtection) and protection._active_key_id is not None:
+                capabilities.append(_PROTECTED_QUERY_TASKS_CAPABILITY)
         if has_update_validators:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
         if any(contract["updates"] for contract in self.workflow_command_contracts.values()):
@@ -1830,7 +1905,9 @@ class Worker:
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
         if self._ordered_condition_inputs_supported:
             capabilities.append(_condition_input_order.CAPABILITY)
-        capabilities.extend(self.capabilities)
+        capabilities.extend(
+            capability for capability in self.capabilities if capability != _PROTECTED_QUERY_TASKS_CAPABILITY
+        )
         if self._nexus_cooperative_cancellation_supported and "nexus_cooperative_cancellation" not in capabilities:
             capabilities.append("nexus_cooperative_cancellation")
         # Timeout cleanup is delivered through cooperative cancellation (server#1201).
@@ -4478,18 +4555,30 @@ class Worker:
         attempt: int = task.get("query_task_attempt", 1)
         wf_type: str = task.get("workflow_type", "")
         query_name: str = task.get("query_name", "")
+        protected_query = task.get("protected_query")
+        protected = isinstance(protected_query, dict)
+        private = protected or isinstance(getattr(client, "_payload_protection", None), PayloadProtection)
+
+        async def fail_query_task(
+            message: str, *, reason: str,
+            failure_type: str | None = None, stack_trace: str | None = None,
+        ) -> None:
+            if private:
+                message = "Protected query execution failed."
+                failure_type = None
+                stack_trace = None
+            await self._fail_query_task(query_task_id, attempt, message, reason=reason,
+                                        failure_type=failure_type, stack_trace=stack_trace, client=client)
+
         codec = task.get("payload_codec")
         try:
             codec = _validate_payload_codec(codec)
         except ValueError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"cannot decode query payload with codec {codec!r}: {e}.",
                 reason="query_payload_decode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
@@ -4502,13 +4591,10 @@ class Worker:
 
         cls = self.workflows.get(wf_type)
         if cls is None:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"no workflow registered for type {wf_type!r}",
                 reason="query_workflow_type_not_registered",
                 failure_type="WorkflowTypeNotRegistered",
-                client=client,
             )
             return "failed"
 
@@ -4520,12 +4606,30 @@ class Worker:
                 context="workflow query start input",
                 protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
-            query_args = self._decode_list_payload(
-                task.get("query_arguments"),
-                codec=codec,
-                context="workflow query arguments",
-                protection=payload_protection.bind("query_input") if payload_protection else None,
-            )
+            if protected:
+                assert isinstance(protected_query, dict)
+                raw_arguments = task.get("query_arguments")
+                if payload_protection is None or not isinstance(raw_arguments, dict):
+                    raise PayloadProtectionError("payload_protection_required")
+                blob = raw_arguments.get("blob")
+                if not isinstance(blob, str):
+                    raise PayloadProtectionError("payload_envelope_unsupported")
+                check_protected_frame(blob)
+                decoded = serializer.decode_envelope(
+                    raw_arguments, codec=codec, protection=payload_protection.bind("query_input"),
+                )
+                local_contract = next(
+                    (entry for entry in self.workflow_command_contracts[wf_type]["query_contracts"]
+                     if entry["name"] == query_name), None,
+                )
+                query_args = _protected_query_arguments(decoded, protected_query.get("contract"), local_contract)
+            else:
+                query_args = self._decode_list_payload(
+                    task.get("query_arguments"),
+                    codec=codec,
+                    context="workflow query arguments",
+                    protection=payload_protection.bind("query_input") if payload_protection else None,
+                )
             invoke = _prepare_query_state(
                 cls,
                 history,
@@ -4553,10 +4657,22 @@ class Worker:
             result = await authority.run(execute)
         except QueryTaskAuthorityLost:
             raise
+        except _ProtectedQueryArgumentsError:
+            await fail_query_task(
+                "Protected query argument validation failed.",
+                reason="invalid_query_arguments",
+            )
+            return "failed"
+        except PayloadProtectionError as error:
+            await fail_query_task(
+                "Protected query payload could not be decoded." if protected else str(error),
+                reason="query_payload_decode_failed" if protected else "query_rejected",
+                failure_type=type(error).__name__,
+                stack_trace=None if private else traceback.format_exc(),
+            )
+            return "failed"
         except AvroNotInstalledError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 (
                     "cannot execute query with codec 'avro': "
                     f"{e}. Reinstall durable-workflow with its runtime dependencies."
@@ -4564,7 +4680,6 @@ class Worker:
                 reason="query_payload_decode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except QueryFailed as e:
@@ -4575,25 +4690,19 @@ class Worker:
                 reason = "query_workflow_state_unavailable"
             else:
                 reason = "query_rejected"
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 message,
                 reason=reason,
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except Exception as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query execution failed"),
                 reason="query_rejected",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
@@ -4626,20 +4735,15 @@ class Worker:
                 )
                 return "expired"
             server_reason = e.reason()
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query result completion was rejected by the server"),
                 reason=server_reason if server_reason else "query_result_completion_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except AvroNotInstalledError as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 (
                     "cannot encode query result with codec 'avro': "
                     f"{e}. Reinstall durable-workflow with its runtime dependencies."
@@ -4647,29 +4751,22 @@ class Worker:
                 reason="query_result_encode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except (TypeError, ValueError) as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 f"cannot encode query result with codec {result_codec!r}: {e}",
                 reason="query_result_encode_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
         except Exception as e:
-            await self._fail_query_task(
-                query_task_id,
-                attempt,
+            await fail_query_task(
                 exception_message(e, fallback="query result completion failed"),
                 reason="query_result_completion_failed",
                 failure_type=type(e).__name__,
                 stack_trace=traceback.format_exc(),
-                client=client,
             )
             return "failed"
 
