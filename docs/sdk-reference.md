@@ -571,6 +571,36 @@ as a side effect directly after the group, so every later replay raises the
 same one. A run that has a cancellation request when it reaches its first group
 records no marker.
 
+### Choose a failure policy
+
+For a new group, yield `ctx.parallel(operations, on_failure=...)`. Its default,
+`propagate`, raises the first failure in durable event order. Open siblings
+keep running. Choose `cancel_remaining` to have the Server record sibling
+cancellations before raising that failure. The group leaves an activity or
+child configured with `abandon` open. Its deadline and the workflow's own
+close policy still apply. Cancellation cannot undo a side effect a member
+already performed.
+
+Choose `settle` to wait for every member and inspect each result or failure.
+The returned `ParallelOutcome` objects follow the authored order and distinguish
+a successful `None` from a failure.
+
+```python
+checks = yield ctx.parallel([
+    ctx.schedule_activity("check-inventory", [order_id]),
+    ctx.schedule_activity("check-payment", [order_id]),
+], on_failure="settle")
+failures = [check.failure for check in checks if not check.succeeded]
+```
+
+Set `Worker(..., parallel_group_policies=("propagate", "cancel_remaining", "settle"))`
+on workers that run this workflow. The Server must advertise the chosen policy.
+Upgrade the workers that share the workflow's queue and type before using an
+explicit policy. An explicit policy is stored in history and replay follows it.
+Keep the original policy on code paths that replay an existing group. Use
+`parallel_group_policies` on `replay()` or `Replayer.replay()` to replay those
+histories without a Server connection.
+
 ## Saga compensation
 
 `ctx.saga()` registers ordinary activity commands as compensations and runs

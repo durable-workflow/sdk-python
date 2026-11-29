@@ -10,6 +10,7 @@ from durable_workflow import serializer, workflow
 from durable_workflow.errors import (
     ActivityFailed,
     ChildWorkflowFailed,
+    NonDeterministicReplayError,
     QueryFailed,
     TypedValueError,
     UpdateValidationFailed,
@@ -115,14 +116,18 @@ def test_enabling_draft_support_keeps_the_legacy_failure_clock_gap() -> None:
     assert outcome.commands[0].result == fixture["expected"]["command_sequence"][0]["result"]
 
 
-def test_new_draft_groups_record_the_policy_but_public_authoring_stays_legacy() -> None:
-    ordinary = commands_to_server_commands(replay(ParallelFailurePolicyWorkflow, [], []).commands, "queue")
-    explicit = commands_to_server_commands(draft_replay([]).commands, "queue")
-    for encoded in ordinary:
-        assert "parallel_group_policy" not in encoded
-    for encoded in explicit:
-        assert encoded["parallel_group_policy"] == "propagate"
-        assert all(frame["parallel_group_policy"] == "propagate" for frame in encoded["parallel_group_path"])
+def test_capable_workers_keep_plain_lists_legacy_and_explicit_groups_default_to_propagate() -> None:
+    @workflow.defn(name="tests.parallel-policy-default")
+    class DefaultPolicy:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            return (yield ctx.parallel([ctx.schedule_activity("member", [])]))
+
+    ordinary = commands_to_server_commands(draft_replay([]).commands, "queue")
+    explicit = commands_to_server_commands(draft_replay([], DefaultPolicy).commands, "queue")
+    assert all("parallel_group_policy" not in encoded for encoded in ordinary)
+    assert len(explicit) == 1
+    assert explicit[0]["parallel_group_policy"] == "propagate"
+    assert all(frame["parallel_group_policy"] == "propagate" for frame in explicit[0]["parallel_group_path"])
 
 
 def test_recorded_event_order_selects_the_failure_even_when_timestamps_tie() -> None:
@@ -400,3 +405,115 @@ def test_explicit_child_failure_does_not_wait_for_a_timer_or_activity() -> None:
         _terminal_event("ChildRunFailed", "mixed", 3, 1, child_workflow_type="failed-child", message="failed"),
     ])
     assert draft_replay(history, Mixed).commands[0].result == "failed-child"
+
+
+@workflow.defn(name="tests.parallel-settle")
+class SettlesParallelGroup:
+    def __init__(self) -> None:
+        self.summary: list[dict[str, bool | str | None]] = []
+
+    @workflow.query("summary")
+    def query_summary(self) -> list[dict[str, bool | str | None]]:
+        return self.summary
+
+    @workflow.update("observe")
+    def observe(self) -> int:
+        return len(self.summary)
+
+    @workflow.update_validator("observe")
+    def validate_observe(self) -> bool:
+        return len(self.summary) == 2
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        outcomes = yield ctx.parallel([
+            ctx.schedule_activity("slow-first", []), ctx.schedule_activity("fast-second", []),
+        ], on_failure="settle")
+        self.summary = [
+            {"succeeded": item.succeeded, "value": item.value,
+             "failed": item.failure.activity_type if item.failure else None}
+            for item in outcomes
+        ]
+        return self.summary
+
+
+@workflow.defn(name="tests.parallel-cancel-remaining")
+class CancelsParallelGroup:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            yield ctx.parallel([
+                ctx.schedule_activity("slow-first", []), ctx.schedule_activity("fast-second", []),
+            ], on_failure="cancel_remaining")
+        except ActivityFailed as failure:
+            return {"failed": failure.activity_type, "clock": clock_text(ctx)}
+
+
+def test_settle_waits_for_every_member_and_distinguishes_successful_null() -> None:
+    history = explicit_history("settle")
+    open_group = _replay_state(SettlesParallelGroup, history, [], parallel_group_policies=("settle",)).outcome
+    assert open_group.commands == []
+    open_group.close()
+    slow = {**history[1]["payload"], "result": serializer.encode(None, codec="avro")}
+    history.append({"event_type": "ActivityCompleted", "recorded_at": "2026-01-01T00:00:05Z", "payload": slow})
+    settled = _replay_state(
+        SettlesParallelGroup, iter(history), [], payload_codec="avro", parallel_group_policies=("settle",),
+    ).outcome
+    expected = [
+        {"succeeded": True, "value": None, "failed": None},
+        {"succeeded": False, "value": None, "failed": "fast-second"},
+    ]
+    assert settled.commands == [CompleteWorkflow(expected)]
+    replay_options = {"payload_codec": "avro", "parallel_group_policies": ("settle",)}
+    assert query_state(SettlesParallelGroup, history, [], "summary", **replay_options) == expected
+    assert validate_update(SettlesParallelGroup, history, [], "observe", [], **replay_options) is True
+
+
+def history_with_group_cancellation() -> list[dict]:
+    history = explicit_history("cancel_remaining")
+    for sequence, event in enumerate(history, 1):
+        event["sequence"] = sequence
+    cancelled = deepcopy(history[1]["payload"])
+    cancelled["parallel_group_cancellation"] = {
+        "schema": "durable-workflow.parallel-group-cancellation/v1", "policy": "cancel_remaining",
+        "failure_event_sequence": history[-1]["sequence"], "failed_member_index": 1,
+    }
+    history.append({"sequence": 5, "event_type": "ActivityCancelled",
+                    "recorded_at": "2026-01-01T00:00:09Z", "payload": cancelled})
+    return history
+
+
+def test_cancel_remaining_keeps_the_initiating_failure_and_sends_no_cancellation_command() -> None:
+    state = _replay_state(
+        CancelsParallelGroup, history_with_group_cancellation(), [], parallel_group_policies=("cancel_remaining",),
+    )
+    assert state.outcome.commands == [CompleteWorkflow({
+        "failed": "fast-second", "clock": "2026-01-01T00:00:01.000000+00:00",
+    })]
+
+
+@pytest.mark.parametrize("definition,policy", [
+    (SettlesParallelGroup, "settle"), (CancelsParallelGroup, "cancel_remaining"),
+])
+def test_explicit_authoring_schedules_only_the_requested_policy(definition: type, policy: str) -> None:
+    outcome = _replay_state(definition, [], [], parallel_group_policies=(policy,)).outcome
+    scheduled = commands_to_server_commands(outcome.commands, "queue")
+    assert [item["type"] for item in scheduled] == ["schedule_activity", "schedule_activity"]
+    assert all(item["parallel_group_policy"] == policy for item in scheduled)
+    assert all(frame["parallel_group_policy"] == policy for item in scheduled for frame in item["parallel_group_path"])
+    with pytest.raises(LocalActivityExecutionAborted, match="parallel_group_policy_not_supported"):
+        replay(definition, [], [])
+
+
+@pytest.mark.parametrize(
+    "field,value", [("failure_event_sequence", 3), ("failed_member_index", 0), ("policy", "settle")],
+)
+def test_replay_rejects_cancellation_without_the_original_failure(field: str, value: object) -> None:
+    history = history_with_group_cancellation()
+    history[-1]["payload"]["parallel_group_cancellation"][field] = value
+    with pytest.raises(ValueError, match="parallel_group_cancellation"):
+        replay(CancelsParallelGroup, history, [], parallel_group_policies=("cancel_remaining",))
+
+
+def test_explicit_authoring_refuses_a_policy_change_on_replay() -> None:
+    with pytest.raises(NonDeterministicReplayError, match="authored failure policy differs"):
+        replay(SettlesParallelGroup, explicit_history("cancel_remaining"), [],
+               parallel_group_policies=("cancel_remaining", "settle"))
