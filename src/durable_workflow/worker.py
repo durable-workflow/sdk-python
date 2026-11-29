@@ -42,7 +42,7 @@ from typing import Annotated, Any, Concatenate, Literal, ParamSpec, TypeVar, Uni
 
 import httpx
 
-from . import _condition_input_order, _continue_as_new, _timeout_cleanup, serializer
+from . import _condition_input_order, _continue_as_new, _parallel_group_policy, _timeout_cleanup, serializer
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
     ActivityLeaseAuthority,
@@ -1423,6 +1423,7 @@ class Worker:
         external_storage_cache: ExternalPayloadCache | None = None,
         require_query_task_authority: bool = False,
         record_parallel_failure_order: bool | None = None,
+        parallel_group_policies: Iterable[_parallel_group_policy.ParallelFailurePolicy] = (),
     ) -> None:
         """Create a worker.
 
@@ -1434,8 +1435,15 @@ class Worker:
         worker on the task queue to SDK 2.21.0 or later. Set ``False`` to keep
         recording off. Workers on 2.21.0 and later follow a marker that a run
         already recorded regardless of the setting.
+
+        ``parallel_group_policies`` enables the listed version 1 policies when
+        the server also advertises them. Workers with the same task queue and
+        workflow types should enable the same policies before those types
+        author explicit groups.
         """
         self.client = client
+        self._requested_parallel_group_policies = _parallel_group_policy.canonical_policies(parallel_group_policies)
+        self._parallel_group_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
         self.record_parallel_failure_order = _record_parallel_failure_order(record_parallel_failure_order)
         self.require_query_task_authority = require_query_task_authority
         self._query_authority_supported = False
@@ -1463,6 +1471,8 @@ class Worker:
                 raise DuplicateRegistrationError("activity", name, self.activities[name], activity_definition)
             self.activities[name] = activity_definition
         self.capabilities = tuple(dict.fromkeys(capability.strip() for capability in capabilities))
+        if _parallel_group_policy.CAPABILITY in self.capabilities:
+            raise ValueError("set parallel_group_policies to enable explicit parallel group policies")
         self._sticky_cache = StickyWorkflowCache(
             sticky_cache_capacity, sticky_cache_max_bytes, sticky_cache_ttl_seconds,
         )
@@ -1684,6 +1694,14 @@ class Worker:
         _validate_server_compatibility(info)
         protocol = info.get("worker_protocol")
         server_capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
+        self._parallel_group_policies = ()
+        negotiated_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
+        group_capability = _parallel_group_policy.CAPABILITY
+        if (self._requested_parallel_group_policies and isinstance(server_capabilities, Mapping)
+            and group_capability in server_capabilities):
+            offered = _parallel_group_policy.read_descriptor(server_capabilities[group_capability])
+            negotiated_policies = tuple(policy for policy in self._requested_parallel_group_policies
+                                        if policy in offered)
         deregistration = (
             server_capabilities.get("worker_deregistration_fencing")
             if isinstance(server_capabilities, Mapping) else None
@@ -1839,6 +1857,12 @@ class Worker:
                 "supported": True, "minimum_protocol_version": "1.18", "version": 1,
             }
 
+        if negotiated_policies:
+            capabilities.append(group_capability)
+            affinity_manifest[group_capability] = {
+                "supported": True, "version": 1, "policies": list(negotiated_policies),
+            }
+
         self._continue_as_new_target_build_supported = False
         ack = await self.client.register_worker(
             worker_id=self.worker_id,
@@ -1880,6 +1904,16 @@ class Worker:
             task_slots=self._current_task_slots(),
             process_metrics=self._current_process_metrics(),
         )
+        if negotiated_policies:
+            manifest = ack.get("capability_manifest") if isinstance(ack, Mapping) else None
+            flags = ack.get("capabilities") if isinstance(ack, Mapping) else None
+            if (not isinstance(ack, Mapping) or ack.get("registered") is not True
+                or ack.get("worker_id") != self.worker_id or ack.get("task_queue") != self.task_queue
+                or ack.get("namespace") != self.client.namespace or not isinstance(flags, list)
+                or group_capability not in flags or not isinstance(manifest, Mapping)
+                or _parallel_group_policy.read_descriptor(manifest.get(group_capability)) != negotiated_policies):
+                raise RuntimeError("server did not acknowledge negotiated parallel group policies")
+            self._parallel_group_policies = negotiated_policies
         self._continue_as_new_target_build_supported = _continue_as_new.registration_supports_target(
             ack, self.worker_id, getattr(self.client, "namespace", None), self.task_queue,
         )
@@ -2237,6 +2271,7 @@ class Worker:
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                    parallel_group_policies=self._parallel_group_policies,
                     allow_cancellation_scope_authoring=self._allow_cancellation_scope_authoring,
                     allow_cancellation_scope_delivery=self._allow_cancellation_scope_delivery,
                     record_parallel_failure_order=self.record_parallel_failure_order,
@@ -3179,6 +3214,7 @@ class Worker:
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                    parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                 )
             except NonDeterministicReplayError as exc:
@@ -4440,6 +4476,7 @@ class Worker:
                 prepare_local_activities=self._prepared_local_activities_supported,
                 prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                parallel_group_policies=self._parallel_group_policies,
                 replay_clock_entry=task.get("replay_clock"),
                 replay_clock_attested="replay_clock" in task,
             )
@@ -4999,6 +5036,7 @@ class Worker:
                     prepare_local_activities=self._prepared_local_activities_supported,
                     prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
+                    parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                     replay_clock_attested="replay_clock" in task,
                 ),

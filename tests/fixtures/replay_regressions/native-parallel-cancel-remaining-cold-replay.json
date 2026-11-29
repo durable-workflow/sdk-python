@@ -1,0 +1,147 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "native-parallel-cancel-remaining-cold-replay",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.parallel-cancel-remaining",
+    "input": [],
+    "payload_codec": "avro",
+    "parallel_group_policies": [
+      "cancel_remaining"
+    ]
+  },
+  "history": [
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "recorded_at": "2026-11-29T00:45:24.605000Z",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "recorded_at": "2026-11-29T00:45:24.626000Z",
+      "payload": {
+        "parallel_group_id": "parallel-activities:1:2",
+        "parallel_group_kind": "activity",
+        "parallel_group_base_sequence": 1,
+        "parallel_group_size": 2,
+        "parallel_group_index": 0,
+        "parallel_group_path": [
+          {
+            "parallel_group_id": "parallel-activities:1:2",
+            "parallel_group_kind": "activity",
+            "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2,
+            "parallel_group_index": 0,
+            "parallel_group_policy": "cancel_remaining"
+          }
+        ],
+        "parallel_group_policy": "cancel_remaining",
+        "sequence": 1,
+        "activity_execution_id": "execution-0",
+        "activity_type": "slow-first"
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityScheduled",
+      "recorded_at": "2026-11-29T00:45:24.627000Z",
+      "payload": {
+        "parallel_group_id": "parallel-activities:1:2",
+        "parallel_group_kind": "activity",
+        "parallel_group_base_sequence": 1,
+        "parallel_group_size": 2,
+        "parallel_group_index": 1,
+        "parallel_group_path": [
+          {
+            "parallel_group_id": "parallel-activities:1:2",
+            "parallel_group_kind": "activity",
+            "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2,
+            "parallel_group_index": 1,
+            "parallel_group_policy": "cancel_remaining"
+          }
+        ],
+        "parallel_group_policy": "cancel_remaining",
+        "sequence": 2,
+        "activity_execution_id": "execution-1",
+        "activity_type": "fast-second"
+      }
+    },
+    {
+      "sequence": 7,
+      "event_type": "ActivityFailed",
+      "recorded_at": "2026-11-29T00:45:24.665000Z",
+      "payload": {
+        "parallel_group_id": "parallel-activities:1:2",
+        "parallel_group_kind": "activity",
+        "parallel_group_base_sequence": 1,
+        "parallel_group_size": 2,
+        "parallel_group_index": 1,
+        "parallel_group_path": [
+          {
+            "parallel_group_id": "parallel-activities:1:2",
+            "parallel_group_kind": "activity",
+            "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2,
+            "parallel_group_index": 1,
+            "parallel_group_policy": "cancel_remaining"
+          }
+        ],
+        "parallel_group_policy": "cancel_remaining",
+        "sequence": 2,
+        "activity_execution_id": "execution-1",
+        "activity_type": "fast-second",
+        "message": "configured member failure"
+      }
+    },
+    {
+      "sequence": 8,
+      "event_type": "ActivityCancelled",
+      "recorded_at": "2026-11-29T00:45:24.667000Z",
+      "payload": {
+        "parallel_group_id": "parallel-activities:1:2",
+        "parallel_group_kind": "activity",
+        "parallel_group_base_sequence": 1,
+        "parallel_group_size": 2,
+        "parallel_group_index": 0,
+        "parallel_group_path": [
+          {
+            "parallel_group_id": "parallel-activities:1:2",
+            "parallel_group_kind": "activity",
+            "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2,
+            "parallel_group_index": 0,
+            "parallel_group_policy": "cancel_remaining"
+          }
+        ],
+        "parallel_group_policy": "cancel_remaining",
+        "parallel_group_cancellation": {
+          "schema": "durable-workflow.parallel-group-cancellation/v1",
+          "policy": "cancel_remaining",
+          "failure_event_sequence": 7,
+          "failed_member_index": 1
+        },
+        "sequence": 1,
+        "activity_execution_id": "execution-0",
+        "activity_type": "slow-first"
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "failed": "fast-second",
+          "clock": "2026-11-29T00:45:24.665000+00:00"
+        }
+      }
+    ]
+  }
+}

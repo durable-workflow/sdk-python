@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.parallel(..., on_failure=...)` lets a workflow cancel open siblings on
+  failure or collect an ordered result or failure from every member. Workers
+  negotiate the policies enabled through `parallel_group_policies`. Plain
+  list yields keep their existing behavior. (durable-workflow/.github#232)
+
 ## [2.25.0] - 2026-11-28
 
 ### Changed

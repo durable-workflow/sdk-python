@@ -61,7 +61,7 @@ from tests.test_golden_history_replay import (
 from tests.test_ordered_condition_input import Approval as OrderedConditionApproval
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
 from tests.test_parallel_group_boundaries import GroupAfterSelectionWithCancellation
-from tests.test_parallel_group_policy import ParallelFailurePolicyWorkflow
+from tests.test_parallel_group_policy import CancelsParallelGroup, ParallelFailurePolicyWorkflow, SettlesParallelGroup
 from tests.test_parallel_member_failure_open_siblings import (
     NativeCaughtMemberFailure,
     NativeSettledGroupCaught,
@@ -547,6 +547,8 @@ WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__))
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
+WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
+WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 
 
@@ -989,6 +991,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             run_id=workflow.get("run_id", ""),
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
+            parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors

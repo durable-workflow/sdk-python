@@ -49,6 +49,8 @@ from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
 from ._cooperative_cancellation import CancellationDelivery, read_cancellation_history
 from ._failure_reporting import exception_message
+from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
+from ._parallel_group_policy import ParallelFailurePolicy
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from .cancellation import (
     CancellationContext,
@@ -1954,6 +1956,30 @@ class DurableOperationHandle:
 
 
 @dataclass(frozen=True)
+class ParallelOutcome:
+    """One member's result or failure from a parallel group using ``settle``."""
+
+    value: Any = None
+    failure: ActivityFailed | ChildWorkflowFailed | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.failure is None
+
+    def result(self) -> Any:
+        """Return the member's value or raise its recorded failure."""
+        if self.failure is not None:
+            raise self.failure
+        return self.value
+
+
+@dataclass(frozen=True)
+class _ParallelGroup:
+    operations: tuple[Any, ...]
+    on_failure: ParallelFailurePolicy
+
+
+@dataclass(frozen=True)
 class SelectionResult:
     """The one winner committed for a durable selection group."""
 
@@ -2869,6 +2895,26 @@ class WorkflowContext:
             condition_wait_occurrence_id=occurrence_id,
         )
 
+    def parallel(
+        self,
+        operations: Sequence[Any],
+        *,
+        on_failure: ParallelFailurePolicy = "propagate",
+    ) -> _ParallelGroup:
+        """Yield a group with an explicit failure policy.
+
+        ``propagate`` raises the first recorded failure and leaves siblings
+        running. ``cancel_remaining`` raises the same failure after the server
+        records sibling cancellations. ``settle`` waits for all members and
+        returns a :class:`ParallelOutcome` per member in authored order.
+        """
+        if on_failure not in _PARALLEL_FAILURE_POLICIES:
+            raise ValueError(f"unknown parallel group failure policy {on_failure!r}")
+        members = tuple(operations)
+        if not members:
+            raise ValueError("explicit parallel groups require at least one operation")
+        return _ParallelGroup(members, on_failure)
+
     def select(
         self,
         operations: Mapping[int | str, Any] | Sequence[Any],
@@ -3445,6 +3491,7 @@ class Replayer:
         external_storage_cache: ExternalPayloadCache | None = None,
         cancel_requested: bool = False,
         record_parallel_failure_order: bool = False,
+        parallel_group_policies: tuple[str, ...] = (),
         replay_clock_entry: Mapping[str, Any] | None = None,
     ) -> ReplayOutcome:
         """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads."""
@@ -3472,6 +3519,7 @@ class Replayer:
             external_storage_cache=external_storage_cache,
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
+            parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
         )
 
@@ -3857,6 +3905,7 @@ def replay(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
+    parallel_group_policies: tuple[str, ...] = (),
     allow_cancellation_scope_authoring: bool = False,
     allow_cancellation_scope_delivery: bool = False,
     record_parallel_failure_order: bool = False,
@@ -3895,6 +3944,7 @@ def replay(
         prepare_local_activities=prepare_local_activities,
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
+        parallel_group_policies=parallel_group_policies,
         allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
         allow_cancellation_scope_delivery=allow_cancellation_scope_delivery,
         record_parallel_failure_order=record_parallel_failure_order,
@@ -3927,6 +3977,7 @@ def _prepare_query_state(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
+    parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
     replay_clock_attested: bool = True,
 ) -> Callable[[], Any]:
@@ -3946,6 +3997,7 @@ def _prepare_query_state(
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
+            parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
             replay_clock_attested=replay_clock_attested,
         )
@@ -4005,6 +4057,7 @@ def query_state(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
+    parallel_group_policies: tuple[str, ...] = (),
 ) -> Any:
     """Replay workflow state and invoke a query, normalizing handler failures.
 
@@ -4018,6 +4071,7 @@ def query_state(
         prepare_local_activities=prepare_local_activities,
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
+        parallel_group_policies=parallel_group_policies,
     )()
     try:
         registry: dict[str, str] = getattr(workflow_cls, "__workflow_queries__", {}) or {}
@@ -4041,6 +4095,7 @@ def apply_update(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
+    parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
@@ -4066,6 +4121,7 @@ def apply_update(
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
+            parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
         )
     except NonDeterministicReplayError:
@@ -4153,6 +4209,7 @@ class _UpdateValidationReplayOptions:
     prepare_local_activities: bool = False
     prepare_local_activity_groups: bool = False
     local_activity_cancellation_policies: tuple[str, ...] = ()
+    parallel_group_policies: tuple[str, ...] = ()
     replay_clock_entry: Mapping[str, Any] | None = None
     replay_clock_attested: bool = True
 
@@ -4172,6 +4229,7 @@ def validate_update(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
+    parallel_group_policies: tuple[str, ...] = (),
 ) -> Any:
     """Replay and invoke a validator synchronously, refusing asynchronous results."""
     from .errors import UpdateRejected
@@ -4184,6 +4242,7 @@ def validate_update(
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
+            parallel_group_policies=parallel_group_policies,
         ),
     )()
     try:
@@ -4225,6 +4284,7 @@ def _prepare_update_validation(
             prepare_local_activities=replay_options.prepare_local_activities,
             prepare_local_activity_groups=replay_options.prepare_local_activity_groups,
             local_activity_cancellation_policies=replay_options.local_activity_cancellation_policies,
+            parallel_group_policies=replay_options.parallel_group_policies,
             replay_clock_entry=replay_options.replay_clock_entry,
             replay_clock_attested=replay_options.replay_clock_attested,
         )
@@ -4526,7 +4586,7 @@ def _parallel_policy_frames(payload: Mapping[str, Any]) -> tuple[list[Any], bool
     has_explicit = "parallel_group_policy" in payload or any(
         isinstance(frame, Mapping) and "parallel_group_policy" in frame for frame in frames
     )
-    if has_explicit and path is not None and not isinstance(path, list):
+    if has_explicit and (not isinstance(path, list) or not path):
         raise ValueError("parallel_group_policy requires a canonical group path")
     if isinstance(path, list) and path:
         _assert_parallel_policy_alias(payload, path[-1], has_explicit)
@@ -4549,7 +4609,7 @@ def _parallel_policy_value(frame: Mapping[str, Any]) -> str | None:
     if "parallel_group_policy" not in frame:
         return None
     policy = frame["parallel_group_policy"]
-    if not isinstance(policy, str) or policy not in {"propagate", "cancel_remaining", "settle"}:
+    if not isinstance(policy, str) or policy not in _PARALLEL_FAILURE_POLICIES:
         raise ValueError("parallel_group_policy is unknown or malformed")
     if frame.get("parallel_group_mode") == "select":
         raise ValueError("parallel_group_policy does not apply to select frames")
@@ -4588,26 +4648,64 @@ def _merge_parallel_group_policies(
         if key in policies and policies[key] != recorded:
             raise ValueError("parallel_group_policy is inconsistent across members or history")
         policies[key] = recorded
-    if has_explicit and None in ordinary_policies:
+    if has_explicit and len(set(ordinary_policies)) > 1:
         raise LocalActivityExecutionAborted("parallel_group_policy mixed nested composition is not supported")
+
+
+_GROUP_CANCELLATION_CAUSE = "parallel_group_cancellation"
+_GROUP_FAILURE_EVENTS = frozenset({
+    "ActivityFailed", "ActivityTimedOut", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+})
+_GROUP_CANCELLATION_EVENTS = frozenset({
+    "ActivityCancelled", "TimerCancelled", "ConditionWaitCancelled", "ChildCancellationRequested",
+})
+
+
+def _assert_group_cancellation_cause(
+    event: Mapping[str, Any], payload: Mapping[str, Any],
+    first_failures: Mapping[tuple[str, str, int, int], tuple[int, int]],
+) -> None:
+    cause = payload[_GROUP_CANCELLATION_CAUSE]
+    path = payload.get("parallel_group_path")
+    root = path[0] if isinstance(path, list) and path else None
+    member = _parallel_group_entry(root) if isinstance(root, Mapping) else None
+    sequence = event.get("sequence")
+    if (not isinstance(cause, Mapping) or set(cause) != {
+        "schema", "policy", "failure_event_sequence", "failed_member_index",
+    } or cause["schema"] != "durable-workflow.parallel-group-cancellation/v1"
+        or cause["policy"] != "cancel_remaining" or type(cause["failure_event_sequence"]) is not int
+        or type(cause["failed_member_index"]) is not int or type(sequence) is not int
+        or not 0 < cause["failure_event_sequence"] < sequence or member is None
+        or not isinstance(root, Mapping) or root.get("parallel_group_policy") != "cancel_remaining"
+        or _history_event_type(event) not in _GROUP_CANCELLATION_EVENTS):
+        raise ValueError("parallel_group_cancellation has invalid recorded metadata")
+    origin = first_failures.get(member[:4])
+    if origin != (cause["failure_event_sequence"], cause["failed_member_index"]) or member[4] == origin[1]:
+        raise ValueError("parallel_group_cancellation does not match its initiating member failure")
 
 
 def _read_parallel_group_policies(
     events: list[dict[str, Any]], supported: tuple[str, ...],
 ) -> dict[tuple[str, str, int, int], str | None]:
-    """Validate recorded policy before application code can observe the history.
-
-    This draft consumer has no worker negotiation or advertisement. The private
-    replay option enables source tests only until producer admission is qualified.
-    """
-    if any(policy != "propagate" for policy in supported):
+    """Validate recorded policy before application code can observe the history."""
+    if any(policy not in _PARALLEL_FAILURE_POLICIES for policy in supported):
         raise ValueError("parallel_group_policy consumer is not implemented")
     policies: dict[tuple[str, str, int, int], str | None] = {}
+    first_failures: dict[tuple[str, str, int, int], tuple[int, int]] = {}
     for event in events:
         payload = event.get("payload")
         if not isinstance(payload, Mapping):
             continue
         _merge_parallel_group_policies(payload, policies)
+        if _GROUP_CANCELLATION_CAUSE in payload:
+            _assert_group_cancellation_cause(event, payload, first_failures)
+        path = payload.get("parallel_group_path")
+        sequence = event.get("sequence")
+        if (type(sequence) is int and _history_event_type(event) in _GROUP_FAILURE_EVENTS
+            and isinstance(path, list) and path and isinstance(path[0], Mapping)
+            and path[0].get("parallel_group_policy") == "cancel_remaining"
+            and (member := _parallel_group_entry(path[0])) is not None):
+            first_failures.setdefault(member[:4], (sequence, member[4]))
     if any(policy is not None and policy not in supported for policy in policies.values()):
         raise LocalActivityExecutionAborted(
             "parallel_group_policy_not_supported: explicit history requires a qualified policy consumer",
@@ -7156,7 +7254,7 @@ def _replay_state(
 
     def _ordinary_all_group(command: Any) -> bool:
         """A remote all-group whose failure selection the run's marker decides."""
-        if not isinstance(command, list) or "propagate" in parallel_group_policies:
+        if not isinstance(command, list):
             return False
         try:
             leaves = _parallel_leaves(command)
@@ -7252,7 +7350,9 @@ def _replay_state(
                 kinds.update(_parallel_leaf_kind(leaf) for leaf in _parallel_leaves(command, nested=True))
         return next(iter(kinds)) if len(kinds) == 1 else "mixed"
 
-    def _parallel_group_entry(base_sequence: int, size: int, index: int, kind: str) -> dict[str, Any]:
+    def _parallel_group_entry(
+        base_sequence: int, size: int, index: int, kind: str, requested: ParallelFailurePolicy | None,
+    ) -> dict[str, Any]:
         prefix = {
             "activity": "parallel-activities",
             "child": "parallel-children",
@@ -7275,7 +7375,12 @@ def _replay_state(
             # Histories predating group metadata also keep their recorded semantics.
             policy = None
         else:
-            policy = "propagate" if "propagate" in parallel_group_policies else None
+            policy = requested
+        if requested is not None and policy != requested:
+            raise NonDeterministicReplayError(
+                base_sequence, f"parallel group using {requested}", [],
+                detail="authored failure policy differs from recorded parallel group policy",
+            )
         if policy is not None:
             entry["parallel_group_policy"] = policy
         return entry
@@ -7283,6 +7388,8 @@ def _replay_state(
     def _annotate_parallel_commands(
         commands: list[Any],
         base_sequence_override: int | None = None,
+        *,
+        requested: ParallelFailurePolicy | None = None,
     ) -> tuple[list[Any], list[Any]]:
         leaves = _parallel_leaves(commands)
         if not leaves:
@@ -7314,14 +7421,14 @@ def _replay_state(
                     for offset, nested_command in enumerate(nested_commands):
                         nested_command._parallel_group_path.insert(
                             0,
-                            _parallel_group_entry(group_base, size, cursor + offset, kind),
+                            _parallel_group_entry(group_base, size, cursor + offset, kind, requested),
                         )
                     annotated.extend(nested_commands)
                     shape.append(nested_shape)
                     cursor += len(nested_commands)
                     continue
                 occurrence = copy(command)
-                occurrence._parallel_group_path = [_parallel_group_entry(group_base, size, cursor, kind)]
+                occurrence._parallel_group_path = [_parallel_group_entry(group_base, size, cursor, kind, requested)]
                 annotated.append(occurrence)
                 shape.append(None)
                 cursor += 1
@@ -8273,8 +8380,8 @@ def _replay_state(
             return False, None, False
         return min(moved_on) < max(cast(list[int], settled)), None, False
 
-    def _consume_propagating_group(
-        commands: list[Any], marked: int | None = None,
+    def _consume_policy_group(
+        commands: list[Any], marked: int | None = None, *, settle: bool = False,
     ) -> tuple[list[Any], list[_RecordedStep], ActivityFailed | ChildWorkflowFailed | None] | None:
         base = commands[0]._parallel_group_path[0]["parallel_group_base_sequence"]
         slots = [index for index in range(result_cursor, len(recorded_steps))
@@ -8284,7 +8391,10 @@ def _replay_state(
         for index in slots:
             _assert_step_matches(commands[recorded_steps[index].workflow_sequence - base], recorded_steps[index])
         failures = [index for index in slots
-                    if isinstance(resolved_results[index], ActivityFailed | ChildWorkflowFailed)]
+                    if not settle and isinstance(resolved_results[index], ActivityFailed | ChildWorkflowFailed)
+                    and _GROUP_CANCELLATION_CAUSE not in (
+                        events[cast(int, recorded_steps[index].history_index)].get("payload") or {}
+                    )]
         selected = min(failures, key=lambda index: cast(int, recorded_steps[index].history_index)) if failures else None
         if marked is not None:
             selected = next((index for index in failures if recorded_steps[index].workflow_sequence == marked), None)
@@ -8354,8 +8464,17 @@ def _replay_state(
                 first = False
             _apply_due_receivers()
             matching_yield = True
+            requested_parallel_policy: ParallelFailurePolicy | None = None
+            if isinstance(cmd, _ParallelGroup):
+                requested_parallel_policy = cmd.on_failure
+                if requested_parallel_policy not in parallel_group_policies:
+                    raise LocalActivityExecutionAborted(
+                        f"parallel_group_policy_not_supported: {requested_parallel_policy} "
+                        "requires a capable server and worker",
+                    )
+                cmd = list(cmd.operations)
             _validate_local_activity_policies(cmd)
-            if recorded_failure_order is None and _ordinary_all_group(cmd):
+            if recorded_failure_order is None and requested_parallel_policy is None and _ordinary_all_group(cmd):
                 recorded_failure_order = _resolve_failure_order()
             if isinstance(cmd, RecordVersionMarker):
                 next_value = _resolve_version(cmd)
@@ -8643,19 +8762,26 @@ def _replay_state(
                         "use WorkflowContext.select() for durable condition selection"
                     )
                 prepared_group = prepare_local_activities and _contains_local_activity(cmd)
-                cmd, result_shape = _annotate_parallel_commands(cmd, current_call_sequence if prepared_group else None)
+                cmd, result_shape = _annotate_parallel_commands(
+                    cmd, current_call_sequence if prepared_group else None, requested=requested_parallel_policy,
+                )
                 needed = len(cmd)
                 local_group = prepared_group or any(isinstance(leaf, RecordLocalActivity) for leaf in cmd)
-                explicit_propagate = bool(cmd) and cmd[0]._parallel_group_path[0].get(
-                    "parallel_group_policy") == "propagate"
-                if explicit_propagate and local_group:
+                explicit_policy = cmd[0]._parallel_group_path[0].get("parallel_group_policy") if cmd else None
+                if explicit_policy is not None and local_group:
                     raise LocalActivityExecutionAborted("parallel_group_policy requires qualified local admission")
+                if explicit_policy == "cancel_remaining" and any(
+                    isinstance(leaf, ScheduleActivity | StartChildWorkflow)
+                    and leaf.cancellation_policy == CancellationPolicy.WAIT_CANCELLATION_COMPLETED for leaf in cmd
+                ):
+                    raise LocalActivityExecutionAborted("parallel_group_wait_cancellation_unqualified")
                 fails_fast, marked, record_decision = (
-                    _absent_policy_failure_decision(cmd) if cmd and not local_group and not explicit_propagate
+                    _absent_policy_failure_decision(cmd) if cmd and not local_group and explicit_policy is None
                     else (False, None, False)
                 )
-                if explicit_propagate or fails_fast:
-                    consumed = _consume_propagating_group(cmd, marked)
+                settling = explicit_policy == "settle"
+                if explicit_policy is not None or fails_fast:
+                    consumed = _consume_policy_group(cmd, marked, settle=settling)
                     if consumed is None:
                         _set_replaying(False)
                         for offset, leaf in enumerate(cmd):
@@ -8704,8 +8830,16 @@ def _replay_state(
                             return _terminal_state(stop.value, include_pending=record_decision)
                     _advance_cancellation_clock(step.history_index for step in consumed_steps)
                     try:
-                        typed_values = [_typed_activity_result(leaf, value)
-                                        for leaf, value in zip(cmd, vals, strict=True)]
+                        if settling:
+                            typed_values = [
+                                ParallelOutcome(failure=value)
+                                if isinstance(value, ActivityFailed | ChildWorkflowFailed)
+                                else ParallelOutcome(value=_typed_activity_result(leaf, value))
+                                for leaf, value in zip(cmd, vals, strict=True)
+                            ]
+                        else:
+                            typed_values = [_typed_activity_result(leaf, value)
+                                            for leaf, value in zip(cmd, vals, strict=True)]
                     except TypedValueError as error:
                         ctx._business_clock.unavailable()
                         try:

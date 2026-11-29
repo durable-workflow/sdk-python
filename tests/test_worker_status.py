@@ -572,3 +572,39 @@ async def test_outage_recovery_replays_cold_history_and_restores_readiness(clien
     assert serializer.decode_envelope(command["result"], codec="avro") == fixture["expected"]["result"]
     client.fail_workflow_task.assert_not_awaited()
     assert client.register_worker.await_count == 1
+
+
+async def test_worker_registers_only_the_parallel_policies_both_sides_support(client: AsyncMock) -> None:
+    info = compatible_cluster_info()
+    descriptor = {"supported": True, "version": 1, "policies": ["settle", "propagate"]}
+    info["worker_protocol"]["server_capabilities"]["parallel_group_policies"] = descriptor
+    client.get_cluster_info.return_value = info
+    client.namespace = "default"
+    accepted = {"supported": True, "version": 1, "policies": ["settle"]}
+    client.register_worker.return_value = {
+        "worker_id": "w1", "registered": True, "task_queue": "q1", "namespace": "default",
+        "capabilities": ["parallel_group_policies"], "capability_manifest": {"parallel_group_policies": accepted},
+    }
+    worker = make_worker(client, worker_id="w1", parallel_group_policies=("settle", "cancel_remaining"))
+    await worker._register()
+    payload = client.register_worker.call_args.kwargs
+    assert "parallel_group_policies" in payload["capabilities"]
+    assert payload["capability_manifest"]["parallel_group_policies"] == accepted
+    assert worker._parallel_group_policies == ("settle",)
+
+    client.register_worker.return_value["capabilities"] = []
+    with pytest.raises(RuntimeError, match="did not acknowledge negotiated parallel group policies"):
+        await worker._register()
+    assert worker._parallel_group_policies == ()
+
+
+async def test_worker_refuses_malformed_parallel_policy_discovery_before_registration(client: AsyncMock) -> None:
+    info = compatible_cluster_info()
+    info["worker_protocol"]["server_capabilities"]["parallel_group_policies"] = {
+        "supported": True, "version": True, "policies": ["settle"],
+    }
+    client.get_cluster_info.return_value = info
+    worker = make_worker(client, worker_id="w1", parallel_group_policies=("settle",))
+    with pytest.raises(ValueError, match="invalid version 1 descriptor"):
+        await worker._register()
+    client.register_worker.assert_not_called()
