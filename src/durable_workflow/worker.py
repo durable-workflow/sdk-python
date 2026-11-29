@@ -173,6 +173,7 @@ log = logging.getLogger("durable_workflow.worker")
 QUERY_TASKS_CAPABILITY = "query_tasks"
 _PROTECTED_QUERY_TASKS_CAPABILITY = "protected_query_tasks_v1"
 _PROTECTED_UPDATE_TASKS_CAPABILITY = "protected_update_tasks_v1"
+_PROTECTED_SIGNAL_VALIDATION_CAPABILITY = "protected_signal_validation_v1"
 WORKFLOW_HISTORY_PAGE_SIZE = 500
 UPDATE_VALIDATION_TASKS_CAPABILITY = "update_validation_tasks"
 WORKFLOW_UPDATES_CAPABILITY = "workflow_updates"
@@ -1898,8 +1899,15 @@ class Worker:
             and isinstance(server_capabilities, Mapping)
             and server_capabilities.get(_PROTECTED_UPDATE_TASKS_CAPABILITY) is True
         )
+        protected_signals = (
+            can_write_protected and server_supports_update_validation_tasks
+            and isinstance(server_capabilities, Mapping)
+            and server_capabilities.get(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY) is True
+            and any(contract["signal_contracts"] for contract in self.workflow_command_contracts.values())
+        )
         self._update_validation_tasks_supported = (
-            has_update_validators and server_supports_update_validation_tasks or protected_updates
+            has_update_validators and server_supports_update_validation_tasks
+            or protected_updates or protected_signals
         )
         if has_update_validators and not server_supports_update_validation_tasks:
             raise RuntimeError(
@@ -1924,6 +1932,8 @@ class Worker:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
         if protected_updates:
             capabilities.append(_PROTECTED_UPDATE_TASKS_CAPABILITY)
+        if protected_signals:
+            capabilities.append(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY)
         if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
@@ -1931,7 +1941,10 @@ class Worker:
             capabilities.append(_condition_input_order.CAPABILITY)
         capabilities.extend(
             capability for capability in self.capabilities
-            if capability not in {_PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY}
+            if capability not in {
+                _PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY,
+                _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
+            }
         )
         if self._nexus_cooperative_cancellation_supported and "nexus_cooperative_cancellation" not in capabilities:
             capabilities.append("nexus_cooperative_cancellation")
@@ -5182,8 +5195,11 @@ class Worker:
         workflow_type = _string_or_none(task.get("workflow_type"))
         update_name = _string_or_none(task.get("update_name"))
         if task_id is None or not isinstance(attempt, int) or attempt < 1:
-            log.warning("received malformed update validation task: %r", task)
+            log.warning("received malformed validation task")
             return "failed"
+
+        if "protected_signal" in task:
+            return await self._run_protected_signal_validation(task, task_id, attempt)
 
         protected_update = task.get("protected_update")
 
@@ -5283,6 +5299,39 @@ class Worker:
         except Exception as error:
             return await reject("update_validator_rejected", error)
 
+        return await self._approve_update_validation_task(task_id, attempt)
+
+    async def _run_protected_signal_validation(
+        self, task: dict[str, Any], task_id: str, attempt: int,
+    ) -> str:
+        try:
+            protection = self._task_payload_protection(task)
+            signal = task["protected_signal"]
+            name = task.get("signal_name")
+            declaration = self.workflow_command_contracts.get(task.get("workflow_type", ""), {})
+            local = next((entry for entry in declaration.get("signal_contracts", ())
+                          if entry["name"] == name), None)
+            if (protection is None or task.get("namespace") != protection.namespace
+                    or task.get("lease_owner") != self.worker_id
+                    or "protected_update" in task or "update_arguments" in task
+                    or not isinstance(signal, dict) or local is None or signal.get("contract") is None):
+                raise PayloadProtectionError("payload_authentication_failed")
+            codec = _validate_payload_codec(task.get("payload_codec"))
+            arguments = _open_positional_protected_command(
+                task.get("signal_arguments"), codec=codec, protection=protection.bind("signal_input"),
+            )
+            _protected_command_arguments(arguments, signal["contract"], local)
+        except _ProtectedCommandArgumentsError:
+            return await self._reject_update_validation_task(
+                task_id, attempt, "Protected signal argument validation failed.", reason="invalid_signal_arguments",
+            )
+        except Exception:
+            return await self._reject_update_validation_task(
+                task_id, attempt, "Protected signal validation failed.", reason="protected_signal_validation_failed",
+            )
+        return await self._approve_update_validation_task(task_id, attempt)
+
+    async def _approve_update_validation_task(self, task_id: str, attempt: int) -> str:
         try:
             await self.client.approve_update_validation_task(
                 update_validation_task_id=task_id,
@@ -5341,7 +5390,9 @@ class Worker:
             log.warning("failed to reject update validation task %s: %s", task_id, exc)
             return "failed"
 
-        return "rejected" if reason in {"update_validator_rejected", "invalid_update_arguments"} else "failed"
+        return "rejected" if reason in {
+            "update_validator_rejected", "invalid_update_arguments", "invalid_signal_arguments",
+        } else "failed"
 
     def _admit_update_validation_task(self, task: dict[str, Any]) -> asyncio.Task[Any]:
         return self._admit_workflow_work(task, "update_validation")

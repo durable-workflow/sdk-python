@@ -164,6 +164,52 @@ async def test_protected_pre_accept_validation(
             assert actual["stack_trace"] is None
 
 
+@pytest.mark.parametrize(("arguments", "boundary", "changes", "outcome", "reason"), [
+    ([2**63 - 1], "signal_input", {}, "approved", None),
+    (["private signal value"], "signal_input", {}, "rejected", "invalid_signal_arguments"),
+    ([], "signal_input", {}, "rejected", "invalid_signal_arguments"),
+    ([7], "signal_input", {"lease_owner": "other"}, "failed", "protected_signal_validation_failed"),
+    ([7], "signal_input", {"namespace": "other"}, "failed", "protected_signal_validation_failed"),
+    ([7], "update_input", {}, "failed", "protected_signal_validation_failed"),
+])
+async def test_protected_signal_validation_checks_arguments_without_running_workflow(
+    monkeypatch, arguments, boundary, changes, outcome, reason,
+):
+    pytest.importorskip("nacl")
+    config = PayloadProtection({"test": b"u" * 32}, active_key_id="test")
+    protected = NamespacePayloadProtection(config, "default")
+    async with Client("http://localhost", payload_protection=config) as client:
+        approve, reject = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(client, "approve_update_validation_task", approve)
+        monkeypatch.setattr(client, "reject_update_validation_task", reject)
+        worker = Worker(client, task_queue="test", worker_id="validator", workflows=[StatefulUpdateReceiver])
+        handler = Mock(side_effect=AssertionError("validation must not call the signal handler"))
+        monkeypatch.setattr(StatefulUpdateReceiver, "increment_signal", handler)
+        contract, = worker.workflow_command_contracts["stateful-update-receiver"]["signal_contracts"]
+        task = {
+            "update_validation_task_id": "claim", "update_validation_attempt": 2,
+            "workflow_type": "stateful-update-receiver", "signal_name": "increment",
+            "lease_owner": "validator", "namespace": "default", "payload_codec": "avro",
+            "signal_arguments": serializer.envelope(arguments, protection=protected.bind(boundary)),
+            "protected_signal": {"contract": contract}, **changes,
+        }
+
+        assert await worker._run_update_validation_task(task) == outcome
+        handler.assert_not_called()
+        if reason is None:
+            approve.assert_awaited_once_with(
+                update_validation_task_id="claim", lease_owner="validator", update_validation_attempt=2,
+            )
+            reject.assert_not_called()
+        else:
+            approve.assert_not_called()
+            actual = reject.await_args.kwargs
+            assert actual["reason"] == reason
+            assert "private signal value" not in repr(actual)
+            assert actual["validation_errors"] is None
+            assert actual["stack_trace"] is None
+
+
 def _signal_received_event(name: str, args: list[object]) -> dict[str, object]:
     return {
         "event_type": "SignalReceived",
