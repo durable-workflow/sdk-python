@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.27.0]
+
+### Added
+
+- The `protection` extra enables opt-in ProtectedValue v1 Avro payloads with
+  caller- and worker-held namespace keys. Supported values stay encrypted
+  across Native Server task delivery, durable histories, and external
+  storage. The developer portal includes a runnable cold-worker key rotation
+  guide. (durable-workflow/.github#217)
+
 ## [2.26.0] - 2026-11-29
 
 ### Added
