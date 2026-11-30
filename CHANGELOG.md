@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.29.0]
+
+### Added
+
+- `ctx.replay_now()` returns the parent's recorded resolution time after an
+  ordinary parallel group of child workflows. It compares canonical
+  milliseconds and preserves the first authored member's recorded precision
+  on a tie. Live worker replacement and offline replay of exported Native
+  Server history return the same time. (durable-workflow/.github#215)
+
 ## [2.28.0]
 
 ### Added
