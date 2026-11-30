@@ -9030,6 +9030,16 @@ def _replay_state(
                              for step, leaf in zip(consumed_steps, cmd, strict=True)],
                             None, family="timer", reconstruction=reconstruction_only,
                         )
+                    elif group_typed_failure is None and all(isinstance(leaf, StartChildWorkflow) for leaf in cmd):
+                        selected_failure = next(
+                            (offset for offset, value in enumerate(vals) if failed is not None and value is failed),
+                            None,
+                        )
+                        ctx._business_clock.observe_parallel_group(
+                            [(step.history_index, step.workflow_sequence, leaf.workflow_type, leaf._parallel_group_path)
+                             for step, leaf in zip(consumed_steps, cmd, strict=True)],
+                            selected_failure, family="child", reconstruction=reconstruction_only,
+                        )
                     else:
                         ctx._business_clock.unavailable()
                     if failed is not None or group_typed_failure is not None:

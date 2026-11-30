@@ -14,8 +14,13 @@ from durable_workflow import serializer, workflow
 from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError, TypedValueError
 from durable_workflow.replay_clock_math import canonical_milliseconds, from_canonical_milliseconds
 from durable_workflow.workflow import WorkflowContext, query_state, replay
-from tests.business_clock_workflows import ParallelTimerBusinessClockWorkflow, clock_text
+from tests.business_clock_workflows import (
+    ParallelChildBusinessClockWorkflow,
+    ParallelTimerBusinessClockWorkflow,
+    clock_text,
+)
 from tests.test_business_replay_clock import result
+from tests.test_business_replay_clock_child import child_rows
 
 START = "2026-01-01T00:00:00.000000+00:00"
 FIRST = "2026-01-01T00:00:03.123100+00:00"
@@ -197,6 +202,102 @@ def test_unproved_timer_group_keeps_its_results_without_certifying_time(field: s
     rows = timer_group_history()
     rows[-1]["payload"][field] = value
     assert result(rows, ParallelTimerBusinessClockWorkflow) == [[None, None], None, None]
+
+
+def child_group_history(
+    times: list[str] | None = None, *, order: tuple[int, ...] = (1, 0),
+    failures: dict[int, str] | None = None, nested: bool = False,
+) -> list[dict[str, Any]]:
+    times = [FIRST, TIED] if times is None else times
+    rows: list[dict[str, Any]] = [{"event_type": "WorkflowStarted", "recorded_at": START, "payload": {}}]
+    terminals = []
+    for offset, time in enumerate(times):
+        kind = (failures or {}).get(offset, "ChildRunCompleted")
+        lifecycle = child_rows(offset + 1, kind, time)
+        path = [
+            {**entry, "parallel_group_kind": "child",
+             "parallel_group_id": entry["parallel_group_id"].replace("parallel-activities:", "parallel-children:")}
+            for entry in group_path(1, len(times), offset, nested=nested)
+        ]
+        for row in lifecycle:
+            row["payload"].update(deepcopy(path[-1]), parallel_group_path=deepcopy(path))
+        if kind == "ChildRunCompleted":
+            lifecycle[-1]["payload"]["result"] = serializer.envelope(f"child-value-{offset}")
+        rows.extend(lifecycle[:-1])
+        terminals.append(lifecycle[-1])
+    rows.extend(terminals[offset] for offset in order)
+    return rows
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_child_group_preserves_authored_ties_and_excludes_later_history(order: tuple[int, ...]) -> None:
+    rows = child_group_history(order=order)
+    rows.append({"event_type": "WorkflowTaskCompleted", "recorded_at": "2099-01-01T00:00:00Z", "payload": {}})
+    original = deepcopy(rows)
+    wanted = {"values": ["child-value-0", "child-value-1"], "failure": None, "clock": FIRST, "repeated": FIRST}
+    assert result(rows, ParallelChildBusinessClockWorkflow) == wanted
+    assert result(rows, ParallelChildBusinessClockWorkflow) == wanted
+    assert rows == original
+    for query in ("clock", "body-clock"):
+        assert query_state(ParallelChildBusinessClockWorkflow, rows, [], query, payload_codec="avro") is None
+
+
+def test_nested_child_group_uses_the_latest_consumed_member_from_public_history() -> None:
+    class Nested(ParallelChildBusinessClockWorkflow):
+        size = 3
+        nested = True
+
+    later = "2026-01-01T00:00:03.123500+00:00"
+    rows = child_group_history([FIRST, TIED, later], order=(2, 1, 0), nested=True)
+    for row in rows[1:]:
+        row["timestamp"] = row.pop("recorded_at")
+    observed = result(rows, Nested)
+    assert observed == {"values": ["child-value-0", ["child-value-1", "child-value-2"]],
+                        "failure": None, "clock": later, "repeated": later}
+    rows[-3]["recorded_at"] = FIRST
+    assert result(rows, Nested) == {**observed, "clock": None, "repeated": None}
+
+
+@pytest.mark.parametrize(("terminal", "failure_kind"), [
+    ("ChildRunFailed", "child_workflow"), ("ChildRunCancelled", "cancelled"), ("ChildRunTerminated", "terminated"),
+])
+def test_child_group_failure_keeps_its_exception_and_clock(terminal: str, failure_kind: str) -> None:
+    rows = child_group_history([FIRST, "2099-01-01T00:00:00Z"], failures={0: terminal})
+    clock = "2026-01-01T00:00:03.123000+00:00"
+    observed = result(rows, ParallelChildBusinessClockWorkflow)
+    assert observed == {"values": None, "failure": [failure_kind, "run-1", "recorded child failure"],
+                        "clock": clock, "repeated": clock}
+
+
+def test_child_group_keeps_legacy_failure_when_a_different_member_would_set_the_clock() -> None:
+    later = "2026-01-01T00:00:03.130000+00:00"
+    rows = child_group_history([later, FIRST], failures={0: "ChildRunFailed", 1: "ChildRunFailed"})
+    assert result(rows, ParallelChildBusinessClockWorkflow) == {
+        "values": None, "failure": ["child_workflow", "run-1", "recorded child failure"],
+        "clock": None, "repeated": None,
+    }
+
+
+@pytest.mark.parametrize(("field", "replacement"), [
+    ("child_workflow_run_id", "unexpected-run"), ("child_call_id", "unexpected-call"),
+    ("child_workflow_instance_id", "unexpected-instance"), ("parallel_group_path", []),
+])
+def test_unproved_child_lifecycle_preserves_results_without_clock(field: str, replacement: Any) -> None:
+    rows = child_group_history()
+    if field == "parallel_group_path":
+        rows[1]["payload"].pop("parallel_group_id")
+    rows[1]["payload"][field] = replacement
+    assert result(rows, ParallelChildBusinessClockWorkflow) == {
+        "values": ["child-value-0", "child-value-1"], "failure": None, "clock": None, "repeated": None,
+    }
+
+
+def test_two_different_child_calls_can_share_the_target_run() -> None:
+    rows = child_group_history()
+    for row in rows[1:]:
+        if row["payload"]["sequence"] == 2:
+            row["payload"].update(child_workflow_instance_id="child-1", child_workflow_run_id="run-1")
+    assert result(rows, ParallelChildBusinessClockWorkflow)["clock"] == FIRST
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])

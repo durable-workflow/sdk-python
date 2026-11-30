@@ -1236,11 +1236,13 @@ history, so every replay returns them again. The entry value comes from the
 task's carrier, which Server sends unchanged on every workflow task of the run,
 including update tasks.
 
-After an ordinary parallel group of plain durable timers has completed, the
-clock selects the latest member's recorded time at canonical millisecond
-precision. A tie selects the first authored timer and preserves that timer's
-full recorded precision. Reading the clock while reconstructing a query at
-the grouped boundary is unavailable.
+After an ordinary parallel group of plain durable timers or child workflows
+has completed, the clock selects the latest member's recorded time at
+canonical millisecond precision. A tie selects the first authored member and
+preserves its full recorded precision. For a child group, the clock uses the
+parent's recorded child resolution. A caught child failure has a clock when
+the propagated child matches the canonical failure selector. Reading the
+clock while reconstructing a query at a grouped boundary is unavailable.
 
 Where the SDK cannot prove the time, `ctx.replay_now()` raises
 `ReplayClockUnavailable` instead of using any other time, and an unhandled

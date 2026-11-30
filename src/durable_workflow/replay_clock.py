@@ -234,10 +234,10 @@ def _group_payload_matches(payload: Mapping[str, Any], expected: Sequence[Mappin
     ) for field in _GROUP_FIELDS)
 
 
-def _group_event_time(event: Mapping[str, Any], *, public_timer_history: bool = False) -> datetime | None:
+def _group_event_time(event: Mapping[str, Any], *, public_history: bool = False) -> datetime | None:
     # Core's settled all-group paths use these model fields.
-    if public_timer_history and "recorded_at" not in event and "created_at" not in event:
-        # Native's public history exports the same recorded timer instant as timestamp.
+    if public_history and "recorded_at" not in event and "created_at" not in event:
+        # Native exports the same recorded parent-history instant as timestamp.
         return _time(event.get("timestamp"))
     value = event.get("recorded_at")
     time = _time(event.get("created_at") if value is None else value)
@@ -256,7 +256,7 @@ def _group_time(
             if failed:
                 return None
             continue  # Successful siblings do not choose the failure clock.
-        time = _group_event_time(event, public_timer_history=success_kind == "TimerFired")
+        time = _group_event_time(event, public_history=success_kind in {"TimerFired", "ChildRunCompleted"})
         milliseconds = canonical_milliseconds(time) if time is not None else None
         if time is None or milliseconds is None:
             return None
@@ -425,9 +425,15 @@ class BusinessReplayClock:
         if (root.get("parallel_group_base_sequence") != members[0][1]
             or root.get("parallel_group_size") != len(members) or root.get("parallel_group_kind") != family):
             return
-        timer_group = family == "timer"
-        boundary = self._timer_group_boundary if timer_group else self._activity_group_boundary
-        identity_field = "timer_id" if timer_group else "activity_execution_id"
+        if family == "child":
+            boundary = self._child_group_boundary
+            identity_field, success_kind = "child_call_id", "ChildRunCompleted"
+        elif family == "timer":
+            boundary = self._timer_group_boundary
+            identity_field, success_kind = "timer_id", "TimerFired"
+        else:
+            boundary = self._activity_group_boundary
+            identity_field, success_kind = "activity_execution_id", "ActivityCompleted"
         events: list[Mapping[str, Any]] = []
         identities: set[str] = set()
         for offset, member in enumerate(members):
@@ -444,7 +450,6 @@ class BusinessReplayClock:
                 return
             identities.add(identity)
             events.append(event)
-        success_kind = "TimerFired" if timer_group else "ActivityCompleted"
         self._pending = (None, _group_time(events, failed_member, success_kind))
 
     def observe_propagated_activity_failure(self, member: _GroupMember, *, reconstruction: bool) -> None:
@@ -534,7 +539,18 @@ class BusinessReplayClock:
             return self._reused_time(payload, family, sequence)
         return _time(_recorded_value(event))
 
-    def _child_boundary(self, index: int, sequence: int) -> bool:
+    def _child_group_boundary(self, member: _GroupMember) -> Mapping[str, Any] | None:
+        index, sequence, workflow_type, path = member
+        if (index is None or not path
+            or self._redrive_declared and (self._resume_step is None or sequence < self._resume_step)
+            or not self._child_boundary(index, sequence, path)):
+            return None
+        event = self.events[index]
+        return event if event["payload"]["child_workflow_type"] == workflow_type else None
+
+    def _child_boundary(
+        self, index: int, sequence: int, path: Sequence[Mapping[str, Any]] | None = None,
+    ) -> bool:
         indices = self._by_sequence.get(sequence, [])
         if len(indices) not in (2, 3) or indices[-1] != index:
             return False
@@ -550,14 +566,19 @@ class BusinessReplayClock:
             return False
         if self._child_calls.get(payload["child_call_id"]) != indices:
             return False
-        return all(self._child_row(position, payload) for position in indices)
+        return all(self._child_row(position, sequence, payload, path) for position in indices)
 
-    def _child_row(self, index: int, terminal: Mapping[str, Any]) -> bool:
+    def _child_row(
+        self, index: int, sequence: int, terminal: Mapping[str, Any], path: Sequence[Mapping[str, Any]] | None,
+    ) -> bool:
         payload = self.events[index].get("payload")
-        return (self._scalar_row(index, _CHILD_FAMILY, "child_call_id", terminal["child_call_id"], _CHILD_EVENTS)
-                and isinstance(payload, Mapping)
-                and payload.get("workflow_type", terminal["child_workflow_type"]) == terminal["child_workflow_type"]
-                and all(payload.get(key) == terminal[key] for key in _CHILD_IDENTITIES))
+        if (not isinstance(payload, Mapping) or _sequence(payload) != sequence
+            or payload.get("workflow_type", terminal["child_workflow_type"]) != terminal["child_workflow_type"]
+            or any(payload.get(key) != terminal[key] for key in _CHILD_IDENTITIES)):
+            return False
+        if path is not None:
+            return _group_payload_matches(payload, path)
+        return self._scalar_row(index, _CHILD_FAMILY, "child_call_id", terminal["child_call_id"], _CHILD_EVENTS)
 
     def _reused_time(self, payload: Mapping[str, Any], family: str, sequence: int) -> datetime | None:
         if (self._source_run is None or payload.get("reused_from_run_id") != self._source_run
