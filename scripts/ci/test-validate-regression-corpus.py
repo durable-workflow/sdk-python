@@ -1174,6 +1174,47 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         self.assertEqual(result["counts"]["codec"]["added"], 1)
         self.assertTrue(result["counts"]["codec"]["related_change"])
 
+    def _same_protocol_successor(self, revision: Any) -> None:
+        self._write_text(
+            "src/durable_workflow/serializer.py",
+            "def encode(value):\n    return str(value)\n",
+        )
+        fixture = _codec_fixture("successor")
+        fixture["framing"]["wire_base64"] = "Ag=="
+        fixture["supersedes"] = ["base"]
+        if revision is not None:
+            fixture["fixture_revision"] = revision
+        self._write_json("tests/fixtures/codec_regressions/successor.json", fixture)
+
+    def test_same_protocol_supersession_requires_a_higher_fixture_revision(self) -> None:
+        self._same_protocol_successor(None)
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "lower fixture_revision of the same protocol"):
+            self._validate()
+        for invalid in (0, True, "2"):
+            self._same_protocol_successor(invalid)
+            with self.assertRaisesRegex(VALIDATOR.CorpusError, "fixture_revision must be a positive integer"):
+                self._validate()
+
+        self._same_protocol_successor(2)
+        result = self._validate()
+
+        self.assertEqual(result["counts"]["codec"]["added"], 1)
+
+    def test_protocol_label_correction_needs_a_revision_bump_and_nothing_else(self) -> None:
+        base = json.loads((self.root / "tests/fixtures/codec_regressions/base.json").read_text(encoding="utf-8"))
+        self.assertTrue(VALIDATOR._protocol_label_correction(
+            json.dumps(dict(base, protocol_version="1.21")).encode(),
+            json.dumps(dict(base, protocol_version="1.20", fixture_revision=2)).encode(),
+        ))
+        for current in (
+            dict(base, protocol_version="1.21", fixture_revision=2),
+            dict(base, protocol_version="1.20"),
+            dict(base, protocol_version="1.20", fixture_revision=2, id="other"),
+        ):
+            self.assertFalse(VALIDATOR._protocol_label_correction(
+                json.dumps(dict(base, protocol_version="1.21")).encode(), json.dumps(current).encode(),
+            ))
+
     def test_cross_format_round_trip_rewrap_cannot_satisfy_guarded_growth(self) -> None:
         self._add_avro_golden_to_base()
         self._write_text(
