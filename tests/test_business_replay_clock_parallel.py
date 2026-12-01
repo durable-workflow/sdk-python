@@ -16,6 +16,7 @@ from durable_workflow.replay_clock_math import canonical_milliseconds, from_cano
 from durable_workflow.workflow import WorkflowContext, query_state, replay
 from tests.business_clock_workflows import (
     ParallelChildBusinessClockWorkflow,
+    ParallelMixedBusinessClockWorkflow,
     ParallelTimerBusinessClockWorkflow,
     clock_text,
 )
@@ -515,26 +516,75 @@ def test_pending_and_unmarked_legacy_groups_do_not_receive_a_proved_clock() -> N
     assert result(rows, ParallelProbe)["clock"] is None
 
 
-def test_mixed_and_recorded_local_groups_remain_explicitly_unqualified() -> None:
-    class Mixed:
-        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-            values = yield [ctx.schedule_activity("group.0", []), ctx.start_timer(1)]
-            return values, clock_text(ctx)
-
-    rows = history()
+def mixed_group_history(
+    times: list[str], *, activity_failed: bool = False, child_failed: bool = False,
+    order: tuple[int, ...] = (2, 1, 0),
+) -> list[dict[str, Any]]:
+    rows = history(times, order=order, failures={0} if activity_failed else None)
+    child = child_rows(3, "ChildRunFailed" if child_failed else "ChildRunCompleted", times[2])
+    mixed = [rows[0]]
     for row in rows[1:]:
         payload = row["payload"]
-        payload["parallel_group_id"] = "parallel-calls:1:2"
-        payload["parallel_group_kind"] = "mixed"
-        for entry in payload["parallel_group_path"]:
-            entry.update(parallel_group_id="parallel-calls:1:2", parallel_group_kind="mixed")
+        group = {**payload["parallel_group_path"][0], "parallel_group_id": "parallel-calls:1:3",
+                 "parallel_group_kind": "mixed"}
+        payload.update(group, parallel_group_path=[group])
         if payload["sequence"] == 2:
             row["event_type"] = "TimerScheduled" if row["event_type"] == "ActivityScheduled" else "TimerFired"
             for field in ("activity_type", "activity_execution_id", "result"):
                 payload.pop(field, None)
-            payload.update(timer_kind="durable_timer", timer_id="group-timer", delay_seconds=1)
-    assert result(rows, Mixed) == (["value-0", None], None)
+            payload.update(timer_id="group-timer", delay_seconds=1)
+        if payload["sequence"] == 3:
+            replacements = child[:-1] if row["event_type"] == "ActivityScheduled" else child[-1:]
+            for replacement in replacements:
+                replacement["payload"].pop("reused_recorded_at", None)
+                replacement["payload"].update(group, parallel_group_path=[group])
+            mixed.extend(replacements)
+        else:
+            mixed.append(row)
+    return mixed
 
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+@pytest.mark.parametrize("timer_time,expected", [(TIED, FIRST), ("2026-01-01T00:00:03.123500+00:00",
+                                                                  "2026-01-01T00:00:03.123500+00:00")])
+def test_mixed_remote_group_uses_only_the_proved_consumed_members(
+    order: tuple[int, ...], timer_time: str, expected: str,
+) -> None:
+    rows = mixed_group_history([FIRST, timer_time, TIED], order=order)
+    rows.append({"event_type": "WorkflowTaskCompleted", "recorded_at": "2099-01-01T00:00:00Z", "payload": {}})
+    original = deepcopy(rows)
+    wanted = {"values": ["value-0", None, "recorded"], "failure": None, "clock": expected,
+              "repeated": expected, "legacy": START}
+    assert result(rows, ParallelMixedBusinessClockWorkflow) == wanted
+    assert result(rows, ParallelMixedBusinessClockWorkflow) == wanted
+    assert rows == original
+    for query in ("body-clock", "clock"):
+        assert query_state(ParallelMixedBusinessClockWorkflow, rows, [], query, payload_codec="avro") is None
+
+
+def test_unproved_mixed_timer_keeps_the_result_without_certifying_time() -> None:
+    rows = mixed_group_history([FIRST, TIED, TIED])
+    timer = next(row for row in rows if row["event_type"] == "TimerFired")
+    timer["payload"]["timer_kind"] = "durable_timer"
+    actual = result(rows, ParallelMixedBusinessClockWorkflow)
+    assert actual["values"] == ["value-0", None, "recorded"]
+    assert actual["clock"] is None
+
+
+def test_mixed_group_retains_the_executors_selected_failure() -> None:
+    earlier_child = "2026-01-01T00:00:02.500400+00:00"
+    rows = mixed_group_history([FIRST, TIED, earlier_child], child_failed=True)
+    actual = result(rows, ParallelMixedBusinessClockWorkflow)
+    assert actual["failure"] == ["run-3", "recorded child failure"]
+    assert actual["clock"] == "2026-01-01T00:00:02.500000+00:00"
+
+    rows = mixed_group_history([FIRST, TIED, earlier_child], activity_failed=True, child_failed=True)
+    actual = result(rows, ParallelMixedBusinessClockWorkflow)
+    assert actual["failure"] == ["group.0", "failure-0"]
+    assert actual["clock"] is None
+
+
+def test_recorded_local_group_remains_explicitly_unqualified() -> None:
     class Local:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
             values = yield [ctx.local_activity("prepared.first", []), ctx.local_activity("prepared.second", [])]

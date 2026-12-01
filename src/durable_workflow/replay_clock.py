@@ -247,10 +247,10 @@ def _group_event_time(event: Mapping[str, Any], *, public_history: bool = False)
 
 
 def _group_time(
-    events: Sequence[Mapping[str, Any]], failed_member: int | None, success_kind: str,
+    events: Sequence[tuple[Mapping[str, Any], str]], failed_member: int | None,
 ) -> datetime | None:
     candidates: list[tuple[int, datetime, int]] = []
-    for offset, event in enumerate(events):
+    for offset, (event, success_kind) in enumerate(events):
         failed = _kind(event) != success_kind
         if failed != (failed_member is not None):
             if failed:
@@ -414,43 +414,47 @@ class BusinessReplayClock:
         self._pending_entry = self._current_entry
 
     def observe_parallel_group(
-        self, members: Sequence[_GroupMember], failed_member: int | None, *, family: str, reconstruction: bool,
+        self, members: Sequence[tuple[str, _GroupMember]], failed_member: int | None, *, reconstruction: bool,
     ) -> None:
         self._pending = (None, None)
         # Core's successful query group-send supplies no new time. Body and
         # callback reconstruction cannot borrow an executor-only aggregate.
-        if reconstruction or not members or not members[0][3]:
+        if reconstruction or not members:
             return
-        root = members[0][3][0]
-        if (root.get("parallel_group_base_sequence") != members[0][1]
-            or root.get("parallel_group_size") != len(members) or root.get("parallel_group_kind") != family):
+        _, first = members[0]
+        first_path = first[3]
+        if not first_path:
             return
-        if family == "child":
-            boundary = self._child_group_boundary
-            identity_field, success_kind = "child_call_id", "ChildRunCompleted"
-        elif family == "timer":
-            boundary = self._timer_group_boundary
-            identity_field, success_kind = "timer_id", "TimerFired"
-        else:
-            boundary = self._activity_group_boundary
-            identity_field, success_kind = "activity_execution_id", "ActivityCompleted"
-        events: list[Mapping[str, Any]] = []
-        identities: set[str] = set()
-        for offset, member in enumerate(members):
+        root = first_path[0]
+        families = {family for family, _ in members}
+        group_kind = next(iter(families)) if len(families) == 1 else "mixed"
+        if (root.get("parallel_group_base_sequence") != first[1]
+            or root.get("parallel_group_size") != len(members) or root.get("parallel_group_kind") != group_kind):
+            return
+        boundaries = {
+            "activity": (self._activity_group_boundary, "activity_execution_id", "ActivityCompleted"),
+            "timer": (self._timer_group_boundary, "timer_id", "TimerFired"),
+            "child": (self._child_group_boundary, "child_call_id", "ChildRunCompleted"),
+        }
+        events: list[tuple[Mapping[str, Any], str]] = []
+        identities: set[tuple[str, str]] = set()
+        for offset, (family, member) in enumerate(members):
+            proof = boundaries.get(family)
             path = member[3]
             expected_root = {**root, "parallel_group_index": offset}
-            if (not path or not _group_entry_matches(path[0], expected_root)
-                or member[1] != members[0][1] + offset):
+            if (proof is None or not path or not _group_entry_matches(path[0], expected_root)
+                or member[1] != first[1] + offset):
                 return
+            boundary, identity_field, success_kind = proof
             event = boundary(member)
             if event is None:
                 return
-            identity = event["payload"][identity_field]
+            identity = family, event["payload"][identity_field]
             if identity in identities:
                 return
             identities.add(identity)
-            events.append(event)
-        self._pending = (None, _group_time(events, failed_member, success_kind))
+            events.append((event, success_kind))
+        self._pending = (None, _group_time(events, failed_member))
 
     def observe_propagated_activity_failure(self, member: _GroupMember, *, reconstruction: bool) -> None:
         """Use only the qualified first-recorded failure of an explicit group."""

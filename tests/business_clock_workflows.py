@@ -201,6 +201,31 @@ class ParallelChildBusinessClockWorkflow:
         return clock_text(self.ctx)
 
 
+@workflow.defn(name="tests.replay.business-clock-parallel-mixed")
+class ParallelMixedBusinessClockWorkflow:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+        values = failure = None
+        try:
+            values = yield [ctx.schedule_activity("group.0", []), ctx.start_timer(1),
+                            ctx.start_child_workflow("clock.child", [])]
+        except ActivityFailed as error:
+            failure = [error.activity_type, str(error)]
+        except ChildWorkflowFailed as error:
+            failure = [error.child_workflow_run_id, str(error)]
+        self.time = clock_text(ctx)
+        return {"values": values, "failure": failure, "clock": self.time, "repeated": clock_text(ctx),
+                "legacy": ctx.now().isoformat(timespec="microseconds")}
+
+    @workflow.query("clock")
+    def clock(self) -> str | None:
+        return clock_text(self.ctx)
+
+    @workflow.query("body-clock")
+    def body_clock(self) -> str | None:
+        return self.time
+
+
 @workflow.defn(name="tests.replay.tolerant-entry-clock")
 class TolerantEntryWorkflow:
     """Catches unavailability at entry, so a carrier-less rebuild would build other state."""
