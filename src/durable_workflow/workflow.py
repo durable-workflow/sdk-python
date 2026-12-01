@@ -5979,9 +5979,12 @@ def _replay_state(
             start_payload = ev.get("payload")
             if not isinstance(start_payload, Mapping):
                 start_payload = {}
-            explicit_time = "timestamp" in start_payload
-            ts = start_payload.get("timestamp") if explicit_time else ev.get("recorded_at")
-            clock_source = "payload.timestamp" if explicit_time else "recorded_at"
+            if "timestamp" in start_payload:
+                ts, clock_source = start_payload["timestamp"], "payload.timestamp"
+            else:
+                # History pages expose the recorded event time as timestamp.
+                clock_source = "timestamp" if "recorded_at" not in ev and "timestamp" in ev else "recorded_at"
+                ts = ev.get(clock_source)
             # A redriven run replays from the failed run's start time, as Core does.
             if start_payload.get("recovery_kind") == "redrive" and "replayed_started_at" in start_payload:
                 ts = start_payload.get("replayed_started_at")
