@@ -3335,8 +3335,9 @@ class WorkflowContext:
         """Return the proved UTC instant of the supported consumed boundary.
 
         This additive clock supports scalar persisted activities, timers and
-        children, explicit redrive start, and validated lists of remote
-        activities. Group success retains the selected event's full precision;
+        children, explicit redrive start, and validated remote groups of
+        activities, timers and children, including mixed groups. Group success
+        retains the selected event's full precision;
         matching caught failure uses canonical-v1 integer milliseconds.
         Ordinary entry reads the run's canonical start from the workflow
         task's ``replay_clock`` carrier (``WorkerReplayClock`` v1). Entry is
@@ -8966,9 +8967,10 @@ def _replay_state(
                             return _terminal_state(stop.value, include_pending=False)
                     if all(isinstance(leaf, ScheduleActivity) for leaf in cmd):
                         ctx._business_clock.observe_parallel_group(
-                            [(step.history_index, step.workflow_sequence, leaf.activity_type, leaf._parallel_group_path)
+                            [("activity", (step.history_index, step.workflow_sequence, leaf.activity_type,
+                                           leaf._parallel_group_path))
                              for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            None, family="activity", reconstruction=reconstruction_only,
+                            None, reconstruction=reconstruction_only,
                         )
                     else:
                         ctx._business_clock.unavailable()
@@ -9013,32 +9015,29 @@ def _replay_state(
                             group_typed_failure = error
                     if not cmd:
                         ctx._business_clock.preserve_boundary()
-                    elif group_typed_failure is None and all(isinstance(leaf, ScheduleActivity) for leaf in cmd):
+                    elif group_typed_failure is None and all(
+                        isinstance(leaf, ScheduleActivity | StartTimer | StartChildWorkflow) for leaf in cmd
+                    ):
                         selected_failure = next(
                             (offset for offset, value in enumerate(vals) if failed is not None and value is failed),
                             None,
                         )
+                        clock_members = []
+                        for clock_step, leaf in zip(consumed_steps, cmd, strict=True):
+                            clock_target: str | int
+                            if isinstance(leaf, ScheduleActivity):
+                                family, clock_target = "activity", leaf.activity_type
+                            elif isinstance(leaf, StartTimer):
+                                family, clock_target = "timer", leaf.delay_seconds
+                            else:
+                                family, clock_target = "child", leaf.workflow_type
+                            clock_members.append((
+                                family,
+                                (clock_step.history_index, clock_step.workflow_sequence, clock_target,
+                                 leaf._parallel_group_path),
+                            ))
                         ctx._business_clock.observe_parallel_group(
-                            [(step.history_index, step.workflow_sequence, leaf.activity_type, leaf._parallel_group_path)
-                             for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            selected_failure, family="activity", reconstruction=reconstruction_only,
-                        )
-                    elif (group_typed_failure is None and failed is None
-                          and all(isinstance(leaf, StartTimer) for leaf in cmd)):
-                        ctx._business_clock.observe_parallel_group(
-                            [(step.history_index, step.workflow_sequence, leaf.delay_seconds, leaf._parallel_group_path)
-                             for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            None, family="timer", reconstruction=reconstruction_only,
-                        )
-                    elif group_typed_failure is None and all(isinstance(leaf, StartChildWorkflow) for leaf in cmd):
-                        selected_failure = next(
-                            (offset for offset, value in enumerate(vals) if failed is not None and value is failed),
-                            None,
-                        )
-                        ctx._business_clock.observe_parallel_group(
-                            [(step.history_index, step.workflow_sequence, leaf.workflow_type, leaf._parallel_group_path)
-                             for step, leaf in zip(consumed_steps, cmd, strict=True)],
-                            selected_failure, family="child", reconstruction=reconstruction_only,
+                            clock_members, selected_failure, reconstruction=reconstruction_only,
                         )
                     else:
                         ctx._business_clock.unavailable()
