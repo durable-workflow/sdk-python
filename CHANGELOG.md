@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.30.0]
+
+### Added
+
+- `ctx.replay_now()` advances after an ordinary mixed parallel group of
+  supported remote operations. It compares canonical milliseconds and keeps
+  the first authored member's full recorded timestamp on a tie. Native Server
+  activity and timer groups return the same time after worker replacement and
+  offline replay of the exported history. (durable-workflow/.github#215)
+
 ## [2.29.0]
 
 ### Added
