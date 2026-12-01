@@ -269,3 +269,25 @@ class EmptyGroupEntryWorkflow:
     @workflow.query("entry")
     def entry_query(self) -> str | None:
         return self.entry
+
+
+
+@workflow.defn(name="tests.replay.business-clock-selection")
+class SelectionBusinessClockWorkflow:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+        selected = yield ctx.select({
+            "first": ctx.schedule_activity("golden.activity-one", []),
+            "second": ctx.schedule_activity("golden.activity-two", []),
+        })
+        observed = clock_text(ctx)
+        self.selection = {
+            "winner": selected.key,
+            "portable": observed,
+            "unchanged_prefix": observed == clock_text(ctx),
+        }
+        return self.selection
+
+    @workflow.query("selection")
+    def query_selection(self) -> dict[str, Any]:
+        return {**self.selection, "callback": clock_text(self.ctx)}

@@ -420,6 +420,20 @@ class BusinessReplayClock:
         self._pending = self._current
         self._pending_entry = self._current_entry
 
+    def observe_selection(self, marker_index: int, terminal_index: int | None, base_sequence: int) -> None:
+        """Use the matched decision when it follows its unique winner terminal."""
+        self._pending = (None, None)
+        if terminal_index is None or terminal_index >= marker_index:
+            return
+        if self._redrive_declared and (self._resume_step is None or base_sequence < self._resume_step):
+            return
+        marker = self.events[marker_index]
+        payload = marker["payload"]
+        if (_kind(marker) != "SelectionResolved" or any(key in payload for key in _REUSE_FIELDS)
+            or _kind(self.events[terminal_index]) != payload.get("resolution_event_type")):
+            return
+        self._pending = (marker_index, _time(_recorded_value(marker)))
+
     def observe_parallel_group(
         self, members: Sequence[tuple[str, _GroupMember]], failed_member: int | None, *, reconstruction: bool,
     ) -> None:
