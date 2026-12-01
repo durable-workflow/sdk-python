@@ -44,10 +44,11 @@ def result(workflow_cls: type, history: list[dict[str, Any]]) -> Any:
     return command.result
 
 
-def test_recorded_start_time_survives_repeated_cold_reads_and_later_marker() -> None:
+@pytest.mark.parametrize("time_field", ["recorded_at", "timestamp"])
+def test_recorded_start_time_survives_repeated_cold_reads_and_later_marker(time_field: str) -> None:
     history = [
-        {"event_type": "WorkflowStarted", "recorded_at": "2026-06-01T12:00:00.123456Z", "payload": {}},
-        {"event_type": "VersionMarkerRecorded", "recorded_at": "2026-06-01T12:00:03.987654Z",
+        {"event_type": "WorkflowStarted", time_field: "2026-06-01T12:00:00.123456Z", "payload": {}},
+        {"event_type": "VersionMarkerRecorded", time_field: "2026-06-01T12:00:03.987654Z",
          "payload": {"sequence": 1, "change_id": "clock-case", "version": 7,
                      "min_supported": 0, "max_supported": 7}},
     ]
@@ -62,22 +63,30 @@ def test_recorded_start_time_survives_repeated_cold_reads_and_later_marker() -> 
 
 def test_explicit_payload_time_retains_precedence() -> None:
     history = [{"event_type": "WorkflowStarted", "recorded_at": "2026-06-01T12:00:00.123456Z",
+                "timestamp": "2026-06-01T12:03:00.000000Z",
                 "payload": {"timestamp": "2026-06-01T14:01:02.654321+02:00"}}]
     assert result(PersistedClockWorkflow, history) == "2026-06-01T14:01:02.654321+02:00"
 
 
+def test_recorded_at_retains_precedence_over_paginated_timestamp() -> None:
+    history = [{"event_type": "WorkflowStarted", "recorded_at": "2026-06-01T12:00:00.123456Z",
+                "timestamp": "2026-06-01T12:03:00.000000Z", "payload": {}}]
+    assert result(PersistedClockWorkflow, history) == "2026-06-01T12:00:00.123456+00:00"
+
+
 @pytest.mark.parametrize("invalid", [None, False, 123, "", "not-a-time", "2026-06-01T12:00:00"])
-@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("source", ["recorded_at", "timestamp", "payload.timestamp"])
 @pytest.mark.parametrize("workflow_cls", [PersistedClockWorkflow, PersistedUUID7Workflow])
 def test_clock_helpers_refuse_invalid_time_without_fallback(
-    invalid: Any, explicit: bool, workflow_cls: type,
+    invalid: Any, source: str, workflow_cls: type,
 ) -> None:
-    event: dict[str, Any] = {"event_type": "WorkflowStarted", "payload": {}}
-    if explicit:
+    event: dict[str, Any] = {"event_type": "WorkflowStarted", "payload": {},
+                            "timestamp": "2026-06-01T12:03:00.000000Z"}
+    if source == "payload.timestamp":
         event["recorded_at"] = "2026-06-01T12:00:00.123456Z"
         event["payload"]["timestamp"] = invalid
     else:
-        event["recorded_at"] = invalid
+        event[source] = invalid
     with pytest.raises(NonDeterministicReplayError, match="Workflow replay clock unavailable"):
         result(workflow_cls, [event])
 

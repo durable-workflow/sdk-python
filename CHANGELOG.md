@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity and timer groups return the same time after worker replacement and
   offline replay of the exported history. (durable-workflow/.github#215)
 
+### Fixed
+
+- Replay of paginated Native Server history now preserves the fixed
+  `ctx.now()` value from the recorded workflow start. (durable-workflow/.github#215)
+
 ## [2.29.0]
 
 ### Added
