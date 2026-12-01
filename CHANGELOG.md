@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.replay_now()` now has a value after a `wait_condition`. A satisfied
+  wait keeps the value the code read before the wait, on the first execution
+  and on every replay, because the Server records `ConditionWaitSatisfied`
+  only after that code has run. A timed-out wait reads its condition-timeout
+  `TimerFired` time; a Core `ConditionWaitTimedOut` is used only at that same
+  instant, and ordered-input timeouts keep the previous value. On published
+  Native Server 3.33.1, a replacement worker and offline replay of the
+  exported history return the same values. (durable-workflow/.github#215)
+
+### Upgrade note
+
+- Workflow code that catches `ReplayClockUnavailable` after a `wait_condition`
+  takes the other branch when it replays under this release. Version such code
+  or drain those runs first.
+
 ## [2.30.0]
 
 ### Added

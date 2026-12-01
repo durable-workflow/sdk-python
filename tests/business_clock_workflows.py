@@ -291,3 +291,33 @@ class SelectionBusinessClockWorkflow:
     @workflow.query("selection")
     def query_selection(self) -> dict[str, Any]:
         return {**self.selection, "callback": clock_text(self.ctx)}
+
+
+@workflow.defn(name="tests.replay.business-clock-condition")
+class ConditionBusinessClockWorkflow:
+    """Satisfied waits keep the prior clock; a condition timeout reads its fire."""
+
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self) -> None:
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        entry = clock_text(ctx)
+        yield ctx.schedule_activity("clock.first", [])
+        before = clock_text(ctx)
+        satisfied = yield ctx.wait_condition(lambda: self.ready, key="approval")
+        after_satisfied = clock_text(ctx)
+        repeated = clock_text(ctx) == after_satisfied
+        timed_out = yield ctx.wait_condition(lambda: False, key="deadline", timeout=5)
+        after_timeout = clock_text(ctx)
+        immediate = yield ctx.wait_condition(lambda: True, key="immediate")
+        after_immediate = clock_text(ctx)
+        return {
+            "entry": entry, "before": before, "satisfied": satisfied, "after_satisfied": after_satisfied,
+            "repeated_reads_equal": repeated and clock_text(ctx) == after_immediate,
+            "timed_out": not timed_out, "after_timeout": after_timeout,
+            "immediate": immediate, "after_immediate": after_immediate,
+        }

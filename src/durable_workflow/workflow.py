@@ -3337,7 +3337,10 @@ class WorkflowContext:
         This additive clock supports scalar persisted activities, timers and
         children, explicit redrive start, validated selection decisions, and
         remote groups of activities, timers and children, including mixed
-        groups. A selection uses its recorded decision instant. Group success
+        groups. A selection uses its recorded decision instant. A satisfied
+        ``wait_condition`` keeps the value read before the wait, and a
+        condition timeout reads its recorded condition-timeout timer fire.
+        Group success
         retains the selected event's full precision;
         matching caught failure uses canonical-v1 integer milliseconds.
         Ordinary entry reads the run's canonical start from the workflow
@@ -9277,6 +9280,7 @@ def _replay_state(
                         )
                     if already_satisfied:
                         terminal_condition_reopen_cmd = None
+                        ctx._business_clock.keep_condition_prior()
                         next_value = True
                         continue
                     if next_opened_mismatch is not None:
@@ -9361,6 +9365,9 @@ def _replay_state(
                                     _advance_cancellation_clock([condition_wait_terminal_indexes.get(opened_id)])
                                 _release_ordered_condition_receivers(opened_id)
                                 terminal_condition_reopen_cmd = None
+                                # The worker writes an ordered resolution at
+                                # completion; its time is never a boundary.
+                                ctx._business_clock.keep_condition_prior()
                                 next_value = resolution_value
                                 wait_yield_count += 1
                                 break
@@ -9389,6 +9396,10 @@ def _replay_state(
                             wait_yield_count = next_wait_index
                             continue
                         terminal_condition_reopen_cmd = None
+                        ctx._business_clock.observe_condition_timeout(
+                            opened.get("condition_wait_id") if opened is not None else None,
+                            reconstruction=reconstruction_only,
+                        )
                         next_value = False
                         wait_yield_count += 1
                         break
@@ -9419,6 +9430,9 @@ def _replay_state(
                         )
                         terminal_condition_chain_first = wait_opened[first_open_index]
                         terminal_condition_chain_current = opened
+                        # A satisfaction is recorded when the resuming task
+                        # completes, after this code ran: keep the prior value.
+                        ctx._business_clock.keep_condition_prior()
                         next_value = True
                         wait_yield_count += 1
                         break
@@ -9430,6 +9444,9 @@ def _replay_state(
                         )
                         terminal_condition_chain_first = wait_opened[first_open_index]
                         terminal_condition_chain_current = opened
+                        # A satisfaction is recorded when the resuming task
+                        # completes, after this code ran: keep the prior value.
+                        ctx._business_clock.keep_condition_prior()
                         next_value = True
                         wait_yield_count += 1
                         break

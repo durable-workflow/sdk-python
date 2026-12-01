@@ -34,6 +34,7 @@ from durable_workflow.workflow import (
 )
 from tests.business_clock_workflows import (
     ChildBusinessClockWorkflow,
+    ConditionBusinessClockWorkflow,
     CyclicFinalizerBusinessClockWorkflow,
     EmptyGroupEntryWorkflow,
     NativeRedriveBusinessClockWorkflow,
@@ -464,6 +465,7 @@ WORKFLOWS = [
     ExternalSignalSenderWorkflow,
     IntegrationSenderWorkflow,
     ChildBusinessClockWorkflow,
+    ConditionBusinessClockWorkflow,
     CyclicFinalizerBusinessClockWorkflow,
     ParallelActivityBusinessClockWorkflow,
     ParallelChildBusinessClockWorkflow,
