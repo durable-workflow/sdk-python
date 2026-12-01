@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first authored member's full recorded timestamp on a tie. Native Server
   activity and timer groups return the same time after worker replacement and
   offline replay of the exported history. (durable-workflow/.github#215)
+- After `ctx.select()` returns its validated winner, `ctx.replay_now()` reads
+  the recorded selection decision time at full precision. A later completion
+  from a losing member leaves that time unchanged, and query reconstruction
+  replays the same value. (durable-workflow/.github#215)
 
 ### Fixed
 
