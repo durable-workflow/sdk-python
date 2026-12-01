@@ -1252,6 +1252,23 @@ read unchanged. Rebuilding workflow state for a query replays the same
 value. The query callback can read it when the decision ends the supplied
 history prefix.
 
+A `wait_condition` that returns `True` does not advance the clock: the read
+after it returns exactly the value the waiting code read before it, including
+an unavailable value. That holds for a predicate that was already true, a wait
+a signal or update satisfies, and every replay. The Server records
+`ConditionWaitSatisfied` only when the resuming workflow task completes, after
+the code that follows the wait has run, so that time does not exist on the
+first execution and is never read. A wait that returns `False` because its
+timeout elapsed reads the recorded time of its condition-timeout `TimerFired`,
+which the Server records before the resuming task, so the first execution and
+every replay read the same instant. A Core `ConditionWaitTimedOut` is used
+only when it carries that same instant. A timeout recorded at another instant,
+including an ordered-input timeout the worker resolves itself, keeps the
+previous value. The PHP SDK, the Rust SDK and the Workflow external-worker
+runner's versioned clock follow the same rule; embedded `Workflow::now()` does
+not. Query reconstruction reads a condition timeout only from Core's explicit
+`ConditionWaitTimedOut`.
+
 Where the SDK cannot prove the time, `ctx.replay_now()` raises
 `ReplayClockUnavailable` instead of using any other time, and an unhandled
 `ReplayClockUnavailable` fails the workflow like any other exception. It is
@@ -1275,9 +1292,10 @@ unavailable for:
   activities, memos): the first run produces their value before history
   records a time, so they stay unavailable until Core defines a business time
   for them;
-- signal and update handler deliveries, condition waits, search-attribute
-  upserts, and any other step that is not a supported activity, timer or child
-  step;
+- signal and update handler deliveries, condition predicates, condition
+  timeouts whose timer evidence is missing or ambiguous, search-attribute
+  upserts, and any other step that is not a supported activity, timer, child
+  or condition step;
 - a query handler read when the queried history does not end at a supported
   scalar boundary or, on a redrive, at its start event (which reads the
   redrive start time). When it does, the handler reads that time; grouped

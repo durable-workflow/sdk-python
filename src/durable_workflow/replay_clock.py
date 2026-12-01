@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, ParamSpec, TypeGuard, TypeVar
 
+from ._condition_input_order import marked as _ordered_condition
 from .errors import ReplayClockUnavailable
 from .replay_clock_math import canonical_milliseconds, from_canonical_milliseconds
 
@@ -37,6 +38,11 @@ _GroupMember = tuple[int | None, int, str | int, Sequence[Mapping[str, Any]] | N
 ENTRY_SCHEMA = "durable-workflow.worker-replay-clock/v1"
 _ENTRY_SOURCES = frozenset({"run_started_at", "redrive_replayed_started_at"})
 _ENTRY_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
+_CONDITION_ROWS = frozenset({
+    "ConditionWaitOpened", "ConditionWaitSatisfied", "ConditionWaitTimedOut", "ConditionWaitCancelled",
+    "TimerScheduled", "TimerFired", "TimerCancelled",
+})
+_SCALAR_GROUP_FIELDS = ("parallel_group", "parallel_group_id", "selection_group", *_SELECTION_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -318,6 +324,9 @@ class BusinessReplayClock:
         # group carries it into the next resume without consuming history.
         self._pending_entry = True
         self._current_entry = False
+        # What the last resumed segment could read when it yielded. A condition
+        # wait that consumes no clock boundary resumes with exactly this value.
+        self._yielded: tuple[tuple[int | None, datetime | None], bool] = ((None, None), False)
         # A query or validation rebuild whose task does not attest the entry
         # carrier cannot know what the workflow task's entry read returned.
         self.entry_unattested = False
@@ -399,6 +408,7 @@ class BusinessReplayClock:
         self._current, self._pending = self._pending, (None, None)
         entry, self._pending_entry = self._pending_entry, False
         self._current_entry = entry
+        self._yielded = (self._current, entry)
         with execution_scope(owner, self._current[1], entry=entry):
             return function(*args)
 
@@ -419,6 +429,76 @@ class BusinessReplayClock:
         """An empty group consumes no new event and retains the proved prefix."""
         self._pending = self._current
         self._pending_entry = self._current_entry
+
+    def keep_condition_prior(self) -> None:
+        """A satisfied or non-advancing condition resumes with its yield's value.
+
+        External workers' Servers record ``ConditionWaitSatisfied`` and an
+        ordered timeout only when the resuming task completes, after workflow
+        code has run. Neither time exists on the first execution, so neither
+        is read on replay: the clock keeps what the waiting code last saw,
+        including an unavailable value and its entry attestation.
+        """
+        self._pending, self._pending_entry = self._yielded
+
+    def observe_condition_timeout(self, wait_id: Any, *, reconstruction: bool) -> None:
+        """Use the condition-timeout ``TimerFired`` that ended this physical wait.
+
+        The Server records that fire before the resuming task, so the first
+        execution and every replay read the same instant. A Core
+        ``ConditionWaitTimedOut`` is accepted only at that same instant;
+        another time, like an ordered-input timeout the worker resolved
+        itself, keeps the prior value. Unproved evidence is unavailable.
+        """
+        self._pending, self._pending_entry = (None, None), False
+        if not _identity(wait_id):
+            return
+        rows: dict[str, list[int]] = {}
+        for index, event in enumerate(self.events):
+            payload = event.get("payload")
+            if isinstance(payload, Mapping) and payload.get("condition_wait_id") == wait_id:
+                kind = _kind(event)
+                if kind not in _CONDITION_ROWS:
+                    return
+                rows.setdefault(kind, []).append(index)
+        opened, scheduled, fired, timed_out = (rows.get(kind, []) for kind in (
+            "ConditionWaitOpened", "TimerScheduled", "TimerFired", "ConditionWaitTimedOut"))
+        if (len(opened) != 1 or len(scheduled) != 1 or len(fired) != 1 or len(timed_out) > 1
+            or any(rows.get(kind) for kind in ("ConditionWaitSatisfied", "ConditionWaitCancelled", "TimerCancelled"))
+            or not opened[0] < scheduled[0] < fired[0] or timed_out and timed_out[0] < fired[0]):
+            return
+        opening = self.events[opened[0]]["payload"]
+        sequence = _sequence(opening)
+        timer = self.events[scheduled[0]]["payload"].get("timer_id")
+        if sequence is None or not _identity(timer):
+            return
+        for index in (*opened, *scheduled, *fired, *timed_out):
+            body = self.events[index]["payload"]
+            is_timer = _kind(self.events[index]) in ("TimerScheduled", "TimerFired")
+            if (_sequence(body) != sequence or any(key in body for key in _REUSE_FIELDS)
+                or any(body.get(field) is not None for field in _SCALAR_GROUP_FIELDS)
+                or body.get("parallel_group_path") not in (None, [])
+                or body.get("cancellation_scope_id") not in (None, "root")
+                or (is_timer and (body.get("timer_kind") != "condition_timeout" or body.get("timer_id") != timer))
+                or (not is_timer and "timer_id" in body and body["timer_id"] != timer)):
+                return
+        if self._redrive_declared and (self._resume_step is None or sequence < self._resume_step):
+            return
+        if _ordered_condition(opening):
+            self.keep_condition_prior()
+            return
+        time = _time(_recorded_value(self.events[fired[0]]))
+        if time is None:
+            return
+        if timed_out:
+            if _time(_recorded_value(self.events[timed_out[0]])) != time:
+                self.keep_condition_prior()
+                return
+        elif reconstruction:
+            # Core's query replay needs the explicit resolution; a fire alone
+            # grants no callback authority there.
+            return
+        self._pending = (None, time)
 
     def observe_selection(self, marker_index: int, terminal_index: int | None, base_sequence: int) -> None:
         """Use the matched decision when it follows its unique winner terminal."""

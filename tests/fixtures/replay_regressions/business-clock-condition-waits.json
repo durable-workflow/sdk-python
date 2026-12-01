@@ -1,0 +1,147 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "business-clock-condition-waits",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "A satisfied condition wait keeps the replay clock's prior value (the external worker's Server records ConditionWaitSatisfied at task completion, after the code that follows ran), a condition timeout reads the condition-timeout TimerFired recorded before the resuming task, and an immediately true predicate keeps the value (.github#215 decision of 2026-12-01). Two leases decide identically.",
+  "workflow": {
+    "type": "tests.replay.business-clock-condition",
+    "input": [],
+    "payload_codec": "avro",
+    "workflow_id": "condition-clock",
+    "run_id": "condition-clock-run"
+  },
+  "worker_task": {
+    "replay_clock": {
+      "schema": "durable-workflow.worker-replay-clock/v1",
+      "workflow_run_id": "condition-clock-run",
+      "started_at": "2026-11-01T00:00:00.123456Z",
+      "source": "run_started_at"
+    }
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "payload": {},
+      "recorded_at": "2026-11-01T00:00:00.200000Z",
+      "sequence": 1
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_execution_id": "clock-activity",
+        "activity_type": "clock.first"
+      },
+      "recorded_at": "2026-11-01T00:00:00.300000Z",
+      "sequence": 2
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_execution_id": "clock-activity",
+        "activity_type": "clock.first",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+        }
+      },
+      "recorded_at": "2026-11-01T00:00:01.250000Z",
+      "sequence": 3
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "wait-1",
+        "condition_key": "approval",
+        "condition_wait_occurrence_id": "python:condition-wait:0"
+      },
+      "recorded_at": "2026-11-01T00:00:01.300000Z",
+      "sequence": 4
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "approve",
+        "workflow_sequence": 2,
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwA"
+        },
+        "payload_codec": "avro"
+      },
+      "recorded_at": "2026-11-01T00:00:03.500000Z",
+      "sequence": 5
+    },
+    {
+      "event_type": "ConditionWaitSatisfied",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "wait-1",
+        "condition_key": "approval",
+        "condition_wait_occurrence_id": "python:condition-wait:0"
+      },
+      "recorded_at": "2026-11-01T00:00:03.654321Z",
+      "sequence": 6
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 3,
+        "condition_wait_id": "wait-2",
+        "condition_key": "deadline",
+        "condition_wait_occurrence_id": "python:condition-wait:1",
+        "timeout_seconds": 5
+      },
+      "recorded_at": "2026-11-01T00:00:03.654321Z",
+      "sequence": 7
+    },
+    {
+      "event_type": "TimerScheduled",
+      "payload": {
+        "sequence": 3,
+        "condition_wait_id": "wait-2",
+        "timer_id": "timeout-2",
+        "timer_kind": "condition_timeout",
+        "delay_seconds": 5
+      },
+      "recorded_at": "2026-11-01T00:00:03.654321Z",
+      "sequence": 8
+    },
+    {
+      "event_type": "TimerFired",
+      "payload": {
+        "sequence": 3,
+        "condition_wait_id": "wait-2",
+        "timer_id": "timeout-2",
+        "timer_kind": "condition_timeout",
+        "delay_seconds": 5
+      },
+      "recorded_at": "2026-11-01T00:00:08.812345Z",
+      "sequence": 9
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "entry": "2026-11-01T00:00:00.123456+00:00",
+          "before": "2026-11-01T00:00:01.250000+00:00",
+          "satisfied": true,
+          "after_satisfied": "2026-11-01T00:00:01.250000+00:00",
+          "repeated_reads_equal": true,
+          "timed_out": true,
+          "after_timeout": "2026-11-01T00:00:08.812345+00:00",
+          "immediate": true,
+          "after_immediate": "2026-11-01T00:00:08.812345+00:00"
+        }
+      }
+    ]
+  }
+}
