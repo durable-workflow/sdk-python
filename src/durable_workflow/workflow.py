@@ -3335,8 +3335,9 @@ class WorkflowContext:
         """Return the proved UTC instant of the supported consumed boundary.
 
         This additive clock supports scalar persisted activities, timers and
-        children, explicit redrive start, and validated remote groups of
-        activities, timers and children, including mixed groups. Group success
+        children, explicit redrive start, validated selection decisions, and
+        remote groups of activities, timers and children, including mixed
+        groups. A selection uses its recorded decision instant. Group success
         retains the selected event's full precision;
         matching caught failure uses canonical-v1 integer milliseconds.
         Ordinary entry reads the run's canonical start from the workflow
@@ -6135,8 +6136,7 @@ def _replay_state(
     selection_opening_payloads: dict[int, dict[str, Any]] = {}
     selection_condition_terminal_payloads: dict[int, list[dict[str, Any]]] = {}
     selection_condition_sequences: dict[str, int] = {}
-    selection_markers: list[dict[str, Any]] = []
-    selection_marker_indexes: list[int] = []
+    selection_markers: list[tuple[dict[str, Any], int]] = []
     selection_marker_cursor = 0
     consumed_selection_sequences: set[int] = set()
     cancelled_selection_members: dict[tuple[str, int], dict[str, Any]] = {}
@@ -6382,7 +6382,7 @@ def _replay_state(
                 detail="durable selection member history does not match replayed workflow code",
             )
         if selection_marker_cursor < len(selection_markers):
-            marker = selection_markers[selection_marker_cursor]
+            marker, _ = selection_markers[selection_marker_cursor]
             marker_sequence = (
                 _parallel_group_integer(marker, "selection_group_base_sequence")
                 or _parallel_group_integer(marker, "member_base_sequence")
@@ -6706,8 +6706,7 @@ def _replay_state(
                     wait_resolutions[wait_id] = "timed_out"
         elif etype == "SelectionResolved":
             if isinstance(payload.get("selection_group_id"), str):
-                selection_markers.append(dict(payload))
-                selection_marker_indexes.append(event_index)
+                selection_markers.append((dict(payload), event_index))
         elif etype == "SelectionOperationCancelled":
             group_id = payload.get("selection_group_id")
             member_base = _parallel_group_integer(payload, "member_base_sequence")
@@ -6930,7 +6929,7 @@ def _replay_state(
         resolved_parallel_members,
     )
     selection_markers.sort(
-        key=lambda marker: _parallel_group_integer(marker, "selection_group_base_sequence") or 0
+        key=lambda item: _parallel_group_integer(item[0], "selection_group_base_sequence") or 0,
     )
 
     signal_registry: dict[str, str] = getattr(workflow_cls, "__workflow_signals__", {}) or {}
@@ -7723,7 +7722,7 @@ def _replay_state(
         winner: DurableOperationHandle,
         group_base: int,
         group_size: int,
-    ) -> int:
+    ) -> tuple[int, int | None]:
         expected = {
             "selection_group_id": winner.selection_group_id,
             "selection_group_base_sequence": group_base,
@@ -7777,9 +7776,12 @@ def _replay_state(
             "ConditionWaitTimedOut",
         }
         terminal_types = failure_types if outcome == "failed" else success_types
-        candidates: list[tuple[str, str, int]] = []
-        for event in events:
+        candidates: list[tuple[str, str, int, int]] = []
+        reference_count = 0
+        for index, event in enumerate(events):
             event_type = _history_event_type(event)
+            if event_type == resolution_type and (event.get("id") or event.get("event_id")) == resolution_id:
+                reference_count += 1
             payload = event.get("payload") or {}
             if event_type not in terminal_types or not isinstance(payload, Mapping):
                 continue
@@ -7797,7 +7799,7 @@ def _replay_state(
                     "terminal selection history with a durable event id",
                     [event_type or "<unknown>"],
                 )
-            candidates.append((event_id, event_type, sequence))
+            candidates.append((event_id, event_type, sequence, index))
 
         resolution = candidates[0] if outcome == "failed" and candidates else (
             candidates[-1] if candidates else None
@@ -7808,7 +7810,7 @@ def _replay_state(
                 "SelectionResolved referencing the event that made its member terminal",
                 ["SelectionResolved"],
             )
-        return resolution[2]
+        return resolution[2], resolution[3] if reference_count == 1 else None
 
     def _annotate_selection(
         group: SelectGroup,
@@ -8724,10 +8726,10 @@ def _replay_state(
                     cancellation_intent = boundary
                     return _state(pending)
             if isinstance(cmd, SelectGroup):
-                marker = (
+                marker, marker_index = (
                     selection_markers[selection_marker_cursor]
                     if selection_marker_cursor < len(selection_markers)
-                    else None
+                    else (None, -1)
                 )
                 annotated, handles, shapes = _annotate_selection(cmd, marker)
                 group_base = min(handle.base_sequence for handle in handles.values())
@@ -8815,10 +8817,10 @@ def _replay_state(
                         "SelectionResolved member identity matching workflow code",
                         ["SelectionResolved"],
                     )
-                resolution_sequence = _validated_selection_resolution(
+                resolution_sequence, terminal_index = _validated_selection_resolution(
                     marker,
                     winner,
-                    min(handle.base_sequence for handle in handles.values()),
+                    group_base,
                     len(annotated),
                 )
                 winner_offset = winner.base_sequence - group_base
@@ -8850,7 +8852,7 @@ def _replay_state(
                         ["SelectionResolved"],
                         detail="the committed winner has no terminal member history",
                     )
-                _advance_cancellation_clock([selection_marker_indexes[selection_marker_cursor - 1]])
+                _advance_cancellation_clock([marker_index])
                 for sequence in range(
                     winner.base_sequence,
                     winner.base_sequence + winner.size,
@@ -8864,6 +8866,7 @@ def _replay_state(
                         else:
                             _ordered_condition_result(wait_id, ordered_wait, leaf.predicate)
                             _release_ordered_condition_receivers(wait_id)
+                ctx._business_clock.observe_selection(marker_index, terminal_index, group_base)
                 next_value = SelectionResult(
                     key=winner.key,
                     index=winner.index,

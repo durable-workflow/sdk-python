@@ -1246,6 +1246,12 @@ has a clock when the propagated member matches the canonical failure selector.
 Reading the clock while reconstructing a query at a grouped boundary is
 unavailable.
 
+When `ctx.select()` returns, the clock reads the recorded selection decision
+at full UTC precision. A later completion from a losing member leaves that
+read unchanged. Rebuilding workflow state for a query replays the same
+value. The query callback can read it when the decision ends the supplied
+history prefix.
+
 Where the SDK cannot prove the time, `ctx.replay_now()` raises
 `ReplayClockUnavailable` instead of using any other time, and an unhandled
 `ReplayClockUnavailable` fails the workflow like any other exception. It is

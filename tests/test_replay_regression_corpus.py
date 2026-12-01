@@ -44,6 +44,7 @@ from tests.business_clock_workflows import (
     ParallelTimerBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
     ScalarBusinessClockWorkflow,
+    SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
@@ -472,6 +473,7 @@ WORKFLOWS = [
     NativeRedriveBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
     ScalarBusinessClockWorkflow,
+    SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
     EmptyGroupEntryWorkflow,
     PendingFinally,
