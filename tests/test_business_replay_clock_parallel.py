@@ -571,6 +571,24 @@ def test_unproved_mixed_timer_keeps_the_result_without_certifying_time() -> None
     assert actual["clock"] is None
 
 
+def test_mixed_group_clock_survives_the_native_public_history_projection() -> None:
+    rows = mixed_group_history([FIRST, TIED, TIED])
+    expected = result(rows, ParallelMixedBusinessClockWorkflow)
+    assert expected["clock"] == FIRST
+    for sequence, row in enumerate(rows[1:], start=2):
+        row["sequence"] = sequence
+        row["principal"] = None
+        row["timestamp"] = row.pop("recorded_at")
+    assert result(rows, ParallelMixedBusinessClockWorkflow) == expected
+
+    activity = next(row for row in rows if row["event_type"] == "ActivityCompleted")
+    activity.pop("principal")
+    assert result(rows, ParallelMixedBusinessClockWorkflow)["clock"] is None
+    activity["principal"] = None
+    activity["recorded_at"] = TIED
+    assert result(rows, ParallelMixedBusinessClockWorkflow)["clock"] is None
+
+
 def test_mixed_group_retains_the_executors_selected_failure() -> None:
     earlier_child = "2026-01-01T00:00:02.500400+00:00"
     rows = mixed_group_history([FIRST, TIED, earlier_child], child_failed=True)

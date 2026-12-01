@@ -256,7 +256,14 @@ def _group_time(
             if failed:
                 return None
             continue  # Successful siblings do not choose the failure clock.
-        time = _group_event_time(event, public_history=success_kind in {"TimerFired", "ChildRunCompleted"})
+        # Native's public history projects recorded_at as timestamp for every
+        # event type. A bare activity timestamp without that row shape is
+        # still insufficient to prove the consumed instant.
+        sequence = event.get("sequence")
+        native_export = type(sequence) is int and sequence > 0 and "principal" in event
+        time = _group_event_time(
+            event, public_history=native_export or success_kind in {"TimerFired", "ChildRunCompleted"},
+        )
         milliseconds = canonical_milliseconds(time) if time is not None else None
         if time is None or milliseconds is None:
             return None
