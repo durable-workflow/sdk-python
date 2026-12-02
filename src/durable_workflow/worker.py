@@ -5959,24 +5959,57 @@ class Worker:
         timeout: float,
         poll_interval: float,
     ) -> WorkflowExecution:
-        deadline = time.monotonic() + timeout
-        next_task_kind = "workflow"
-        failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
+        """Poll the registered task lanes concurrently until the workflow is terminal.
 
-        while not self._stop.is_set():
+        The workflow and activity lanes each keep their own long-poll open, as
+        :meth:`run` does. A lane that waited on the other would leave an
+        activity retry, which schedules no workflow task, behind a full empty
+        workflow poll window (sdk-python#416). The workflow is described before
+        the first poll and again after each poll returns. A lane polls again
+        only after a description that started after its own poll result, so no
+        lane polls past a terminal workflow.
+        """
+        deadline = time.monotonic() + timeout
+        failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
+        # One condition guards two monotonic counters. A lane takes the next
+        # report ticket; the loop snapshots the latest ticket before each
+        # description and publishes it afterwards. No signal is ever cleared,
+        # so a report cannot be lost between rounds.
+        rounds = asyncio.Condition()
+        state = {"reported": 0, "described": 0, "closed": 0}
+
+        async def report_progress() -> None:
+            # Python < 3.12 wait_for() can swallow a cancellation that races a
+            # completed wait, so a lane also stops on its own when the worker
+            # stops or this loop has exited.
+            if self._stop.is_set():
+                raise asyncio.CancelledError
+            async with rounds:
+                state["reported"] += 1
+                ticket = state["reported"]
+                rounds.notify_all()
+                await rounds.wait_for(lambda: state["described"] >= ticket or state["closed"] == 1)
+            if state["closed"] or self._stop.is_set():
+                raise asyncio.CancelledError
+
+        async def wait_for_report() -> None:
+            async with rounds:
+                await rounds.wait_for(lambda: state["reported"] > state["described"])
+
+        async def terminal_description() -> WorkflowExecution | None:
             desc = await self.client.describe_workflow(workflow_id)
             if self._stop.is_set():
                 raise asyncio.CancelledError
-            status = (desc.status or "").lower()
-            if status in _TERMINAL_WORKFLOW_STATUSES:
+            if (desc.status or "").lower() in _TERMINAL_WORKFLOW_STATUSES:
                 return desc
-
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"workflow {workflow_id} not terminal after {timeout}s (status={desc.status})"
                 )
+            return None
 
-            if self.workflows and (next_task_kind == "workflow" or not self.activities):
+        async def workflow_lane() -> None:
+            while not self._stop.is_set():
                 await self._reserve_workflow_capacity()
                 try:
                     poll_start = time.perf_counter()
@@ -5993,6 +6026,7 @@ class Worker:
                     if isinstance(error, Exception) and await self._retry_run_until_poll_refusal(
                         error, "workflow", poll_start, deadline, failures["workflow"],
                     ):
+                        await report_progress()
                         continue
                     raise
                 failures["workflow"].reset()
@@ -6006,7 +6040,7 @@ class Worker:
                         "empty",
                         time.perf_counter() - poll_start,
                     )
-                    next_task_kind = "activity"
+                    await report_progress()
                     await asyncio.sleep(poll_interval)
                     continue
 
@@ -6021,57 +6055,91 @@ class Worker:
                     time.perf_counter() - poll_start,
                 )
                 dispatched = self._admit_workflow_work(task, workflow_task_kind)
-                commands = await asyncio.shield(dispatched)
-                if workflow_task_kind == "update_validation":
-                    next_task_kind = "workflow"
-                    continue
-                if commands and any(
-                    command.get("type") == "schedule_activity" for command in commands
-                ):
-                    next_task_kind = "activity"
-                else:
-                    next_task_kind = "workflow"
-                continue
+                await asyncio.shield(dispatched)
+                await report_progress()
+            raise asyncio.CancelledError
 
-            if not self.activities:
-                await asyncio.sleep(poll_interval)
-                continue
-            self._validate_cooperative_activity_handlers()
-            if len(self._remote_activity_processes) >= self.max_concurrent_activity_tasks:
-                next_task_kind = "workflow"
-                await asyncio.sleep(poll_interval)
-                continue
-            poll_start = time.perf_counter()
-            try:
-                task = await self.client.poll_activity_task(
-                    worker_id=self.worker_id,
-                    task_queue=self.task_queue,
-                    timeout=self._poll_timeout,
-                    build_id=self.build_id,
+        async def activity_lane() -> None:
+            while not self._stop.is_set():
+                self._validate_cooperative_activity_handlers()
+                if len(self._remote_activity_processes) >= self.max_concurrent_activity_tasks:
+                    await asyncio.sleep(poll_interval)
+                    continue
+                poll_start = time.perf_counter()
+                try:
+                    task = await self.client.poll_activity_task(
+                        worker_id=self.worker_id,
+                        task_queue=self.task_queue,
+                        timeout=self._poll_timeout,
+                        build_id=self.build_id,
+                    )
+                except Exception as error:
+                    if await self._retry_run_until_poll_refusal(
+                        error, "activity", poll_start, deadline, failures["activity"],
+                    ):
+                        await report_progress()
+                        continue
+                    raise
+                failures["activity"].reset()
+                if self._stop.is_set():
+                    raise asyncio.CancelledError
+                self._record_poll_metrics(
+                    "activity",
+                    "task" if task is not None else "empty",
+                    time.perf_counter() - poll_start,
                 )
-            except Exception as error:
-                if await self._retry_run_until_poll_refusal(
-                    error, "activity", poll_start, deadline, failures["activity"],
-                ):
+                if task is None:
+                    await report_progress()
+                    await asyncio.sleep(poll_interval)
                     continue
-                raise
-            failures["activity"].reset()
-            if self._stop.is_set():
-                raise asyncio.CancelledError
-            self._record_poll_metrics(
-                "activity",
-                "task" if task is not None else "empty",
-                time.perf_counter() - poll_start,
-            )
-            if task is None:
-                next_task_kind = "workflow"
-                await asyncio.sleep(poll_interval)
-                continue
 
-            await asyncio.shield(self._track(self._run_until_activity_task(task)))
-            next_task_kind = "workflow"
+                await asyncio.shield(self._track(self._run_until_activity_task(task)))
+                await report_progress()
+            raise asyncio.CancelledError
 
-        raise asyncio.CancelledError
+        desc = await terminal_description()
+        if desc is not None:
+            return desc
+        lanes: list[asyncio.Task[None]] = []
+        if self.workflows:
+            lanes.append(asyncio.create_task(workflow_lane()))
+        if self.activities:
+            lanes.append(asyncio.create_task(activity_lane()))
+        try:
+            while not self._stop.is_set():
+                if lanes:
+                    waiter = asyncio.create_task(wait_for_report())
+                    try:
+                        done, _ = await asyncio.wait([waiter, *lanes], return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        waiter.cancel()
+                    for lane in lanes:
+                        if lane in done:
+                            # A lane ends only by raising: a poll failure, the
+                            # caller's deadline, or stop.
+                            lane.result()
+                            raise asyncio.CancelledError
+                else:
+                    await asyncio.sleep(poll_interval)
+                async with rounds:
+                    # Every report up to this ticket arrived before this
+                    # description starts; later reports wait for the next one.
+                    round_ticket = state["reported"]
+                desc = await terminal_description()
+                if desc is not None:
+                    return desc
+                async with rounds:
+                    state["described"] = max(state["described"], round_ticket)
+                    rounds.notify_all()
+            raise asyncio.CancelledError
+        finally:
+            state["closed"] = 1
+            for lane in lanes:
+                lane.cancel()
+            if lanes:
+                async with rounds:
+                    rounds.notify_all()
+                await asyncio.gather(*lanes, return_exceptions=True)
 
     async def _retry_run_until_poll_refusal(
         self, error: Exception, kind: str, poll_start: float, deadline: float,

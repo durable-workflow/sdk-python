@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Worker.run_until` now keeps its workflow and activity polls open at the
+  same time, as `Worker.run` does. It used to poll one at a time and go back to
+  the workflow poll after every activity. An activity retry schedules no
+  workflow task, so each retry waited for an empty workflow poll to time out:
+  35 seconds with the default `poll_timeout`. Retries now start when their
+  backoff expires. The workflow is still checked before the first poll and
+  after every poll, and `timeout` keeps its meaning (#416).
+
 ## [2.33.0]
 
 ### Added
