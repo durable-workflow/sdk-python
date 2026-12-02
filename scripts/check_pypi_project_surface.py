@@ -238,6 +238,47 @@ def _resolve_pip_with_convergence(
     )
 
 
+def _stable_version_key(version: str) -> tuple[int, ...] | None:
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version) is None:
+        return None
+    return tuple(int(part) for part in version.split("."))
+
+
+def _resolve_default_install_with_convergence(
+    source: SourceMetadata,
+    *,
+    attempts: int,
+    interval_seconds: float,
+) -> str:
+    """Wait for the unpinned install to select the new stable release.
+
+    Right after an upload, PyPI's Simple API can still list only the previous
+    release, so pip selects that older stable version. That lag is retried with
+    the same bound and interval as the exact-version checks. Any other
+    selection, such as a newer or non-numeric version, fails immediately.
+    """
+
+    expected = source.registry_version
+    expected_key = _stable_version_key(expected)
+    last_lag: ProjectSurfaceError | None = None
+    for attempt in range(1, attempts + 1):
+        report = _pip_report(source.name, prerelease=False)
+        selected = _selected_pip_version(report, source)
+        if selected == expected:
+            return selected
+        selected_key = _stable_version_key(selected)
+        if expected_key is None or selected_key is None or selected_key > expected_key:
+            raise ProjectSurfaceError(f"pip selected {selected}; expected {expected}")
+        last_lag = ProjectSurfaceError(f"pip selected {selected}; expected {expected}")
+        if attempt < attempts:
+            time.sleep(interval_seconds)
+
+    assert last_lag is not None
+    raise ProjectSurfaceError(
+        f"PyPI default install did not converge on {source.name} {expected} after {attempts} attempt(s): {last_lag}"
+    )
+
+
 def write_evidence(path: Path, source: SourceMetadata, evidence: ProjectSurfaceEvidence) -> None:
     payload = {
         "schema": "durable-workflow.python-pypi-project-surface.v3",
@@ -407,10 +448,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"PyPI stable project-root metadata did not converge after {args.attempts} attempt(s): "
                 f"{project_last_error}"
             )
-        default_install_version = verify_pip_report(
-            _pip_report(source.name, prerelease=False),
+        default_install_version = _resolve_default_install_with_convergence(
             source,
-            source.registry_version,
+            attempts=args.attempts,
+            interval_seconds=args.interval_seconds,
         )
 
     evidence = ProjectSurfaceEvidence(

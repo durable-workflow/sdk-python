@@ -353,6 +353,79 @@ def test_stable_audit_requires_root_and_bare_install(
     assert evidence["historical_versions"] == ["0.4.105", "0.4.106"]
 
 
+def _stable_default_install_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    default_versions: list[str],
+) -> tuple[SourceMetadata, list[str], list[float]]:
+    source = source_metadata(stable=True)
+    requirements: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr("scripts.check_pypi_project_surface.load_source_metadata", lambda _: source)
+    monkeypatch.setattr(
+        "scripts.check_pypi_project_surface._request_json",
+        lambda url: exact_version_payload(source)
+        if url.endswith(f"/{source.registry_version}/json")
+        else stable_project_payload(),
+    )
+    monkeypatch.setattr("scripts.check_pypi_project_surface.time.sleep", sleeps.append)
+    remaining = iter(default_versions)
+
+    def resolve(requirement: str, *, prerelease: bool) -> object:
+        assert prerelease is False
+        requirements.append(requirement)
+        if requirement == source.name:
+            return pip_report(next(remaining))
+        return pip_report(source.registry_version)
+
+    monkeypatch.setattr("scripts.check_pypi_project_surface._pip_report", resolve)
+    return source, requirements, sleeps
+
+
+def test_stable_default_install_retries_simple_api_lag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Right after upload the Simple API can still offer only the previous
+    # release, so the unpinned install selects it before converging.
+    source, requirements, sleeps = _stable_default_install_audit(monkeypatch, ["2.0.0", "2.0.0", "2.0.1"])
+    evidence_path = tmp_path / "evidence.json"
+
+    assert main([
+        "--source-ref", "release-source", "--attempts", "5", "--interval-seconds", "10",
+        "--evidence", str(evidence_path),
+    ]) == 0
+    assert requirements == [f"{source.name}=={source.registry_version}"] + [source.name] * 3
+    assert sleeps == [10.0, 10.0]
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["default_install_version"] == source.registry_version
+
+
+def test_stable_default_install_lag_exhausts_configured_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    source, requirements, sleeps = _stable_default_install_audit(monkeypatch, ["2.0.0"] * 3)
+
+    with pytest.raises(
+        ProjectSurfaceError,
+        match=r"default install did not converge on durable-workflow 2\.0\.1 after 3 attempt\(s\): "
+        r"pip selected 2\.0\.0; expected 2\.0\.1",
+    ):
+        main(["--source-ref", "release-source", "--attempts", "3", "--interval-seconds", "2"])
+    assert requirements.count(source.name) == 3
+    assert sleeps == [2.0, 2.0]
+
+
+@pytest.mark.parametrize("selected", ["2.0.2", "3.0.0", "2.0.1.post1rc1"])
+def test_stable_default_install_unexpected_selection_fails_without_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+    selected: str,
+) -> None:
+    source, requirements, sleeps = _stable_default_install_audit(monkeypatch, [selected])
+
+    with pytest.raises(ProjectSurfaceError, match=rf"^pip selected {selected}; expected 2\.0\.1$"):
+        main(["--source-ref", "release-source", "--attempts", "5", "--interval-seconds", "10"])
+    assert requirements.count(source.name) == 1
+    assert sleeps == []
+
+
 def test_stable_root_preserves_historical_files_without_overriding_yanks() -> None:
     source = source_metadata(stable=True)
     exact_urls = verify_exact_version_json(exact_version_payload(source), source)
