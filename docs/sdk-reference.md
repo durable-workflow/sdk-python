@@ -262,6 +262,19 @@ Timeout names are also layer-specific. `start_to_close_timeout` limits one activ
 
 ## Activity failure payloads
 
+Raise `ActivityFailure` from a managed activity to report the same failure
+type across languages:
+
+```python
+from durable_workflow import ActivityFailure
+
+raise ActivityFailure("ledger.period_closed", "The ledger period is closed", non_retryable=True)
+```
+
+Set `non_retryable=True` to stop after that attempt. A retry policy can also
+list the full type `ledger.period_closed` in `non_retryable_error_types`.
+Server and local activity retry policies match the reported type exactly.
+
 When replay raises `ActivityFailed`, the top-level attributes expose the
 stable cross-language fields: `activity_type`, `failure_category`,
 `exception_type`, `message`, `non_retryable`, and `code`. The
