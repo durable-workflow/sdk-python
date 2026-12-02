@@ -7061,8 +7061,8 @@ class Client:
             failure["reason"] = failure_reason
         if failure_sequence is not None:
             # The history sequence of the event the failure concerns.
-            if type(failure_sequence) is not int or failure_sequence < 1:
-                raise ValueError("failure_sequence must be a positive integer history sequence")
+            if type(failure_sequence) is not int or not 0 < failure_sequence <= 2**63 - 1:
+                raise ValueError("failure_sequence must be a history sequence from 1 to 2**63 - 1")
             failure["sequence"] = failure_sequence
         if stack_trace is not None:
             failure["stack_trace"] = stack_trace

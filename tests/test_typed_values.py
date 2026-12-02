@@ -416,11 +416,18 @@ def test_selection_members_are_decoded_to_their_result_type() -> None:
     })
 
 
+def _sequenced_selection_history() -> list[dict[str, Any]]:
+    """The selection history with top-level history sequences 1..n, as Native records them."""
+    return [{**event, "sequence": index} for index, event in enumerate(_selection_history(), start=1)]
+
+
 def test_a_selection_winner_mismatch_faults_the_task() -> None:
     # The committed winner's result cannot bind: no SelectionResult reaches workflow code.
     with pytest.raises(PayloadTypeMismatch) as fault:
-        replay(MismatchedSelectionWorkflow, _selection_history(), [], payload_codec="avro")
+        replay(MismatchedSelectionWorkflow, _sequenced_selection_history(), [], payload_codec="avro")
     assert fault.value.workflow_sequence == 2
+    # The winner "fast" completed in the third history event.
+    assert fault.value.history_sequence == 3
     assert isinstance(fault.value.__cause__, TypedValueError)
     assert fault.value.__cause__.detail == "got object"
 
@@ -441,8 +448,27 @@ class MismatchedHandleWorkflow:
 
 def test_a_selection_handle_mismatch_faults_the_task() -> None:
     with pytest.raises(PayloadTypeMismatch) as fault:
-        replay(MismatchedHandleWorkflow, _selection_history(), [], payload_codec="avro")
+        replay(MismatchedHandleWorkflow, _sequenced_selection_history(), [], payload_codec="avro")
     assert fault.value.workflow_sequence == 1
+    # The losing member "slow" completed later, in the fifth history event.
+    assert fault.value.history_sequence == 5
+
+
+@pytest.mark.parametrize("sequence", [0, -1, 2**63, True, "5"])
+def test_an_invalid_recorded_history_sequence_is_not_reported(sequence: Any) -> None:
+    history = _sequenced_selection_history()
+    history[2]["sequence"] = sequence
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(MismatchedSelectionWorkflow, history, [], payload_codec="avro")
+    assert fault.value.history_sequence is None
+
+
+def test_the_largest_signed_64_bit_history_sequence_is_reported() -> None:
+    history = _sequenced_selection_history()
+    history[2]["sequence"] = 2**63 - 1
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(MismatchedSelectionWorkflow, history, [], payload_codec="avro")
+    assert fault.value.history_sequence == 2**63 - 1
     assert isinstance(fault.value.__cause__, TypedValueError)
 
 

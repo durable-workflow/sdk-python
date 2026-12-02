@@ -169,3 +169,54 @@ async def test_the_fault_is_not_worded_as_a_replay_block() -> None:
     text = (failure.get("type") or "")[:512].lower() + " " + failure["message"][:4096].lower()
     assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in text]
     assert failure["type"] == "PayloadTypeMismatch"
+
+
+@pytest.mark.parametrize(("workflow_name", "expected_sequence"), [
+    ("winner", 3),  # the selection winner "fast" completed in history event 3
+    ("handle", 5),  # the losing member "slow", read later through its handle, completed in event 5
+])
+async def test_selection_mismatch_reports_the_terminal_row_sequence(workflow_name: str, expected_sequence: int) -> None:
+    from tests.test_typed_values import (
+        MismatchedHandleWorkflow,
+        MismatchedSelectionWorkflow,
+        _sequenced_selection_history,
+    )
+
+    workflow_cls = MismatchedSelectionWorkflow if workflow_name == "winner" else MismatchedHandleWorkflow
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker") as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(client, task_queue="decode", worker_id="selector", workflows=[workflow_cls])
+        await worker._run_workflow_task({
+            "task_id": "task-s", "workflow_task_attempt": 1, "workflow_id": "selection", "run_id": "selection-run",
+            "workflow_type": workflow_cls.__workflow_name__, "history_events": _sequenced_selection_history(),
+            "arguments": serializer.envelope([]), "payload_codec": "avro",
+        })
+    (fault,) = [request for request in requests if request.url.path.endswith("/workflow-tasks/task-s/fail")]
+    failure = json.loads(fault.content)["failure"]
+    assert failure["reason"] == "payload_type_mismatch"
+    assert failure["sequence"] == expected_sequence
+
+
+@pytest.mark.parametrize("sequence", [0, -1, 2**63, True, 1.0])
+async def test_client_refuses_an_out_of_range_failure_sequence(sequence: Any) -> None:
+    async with Client("http://test", worker_token="worker") as client:
+        with pytest.raises(ValueError, match="failure_sequence"):
+            await client.fail_workflow_task(
+                task_id="t", lease_owner="o", workflow_task_attempt=1, message="m", failure_sequence=sequence,
+            )
+
+
+async def test_client_sends_the_largest_signed_64_bit_failure_sequence() -> None:
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker") as client:
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        await client.fail_workflow_task(
+            task_id="t", lease_owner="o", workflow_task_attempt=1, message="m", failure_sequence=2**63 - 1,
+        )
+    assert json.loads(requests[-1].content)["failure"]["sequence"] == 2**63 - 1

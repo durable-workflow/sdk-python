@@ -6123,21 +6123,30 @@ def _replay_state(
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
 
-    def _bind_result(command: Any, value: Any, workflow_sequence: int) -> Any:
+    def _bind_result(
+        command: Any, value: Any, workflow_sequence: int, *, history_index: int | None = None,
+    ) -> Any:
         """Bind a recorded result to its declared type, or fault the workflow task.
 
         A mismatch is never delivered to workflow code (sdk-python#421).
+        ``history_index`` names the recorded result row when the caller has it
+        (selection terminal rows are not in ``recorded_steps``).
         """
         try:
             return _typed_activity_result(command, value)
         except TypedValueError as error:
+            index = history_index
+            if index is None:
+                for recorded in reversed(recorded_steps):
+                    if recorded.workflow_sequence == workflow_sequence and recorded.history_index is not None:
+                        index = recorded.history_index
+                        break
             history_sequence: int | None = None
-            for recorded in reversed(recorded_steps):
-                if recorded.workflow_sequence == workflow_sequence and recorded.history_index is not None:
-                    candidate = events[recorded.history_index].get("sequence")
-                    if type(candidate) is int and candidate > 0:
-                        history_sequence = candidate
-                    break
+            if index is not None:
+                candidate = events[index].get("sequence")
+                # Only a valid signed 64-bit history sequence is reported.
+                if type(candidate) is int and 0 < candidate <= 2**63 - 1:
+                    history_sequence = candidate
             raise PayloadTypeMismatch(workflow_sequence, history_sequence, error) from error
     resolved_parallel_members: list[_ParallelGroupMember | None] = []
     recorded_wait_steps: list[_RecordedStep] = []
@@ -7705,7 +7714,10 @@ def _replay_state(
         if leaves is not None:
             # A binding mismatch faults the workflow task (PayloadTypeMismatch).
             values = [
-                _bind_result(leaf, value, base_sequence + offset)
+                _bind_result(
+                    leaf, value, base_sequence + offset,
+                    history_index=selection_resolution_indexes.get(base_sequence + offset),
+                )
                 for offset, (leaf, value) in enumerate(zip(leaves, values, strict=True))
             ]
         if shape is None:
