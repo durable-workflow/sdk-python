@@ -6,20 +6,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.32.0]
+
 ### Added
 
-- Workers register `condition_wait_resolution_clock`. On a lease that allows
-  it, a new root `wait_condition` records the `task_start_v1` policy, and its
-  reopens keep the first opening's choice. The task that first runs past a
-  satisfied marked wait confirms that exact wait on its completion, whatever
-  resumed it and even with no new commands (an empty completion carries the
-  confirmation). `ctx.replay_now()` then reads the instant the lease bound to
-  that wait, or keeps the previous value when none is bound. A wait whose
-  continuation already ran in an earlier task is never confirmed late. Replay
-  reads the same instant from `ConditionWaitSatisfied`. A marked
-  receipt-ordered wait uses the candidate on its positive resolution. A
-  satisfaction without the clock keeps the previous value as before. Invalid
-  recorded evidence makes portable time unavailable. (durable-workflow/.github#525, server#1424)
+- Workers adopt the condition-wait resolution clock contract
+  (durable-workflow/server#1424, durable-workflow/.github#525) and register the
+  `condition_wait_resolution_clock` capability. On a lease that allows it, a
+  new root `wait_condition` records the `task_start_v1` policy, and its reopens
+  keep the first opening's choice.
+- The task that first runs past a satisfied marked wait confirms that exact
+  wait on its completion, whatever resumed it and even with no new commands
+  (an empty completion carries the confirmation). `ctx.replay_now()` then reads
+  the instant the lease bound to that wait, or keeps the previous value when
+  none is bound. A wait whose continuation already ran in an earlier task is
+  never confirmed late. A marked receipt-ordered wait uses the bound instant on
+  its positive resolution.
+- Replay reads the same instant from `ConditionWaitSatisfied`. A satisfaction
+  without the clock keeps the previous value as before. Present but invalid
+  recorded evidence makes portable time unavailable (`ReplayClockUnavailable`).
+- A completion or claim refused with a `condition_wait_resolution_clock_*`
+  reason is not reported as a workflow-task failure, which Native Server would
+  record as a replay failure that blocks the run. The worker logs the refusal,
+  abandons the claim to its lease so the Server delivers the task again, and
+  keeps polling. A poll refused with
+  `condition_wait_resolution_clock_worker_required` is retried like any other
+  poll error.
+- When a confirming task's local activity preparation is refused with
+  `condition_wait_resolution_clock_requires_completion`, the worker runs those
+  local activities inline and sends their results with the confirmation in one
+  completion. A refused cancellation-scope opening completes the confirmation
+  alone, and the next task opens the scope.
+- When a Server refuses a confirmation that has no commands, the worker reports
+  the task as waiting for history instead and continues.
 
 ## [2.31.0]
 
