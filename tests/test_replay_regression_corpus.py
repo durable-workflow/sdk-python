@@ -47,6 +47,7 @@ from tests.business_clock_workflows import (
     ResolutionClockProbe,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
+    SelectionThenWait,
     TolerantEntryWorkflow,
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
@@ -481,6 +482,7 @@ WORKFLOWS = [
     NativeRedriveBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
     ResolutionClockProbe,
+    SelectionThenWait,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
@@ -961,10 +963,8 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             commands = _decode_envelopes(completion["commands"])
             assert isinstance(commands, list)
             if any(field in worker_task for field in CONDITION_RESOLUTION_TASK_FIELDS):
-                # The completion's confirmation is part of the decision (server#1424).
-                commands.append({"type": "workflow_task_completion",
-                                 "condition_wait_resolution_clock_wait_id":
-                                     completion.get("condition_wait_resolution_clock_wait_id")})
+                # The confirmation on the wire is part of the decision (server#1424).
+                commands.append(await _workflow_task_completion_wire(completion))
             return commands
 
         commands = asyncio.run(run_lease(1))
@@ -1069,6 +1069,25 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         observed.update(commands[0])
     _assert_matches(expected, observed, f"{fixture.get('id', '<unnamed>')}.expected")
     return commands
+
+
+async def _workflow_task_completion_wire(completion: Mapping[str, Any]) -> dict[str, Any]:
+    """Send the worker's completion through the real client and observe its route and body."""
+    client = Client("http://regression-corpus.invalid", token="corpus")
+    sent: list[tuple[str, Any]] = []
+
+    async def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        sent.append((path, kwargs.get("json")))
+        return {}
+
+    client._request = request  # type: ignore[method-assign]
+    try:
+        await client.complete_workflow_task(**completion)
+    finally:
+        await client.aclose()
+    ((path, body),) = sent
+    return {"type": "workflow_task_completion", "route": path.rsplit("/", 1)[-1],
+            "condition_wait_resolution_clock_wait_id": body.get("condition_wait_resolution_clock_wait_id")}
 
 
 def _execute_observed_worker_replay(fixture: dict[str, Any]) -> list[dict[str, Any]]:

@@ -2,10 +2,12 @@
 
 A capable workflow lease may mark a root condition wait with
 ``task_start_v1``. A signal- or update-resumed task then offers the instant
-the Server fixed when it created the task, bound to one physical wait. When
-that wait returns satisfied, the worker confirms it, and the Server records
-the same object on ``ConditionWaitSatisfied``. ``replay_now()`` reads it after
-the wait on the first execution and on every replay.
+the Server fixed when it created the task, bound to one physical wait. The
+task that first runs past a satisfied marked wait confirms it, whatever
+resumed it and even with no new commands. The Server records the bound
+object on ``ConditionWaitSatisfied``, or no clock when none is bound.
+``replay_now()`` reads it after the wait on the first execution and on every
+replay; an absent clock keeps the prior value.
 """
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ AUTHORING = "condition_wait_resolution_clock_authoring"
 WAIT_ID = "condition_wait_resolution_clock_wait_id"
 POLICY_FIELD = "condition_wait_resolution_clock_policy"
 POLICY = "task_start_v1"
+# Worker-local: the wait this claim already confirmed in an earlier replay pass.
+CONFIRMED_ON_CLAIM = "_condition_wait_resolution_clock_confirmed"
 SCHEMA = "durable-workflow.condition-wait-resolution-clock/v1"
 _CANONICAL = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
 
@@ -48,20 +52,20 @@ class TaskOffer:
     """What one workflow lease allows: authoring, and a candidate bound to one wait."""
 
     authoring: bool
-    signal_resume: bool
     wait_id: str | None = None
     resolved_at: datetime | None = None
+    confirmed_on_claim: str | None = None
 
     def candidate(self, wait_id: str) -> datetime | None:
         """The offered instant, only for the physical wait the claim named."""
         return self.resolved_at if self.authoring and self.wait_id == wait_id else None
 
     def confirms(self, wait_id: str) -> bool:
-        """A signal-resumed task confirms the marked wait it satisfies, with or without a candidate."""
-        return self.authoring and self.signal_resume and bool(wait_id)
+        """A capable lease confirms the marked wait it first runs past, with or without a candidate."""
+        return self.authoring and bool(wait_id)
 
 
-NO_OFFER = TaskOffer(authoring=False, signal_resume=False)
+NO_OFFER = TaskOffer(authoring=False)
 
 
 def offer(task: Mapping[str, Any] | None) -> TaskOffer:
@@ -71,11 +75,12 @@ def offer(task: Mapping[str, Any] | None) -> TaskOffer:
     wait_id = task.get(WAIT_ID)
     resolved_at = instant(task.get(CLOCK))
     bound = isinstance(wait_id, str) and 0 < len(wait_id) <= 191 and resolved_at is not None
+    confirmed = task.get(CONFIRMED_ON_CLAIM)
     return TaskOffer(
         authoring=True,
-        signal_resume=task.get("resume_source_kind") == "workflow_signal",
         wait_id=wait_id if bound else None,
         resolved_at=resolved_at if bound else None,
+        confirmed_on_claim=confirmed if isinstance(confirmed, str) and confirmed else None,
     )
 
 

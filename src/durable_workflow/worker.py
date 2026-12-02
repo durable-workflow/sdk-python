@@ -2411,6 +2411,10 @@ class Worker:
                     replay_clock_entry=task.get("replay_clock"),
                     condition_resolution_task=task,
                 )
+                if outcome.condition_wait_resolution_clock_wait_id is not None:
+                    # Later passes on this claim keep the decision after it commits work.
+                    confirmed = outcome.condition_wait_resolution_clock_wait_id
+                    task[_condition_resolution_clock.CONFIRMED_ON_CLAIM] = confirmed
                 if outcome.cancellation_scope_delivery is not None:
                     if outcome.commands:
                         return outcome, history
@@ -3482,7 +3486,8 @@ class Worker:
                 if isinstance(command, FailWorkflow) and command.interruption is not None else command
                 for command in workflow_commands
             ]
-        if not workflow_commands and _condition_input_order.PENDING_INPUT in task:
+        if (not workflow_commands and _condition_input_order.PENDING_INPUT in task
+                and outcome.condition_wait_resolution_clock_wait_id is None):
             await self.client.fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,

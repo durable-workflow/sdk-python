@@ -31,6 +31,8 @@ _CHILD_IDENTITIES = ("child_call_id", "child_workflow_instance_id", "child_workf
 _CHILD_EVENTS = frozenset({"ChildWorkflowScheduled", "ChildRunStarted", *_CHILD_TERMINALS})
 _CHILD_FAMILY = "child workflow"
 _REUSE_FIELDS = ("reused_from_run_id", "reused_recorded_at", "reused_activity_execution_id")
+# Core's reused-evidence fields for a condition resolution clock (workflow#1370).
+_CONDITION_REUSE_FIELDS = ("reused_from_run_id", "reused_recorded_at")
 _GROUP_FIELDS = ("parallel_group_id", "parallel_group_kind", "parallel_group_base_sequence",
                  "parallel_group_size", "parallel_group_index")
 _SELECTION_FIELDS = ("selection_member_key", "selection_member_index", "selection_member_base_sequence",
@@ -189,22 +191,21 @@ def _sequence(payload: Mapping[str, Any]) -> int | None:
     return value
 
 
-def _condition_sequence(payload: Any) -> int | None:
-    """Core's event sequence for a condition row: ``sequence``, then ``workflow_sequence``."""
-    if not isinstance(payload, Mapping):
-        return None
-    for key in ("sequence", "workflow_sequence"):
-        value = payload.get(key)
+def _condition_sequence(event: Mapping[str, Any]) -> int | None:
+    """Core's ``eventSequence``: payload ``sequence``, ``workflow_sequence``, then the event's own."""
+    payload = event.get("payload")
+    sources = [payload.get(key) for key in ("sequence", "workflow_sequence")] if isinstance(payload, Mapping) else []
+    for value in (*sources, event.get("sequence")):
         if type(value) is int:
             return value
+        if isinstance(value, str) and value.isascii() and value.lstrip("-").isdigit():
+            return int(value)
     return None
 
 
 def _history_order(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
-    """Recorded history positions, when both rows carry them, follow list order."""
+    """Both rows carry integer history sequences, and the opening's is lower (Core)."""
     first, second = earlier.get("sequence"), later.get("sequence")
-    if "sequence" not in earlier and "sequence" not in later:
-        return True
     return type(first) is int and type(second) is int and first < second
 
 
@@ -477,15 +478,14 @@ class BusinessReplayClock:
         if opening_index is None or not 0 <= opening_index < len(self.events):
             self.keep_condition_prior()
             return False
-        sequence = _condition_sequence(self.events[opening_index].get("payload"))
+        sequence = _condition_sequence(self.events[opening_index])
         if sequence is None:
             self.keep_condition_prior()
             return False
         openings: list[int] = []
         settlements: list[int] = []
         for index, event in enumerate(self.events):
-            payload = event.get("payload")
-            if not isinstance(payload, Mapping) or _condition_sequence(payload) != sequence:
+            if not isinstance(event.get("payload"), Mapping) or _condition_sequence(event) != sequence:
                 continue
             kind = _kind(event)
             if kind == "ConditionWaitOpened":
@@ -507,8 +507,8 @@ class BusinessReplayClock:
         opening, resolution = opened["payload"], settled["payload"]
         wait_id = opening.get("condition_wait_id")
         if (not _identity(wait_id) or resolution.get("condition_wait_id") != wait_id
-            or openings[0] >= clocked[-1] or not _history_order(opened, settled)
-            or any(key in body for body in (opening, resolution) for key in _REUSE_FIELDS)
+            or not _history_order(opened, settled)
+            or any(key in body for body in (opening, resolution) for key in _CONDITION_REUSE_FIELDS)
             or (_ordered_condition(opening) and not _condition_resolution.marked(opening))):
             return True
         opened_at = _time(_recorded_value(opened))
@@ -531,12 +531,13 @@ class BusinessReplayClock:
         self._pending, self._pending_entry = (None, None), False
         opened = self.events[opening_index]
         opening = opened.get("payload")
-        sequence = _condition_sequence(opening)
-        if not isinstance(opening, Mapping) or sequence is None or any(key in opening for key in _REUSE_FIELDS):
+        sequence = _condition_sequence(opened)
+        if (not isinstance(opening, Mapping) or sequence is None
+                or any(key in opening for key in _CONDITION_REUSE_FIELDS)):
             return
         if sum(
             1 for event in self.events
-            if _kind(event) == "ConditionWaitOpened" and _condition_sequence(event.get("payload")) == sequence
+            if _kind(event) == "ConditionWaitOpened" and _condition_sequence(event) == sequence
         ) != 1:
             return
         opened_at = _time(_recorded_value(opened))

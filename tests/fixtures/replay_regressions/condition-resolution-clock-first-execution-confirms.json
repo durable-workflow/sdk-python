@@ -99,6 +99,7 @@
       },
       {
         "type": "workflow_task_completion",
+        "route": "complete",
         "condition_wait_resolution_clock_wait_id": "wait-1"
       }
     ]

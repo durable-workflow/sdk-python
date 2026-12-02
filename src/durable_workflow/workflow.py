@@ -8341,6 +8341,25 @@ def _replay_state(
         terminal = condition_wait_terminal_indexes.get(wait_id) if isinstance(wait_id, str) else None
         return terminal is not None and wait_opened_event_indexes[next_index] < terminal
 
+    def _condition_continuation_committed(opened: Mapping[str, Any]) -> bool:
+        """Whether this physical wait's continuation already committed durable work.
+
+        Only ``run()`` authors durable steps in Python: signal, update and
+        query handlers are synchronous, and a marked wait is never a group or
+        selection member, so no other branch runs while ``run()`` is blocked
+        here. By the time it reaches this wait, replay has consumed every step
+        it authored before it, including outstanding selection members. Any
+        recorded step still unconsumed, other than a reopen of this same
+        occurrence, can only be this wait's continuation.
+        """
+        occurrence = opened.get("condition_wait_occurrence_id")
+        same_occurrence = {
+            sequence for payload in wait_opened
+            if payload.get("condition_wait_occurrence_id") == occurrence
+            and (sequence := _workflow_sequence(payload)) is not None
+        } if isinstance(occurrence, str) and occurrence else set()
+        return any(step.workflow_sequence not in same_occurrence for step in _unconsumed_recorded_steps())
+
     def _reopened_with_remaining_timeout(command: WaitCondition, first_index: int) -> WaitCondition:
         """Reopen a logical wait with its first fingerprint and remaining time.
 
@@ -9488,23 +9507,23 @@ def _replay_state(
                         )
                         terminal_condition_chain_first = wait_opened[first_open_index]
                         terminal_condition_chain_current = opened
-                        # This task satisfies the wait. A marked wait on a
-                        # signal-resumed lease confirms it, and reads the
-                        # instant the task offered for exactly this wait.
-                        # Only the first execution past the wait confirms:
-                        # code a previous task ran after it kept the value.
+                        # The first task that runs past a satisfied marked
+                        # wait confirms it, whatever resumed it, and reads
+                        # the instant its lease bound to exactly this wait.
+                        # It never confirms late: code a previous task ran
+                        # after this wait kept the value it read then.
                         live_opening = wait_opened_event_indexes[wait_yield_count] if opened is not None else None
                         live_id = opened.get("condition_wait_id") if opened is not None else None
-                        live_sequence = _workflow_sequence(opened) if opened is not None else None
                         if (
                             not ctx._business_clock.observe_condition_resolution(live_opening)
                             and live_opening is not None and opened is not None and isinstance(live_id, str)
-                            and live_sequence is not None
                             and not has_reopened_same_wait and _condition_resolution_clock.marked(opened)
                             and condition_resolution_offer.confirms(live_id)
-                            and not any(
-                                step.workflow_sequence > live_sequence for step in _unconsumed_recorded_steps()
-                            )
+                            # Work this claim committed after confirming in an
+                            # earlier pass (a prepared local activity) is this
+                            # task's own continuation, not an earlier task's.
+                            and (condition_resolution_offer.confirmed_on_claim == live_id
+                                 or not _condition_continuation_committed(opened))
                         ):
                             condition_resolution_confirmation = live_id
                             ctx._business_clock.observe_condition_candidate(

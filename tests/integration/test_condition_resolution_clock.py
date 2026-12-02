@@ -243,3 +243,78 @@ async def test_a_marked_ordered_wait_records_its_candidate_on_the_positive_resol
         export = await client.export_history(handle.workflow_id, handle.run_id)
         offline = Replayer(workflows=[OrderedLiveResolutionClock]).replay(export)
         assert offline.commands == [CompleteWorkflow(result=result)]
+
+
+@activity.defn(name="tests.condition-resolution-clock.fast")
+def fast_step() -> str:
+    return "fast"
+
+
+@workflow.defn(name="tests.condition-resolution-clock.empty-live")
+class EmptyContinuationResolutionClock:
+    """After the marked wait, only awaits a selection loser (a timer) that is still running."""
+
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self) -> None:
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        selected = yield ctx.select({
+            "fast": ctx.schedule_activity("tests.condition-resolution-clock.fast", []),
+            "later": ctx.start_timer(8),
+        })
+        before = clock_text(ctx)
+        # No timeout: an unordered wait, settled by the signal task's confirmation.
+        satisfied = yield ctx.wait_condition(lambda: self.ready, key="approval")
+        after = clock_text(ctx)
+        yield selected.handles["later"].await_result()
+        return {"winner": selected.key, "satisfied": satisfied, "before": before, "after": after}
+
+
+async def test_a_wake_with_no_new_commands_confirms_and_records_the_instant(
+    server_url: str, server_token: str,
+) -> None:
+    queue = f"resolution-clock-empty-{uuid.uuid4().hex[:10]}"
+    async with Client(server_url, token=server_token, namespace="default") as client:
+        handle = await client.start_workflow(workflow_type="tests.condition-resolution-clock.empty-live",
+                                             task_queue=queue, workflow_id=f"{queue}-run", input=[])
+        assert handle.run_id is not None
+        worker = Worker(client, task_queue=queue, workflows=[EmptyContinuationResolutionClock],
+                        activities=[fast_step], worker_id=f"{queue}-worker",
+                        poll_timeout=1.0, shutdown_timeout=10.0)
+        runner = asyncio.create_task(worker.run())
+        try:
+            for _ in range(600):
+                events = await _events(client, handle.workflow_id, handle.run_id)
+                if _of_type(events, "ConditionWaitOpened"):
+                    break
+                await asyncio.sleep(0.1)
+            (opening,) = _of_type(events, "ConditionWaitOpened")
+            if opening["payload"].get("condition_wait_resolution_clock_policy") != "task_start_v1":
+                pytest.skip("Server did not grant condition_wait_resolution_clock authoring")
+            await handle.signal("approve")
+            # The wake has nothing new to send while the loser timer runs; it
+            # still confirms, so the satisfaction is recorded before the fire.
+            for _ in range(300):
+                events = await _events(client, handle.workflow_id, handle.run_id)
+                if _of_type(events, "ConditionWaitSatisfied"):
+                    break
+                await asyncio.sleep(0.1)
+            assert _of_type(events, "ConditionWaitSatisfied") and not _of_type(events, "TimerFired")
+            result = await handle.result(timeout=60.0, poll_interval=0.2)
+        finally:
+            await stop_and_drain([worker], [runner])
+
+        events = await _events(client, handle.workflow_id, handle.run_id)
+        (satisfied,) = _of_type(events, "ConditionWaitSatisfied")
+        assert not _of_type(events, "ConditionWaitTimedOut")
+        clock = satisfied["payload"]["condition_wait_resolution_clock"]
+        assert clock["schema"] == SCHEMA and CANONICAL.fullmatch(clock["resolved_at"])
+        assert result == {"winner": "fast", "satisfied": True, "before": result["before"],
+                          "after": _instant(clock["resolved_at"]).isoformat(timespec="microseconds")}
+        export = await client.export_history(handle.workflow_id, handle.run_id)
+        offline = Replayer(workflows=[EmptyContinuationResolutionClock]).replay(export)
+        assert offline.commands == [CompleteWorkflow(result=result)]
