@@ -4416,7 +4416,14 @@ class Worker:
             return None
         if details is _UNENCODABLE_FAILURE_DETAILS:
             return details
-        return to_payload_value(details)
+        try:
+            return to_payload_value(details)
+        except Exception:
+            # Optional details never cost the failure itself. A value that
+            # cannot even be converted (for example a cycle) is reported as
+            # unencodable, so the request omits it and records the omission.
+            log.warning("activity failure details could not be converted; reporting the failure without them")
+            return _UNENCODABLE_FAILURE_DETAILS
 
     async def _decode_activity_arguments(
         self, task: dict[str, Any],

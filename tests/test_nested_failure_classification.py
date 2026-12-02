@@ -273,3 +273,45 @@ async def test_payload_protected_namespace_reports_classification_without_detail
         assert "details" not in report
     finally:
         await worker.stop()
+
+
+def _cyclic_details() -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    details["cycle"] = details
+    return details
+
+
+class _Unencodable:
+    pass
+
+
+async def raise_with_details(kind: str) -> None:
+    details = _cyclic_details() if kind == "cyclic" else _Unencodable()
+    inner = ActivityFailure("ledger.period_closed", "The ledger period is closed", non_retryable=True, details=details)
+    raise RuntimeError("Failed to post invoice") from inner
+
+
+@pytest.mark.parametrize("kind", ["cyclic", "unencodable"])
+async def test_direct_failure_with_unencodable_details_is_still_reported(kind: str) -> None:
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker") as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(client, task_queue="queue", worker_id="owner")
+        worker.activities["remote"] = raise_with_details
+        try:
+            assert await worker._run_activity_task(task(kind)) == "failed_non_retryable"
+        finally:
+            await worker.stop()
+
+    reports = [request for request in requests if request.url.path.endswith("/activity-tasks/remote-task/fail")]
+    assert len(reports) == 1
+    failure = json.loads(reports[0].content)["failure"]
+    assert failure["type"] == "ledger.period_closed"
+    assert failure["message"].startswith("The ledger period is closed")
+    assert failure["non_retryable"] is True
+    # The optional details are omitted, and the omission is recorded.
+    assert "details" not in failure
+    assert failure["diagnostics"]["failure_report"]["omitted_fields"]["details"] is None
