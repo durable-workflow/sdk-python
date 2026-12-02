@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.33.0]
+
+### Added
+
+- `ActivityFailure(failure_type, message, *, non_retryable=False)` lets a
+  managed activity report a language-neutral failure type and retry flag, the
+  same contract the PHP and Rust SDKs use (#411,
+  durable-workflow/.github#530). For example,
+  `raise ActivityFailure("ledger.period_closed", "The ledger period is closed", non_retryable=True)`
+  stops after that attempt, and a workflow in any language sees
+  `ledger.period_closed` as the failure type. The type is a nonempty UTF-8
+  string of at most 255 bytes with no surrounding whitespace.
+- Direct remote execution, the cooperative callback subprocess, and local
+  activities all report the selected type. Local activity retry policies match
+  `non_retryable_error_types` against that type exactly, as the Server does,
+  and replay reads the same recorded failure. The Python exception class is
+  still reported separately where the runtime accepts it.
+- Existing `NonRetryableError` and ordinary exception class-name reporting are
+  unchanged.
+
 ## [2.32.0]
 
 ### Added
