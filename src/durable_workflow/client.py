@@ -6955,6 +6955,7 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful execution of a workflow task with its emitted commands.
@@ -6963,6 +6964,10 @@ class Client:
         ``commands`` is the list of serialized commands the workflow yielded
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
+        ``condition_wait_resolution_clock_wait_id`` confirms the marked
+        condition wait this task first ran past (server#1424). With it, an
+        empty list is still sent as a completion that carries the
+        confirmation, so the satisfaction is recorded.
         """
         protected_slots: tuple[tuple[str | int, ...], ...] = ()
         expected_namespace = None
@@ -6976,7 +6981,7 @@ class Client:
         if (message_stream_cursors or message_stream_waits) and not _worker_protocol_supports_message_streams():
             raise ValueError("message stream completion metadata requires worker protocol 1.15 or newer")
 
-        if not commands:
+        if not commands and condition_wait_resolution_clock_wait_id is None:
             if message_stream_cursors or message_stream_waits:
                 raise ValueError("Message stream completion metadata requires nonempty commands.")
             return await self.fail_workflow_task(
@@ -7014,6 +7019,8 @@ class Client:
             body["message_stream_waits"] = message_stream_waits
         if sticky_cache is not None:
             body["sticky_cache"] = sticky_cache
+        if condition_wait_resolution_clock_wait_id is not None:
+            body["condition_wait_resolution_clock_wait_id"] = condition_wait_resolution_clock_wait_id
         return await self._request(
             "POST", f"/worker/workflow-tasks/{task_id}/complete", worker=True, json=body,
             context="task_completion",

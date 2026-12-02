@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, ParamSpec, TypeGuard, TypeVar
 
+from . import _condition_resolution_clock as _condition_resolution
 from ._condition_input_order import marked as _ordered_condition
 from .errors import ReplayClockUnavailable
 from .replay_clock_math import canonical_milliseconds, from_canonical_milliseconds
@@ -30,6 +31,8 @@ _CHILD_IDENTITIES = ("child_call_id", "child_workflow_instance_id", "child_workf
 _CHILD_EVENTS = frozenset({"ChildWorkflowScheduled", "ChildRunStarted", *_CHILD_TERMINALS})
 _CHILD_FAMILY = "child workflow"
 _REUSE_FIELDS = ("reused_from_run_id", "reused_recorded_at", "reused_activity_execution_id")
+# Core's reused-evidence fields for a condition resolution clock (workflow#1370).
+_CONDITION_REUSE_FIELDS = ("reused_from_run_id", "reused_recorded_at")
 _GROUP_FIELDS = ("parallel_group_id", "parallel_group_kind", "parallel_group_base_sequence",
                  "parallel_group_size", "parallel_group_index")
 _SELECTION_FIELDS = ("selection_member_key", "selection_member_index", "selection_member_base_sequence",
@@ -186,6 +189,24 @@ def _sequence(payload: Mapping[str, Any]) -> int | None:
         if type(alias) is not int or alias != value:
             return None
     return value
+
+
+def _condition_sequence(event: Mapping[str, Any]) -> int | None:
+    """Core's ``eventSequence``: payload ``sequence``, ``workflow_sequence``, then the event's own."""
+    payload = event.get("payload")
+    sources = [payload.get(key) for key in ("sequence", "workflow_sequence")] if isinstance(payload, Mapping) else []
+    for value in (*sources, event.get("sequence")):
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and value.isascii() and value.lstrip("-").isdigit():
+            return int(value)
+    return None
+
+
+def _history_order(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    """Both rows carry integer history sequences, and the opening's is lower (Core)."""
+    first, second = earlier.get("sequence"), later.get("sequence")
+    return type(first) is int and type(second) is int and first < second
 
 
 def _identity(value: Any) -> TypeGuard[str]:
@@ -440,6 +461,88 @@ class BusinessReplayClock:
         including an unavailable value and its entry attestation.
         """
         self._pending, self._pending_entry = self._yielded
+
+    def observe_condition_resolution(self, opening_index: int | None) -> bool:
+        """Read a recorded resolution clock on this wait's ``ConditionWaitSatisfied``.
+
+        The Server fixed the instant before the resuming task ran
+        (server#1424), and the worker read it there, so replay reads the same
+        recorded value. A settlement without the field is legacy history and
+        keeps the prior value. Present but unproved evidence makes portable
+        time unavailable: a value that is not a canonical v1 object, another
+        physical wait, a duplicate opening or settlement, reused evidence, an
+        ordered opening without the policy, or an instant before the opening.
+        Returns whether this wait's history records any settlement, so a live
+        branch never reads a clock another row already decided.
+        """
+        if opening_index is None or not 0 <= opening_index < len(self.events):
+            self.keep_condition_prior()
+            return False
+        sequence = _condition_sequence(self.events[opening_index])
+        if sequence is None:
+            self.keep_condition_prior()
+            return False
+        openings: list[int] = []
+        settlements: list[int] = []
+        for index, event in enumerate(self.events):
+            if not isinstance(event.get("payload"), Mapping) or _condition_sequence(event) != sequence:
+                continue
+            kind = _kind(event)
+            if kind == "ConditionWaitOpened":
+                openings.append(index)
+            elif kind in ("ConditionWaitSatisfied", "ConditionWaitTimedOut"):
+                settlements.append(index)
+        clocked = [
+            index for index in settlements
+            if _kind(self.events[index]) == "ConditionWaitSatisfied"
+            and _condition_resolution.CLOCK in self.events[index]["payload"]
+        ]
+        if not clocked:
+            self.keep_condition_prior()
+            return bool(settlements)
+        self._pending, self._pending_entry = (None, None), False
+        if len(openings) != 1 or len(settlements) != 1:
+            return True
+        opened, settled = self.events[openings[0]], self.events[clocked[-1]]
+        opening, resolution = opened["payload"], settled["payload"]
+        wait_id = opening.get("condition_wait_id")
+        if (not _identity(wait_id) or resolution.get("condition_wait_id") != wait_id
+            or not _history_order(opened, settled)
+            or any(key in body for body in (opening, resolution) for key in _CONDITION_REUSE_FIELDS)
+            or (_ordered_condition(opening) and not _condition_resolution.marked(opening))):
+            return True
+        opened_at = _time(_recorded_value(opened))
+        resolved_at = _condition_resolution.instant(resolution[_condition_resolution.CLOCK])
+        if opened_at is not None and resolved_at is not None and resolved_at >= opened_at:
+            self._pending = (None, resolved_at)
+        return True
+
+    def observe_condition_candidate(self, opening_index: int, resolved_at: datetime | None) -> None:
+        """The first execution reads the instant its task offered for this wait.
+
+        The worker confirms the wait, and the Server records this same object
+        on ``ConditionWaitSatisfied``. Without a candidate the value is kept.
+        A candidate that replay of the recorded object could not prove is
+        unavailable here too, so both executions read the same value.
+        """
+        if resolved_at is None:
+            self.keep_condition_prior()
+            return
+        self._pending, self._pending_entry = (None, None), False
+        opened = self.events[opening_index]
+        opening = opened.get("payload")
+        sequence = _condition_sequence(opened)
+        if (not isinstance(opening, Mapping) or sequence is None
+                or any(key in opening for key in _CONDITION_REUSE_FIELDS)):
+            return
+        if sum(
+            1 for event in self.events
+            if _kind(event) == "ConditionWaitOpened" and _condition_sequence(event) == sequence
+        ) != 1:
+            return
+        opened_at = _time(_recorded_value(opened))
+        if opened_at is not None and resolved_at >= opened_at:
+            self._pending = (None, resolved_at)
 
     def observe_condition_timeout(self, wait_id: Any, *, reconstruction: bool) -> None:
         """Use the condition-timeout ``TimerFired`` that ended this physical wait.

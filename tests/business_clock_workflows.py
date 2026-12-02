@@ -321,3 +321,48 @@ class ConditionBusinessClockWorkflow:
             "timed_out": not timed_out, "after_timeout": after_timeout,
             "immediate": immediate, "after_immediate": after_immediate,
         }
+
+
+@workflow.defn(name="tests.condition-resolution-clock")
+class ResolutionClockProbe:
+    """Persists the first execution's read after a marked wait in the next command (server#1424)."""
+
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self, outcome: str = "ok") -> None:
+        if outcome == "raise":
+            raise RuntimeError("approval handler failed")
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("clock.first", [])
+        before = clock_text(ctx)
+        yield ctx.wait_condition(lambda: self.ready, key="approval")
+        after = clock_text(ctx)
+        repeated = clock_text(ctx) == after
+        yield ctx.schedule_activity("clock.echo", [before, after])
+        return {"before": before, "after": after, "repeated": repeated}
+
+
+@workflow.defn(name="tests.condition-resolution-clock-selection")
+class SelectionThenWait:
+    """After a marked wait, only awaits a selection loser authored before it (server#1424)."""
+
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self, outcome: str = "ok") -> None:
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        selected = yield ctx.select({
+            "slow": ctx.schedule_activity("slow-activity", []),
+            "fast": ctx.schedule_activity("fast-activity", []),
+        })
+        yield ctx.wait_condition(lambda: self.ready, key="approval")
+        after = clock_text(ctx)
+        slow = yield selected.handles["slow"].await_result()
+        return {"after": after, "slow": slow}

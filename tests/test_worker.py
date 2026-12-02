@@ -439,6 +439,7 @@ class TestWorkerRegistration:
                 "activity_heartbeat_resume",
                 "query_tasks",
                 MESSAGE_STREAMS_CAPABILITY,
+                "condition_wait_resolution_clock",
                 "worker_sessions",
             ],
             "capability_manifest": {
@@ -593,6 +594,7 @@ class TestWorkerRegistration:
             "query_tasks",
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
+            "condition_wait_resolution_clock",
             "worker_sessions",
         ]
 
@@ -683,6 +685,7 @@ class TestWorkerRegistration:
             UPDATE_VALIDATION_TASKS_CAPABILITY,
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
+            "condition_wait_resolution_clock",
             "worker_sessions",
         ]
 
@@ -792,6 +795,7 @@ class TestWorkerRegistration:
             "workflow_entry_arguments_validation",
             "activity_heartbeat_resume",
             MESSAGE_STREAMS_CAPABILITY,
+            "condition_wait_resolution_clock",
             "worker_sessions",
         ]
 

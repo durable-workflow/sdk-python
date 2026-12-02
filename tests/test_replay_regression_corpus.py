@@ -44,8 +44,10 @@ from tests.business_clock_workflows import (
     ParallelMixedBusinessClockWorkflow,
     ParallelTimerBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
+    ResolutionClockProbe,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
+    SelectionThenWait,
     TolerantEntryWorkflow,
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
@@ -112,6 +114,11 @@ from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
 from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueAsNew
 
 FIXTURE_SCHEMA = "durable-workflow.replay-regression/v1"
+# A workflow task's condition wait resolution clock lease fields (server#1424).
+CONDITION_RESOLUTION_TASK_FIELDS = (
+    "resume_source_kind", "condition_wait_resolution_clock_authoring", "condition_wait_resolution_clock",
+    "condition_wait_resolution_clock_wait_id",
+)
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "replay_regressions"
 
 
@@ -474,6 +481,8 @@ WORKFLOWS = [
     ParallelTimerBusinessClockWorkflow,
     NativeRedriveBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
+    ResolutionClockProbe,
+    SelectionThenWait,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
@@ -946,10 +955,16 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
                 "run_id": workflow["run_id"], "history_events": deepcopy(history),
                 "arguments": serializer.envelope(start_input, codec=payload_codec), "payload_codec": payload_codec,
                 "replay_clock": deepcopy(worker_task["replay_clock"]),
+                **{field: deepcopy(worker_task[field]) for field in CONDITION_RESOLUTION_TASK_FIELDS
+                   if field in worker_task},
             })
             client.complete_workflow_task.assert_awaited_once()
-            commands = _decode_envelopes(client.complete_workflow_task.call_args.kwargs["commands"])
+            completion = client.complete_workflow_task.call_args.kwargs
+            commands = _decode_envelopes(completion["commands"])
             assert isinstance(commands, list)
+            if any(field in worker_task for field in CONDITION_RESOLUTION_TASK_FIELDS):
+                # The confirmation on the wire is part of the decision (server#1424).
+                commands.append(await _workflow_task_completion_wire(completion))
             return commands
 
         commands = asyncio.run(run_lease(1))
@@ -1054,6 +1069,25 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         observed.update(commands[0])
     _assert_matches(expected, observed, f"{fixture.get('id', '<unnamed>')}.expected")
     return commands
+
+
+async def _workflow_task_completion_wire(completion: Mapping[str, Any]) -> dict[str, Any]:
+    """Send the worker's completion through the real client and observe its route and body."""
+    client = Client("http://regression-corpus.invalid", token="corpus")
+    sent: list[tuple[str, Any]] = []
+
+    async def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        sent.append((path, kwargs.get("json")))
+        return {}
+
+    client._request = request  # type: ignore[method-assign]
+    try:
+        await client.complete_workflow_task(**completion)
+    finally:
+        await client.aclose()
+    ((path, body),) = sent
+    return {"type": "workflow_task_completion", "route": path.rsplit("/", 1)[-1],
+            "condition_wait_resolution_clock_wait_id": body.get("condition_wait_resolution_clock_wait_id")}
 
 
 def _execute_observed_worker_replay(fixture: dict[str, Any]) -> list[dict[str, Any]]:

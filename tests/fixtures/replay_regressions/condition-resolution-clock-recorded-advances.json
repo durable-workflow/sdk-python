@@ -1,0 +1,126 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "condition-resolution-clock-recorded-advances",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Replay of a ConditionWaitSatisfied carrying a valid v1 condition_wait_resolution_clock for its own single opening reads that instant after the wait, the value the first execution read and echoed (server#1424, .github#525).",
+  "workflow": {
+    "type": "tests.condition-resolution-clock",
+    "input": [],
+    "payload_codec": "avro",
+    "workflow_id": "resolution-clock",
+    "run_id": "resolution-clock-run"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "recorded_at": "2026-11-01T00:00:00.200000Z",
+      "payload": {}
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "sequence": 2,
+      "recorded_at": "2026-11-01T00:00:00.300000Z",
+      "payload": {
+        "sequence": 1,
+        "activity_execution_id": "clock-activity",
+        "activity_type": "clock.first"
+      }
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "sequence": 3,
+      "recorded_at": "2026-11-01T00:00:01.250000Z",
+      "payload": {
+        "sequence": 1,
+        "activity_execution_id": "clock-activity",
+        "activity_type": "clock.first",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+        }
+      }
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "sequence": 4,
+      "recorded_at": "2026-11-01T00:00:01.300000Z",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "wait-1",
+        "condition_key": "approval",
+        "condition_wait_occurrence_id": "python:condition-wait:0",
+        "condition_wait_resolution_clock_policy": "task_start_v1"
+      }
+    },
+    {
+      "event_type": "SignalReceived",
+      "sequence": 5,
+      "recorded_at": "2026-11-01T00:00:03.500000Z",
+      "payload": {
+        "signal_name": "approve",
+        "workflow_sequence": 2,
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgRvawA="
+        },
+        "payload_codec": "avro"
+      }
+    },
+    {
+      "event_type": "ConditionWaitSatisfied",
+      "sequence": 6,
+      "recorded_at": "2026-11-01T00:00:03.654321Z",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "wait-1",
+        "condition_key": "approval",
+        "condition_wait_occurrence_id": "python:condition-wait:0",
+        "condition_wait_resolution_clock": {
+          "schema": "durable-workflow.condition-wait-resolution-clock/v1",
+          "resolved_at": "2026-11-01T00:00:03.500100Z"
+        }
+      }
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "sequence": 7,
+      "recorded_at": "2026-11-01T00:00:03.654321Z",
+      "payload": {
+        "sequence": 3,
+        "activity_execution_id": "echo",
+        "activity_type": "clock.echo"
+      }
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "sequence": 8,
+      "recorded_at": "2026-11-01T00:00:04.000000Z",
+      "payload": {
+        "sequence": 3,
+        "activity_execution_id": "echo",
+        "activity_type": "clock.echo",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwECkAyMDI2LTExLTAxVDAwOjAwOjAxLjI1MDAwMCswMDowMApAMjAyNi0xMS0wMVQwMDowMDowMy41MDAxMDArMDA6MDAA"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "before": "2026-11-01T00:00:01.250000+00:00",
+          "after": "2026-11-01T00:00:03.500100+00:00",
+          "repeated": true
+        }
+      }
+    ]
+  }
+}

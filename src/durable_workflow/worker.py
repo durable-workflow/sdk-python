@@ -42,7 +42,14 @@ from typing import Annotated, Any, Concatenate, Literal, ParamSpec, TypeVar, Uni
 
 import httpx
 
-from . import _condition_input_order, _continue_as_new, _parallel_group_policy, _timeout_cleanup, serializer
+from . import (
+    _condition_input_order,
+    _condition_resolution_clock,
+    _continue_as_new,
+    _parallel_group_policy,
+    _timeout_cleanup,
+    serializer,
+)
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
     ActivityLeaseAuthority,
@@ -278,6 +285,23 @@ class _LocalActivityTimedOut(Exception):
 
 class _CooperativeCancellationObserved(LocalActivityExecutionAborted):
     """Return transport observation to the worker, never to authored cleanup."""
+
+
+class _ConditionClockRequiresCompletion(LocalActivityExecutionAborted):
+    """The engine refused retained-claim work until the task's confirmation completes."""
+
+
+def _requires_completion(error: BaseException | None) -> bool:
+    """Whether a refusal (or its cause) is ``condition_wait_resolution_clock_requires_completion``."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, _ConditionClockRequiresCompletion) or (
+            isinstance(error, ServerError) and error.reason() == _condition_resolution_clock.REQUIRES_COMPLETION
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
@@ -623,7 +647,35 @@ def _is_final_query_task_rejection(error: BaseException) -> bool:
     )
 
 
+def _resolution_clock_refusal(error: BaseException | None) -> bool:
+    """Whether a refusal (or its cause) is a ``condition_wait_resolution_clock_*`` decision.
+
+    Native records any workflow-task failure report as a replay failure that
+    blocks the run until repair, so these refusals are never reported: the
+    claim is left to its lease and the task is delivered again.
+    """
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, _ConditionClockRequiresCompletion):
+            return True
+        if isinstance(error, ServerError):
+            reason = error.reason()
+            if isinstance(reason, str) and "condition_wait_resolution_clock" in reason:
+                return True
+        if isinstance(error, InvalidArgument) and (
+            "condition_wait_resolution_clock" in str(error)
+            or (isinstance(error.errors, Mapping)
+                and any("condition_wait_resolution_clock" in str(key) for key in error.errors))
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
+    if _resolution_clock_refusal(error):
+        return False
     # The run already failed with a structural-limit failure. A workflow-task
     # failure would retry the same oversized completion or block replay.
     if isinstance(error, WorkflowTaskCompletionTooLarge):
@@ -640,6 +692,17 @@ def _should_fail_workflow_task_after_completion_error(error: BaseException) -> b
         return error.reason() not in _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS
 
     return isinstance(error, DurableWorkflowError)
+
+
+def _bare_confirmation_refused(error: BaseException) -> bool:
+    """Native's validation refusal of an empty-commands completion (422 ``errors.commands``)."""
+    if isinstance(error, InvalidArgument):
+        errors: Any = error.errors
+    elif isinstance(error, ServerError) and error.status == 422 and isinstance(error.body, Mapping):
+        errors = error.body.get("errors")
+    else:
+        return False
+    return isinstance(errors, Mapping) and "commands" in errors
 
 
 def _should_retry_workflow_task_completion_error(error: BaseException) -> bool:
@@ -1939,6 +2002,8 @@ class Worker:
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
         if self._ordered_condition_inputs_supported:
             capabilities.append(_condition_input_order.CAPABILITY)
+        # This worker authors, confirms and replays resolution clocks (server#1424).
+        capabilities.append(_condition_resolution_clock.CAPABILITY)
         capabilities.extend(
             capability for capability in self.capabilities
             if capability not in {
@@ -2376,6 +2441,7 @@ class Worker:
                 raise LocalActivityExecutionAborted("canonical cancellation requires a negotiated capable worker")
             if state.delivery is not None:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
+            inline_local = task.get(_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES) is True
             try:
                 outcome = await asyncio.to_thread(
                     replay, cls, history, start_input, workflow_id=task.get("workflow_id"),
@@ -2388,8 +2454,10 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    prepare_local_activities=self._prepared_local_activities_supported,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                    prepare_local_activities=self._prepared_local_activities_supported and not inline_local,
+                    prepare_local_activity_groups=(
+                        self._prepared_local_activity_groups_supported and not inline_local
+                    ),
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     parallel_group_policies=self._parallel_group_policies,
                     allow_cancellation_scope_authoring=self._allow_cancellation_scope_authoring,
@@ -2400,7 +2468,12 @@ class Worker:
                     author_ordered_condition_inputs=task.get(_condition_input_order.AUTHORING) is True,
                     pending_condition_input=pending_condition_input,
                     replay_clock_entry=task.get("replay_clock"),
+                    condition_resolution_task=task,
                 )
+                if outcome.condition_wait_resolution_clock_wait_id is not None:
+                    # Later passes on this claim keep the decision after it commits work.
+                    confirmed = outcome.condition_wait_resolution_clock_wait_id
+                    task[_condition_resolution_clock.CONFIRMED_ON_CLAIM] = confirmed
                 if outcome.cancellation_scope_delivery is not None:
                     if outcome.commands:
                         return outcome, history
@@ -2448,18 +2521,43 @@ class Worker:
                             "candidate scope opening requires an original protocol 1.20 claim",
                         )
                     opening = outcome.cancellation_scope_opening
-                    opening_receipt = await self.client.open_cancellation_scope_on_claim(
-                        task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-                        workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
-                        parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                    )
+                    try:
+                        opening_receipt = await self.client.open_cancellation_scope_on_claim(
+                            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                            workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
+                            parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
+                        )
+                    except Exception as error:
+                        if (not _requires_completion(error)
+                                or outcome.condition_wait_resolution_clock_wait_id is None):
+                            raise
+                        # Complete the confirmation alone; its follow-up task
+                        # opens the scope on a claim with no open marked wait.
+                        log.info("workflow task %s confirms its condition wait before opening a scope",
+                                 task["task_id"])
+                        return ReplayOutcome(
+                            [], condition_wait_resolution_clock_wait_id=(
+                                outcome.condition_wait_resolution_clock_wait_id
+                            ),
+                        ), history
                     history = list(opening_receipt.history)
                     continue
-                if outcome.prepared_local_activity_group is not None:
-                    history = await self._execute_prepared_local_activity_group(task, history, outcome)
-                    continue
-                if outcome.prepared_local_activity is not None:
-                    history = await self._execute_prepared_local_activity(task, history, outcome)
+                if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
+                    try:
+                        if outcome.prepared_local_activity_group is not None:
+                            history = await self._execute_prepared_local_activity_group(task, history, outcome)
+                        else:
+                            history = await self._execute_prepared_local_activity(task, history, outcome)
+                    except LocalActivityExecutionAborted as error:
+                        if (not _requires_completion(error)
+                                or outcome.condition_wait_resolution_clock_wait_id is None or inline_local):
+                            raise
+                        # The engine prepares nothing before this claim's
+                        # confirmation completes: run the local work inline
+                        # and send it with the confirmation in one completion.
+                        log.info("workflow task %s runs local activities inline to complete its confirmation",
+                                 task["task_id"])
+                        task[_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES] = True
                     continue
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
@@ -2664,6 +2762,8 @@ class Worker:
             operation="checkpoint-group" if group else "checkpoint",
             body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
         )
+        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
+            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -2688,6 +2788,8 @@ class Worker:
             task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
             body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
         )
+        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
+            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         attempt = PreparedAttempt.admitted(
             receipt, task_id=task_id, run_id=task["run_id"], owner=self.worker_id, epoch=epoch, nonce=nonce,
             heartbeat_timeout=call.command.heartbeat_timeout, cleanup=call.cleanup, request_started=started,
@@ -3446,6 +3548,12 @@ class Worker:
                 log.warning("failed to report replay Avro-missing failure: %s", fe)
             return None
         except Exception as e:
+            if _resolution_clock_refusal(e):
+                # Claim work refused by the resolution clock fence: never a
+                # replay failure, which Native would block until repair.
+                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
+                            "refusal: %s", task_id, e)
+                return None
             log.exception("replay failed")
             failure_details = (
                 {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
@@ -3472,7 +3580,8 @@ class Worker:
                 if isinstance(command, FailWorkflow) and command.interruption is not None else command
                 for command in workflow_commands
             ]
-        if not workflow_commands and _condition_input_order.PENDING_INPUT in task:
+        if (not workflow_commands and _condition_input_order.PENDING_INPUT in task
+                and outcome.condition_wait_resolution_clock_wait_id is None):
             await self.client.fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,
@@ -3613,6 +3722,7 @@ class Worker:
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
                 payload_protection=payload_protection,
+                condition_wait_resolution_clock_wait_id=outcome.condition_wait_resolution_clock_wait_id,
             )
         except ContinueAsNewTargetUnsupported as error:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
@@ -3635,6 +3745,28 @@ class Worker:
                     task_id, attempt, e, failure_reason=_continue_as_new.PROMOTED_BUILD_UNAVAILABLE,
                 )
                 return None
+            if not commands and _bare_confirmation_refused(e):
+                # A Server before server#1424 rule 6 refuses an empty completion
+                # that carries a confirmation. Acknowledge the task the way that
+                # Server expects; the wait stays open until a later task.
+                log.warning(
+                    "workflow task %s: the Server refused a condition wait confirmation with no commands "
+                    "(it predates bare confirmations, server#1424); reporting waiting for history instead",
+                    task_id,
+                )
+                try:
+                    await self.client.fail_workflow_task(
+                        task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                        message="Workflow task waiting for scheduled history.",
+                        failure_type="WorkflowTaskWaitingForHistory",
+                    )
+                except Exception as report_error:
+                    log.warning("failed to report workflow task %s waiting for history: %s", task_id, report_error)
+                return None
+            if _resolution_clock_refusal(e):
+                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
+                            "refusal: %s", task_id, e)
+                return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
                 return None
@@ -3654,6 +3786,7 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         try:
             await self._send_workflow_task_completion(
@@ -3665,6 +3798,7 @@ class Worker:
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
                 payload_protection=payload_protection,
+                condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
             )
         except WorkflowTaskCompletionTooLarge as error:
             if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
@@ -3679,6 +3813,7 @@ class Worker:
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
                         payload_protection=payload_protection,
+                        condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
                     )
                     return
                 except WorkflowTaskCompletionTooLarge as still_too_large:
@@ -3746,6 +3881,7 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
 
@@ -3768,6 +3904,10 @@ class Worker:
         while True:
             try:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                if condition_wait_resolution_clock_wait_id is not None:
+                    completion_kwargs["condition_wait_resolution_clock_wait_id"] = (
+                        condition_wait_resolution_clock_wait_id
+                    )
                 if protected_completion is not None:
                     completion_kwargs["_protected_completion"] = protected_completion
                 await self.client.complete_workflow_task(
