@@ -1,0 +1,501 @@
+"""The condition wait resolution clock (server#1424, .github#525).
+
+A capable lease marks a root condition wait with ``task_start_v1``. A
+signal-resumed task offers the instant the Server fixed when it created the
+task, bound to one physical wait. When that wait returns satisfied, the worker
+confirms it and reads the instant; the Server records the same object on
+``ConditionWaitSatisfied``, so replay reads the same value. An absent clock
+keeps the prior value, and invalid evidence makes portable time unavailable.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from durable_workflow import Worker, serializer, workflow
+from durable_workflow.client import Client
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    FailWorkflow,
+    ScheduleActivity,
+    WaitCondition,
+    WorkflowContext,
+    commands_to_server_commands,
+    replay,
+)
+from tests.business_clock_workflows import ResolutionClockProbe, clock_text
+
+RUN = "resolution-clock-run"
+SCHEMA = "durable-workflow.condition-wait-resolution-clock/v1"
+ACTIVITY = "2026-11-01T00:00:01.250000Z"
+OPENED = "2026-11-01T00:00:01.300000Z"
+CANDIDATE = "2026-11-01T00:00:03.500100Z"
+SATISFIED_AT = "2026-11-01T00:00:03.654321Z"
+ACTIVITY_TEXT = "2026-11-01T00:00:01.250000+00:00"
+CANDIDATE_TEXT = "2026-11-01T00:00:03.500100+00:00"
+POLICY = {"condition_wait_resolution_clock_policy": "task_start_v1"}
+
+
+@workflow.defn(name="tests.condition-resolution-clock-ordered")
+class OrderedResolutionClockProbe:
+    def __init__(self) -> None:
+        self.approved = False
+
+    @workflow.signal("approval")
+    def approval(self, accepted: bool) -> None:
+        self.approved = accepted
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("clock.first", [])
+        satisfied = yield ctx.wait_condition(lambda: self.approved, key="approval", timeout=30)
+        return {"satisfied": satisfied, "after": clock_text(ctx)}
+
+
+def _event(kind: str, at: str | None, **payload: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {"event_type": kind, "payload": payload}
+    if at is not None:
+        event["recorded_at"] = at
+    return event
+
+
+def _clock(resolved_at: str = CANDIDATE) -> dict[str, Any]:
+    return {"schema": SCHEMA, "resolved_at": resolved_at}
+
+
+def _opened(*, marked: bool = True, wait: str = "wait-1", sequence: int = 2, **extra: Any) -> dict[str, Any]:
+    return _event("ConditionWaitOpened", OPENED, sequence=sequence, condition_wait_id=wait, condition_key="approval",
+                  condition_wait_occurrence_id="python:condition-wait:0", **(POLICY if marked else {}), **extra)
+
+
+def _signal(outcome: str = "ok") -> dict[str, Any]:
+    return _event("SignalReceived", "2026-11-01T00:00:03.500000Z", signal_name="approve", workflow_sequence=2,
+                  arguments=serializer.envelope([outcome]), payload_codec="avro")
+
+
+def _prefix(*, marked: bool = True, outcome: str = "ok") -> list[dict[str, Any]]:
+    return [
+        _event("WorkflowStarted", "2026-11-01T00:00:00.200000Z"),
+        _event("ActivityScheduled", "2026-11-01T00:00:00.300000Z", sequence=1,
+               activity_execution_id="clock-activity", activity_type="clock.first"),
+        _event("ActivityCompleted", ACTIVITY, sequence=1, activity_execution_id="clock-activity",
+               activity_type="clock.first", result=serializer.envelope("done")),
+        _opened(marked=marked),
+        _signal(outcome),
+    ]
+
+
+_ABSENT = object()
+
+
+def _satisfied(clock: Any = _ABSENT, *, wait: str = "wait-1", **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"sequence": 2, "condition_wait_id": wait, "condition_key": "approval",
+                               "condition_wait_occurrence_id": "python:condition-wait:0", **extra}
+    if clock is not _ABSENT:
+        payload["condition_wait_resolution_clock"] = clock
+    return _event("ConditionWaitSatisfied", SATISFIED_AT, **payload)
+
+
+def _echoed(arguments: list[Any]) -> list[dict[str, Any]]:
+    return [
+        _event("ActivityScheduled", SATISFIED_AT, sequence=3, activity_execution_id="echo", activity_type="clock.echo"),
+        _event("ActivityCompleted", "2026-11-01T00:00:04.000000Z", sequence=3, activity_execution_id="echo",
+               activity_type="clock.echo", result=serializer.envelope(arguments)),
+    ]
+
+
+def _task(**overrides: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "resume_source_kind": "workflow_signal",
+        "condition_wait_resolution_clock_authoring": True,
+        "condition_wait_resolution_clock": _clock(),
+        "condition_wait_resolution_clock_wait_id": "wait-1",
+    }
+    task.update(overrides)
+    return {key: value for key, value in task.items() if value is not None}
+
+
+def _replay(events: list[dict[str, Any]], task: dict[str, Any] | None = None, *,
+            workflow_cls: type = ResolutionClockProbe, **kwargs: Any) -> tuple[list[Any], str | None]:
+    outcome = replay(workflow_cls, deepcopy(events), [], payload_codec="avro", run_id=RUN,
+                     condition_resolution_task=task, **kwargs)
+    try:
+        return list(outcome.commands), outcome.condition_wait_resolution_clock_wait_id
+    finally:
+        outcome.close()
+
+
+def _live(task: dict[str, Any] | None, **kwargs: Any) -> tuple[ScheduleActivity, str | None]:
+    commands, confirmation = _replay(_prefix(**kwargs), task)
+    assert len(commands) == 1 and isinstance(commands[0], ScheduleActivity), commands
+    assert commands[0].activity_type == "clock.echo"
+    return commands[0], confirmation
+
+
+def _recorded(satisfied: dict[str, Any], *, prefix: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    first, _ = _live(None)
+    commands, confirmation = _replay((prefix or _prefix()) + [satisfied] + _echoed(first.arguments))
+    assert confirmation is None
+    assert len(commands) == 1 and isinstance(commands[0], CompleteWorkflow), commands
+    return dict(commands[0].result)
+
+
+# Authoring ------------------------------------------------------------------
+
+
+def _first_open(task: dict[str, Any] | None) -> dict[str, Any]:
+    history = _prefix()[:3]
+    commands, _ = _replay(history, task)
+    (command,) = commands_to_server_commands(commands, "test")
+    assert command["type"] == "open_condition_wait"
+    return command
+
+
+def test_only_a_capable_lease_authors_the_policy_on_a_new_occurrence() -> None:
+    assert _first_open(_task())["condition_wait_resolution_clock_policy"] == "task_start_v1"
+    assert _first_open(_task())["condition_wait_occurrence_id"] == "python:condition-wait:0"
+    assert "condition_wait_resolution_clock_policy" not in _first_open(None)
+    assert "condition_wait_resolution_clock_policy" not in _first_open(
+        _task(condition_wait_resolution_clock_authoring=False))
+
+
+def test_a_reopen_keeps_the_occurrences_first_decision_in_both_directions() -> None:
+    @workflow.defn(name="tests.condition-resolution-clock-reopen")
+    class Reopen:
+        def __init__(self) -> None:
+            self.notes = 0
+
+        @workflow.signal("approve")
+        def approve(self, outcome: str = "ok") -> None:
+            self.notes += 1
+
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            yield ctx.schedule_activity("clock.first", [])
+            yield ctx.wait_condition(lambda: self.notes >= 5, key="approval")
+            return "done"
+
+    for marked, task in ((True, None), (False, _task())):
+        commands, confirmation = _replay(_prefix(marked=marked), task, workflow_cls=Reopen)
+        (reopen,) = commands_to_server_commands(commands, "test")
+        assert reopen["type"] == "open_condition_wait"
+        assert reopen["condition_wait_occurrence_id"] == "python:condition-wait:0"
+        assert ("condition_wait_resolution_clock_policy" in reopen) is marked
+        assert confirmation is None
+
+
+def test_scoped_and_grouped_waits_never_carry_the_policy() -> None:
+    from durable_workflow import _condition_resolution_clock as clock
+
+    wait = WaitCondition(lambda: True, condition_wait_occurrence_id="python:condition-wait:0")
+    wait._resolution_clock = True
+    assert clock.authorable(wait)
+    assert wait.to_server_command("q")["condition_wait_resolution_clock_policy"] == "task_start_v1"
+    for change in ("scope", "group", "occurrence"):
+        other = WaitCondition(lambda: True, condition_wait_occurrence_id="python:condition-wait:0")
+        other._resolution_clock = True
+        if change == "scope":
+            other._cancellation_scope_id = "scope-1"
+        elif change == "group":
+            other._parallel_group_path = [{"parallel_group_id": "parallel-calls:1:2"}]
+        else:
+            other.condition_wait_occurrence_id = None
+        assert not clock.authorable(other)
+        assert "condition_wait_resolution_clock_policy" not in other.to_server_command("q")
+
+
+# First execution ------------------------------------------------------------
+
+
+def test_a_true_predicate_confirms_the_exact_wait_and_reads_its_candidate() -> None:
+    echo, confirmation = _live(_task())
+    assert confirmation == "wait-1"
+    assert echo.arguments == [ACTIVITY_TEXT, CANDIDATE_TEXT]
+
+
+@pytest.mark.parametrize("task, confirmed", [
+    (_task(condition_wait_resolution_clock=None, condition_wait_resolution_clock_wait_id=None), "wait-1"),
+    (_task(condition_wait_resolution_clock_wait_id="other-wait"), "wait-1"),
+    (_task(condition_wait_resolution_clock={"schema": SCHEMA, "resolved_at": "2026-11-01T00:00:03Z"}), "wait-1"),
+    (_task(resume_source_kind="workflow_update"), None),
+    (_task(resume_source_kind="timer"), None),
+    (_task(condition_wait_resolution_clock_authoring=False), None),
+    (None, None),
+])
+def test_without_a_bound_valid_candidate_the_value_is_kept(task: dict[str, Any] | None, confirmed: str | None) -> None:
+    echo, confirmation = _live(task)
+    assert confirmation == confirmed
+    assert echo.arguments == [ACTIVITY_TEXT, ACTIVITY_TEXT]
+
+
+def test_an_unmarked_wait_is_never_confirmed() -> None:
+    echo, confirmation = _live(_task(), marked=False)
+    assert confirmation is None
+    assert echo.arguments == [ACTIVITY_TEXT, ACTIVITY_TEXT]
+
+
+def test_a_candidate_older_than_the_opening_is_unavailable_as_replay_would_find_it() -> None:
+    echo, confirmation = _live(_task(condition_wait_resolution_clock=_clock("2026-11-01T00:00:01.000000Z")))
+    assert confirmation == "wait-1"
+    assert echo.arguments == [ACTIVITY_TEXT, None]
+
+
+def test_a_failing_signal_handler_fails_the_workflow_without_confirmation() -> None:
+    commands, confirmation = _replay(_prefix(outcome="raise"), _task())
+    assert confirmation is None
+    assert len(commands) == 1 and isinstance(commands[0], FailWorkflow)
+
+
+def test_a_false_wake_reopens_without_confirmation() -> None:
+    @workflow.defn(name="tests.condition-resolution-clock-false-wake")
+    class FalseWake:
+        @workflow.signal("approve")
+        def approve(self, outcome: str = "ok") -> None:
+            pass
+
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            yield ctx.schedule_activity("clock.first", [])
+            yield ctx.wait_condition(lambda: False, key="approval")
+
+    commands, confirmation = _replay(_prefix(), _task(), workflow_cls=FalseWake)
+    assert confirmation is None
+    (reopen,) = commands_to_server_commands(commands, "test")
+    assert reopen["type"] == "open_condition_wait"
+    assert reopen["condition_wait_resolution_clock_policy"] == "task_start_v1"
+
+
+def test_code_that_already_ran_past_the_wait_is_not_confirmed_later() -> None:
+    # A previous task passed the wait without a confirmation (its value was
+    # kept), so a later signal task cannot record a new instant for it.
+    first, _ = _live(None)
+    history = _prefix() + _echoed(first.arguments)
+    commands, confirmation = _replay(history, _task())
+    assert confirmation is None
+    assert isinstance(commands[-1], CompleteWorkflow)
+    assert commands[-1].result["after"] == ACTIVITY_TEXT
+
+
+# Replay ---------------------------------------------------------------------
+
+
+def test_first_execution_and_replay_read_the_same_recorded_instant() -> None:
+    first, _ = _live(_task())
+    history = _prefix() + [_satisfied(_clock())] + _echoed(first.arguments)
+    commands, confirmation = _replay(history)
+    assert confirmation is None
+    assert isinstance(commands[-1], CompleteWorkflow)
+    assert commands[-1].result == {"before": ACTIVITY_TEXT, "after": CANDIDATE_TEXT, "repeated": True}
+    assert [commands[-1].result["before"], commands[-1].result["after"]] == first.arguments
+
+
+def test_an_absent_clock_keeps_the_prior_value() -> None:
+    assert _recorded(_satisfied())["after"] == ACTIVITY_TEXT
+
+
+def test_a_recorded_clock_needs_no_policy_on_the_opening() -> None:
+    # An embedded import records the clock without a marked opening.
+    assert _recorded(_satisfied(_clock()), prefix=_prefix(marked=False))["after"] == CANDIDATE_TEXT
+
+
+@pytest.mark.parametrize("variant", [
+    "null", "string", "list", "unknown-version", "missing-instant", "second-precision", "offset",
+    "extra-digit", "predates-opening", "other-wait", "duplicate-opening", "reused-opening", "reused-settlement",
+    "ordered-unmarked-opening", "duplicate-settlement",
+])
+def test_invalid_clock_evidence_makes_portable_time_unavailable(variant: str) -> None:
+    prefix = _prefix()
+    clock: Any = _clock()
+    extra: dict[str, Any] = {}
+    wait = "wait-1"
+    trailing: list[dict[str, Any]] = []
+    if variant == "null":
+        clock = None
+    elif variant == "string":
+        clock = CANDIDATE
+    elif variant == "list":
+        clock = [SCHEMA, CANDIDATE]
+    elif variant == "unknown-version":
+        clock = {"schema": "durable-workflow.condition-wait-resolution-clock/v2", "resolved_at": CANDIDATE}
+    elif variant == "missing-instant":
+        clock = {"schema": SCHEMA}
+    elif variant == "second-precision":
+        clock = _clock("2026-11-01T00:00:03Z")
+    elif variant == "offset":
+        clock = _clock("2026-11-01T01:00:03.500100+01:00")
+    elif variant == "extra-digit":
+        clock = _clock("2026-11-01T00:00:03.5001000Z")
+    elif variant == "predates-opening":
+        clock = _clock("2026-11-01T00:00:01.000000Z")
+    elif variant == "other-wait":
+        wait = "other-wait"
+    elif variant == "duplicate-opening":
+        prefix.insert(4, deepcopy(prefix[3]))
+    elif variant == "reused-opening":
+        prefix[3]["payload"]["reused_from_run_id"] = "prior-run"
+    elif variant == "reused-settlement":
+        extra["reused_recorded_at"] = SATISFIED_AT
+    elif variant == "ordered-unmarked-opening":
+        prefix = _prefix(marked=False)
+        prefix[3]["payload"]["condition_wait_input_order"] = "durable_receipt_order"
+    else:
+        trailing.append(_event("ConditionWaitTimedOut", SATISFIED_AT, sequence=2, condition_wait_id="wait-1"))
+    from durable_workflow.replay_clock import BusinessReplayClock
+
+    events = prefix + [_satisfied(clock, wait=wait, **extra)] + trailing
+    replay_clock = BusinessReplayClock(events, "", RUN, sequence_claim=lambda payload: payload.get("sequence"))
+    marker = object()
+    replay_clock._yielded = ((2, marker), False)  # type: ignore[assignment]
+    assert replay_clock.observe_condition_resolution(3) is True
+    assert replay_clock._pending == (None, None)
+    # Removing the field restores the legacy rule.
+    del events[len(prefix)]["payload"]["condition_wait_resolution_clock"]
+    replay_clock.observe_condition_resolution(3)
+    assert replay_clock._pending == (2, marker)
+
+
+def test_invalid_clock_evidence_through_replay_is_unavailable_after_the_wait() -> None:
+    result = _recorded(_satisfied(_clock("2026-11-01T00:00:01.000000Z")))
+    assert result["before"] == ACTIVITY_TEXT and result["after"] is None
+    assert _recorded(_satisfied(None))["after"] is None
+
+
+# Ordered input --------------------------------------------------------------
+
+
+def _ordered_history(*, marked: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    start = replay(OrderedResolutionClockProbe, [
+        {"sequence": 1, "event_type": "WorkflowStarted", "recorded_at": "2026-11-01T00:00:00.200000Z",
+         "payload": {}},
+        {"sequence": 2, "event_type": "ActivityScheduled", "recorded_at": "2026-11-01T00:00:00.300000Z",
+         "payload": {"sequence": 1, "activity_execution_id": "a", "activity_type": "clock.first"}},
+        {"sequence": 3, "event_type": "ActivityCompleted", "recorded_at": ACTIVITY,
+         "payload": {"sequence": 1, "activity_execution_id": "a", "activity_type": "clock.first",
+                     "result": serializer.envelope("done")}},
+    ], [], payload_codec="avro", allow_ordered_condition_inputs=True, author_ordered_condition_inputs=True,
+        condition_resolution_task=_task() if marked else None)
+    (opened,) = commands_to_server_commands(start.commands, "test")
+    start.close()
+    assert opened.pop("type") == "open_condition_wait"
+    assert opened["condition_wait_input_order"] == "durable_receipt_order"
+    assert ("condition_wait_resolution_clock_policy" in opened) is marked
+    opened.update(sequence=2, condition_wait_id="wait-1")
+    timer = {**opened, "timer_id": "t", "timer_kind": "condition_timeout", "delay_seconds": 30}
+    history = [
+        {"sequence": 1, "event_type": "WorkflowStarted", "recorded_at": "2026-11-01T00:00:00.200000Z",
+         "payload": {}},
+        {"sequence": 2, "event_type": "ActivityScheduled", "recorded_at": "2026-11-01T00:00:00.300000Z",
+         "payload": {"sequence": 1, "activity_execution_id": "a", "activity_type": "clock.first"}},
+        {"sequence": 3, "event_type": "ActivityCompleted", "recorded_at": ACTIVITY,
+         "payload": {"sequence": 1, "activity_execution_id": "a", "activity_type": "clock.first",
+                     "result": serializer.envelope("done")}},
+        {"sequence": 4, "event_type": "ConditionWaitOpened", "recorded_at": OPENED, "payload": opened},
+        {"sequence": 5, "event_type": "TimerScheduled", "recorded_at": OPENED, "payload": timer},
+        {"sequence": 6, "event_type": "SignalReceived", "recorded_at": "2026-11-01T00:00:03.400000Z",
+         "payload": {"workflow_command_id": "approve", "signal_name": "approval",
+                     "arguments": serializer.envelope([True])}},
+        {"sequence": 7, "event_type": "SignalApplied", "recorded_at": "2026-11-01T00:00:03.450000Z",
+         "payload": {"workflow_command_id": "approve", "signal_name": "approval"}},
+    ]
+    return history, opened
+
+
+def test_a_marked_ordered_wait_reads_its_candidate_on_its_positive_resolution() -> None:
+    history, opened = _ordered_history(marked=True)
+    task = _task(resume_source_kind="condition_input")
+    outcome = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro",
+                     allow_ordered_condition_inputs=True, pending_condition_input=(None,),
+                     condition_resolution_task=task)
+    commands = commands_to_server_commands(outcome.commands, "test")
+    assert commands[0] == {"type": "resolve_condition_wait", "condition_wait_id": "wait-1", "satisfied": True,
+                           "input_receipt_sequence": 6}
+    # The explicit resolution is the decision; no completion field is needed.
+    assert outcome.condition_wait_resolution_clock_wait_id is None
+    first = outcome.commands[-1]
+    outcome.close()
+    assert isinstance(first, CompleteWorkflow)
+    assert first.result == {"satisfied": True, "after": CANDIDATE_TEXT}
+
+    history.append({"sequence": 8, "event_type": "ConditionWaitSatisfied", "recorded_at": SATISFIED_AT,
+                    "payload": {**opened, "input_receipt_sequence": 6, "condition_wait_resolution_clock": _clock()}})
+    recorded = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro")
+    assert recorded.commands[-1].result == first.result
+    recorded.close()
+
+
+def test_an_unmarked_ordered_wait_keeps_the_value_and_rejects_a_recorded_clock() -> None:
+    history, opened = _ordered_history(marked=False)
+    outcome = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro",
+                     allow_ordered_condition_inputs=True, pending_condition_input=(None,),
+                     condition_resolution_task=_task(resume_source_kind="condition_input"))
+    assert outcome.commands[-1].result == {"satisfied": True, "after": ACTIVITY_TEXT}
+    outcome.close()
+    history.append({"sequence": 8, "event_type": "ConditionWaitSatisfied", "recorded_at": SATISFIED_AT,
+                    "payload": {**opened, "input_receipt_sequence": 6, "condition_wait_resolution_clock": _clock()}})
+    recorded = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro")
+    assert recorded.commands[-1].result == {"satisfied": True, "after": None}
+    recorded.close()
+
+
+# Worker ---------------------------------------------------------------------
+
+
+def test_the_worker_registers_the_capability_and_sends_the_confirmation() -> None:
+    from tests.test_worker import compatible_cluster_info
+
+    async def run() -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+        client = AsyncMock(spec=Client)
+        client.get_cluster_info.return_value = compatible_cluster_info()
+        client.register_worker.return_value = {"registered": True}
+        worker = Worker(client, task_queue="clock", workflows=[ResolutionClockProbe], worker_id="w-clock")
+        await worker._register()
+        capabilities = client.register_worker.call_args.kwargs["capabilities"]
+        task = {"task_id": "task-1", "workflow_type": "tests.condition-resolution-clock",
+                "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+                "history_events": _prefix(), "arguments": serializer.envelope([]), "payload_codec": "avro",
+                **_task()}
+        await worker._run_workflow_task(task)
+        confirmed = client.complete_workflow_task.call_args.kwargs
+        client.complete_workflow_task.reset_mock()
+        # A replacement worker on a lease without the candidate keeps the value.
+        replacement = Worker(client, task_queue="clock", workflows=[ResolutionClockProbe], worker_id="w-other")
+        await replacement._run_workflow_task({**task, "task_id": "task-2",
+                                              "condition_wait_resolution_clock_authoring": None,
+                                              "condition_wait_resolution_clock": None,
+                                              "condition_wait_resolution_clock_wait_id": None})
+        unconfirmed = client.complete_workflow_task.call_args.kwargs
+        return capabilities, confirmed, unconfirmed
+
+    capabilities, confirmed, unconfirmed = asyncio.run(run())
+    assert "condition_wait_resolution_clock" in capabilities
+    assert confirmed["condition_wait_resolution_clock_wait_id"] == "wait-1"
+    (echo,) = confirmed["commands"]
+    assert serializer.decode_envelope(echo["arguments"]) == [ACTIVITY_TEXT, CANDIDATE_TEXT]
+    assert "condition_wait_resolution_clock_wait_id" not in unconfirmed
+    (echo,) = unconfirmed["commands"]
+    assert serializer.decode_envelope(echo["arguments"]) == [ACTIVITY_TEXT, ACTIVITY_TEXT]
+
+
+def test_the_client_sends_the_confirmation_only_when_present() -> None:
+    async def run() -> list[dict[str, Any]]:
+        client = Client("http://server.test", token="t")
+        sent: list[dict[str, Any]] = []
+
+        async def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            sent.append(kwargs["json"])
+            return {}
+
+        client._request = request  # type: ignore[method-assign]
+        command = {"type": "complete_workflow"}
+        await client.complete_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,
+                                            commands=[command], condition_wait_resolution_clock_wait_id="wait-1")
+        await client.complete_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,
+                                            commands=[command])
+        await client.aclose()
+        return sent
+
+    confirmed, plain = asyncio.run(run())
+    assert confirmed["condition_wait_resolution_clock_wait_id"] == "wait-1"
+    assert "condition_wait_resolution_clock_wait_id" not in plain

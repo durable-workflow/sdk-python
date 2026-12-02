@@ -44,6 +44,7 @@ from tests.business_clock_workflows import (
     ParallelMixedBusinessClockWorkflow,
     ParallelTimerBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
+    ResolutionClockProbe,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
@@ -112,6 +113,11 @@ from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
 from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueAsNew
 
 FIXTURE_SCHEMA = "durable-workflow.replay-regression/v1"
+# A workflow task's condition wait resolution clock lease fields (server#1424).
+CONDITION_RESOLUTION_TASK_FIELDS = (
+    "resume_source_kind", "condition_wait_resolution_clock_authoring", "condition_wait_resolution_clock",
+    "condition_wait_resolution_clock_wait_id",
+)
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "replay_regressions"
 
 
@@ -474,6 +480,7 @@ WORKFLOWS = [
     ParallelTimerBusinessClockWorkflow,
     NativeRedriveBusinessClockWorkflow,
     PrefixedCoreTimerBusinessClockWorkflow,
+    ResolutionClockProbe,
     ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
     TolerantEntryWorkflow,
@@ -946,10 +953,18 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
                 "run_id": workflow["run_id"], "history_events": deepcopy(history),
                 "arguments": serializer.envelope(start_input, codec=payload_codec), "payload_codec": payload_codec,
                 "replay_clock": deepcopy(worker_task["replay_clock"]),
+                **{field: deepcopy(worker_task[field]) for field in CONDITION_RESOLUTION_TASK_FIELDS
+                   if field in worker_task},
             })
             client.complete_workflow_task.assert_awaited_once()
-            commands = _decode_envelopes(client.complete_workflow_task.call_args.kwargs["commands"])
+            completion = client.complete_workflow_task.call_args.kwargs
+            commands = _decode_envelopes(completion["commands"])
             assert isinstance(commands, list)
+            if any(field in worker_task for field in CONDITION_RESOLUTION_TASK_FIELDS):
+                # The completion's confirmation is part of the decision (server#1424).
+                commands.append({"type": "workflow_task_completion",
+                                 "condition_wait_resolution_clock_wait_id":
+                                     completion.get("condition_wait_resolution_clock_wait_id")})
             return commands
 
         commands = asyncio.run(run_lease(1))

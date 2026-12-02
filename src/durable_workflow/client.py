@@ -6955,6 +6955,7 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful execution of a workflow task with its emitted commands.
@@ -6963,6 +6964,8 @@ class Client:
         ``commands`` is the list of serialized commands the workflow yielded
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
+        ``condition_wait_resolution_clock_wait_id`` confirms the physical
+        condition wait a signal-resumed task satisfied (server#1424).
         """
         protected_slots: tuple[tuple[str | int, ...], ...] = ()
         expected_namespace = None
@@ -7014,6 +7017,8 @@ class Client:
             body["message_stream_waits"] = message_stream_waits
         if sticky_cache is not None:
             body["sticky_cache"] = sticky_cache
+        if condition_wait_resolution_clock_wait_id is not None:
+            body["condition_wait_resolution_clock_wait_id"] = condition_wait_resolution_clock_wait_id
         return await self._request(
             "POST", f"/worker/workflow-tasks/{task_id}/complete", worker=True, json=body,
             context="task_completion",

@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import PureWindowsPath
 from typing import Any, TypeVar, cast
 
-from . import _condition_input_order, _timeout_cleanup, replay_clock, serializer
+from . import _condition_input_order, _condition_resolution_clock, _timeout_cleanup, replay_clock, serializer
 from ._cancellation_scope import CancellationScopeHistory, scope_identity
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
@@ -1896,6 +1896,7 @@ class WaitCondition:
     timeout_seconds: int | None = None
     condition_wait_occurrence_id: str | None = None
     _ordered_inputs: bool = field(default=False, init=False, repr=False, compare=False)
+    _resolution_clock: bool = field(default=False, init=False, repr=False, compare=False)
     _cancellation_scope_id: str = field(
         default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
     )
@@ -1927,6 +1928,8 @@ class WaitCondition:
                 cmd["condition_wait_timeout_budget_seconds"] = self.timeout_seconds
         if self.condition_wait_occurrence_id is not None:
             cmd["condition_wait_occurrence_id"] = self.condition_wait_occurrence_id
+        if self._resolution_clock and _condition_resolution_clock.authorable(self):
+            cmd[_condition_resolution_clock.POLICY_FIELD] = _condition_resolution_clock.POLICY
         return cmd
 
 
@@ -3338,7 +3341,10 @@ class WorkflowContext:
         children, explicit redrive start, validated selection decisions, and
         remote groups of activities, timers and children, including mixed
         groups. A selection uses its recorded decision instant. A satisfied
-        ``wait_condition`` keeps the value read before the wait, and a
+        ``wait_condition`` keeps the value read before the wait, unless the
+        wait carries the condition wait resolution clock: then it reads the
+        instant the Server fixed for the resuming task (server#1424), and
+        invalid recorded evidence is unavailable. A
         condition timeout reads its recorded condition-timeout timer fire.
         Group success
         retains the selected event's full precision;
@@ -3457,6 +3463,7 @@ class ReplayOutcome:
     prepared_local_activity_group: PreparedLocalActivityGroup | None = None
     cancellation_scope_opening: CancellationScopeOpening | None = None
     cancellation_scope_delivery: CancellationScopeDeliveryIntent | None = None
+    condition_wait_resolution_clock_wait_id: str | None = None
 
     def __post_init__(self) -> None:
         # This ownership is not a dataclass/wire field.
@@ -4012,6 +4019,7 @@ def replay(
     author_ordered_condition_inputs: bool = False,
     pending_condition_input: tuple[int | None] | None = None,
     replay_clock_entry: Mapping[str, Any] | None = None,
+    condition_resolution_task: Mapping[str, Any] | None = None,
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -4025,6 +4033,13 @@ def replay(
     (``WorkerReplayClock`` v1, server#1156). When it validates for ``run_id``,
     ``WorkflowContext.replay_now()`` reads its ``started_at`` at ordinary
     entry; otherwise entry stays unavailable. Workers pass the task's object.
+
+    ``condition_resolution_task`` is the workflow task itself when the worker
+    registered ``condition_wait_resolution_clock`` (server#1424). Its lease
+    lets new root condition waits author ``task_start_v1``, and its offered
+    candidate becomes ``replay_now()`` after the bound wait is satisfied. The
+    outcome then names that wait in ``condition_wait_resolution_clock_wait_id``
+    for the completion. Offline replay reads the recorded clock instead.
     """
     return _replay_state(
         workflow_cls,
@@ -4052,6 +4067,7 @@ def replay(
         author_ordered_condition_inputs=author_ordered_condition_inputs,
         pending_condition_input=pending_condition_input,
         replay_clock_entry=replay_clock_entry,
+        condition_resolution_task=condition_resolution_task,
     ).outcome
 
 
@@ -5677,6 +5693,7 @@ def _replay_state(
     pending_condition_input: tuple[int | None] | None = None,
     replay_clock_entry: Mapping[str, Any] | None = None,
     replay_clock_attested: bool = True,
+    condition_resolution_task: Mapping[str, Any] | None = None,
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -5732,6 +5749,9 @@ def _replay_state(
         )
     cancellation_consumed = False
     cancellation_intent: CancellationDelivery | None = None
+    condition_resolution_offer = _condition_resolution_clock.offer(condition_resolution_task)
+    # The physical wait this task confirms satisfied (server#1424).
+    condition_resolution_confirmation: str | None = None
     scope_intent: CancellationScopeDeliveryIntent | None = None
     consumed_scope_deliveries: set[int] = set()
     workflow_id = workflow_id or _workflow_id_from_history(events)
@@ -6083,6 +6103,7 @@ def _replay_state(
             prepared_local_activity_group=prepared_local_activity_group,
             cancellation_scope_opening=cancellation_scope_opening,
             cancellation_scope_delivery=scope_intent,
+            condition_wait_resolution_clock_wait_id=condition_resolution_confirmation,
             message_stream_cursors=[
                 {"stream_name": name, "through_position": position}
                 for name, position in sorted(ctx._message_stream_cursors.items())
@@ -8337,6 +8358,9 @@ def _replay_state(
         # a later physical open's ID when duplicate chains merge (#259).
         occurrence = wait_opened[first_index].get("condition_wait_occurrence_id")
         reopened.condition_wait_occurrence_id = occurrence if isinstance(occurrence, str) and occurrence else None
+        # The occurrence's resolution clock decision is durable in its first
+        # opening; a reopen neither adds nor drops it.
+        reopened._resolution_clock = _condition_resolution_clock.marked(wait_opened[first_index])
         # A reopen sends the fingerprint its first open recorded, so a wait
         # first opened under v1 (2.14.0 and earlier) keeps v1 across the
         # upgrade and links v1 to v1, never v1 to v2 (#258).
@@ -9294,6 +9318,11 @@ def _replay_state(
                         and author_ordered_condition_inputs
                         and cmd.timeout_seconds is not None
                     )
+                    # The first physical opening records the occurrence's
+                    # resolution clock decision; its reopens keep it.
+                    cmd._resolution_clock = (
+                        condition_resolution_offer.authoring and _condition_resolution_clock.authorable(cmd)
+                    )
                     pending.append(cmd)
                     return _state(pending)
                 # Terminal cleanup may only skip a later open after this
@@ -9366,8 +9395,20 @@ def _replay_state(
                                 _release_ordered_condition_receivers(opened_id)
                                 terminal_condition_reopen_cmd = None
                                 # The worker writes an ordered resolution at
-                                # completion; its time is never a boundary.
-                                ctx._business_clock.keep_condition_prior()
+                                # completion. Only a marked wait's positive
+                                # resolution carries the instant its task
+                                # offered; otherwise the value is kept.
+                                opening_index = wait_opened_event_indexes[wait_yield_count]
+                                if resolution_value is not True:
+                                    ctx._business_clock.keep_condition_prior()
+                                elif ordered_wait.settled is None:
+                                    ctx._business_clock.observe_condition_candidate(
+                                        opening_index,
+                                        condition_resolution_offer.candidate(opened_id)
+                                        if _condition_resolution_clock.marked(opened) else None,
+                                    )
+                                else:
+                                    ctx._business_clock.observe_condition_resolution(opening_index)
                                 next_value = resolution_value
                                 wait_yield_count += 1
                                 break
@@ -9430,9 +9471,12 @@ def _replay_state(
                         )
                         terminal_condition_chain_first = wait_opened[first_open_index]
                         terminal_condition_chain_current = opened
-                        # A satisfaction is recorded when the resuming task
-                        # completes, after this code ran: keep the prior value.
-                        ctx._business_clock.keep_condition_prior()
+                        # The settlement is recorded when the resuming task
+                        # completes, after this code ran. Only its versioned
+                        # resolution clock is a boundary; legacy keeps the value.
+                        ctx._business_clock.observe_condition_resolution(
+                            wait_opened_event_indexes[wait_yield_count] if opened is not None else None,
+                        )
                         next_value = True
                         wait_yield_count += 1
                         break
@@ -9444,9 +9488,28 @@ def _replay_state(
                         )
                         terminal_condition_chain_first = wait_opened[first_open_index]
                         terminal_condition_chain_current = opened
-                        # A satisfaction is recorded when the resuming task
-                        # completes, after this code ran: keep the prior value.
-                        ctx._business_clock.keep_condition_prior()
+                        # This task satisfies the wait. A marked wait on a
+                        # signal-resumed lease confirms it, and reads the
+                        # instant the task offered for exactly this wait.
+                        # Only the first execution past the wait confirms:
+                        # code a previous task ran after it kept the value.
+                        live_opening = wait_opened_event_indexes[wait_yield_count] if opened is not None else None
+                        live_id = opened.get("condition_wait_id") if opened is not None else None
+                        live_sequence = _workflow_sequence(opened) if opened is not None else None
+                        if (
+                            not ctx._business_clock.observe_condition_resolution(live_opening)
+                            and live_opening is not None and opened is not None and isinstance(live_id, str)
+                            and live_sequence is not None
+                            and not has_reopened_same_wait and _condition_resolution_clock.marked(opened)
+                            and condition_resolution_offer.confirms(live_id)
+                            and not any(
+                                step.workflow_sequence > live_sequence for step in _unconsumed_recorded_steps()
+                            )
+                        ):
+                            condition_resolution_confirmation = live_id
+                            ctx._business_clock.observe_condition_candidate(
+                                live_opening, condition_resolution_offer.candidate(live_id),
+                            )
                         next_value = True
                         wait_yield_count += 1
                         break

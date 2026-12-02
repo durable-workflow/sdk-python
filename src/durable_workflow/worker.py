@@ -42,7 +42,14 @@ from typing import Annotated, Any, Concatenate, Literal, ParamSpec, TypeVar, Uni
 
 import httpx
 
-from . import _condition_input_order, _continue_as_new, _parallel_group_policy, _timeout_cleanup, serializer
+from . import (
+    _condition_input_order,
+    _condition_resolution_clock,
+    _continue_as_new,
+    _parallel_group_policy,
+    _timeout_cleanup,
+    serializer,
+)
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
     ActivityLeaseAuthority,
@@ -1939,6 +1946,8 @@ class Worker:
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
         if self._ordered_condition_inputs_supported:
             capabilities.append(_condition_input_order.CAPABILITY)
+        # This worker authors, confirms and replays resolution clocks (server#1424).
+        capabilities.append(_condition_resolution_clock.CAPABILITY)
         capabilities.extend(
             capability for capability in self.capabilities
             if capability not in {
@@ -2400,6 +2409,7 @@ class Worker:
                     author_ordered_condition_inputs=task.get(_condition_input_order.AUTHORING) is True,
                     pending_condition_input=pending_condition_input,
                     replay_clock_entry=task.get("replay_clock"),
+                    condition_resolution_task=task,
                 )
                 if outcome.cancellation_scope_delivery is not None:
                     if outcome.commands:
@@ -3613,6 +3623,7 @@ class Worker:
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
                 payload_protection=payload_protection,
+                condition_wait_resolution_clock_wait_id=outcome.condition_wait_resolution_clock_wait_id,
             )
         except ContinueAsNewTargetUnsupported as error:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
@@ -3654,6 +3665,7 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         try:
             await self._send_workflow_task_completion(
@@ -3665,6 +3677,7 @@ class Worker:
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
                 payload_protection=payload_protection,
+                condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
             )
         except WorkflowTaskCompletionTooLarge as error:
             if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
@@ -3679,6 +3692,7 @@ class Worker:
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
                         payload_protection=payload_protection,
+                        condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
                     )
                     return
                 except WorkflowTaskCompletionTooLarge as still_too_large:
@@ -3746,6 +3760,7 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
+        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
 
@@ -3768,6 +3783,10 @@ class Worker:
         while True:
             try:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
+                if condition_wait_resolution_clock_wait_id is not None:
+                    completion_kwargs["condition_wait_resolution_clock_wait_id"] = (
+                        condition_wait_resolution_clock_wait_id
+                    )
                 if protected_completion is not None:
                     completion_kwargs["_protected_completion"] = protected_completion
                 await self.client.complete_workflow_task(

@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Workers register `condition_wait_resolution_clock`. On a lease that allows
+  it, a new root `wait_condition` records the `task_start_v1` policy, and its
+  reopens keep the first opening's choice. When a signal-resumed task satisfies
+  that wait, the worker confirms the exact wait on the completion and
+  `ctx.replay_now()` reads the instant the task offered for it. Replay reads
+  the same instant from `ConditionWaitSatisfied`. A marked receipt-ordered wait
+  uses the candidate on its positive resolution. A satisfaction without the
+  clock keeps the previous value as before. Invalid recorded evidence makes
+  portable time unavailable. (durable-workflow/.github#525, server#1424)
+
 ## [2.31.0]
 
 ### Added
