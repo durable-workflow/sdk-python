@@ -647,7 +647,35 @@ def _is_final_query_task_rejection(error: BaseException) -> bool:
     )
 
 
+def _resolution_clock_refusal(error: BaseException | None) -> bool:
+    """Whether a refusal (or its cause) is a ``condition_wait_resolution_clock_*`` decision.
+
+    Native records any workflow-task failure report as a replay failure that
+    blocks the run until repair, so these refusals are never reported: the
+    claim is left to its lease and the task is delivered again.
+    """
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, _ConditionClockRequiresCompletion):
+            return True
+        if isinstance(error, ServerError):
+            reason = error.reason()
+            if isinstance(reason, str) and "condition_wait_resolution_clock" in reason:
+                return True
+        if isinstance(error, InvalidArgument) and (
+            "condition_wait_resolution_clock" in str(error)
+            or (isinstance(error.errors, Mapping)
+                and any("condition_wait_resolution_clock" in str(key) for key in error.errors))
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
+    if _resolution_clock_refusal(error):
+        return False
     # The run already failed with a structural-limit failure. A workflow-task
     # failure would retry the same oversized completion or block replay.
     if isinstance(error, WorkflowTaskCompletionTooLarge):
@@ -3520,6 +3548,12 @@ class Worker:
                 log.warning("failed to report replay Avro-missing failure: %s", fe)
             return None
         except Exception as e:
+            if _resolution_clock_refusal(e):
+                # Claim work refused by the resolution clock fence: never a
+                # replay failure, which Native would block until repair.
+                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
+                            "refusal: %s", task_id, e)
+                return None
             log.exception("replay failed")
             failure_details = (
                 {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
@@ -3728,6 +3762,10 @@ class Worker:
                     )
                 except Exception as report_error:
                     log.warning("failed to report workflow task %s waiting for history: %s", task_id, report_error)
+                return None
+            if _resolution_clock_refusal(e):
+                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
+                            "refusal: %s", task_id, e)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):

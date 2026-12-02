@@ -685,7 +685,7 @@ _REFUSALS = [
 
 @pytest.mark.parametrize("refusal", _REFUSALS, ids=lambda error: getattr(error, "body", {}).get("reason", "422")
                          if isinstance(error, ServerError) else "invalid_confirmation")
-def test_a_refused_task_releases_its_claim_and_the_worker_keeps_polling(
+def test_a_refused_task_is_left_to_its_lease_unreported_and_the_worker_keeps_polling(
     refusal: Exception, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from durable_workflow import worker as worker_module
@@ -733,9 +733,10 @@ def test_a_refused_task_releases_its_claim_and_the_worker_keeps_polling(
     # The two tasks run concurrently, so only the set of completions is fixed.
     completed = sorted(call.kwargs["task_id"] for call in client.complete_workflow_task.await_args_list)
     assert completed == ["later", "refused"]
-    # The refused claim is released for a retry; the worker never stopped.
-    released = [call.kwargs["task_id"] for call in client.fail_workflow_task.await_args_list]
-    assert released == ["refused"]
+    # Native treats any failure report as a replay failure that blocks the run
+    # until repair. A refused claim is abandoned to its lease instead: nothing
+    # is reported, the Server delivers the task again, and polling continues.
+    client.fail_workflow_task.assert_not_awaited()
 
 
 @activity.defn(name="tests.condition-resolution-clock.local")
@@ -787,3 +788,35 @@ def test_a_refused_local_preparation_runs_inline_and_completes_with_the_confirma
     assert completion["condition_wait_resolution_clock_wait_id"] == "wait-1"
     assert [command["type"] for command in completion["commands"]] == ["record_local_activity", "complete_workflow"]
     assert serializer.decode_envelope(completion["commands"][-1]["result"]) == CANDIDATE_TEXT
+
+
+def test_a_refusal_from_claim_work_is_abandoned_not_reported_as_a_replay_failure() -> None:
+    # A refusal raised while the claim does retained work (here a prepared
+    # local activity that is not the requires-completion case) is never sent
+    # as a workflow-task failure either.
+    from durable_workflow.worker import _resolution_clock_refusal
+
+    async def run() -> AsyncMock:
+        client = AsyncMock(spec=Client)
+        client.prepared_local_activity_operation.side_effect = ServerError(
+            409, {"reason": "condition_wait_resolution_clock_wait_mismatch"},
+        )
+        worker = Worker(client, task_queue="clock", workflows=[LocalAfterWait], activities=[local_echo],
+                        worker_id="w-claim-work")
+        worker._prepared_local_activities_supported = True
+        assert await worker._run_workflow_task({
+            "task_id": "task-claim-work", "workflow_type": "tests.condition-resolution-clock-local",
+            "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+            "history_events": _numbered(_prefix()), "arguments": serializer.envelope([]),
+            "payload_codec": "avro", **_task(),
+        }) is None
+        return client
+
+    client = asyncio.run(run())
+    client.fail_workflow_task.assert_not_awaited()
+    client.complete_workflow_task.assert_not_awaited()
+    chained = RuntimeError("wrapped")
+    chained.__cause__ = ServerError(409, {"reason": "condition_wait_resolution_clock_authoring_required"})
+    assert _resolution_clock_refusal(chained)
+    assert not _resolution_clock_refusal(ServerError(409, {"reason": "task_not_leased"}))
+    assert not _resolution_clock_refusal(InvalidArgument("bad", {"commands": ["required"]}))
