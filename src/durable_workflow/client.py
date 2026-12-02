@@ -7040,6 +7040,7 @@ class Client:
         failure_type: str | None = None,
         stack_trace: str | None = None,
         failure_reason: str | None = None,
+        failure_sequence: int | None = None,
     ) -> Any:
         """Report a workflow task failure without closing the run.
 
@@ -7058,6 +7059,11 @@ class Client:
             failure["type"] = failure_type
         if failure_reason is not None:
             failure["reason"] = failure_reason
+        if failure_sequence is not None:
+            # The history sequence of the event the failure concerns.
+            if type(failure_sequence) is not int or not 0 < failure_sequence <= 2**63 - 1:
+                raise ValueError("failure_sequence must be a history sequence from 1 to 2**63 - 1")
+            failure["sequence"] = failure_sequence
         if stack_trace is not None:
             failure["stack_trace"] = stack_trace
         body: dict[str, Any] = {

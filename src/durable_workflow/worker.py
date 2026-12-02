@@ -124,6 +124,7 @@ from .errors import (
     NonDeterministicReplayError,
     NonRetryableError,
     PayloadProtectionError,
+    PayloadTypeMismatch,
     QueryFailed,
     QueryTaskAuthorityLost,
     ServerError,
@@ -3466,16 +3467,24 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                 )
-            except NonDeterministicReplayError as exc:
+            except (NonDeterministicReplayError, PayloadTypeMismatch) as exc:
                 log.exception("workflow update task %s replay failed for run %s", task_id, run_id)
+                mismatch: dict[str, Any] = {}
+                update_message = f"workflow replay failed before update {update_id!r}: {exc}"
+                if isinstance(exc, PayloadTypeMismatch):
+                    update_message = f"workflow task faulted before update {update_id!r}: {exc}"
+                    mismatch["failure_reason"] = exc.reason
+                    if exc.history_sequence is not None:
+                        mismatch["failure_sequence"] = exc.history_sequence
                 try:
                     await self.client.fail_workflow_task(
                         task_id=task_id,
                         lease_owner=self.worker_id,
                         workflow_task_attempt=attempt,
-                        message=f"workflow replay failed before update {update_id!r}: {exc}",
+                        message=update_message,
                         failure_type=type(exc).__name__,
                         stack_trace=None,
+                        **mismatch,
                     )
                 except Exception as failure_error:
                     log.warning("failed to report update replay failure: %s", failure_error)
@@ -3566,15 +3575,25 @@ class Worker:
                             "refusal: %s", task_id, e)
                 return None
             log.exception("replay failed")
-            failure_details = (
+            failure_details: dict[str, Any] = (
                 {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
             )
+            message = f"replay failed: {e}"
+            if isinstance(e, PayloadTypeMismatch):
+                # Fenced task fault: the run waits for a compatible worker. The
+                # message is not worded as a replay failure, which a runtime
+                # may treat as a replay block needing repair instead of an
+                # ordinary task retry (durable-workflow/.github#546).
+                message = str(e)
+                failure_details = {"failure_reason": e.reason}
+                if e.history_sequence is not None:
+                    failure_details["failure_sequence"] = e.history_sequence
             try:
                 await self.client.fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
-                    message=f"replay failed: {e}",
+                    message=message,
                     failure_type=type(e).__name__,
                     stack_trace=None if isinstance(e, NonDeterministicReplayError) else traceback.format_exc(),
                     **failure_details,

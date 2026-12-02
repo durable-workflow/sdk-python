@@ -1364,6 +1364,29 @@ class NonRetryableError(DurableWorkflowError):
         self.__cause__ = cause
 
 
+class PayloadTypeMismatch(DurableWorkflowError):
+    """A recorded result cannot bind to the declared ``result_type``; the workflow task faults.
+
+    Raised by the replayer, never thrown into workflow code. Delivering a
+    catchable binding error would let workflow code branch on it and record
+    commands that a compatible worker could not reproduce. The worker reports
+    a fenced workflow-task failure instead, with ``reason`` and the recorded
+    result event's history ``sequence``, so a compatible worker can resume the
+    original run. The :class:`TypedValueError` that names the field path is the
+    exception's ``__cause__``.
+    """
+
+    reason = "payload_type_mismatch"
+
+    def __init__(self, workflow_sequence: int, history_sequence: int | None, error: BaseException) -> None:
+        super().__init__(
+            f"the recorded result for workflow sequence {workflow_sequence} cannot bind to its declared "
+            f"result type: {error}. Run this workflow on a build whose result_type accepts the recorded value."
+        )
+        self.workflow_sequence = workflow_sequence
+        self.history_sequence = history_sequence
+
+
 class TypedValueError(NonRetryableError, TypeError):
     """A payload value does not match the receiver's declared type.
 

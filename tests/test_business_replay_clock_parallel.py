@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError, TypedValueError
+from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError, PayloadTypeMismatch, TypedValueError
 from durable_workflow.replay_clock_math import canonical_milliseconds, from_canonical_milliseconds
 from durable_workflow.workflow import WorkflowContext, query_state, replay
 from tests.business_clock_workflows import (
@@ -612,16 +612,18 @@ def test_recorded_local_group_remains_explicitly_unqualified() -> None:
     assert result(fixture["history"], Local) == (["fast-value", "fast-value"], None)
 
 
-def test_typed_adapter_failure_cannot_claim_a_successful_group_clock() -> None:
+def test_typed_adapter_failure_faults_the_task_before_any_group_clock_is_claimed() -> None:
     class Typed:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
             try:
                 yield [ctx.schedule_activity("group.0", [], result_type=int), ctx.schedule_activity("group.1", [])]
             except TypedValueError:
-                return clock_text(ctx)
-            raise AssertionError("the original typed-value error was not delivered")
+                raise AssertionError("a result-binding mismatch reached workflow code") from None
+            raise AssertionError("the mismatched result was delivered")
 
-    assert result(history(), Typed) is None
+    # sdk-python#421: the workflow task faults; workflow code never observes the group.
+    with pytest.raises(PayloadTypeMismatch):
+        result(history(), Typed)
 
 
 def test_a_later_independent_scalar_boundary_recovers_query_authority_after_a_group() -> None:

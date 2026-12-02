@@ -11,6 +11,7 @@ from durable_workflow.errors import (
     ActivityFailed,
     ChildWorkflowFailed,
     NonDeterministicReplayError,
+    PayloadTypeMismatch,
     QueryFailed,
     TypedValueError,
     UpdateValidationFailed,
@@ -324,7 +325,7 @@ def test_draft_consumer_does_not_resolve_a_group_from_run_close_settlement() -> 
     state.outcome.close()
 
 
-def test_typed_success_decoding_errors_are_raised_at_the_group_yield() -> None:
+def test_typed_success_decoding_errors_fault_the_task_at_the_group_yield() -> None:
     @workflow.defn(name="tests.parallel-policy-typed-failure")
     class Typed:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -338,7 +339,10 @@ def test_typed_success_decoding_errors_are_raised_at_the_group_yield() -> None:
         payload = deepcopy(history[index + 1]["payload"])
         payload["result"] = serializer.encode("not-an-int", codec="avro")
         history.append({"event_type": "ActivityCompleted", "payload": payload})
-    assert draft_replay(history, Typed).commands[0].result == "handled"
+    # sdk-python#421: the binding mismatch faults the task instead of reaching the except.
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        draft_replay(history, Typed)
+    assert fault.value.reason == "payload_type_mismatch"
 
 
 def test_nested_groups_propagate_without_waiting_for_open_members() -> None:

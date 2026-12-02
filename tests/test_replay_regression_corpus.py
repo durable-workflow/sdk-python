@@ -18,6 +18,7 @@ from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution,
 from durable_workflow.errors import (
     DurableWorkflowError,
     NonDeterministicReplayError,
+    PayloadTypeMismatch,
     WorkflowCancelled,
     WorkflowPayloadDecodeError,
 )
@@ -97,7 +98,7 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_typed_values import TypedActivityResultsWorkflow
+from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
 from tests.test_update_signal_condition_replay import (
     PostConditionReceiversWorkflow,
@@ -554,6 +555,7 @@ WORKFLOWS = [
     RemainingTimeoutApproval,
     OrphanedDuplicateDecision,
     TypedActivityResultsWorkflow,
+    CatchesMismatchWorkflow,
     TypedOnboarding,
     TypedTerminalResult,
     FingerprintApproval,
@@ -1201,6 +1203,16 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         if expected_replay_error.get("type") == "LocalActivityExecutionAborted":
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
+            return
+        if expected_replay_error.get("type") == "PayloadTypeMismatch":
+            with pytest.raises(PayloadTypeMismatch, match=message) as mismatch:
+                _execute_fixture(fixture)
+            assert mismatch.value.reason == "payload_type_mismatch"
+            assert mismatch.value.workflow_sequence == expected_replay_error["workflow_sequence"]
+            history = fixture["history"]
+            assert [event.get("sequence") for event in history if event["event_type"] == "ActivityCompleted"
+                    and event["payload"].get("sequence") == mismatch.value.workflow_sequence] == [
+                mismatch.value.history_sequence]
             return
         assert expected_replay_error.get("type") == "NonDeterministicReplayError"
         workflow_sequence = expected_replay_error.get("workflow_sequence")
