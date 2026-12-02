@@ -820,3 +820,58 @@ def test_a_refusal_from_claim_work_is_abandoned_not_reported_as_a_replay_failure
     assert _resolution_clock_refusal(chained)
     assert not _resolution_clock_refusal(ServerError(409, {"reason": "task_not_leased"}))
     assert not _resolution_clock_refusal(InvalidArgument("bad", {"commands": ["required"]}))
+
+
+@workflow.defn(name="tests.condition-resolution-clock-scope")
+class ScopeAfterWait:
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self, outcome: str = "ok") -> None:
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("clock.first", [])
+        yield ctx.wait_condition(lambda: self.ready, key="approval")
+        return (yield from ctx.cancellation_scope(lambda: "scoped"))
+
+
+def _scope_worker(refusal: Exception) -> tuple[AsyncMock, Worker]:
+    client = AsyncMock(spec=Client)
+    client.open_cancellation_scope_on_claim.side_effect = refusal
+    worker = Worker(client, task_queue="clock", workflows=[ScopeAfterWait], worker_id="w-scope")
+    worker._allow_cancellation_scope_authoring = True
+    worker._cooperative_cancellation_supported = True
+    return client, worker
+
+
+def _scope_task(**overrides: Any) -> dict[str, Any]:
+    return {"task_id": "task-scope", "workflow_type": "tests.condition-resolution-clock-scope",
+            "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+            "history_events": _numbered(_prefix()), "arguments": serializer.envelope([]),
+            "payload_codec": "avro", **_task(**overrides)}
+
+
+@pytest.mark.parametrize("reason", [
+    "condition_wait_resolution_clock_wait_mismatch", "condition_wait_resolution_clock_authoring_required",
+])
+def test_a_scope_opening_refused_by_the_clock_fence_is_abandoned_not_reported(reason: str) -> None:
+    # The refusal escapes _replay_workflow_claim from retained claim work, not
+    # from a local activity, so only the replay-failure guard can catch it.
+    client, worker = _scope_worker(ServerError(409, {"reason": reason}))
+    assert asyncio.run(worker._run_workflow_task(_scope_task())) is None
+    client.open_cancellation_scope_on_claim.assert_awaited_once()
+    client.fail_workflow_task.assert_not_awaited()
+    client.complete_workflow_task.assert_not_awaited()
+
+
+def test_a_scope_opening_that_requires_completion_sends_the_confirmation_alone() -> None:
+    client, worker = _scope_worker(
+        ServerError(409, {"reason": "condition_wait_resolution_clock_requires_completion"}),
+    )
+    asyncio.run(worker._run_workflow_task(_scope_task()))
+    client.fail_workflow_task.assert_not_awaited()
+    completion = client.complete_workflow_task.call_args.kwargs
+    assert completion["commands"] == []
+    assert completion["condition_wait_resolution_clock_wait_id"] == "wait-1"
