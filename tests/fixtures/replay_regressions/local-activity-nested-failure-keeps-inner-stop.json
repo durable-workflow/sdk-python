@@ -1,0 +1,45 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "local-activity-nested-failure-keeps-inner-stop",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.local-nested-activity-failure",
+    "input": [
+      "retryable_outer_classification_keeps_inner_stop"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "local_nested_failure",
+        "first_and_cold": {
+          "type": "ledger.period_closed",
+          "message": "The ledger period is closed",
+          "non_retryable": true,
+          "attempts": 1
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "local_nested_failure",
+      "first_and_cold": {
+        "type": "ledger.period_closed",
+        "message": "The ledger period is closed",
+        "non_retryable": true,
+        "attempts": 1
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#415",
+    "shared_fixture": "durable-workflow/.github#543 conformance/failures/failure-envelope-v1.json case retryable_outer_classification_keeps_inner_stop",
+    "observation": "A retryable ActivityFailure wrapping a non-retryable inner ActivityFailure must report the inner type and message and stay non-retryable. Python 2.33.0 reported the outer type and retried. The runner checks the local report, first observation, and a replay that never invokes the callback."
+  }
+}

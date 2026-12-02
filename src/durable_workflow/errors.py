@@ -1317,9 +1317,21 @@ class ActivityCancelled(BaseException):
 
 
 class ActivityFailure(DurableWorkflowError):
-    """An application failure carrying a portable activity retry type."""
+    """An application failure carrying a portable activity retry type.
 
-    def __init__(self, failure_type: str, message: str, *, non_retryable: bool = False) -> None:
+    ``details`` is an optional payload value reported with a remote activity
+    failure. ``None`` means no details.
+
+    When classified failures are nested through explicit cause chaining
+    (``raise ... from error``), the innermost :class:`ActivityFailure` or
+    :class:`NonRetryableError` supplies the reported type, message and
+    details. The failure is non-retryable if any classified layer is, so a
+    wrapper can stop retries but cannot re-enable them.
+    """
+
+    def __init__(
+        self, failure_type: str, message: str, *, non_retryable: bool = False, details: Any = None,
+    ) -> None:
         if not isinstance(failure_type, str):
             raise TypeError("activity failure type must be a string")
         if not isinstance(non_retryable, bool):
@@ -1336,6 +1348,7 @@ class ActivityFailure(DurableWorkflowError):
         super().__init__(message)
         self.failure_type = failure_type
         self.non_retryable = non_retryable
+        self.details = details
 
 
 class NonRetryableError(DurableWorkflowError):

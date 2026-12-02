@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from .errors import ActivityFailure, FailureReportTooLarge, NonRetryableError
+from .errors import ActivityCancelled, ActivityFailure, FailureReportTooLarge, NonRetryableError
 
 MESSAGE_BYTES = 62 * 1024
 STACK_BYTES = 128 * 1024
@@ -32,10 +32,61 @@ def exception_message(error: BaseException, *, fallback: str | None = None) -> s
     return message if message.strip() else fallback or type(error).__name__
 
 
-def activity_failure_identity(error: BaseException) -> tuple[str, bool]:
+_CLASSIFIED_CAUSE_DEPTH = 64
+
+
+@dataclass(frozen=True)
+class ActivityFailureClassification:
+    """The portable application failure an activity reports.
+
+    ``source`` is the exception that supplies the message: the innermost
+    classified layer, or the raised exception when no layer is classified.
+    """
+
+    failure_type: str
+    non_retryable: bool
+    source: BaseException
+    details: Any = None
+    classified: bool = False
+
+
+def _classified_layer(error: BaseException) -> tuple[str, bool, Any] | None:
     if isinstance(error, ActivityFailure):
-        return error.failure_type, error.non_retryable
-    return type(error).__name__, isinstance(error, NonRetryableError)
+        return error.failure_type, error.non_retryable, error.details
+    if isinstance(error, NonRetryableError):
+        return type(error).__name__, True, None
+    return None
+
+
+def classify_activity_failure(error: BaseException) -> ActivityFailureClassification:
+    """Classify an activity failure through its explicit cause chain.
+
+    Only ``raise ... from cause`` links count, like an explicit wrapper in the
+    other SDKs; implicit exception context does not. The innermost classified
+    layer supplies the type, message and details. Any classified layer can set
+    ``non_retryable``, and no layer can clear it. Cancellation is not unwrapped.
+    """
+    layers: list[tuple[BaseException, tuple[str, bool, Any]]] = []
+    if not isinstance(error, ActivityCancelled):
+        seen: set[int] = set()
+        current: BaseException | None = error
+        while current is not None and id(current) not in seen and len(seen) < _CLASSIFIED_CAUSE_DEPTH:
+            seen.add(id(current))
+            layer = _classified_layer(current)
+            if layer is not None:
+                layers.append((current, layer))
+            current = current.__cause__
+    if not layers:
+        return ActivityFailureClassification(type(error).__name__, False, error)
+    source, (failure_type, _, details) = layers[-1]
+    return ActivityFailureClassification(
+        failure_type, any(layer[1] for _, layer in layers), source, details, classified=True,
+    )
+
+
+def activity_failure_identity(error: BaseException) -> tuple[str, bool]:
+    classification = classify_activity_failure(error)
+    return classification.failure_type, classification.non_retryable
 
 
 def encoded_json(value: Any) -> bytes:
