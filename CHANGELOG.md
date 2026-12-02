@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change:** a recorded activity or child-workflow result that
+  cannot bind to its declared `result_type` now faults the workflow task
+  instead of raising a catchable `TypedValueError` at the `yield` (#421,
+  durable-workflow/.github#546). This applies to single calls, parallel
+  groups and `ctx.select`. The worker sends a fenced workflow-task failure with
+  `failure.reason = "payload_type_mismatch"` and `failure.sequence`, the history
+  sequence of the recorded result event. The run keeps waiting, and a worker
+  whose `result_type` accepts the value resumes the original run. Workflow
+  code can no longer branch on a failed binding and record commands that a
+  corrected worker would not reproduce on replay.
+  - **Upgrade note:** remove `except TypedValueError` blocks around
+    `result_type` yields; they no longer run. If a result is legitimately
+    optional, declare `result_type=T | None`. If its shape varies, declare
+    `Any` and inspect the value. A selection winner whose result cannot bind no
+    longer appears as `SelectionResult.failure`.
+  - Argument encoding, `typed=True` handler arguments and client-side
+    `handle.result(result_type=...)` are unchanged.
+- `PayloadTypeMismatch` is exported for worker logs and diagnostics, and
+  `Client.fail_workflow_task` accepts `failure_sequence`.
+
 ### Added
 
 - `ActivityFailure` accepts `details=`, a payload value reported with a remote

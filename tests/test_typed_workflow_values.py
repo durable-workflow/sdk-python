@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import TypedValueError, serializer, workflow
+from durable_workflow import PayloadTypeMismatch, TypedValueError, serializer, workflow
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     CompleteUpdate,
@@ -209,7 +209,7 @@ def test_worker_batch_preserves_typed_terminal_wire_contract(
     assert (command.arguments if isinstance(command, ContinueAsNew) else command.result) is authored
 
 
-def test_a_child_result_type_mismatch_is_raised_at_the_yield() -> None:
+def test_a_child_result_type_mismatch_faults_the_task() -> None:
     @workflow.defn(name="tests.typed.child-mismatch")
     class ChildMismatch:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -221,8 +221,12 @@ def test_a_child_result_type_mismatch_is_raised_at_the_yield() -> None:
 
     history = [event for event in corpus()["history"] if event["event_type"] in {
         "WorkflowStarted", "ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted"}]
-    (command,) = replay(ChildMismatch, history, [], payload_codec="avro").commands
-    assert command == CompleteWorkflow({"path": "child workflow result", "detail": "got object"})
+    # sdk-python#421: child results follow the same rule as activity results.
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(ChildMismatch, history, [], payload_codec="avro")
+    assert fault.value.workflow_sequence == 1
+    assert isinstance(fault.value.__cause__, TypedValueError)
+    assert (fault.value.__cause__.path, fault.value.__cause__.detail) == ("child workflow result", "got object")
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import NonRetryableError, TypedValueError, activity, serializer, workflow
+from durable_workflow import NonRetryableError, PayloadTypeMismatch, TypedValueError, activity, serializer, workflow
 from durable_workflow._typed_values import from_payload_value, to_payload_value, validate_annotation
 from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, WorkflowContext, replay
 
@@ -340,9 +340,15 @@ class CatchesMismatchWorkflow:
         return "decoded"
 
 
-def test_a_result_type_mismatch_is_raised_at_the_yield() -> None:
-    outcome = replay(CatchesMismatchWorkflow, corpus_history()[:3], [], payload_codec="avro")
-    assert list(outcome.commands) == [CompleteWorkflow({"path": "activity result", "expected": "list[Item]"})]
+def test_a_result_type_mismatch_faults_the_task_even_when_workflow_code_catches() -> None:
+    # sdk-python#421: never delivered at the yield, so workflow code cannot branch on it.
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(CatchesMismatchWorkflow, corpus_history()[:3], [], payload_codec="avro")
+    assert (fault.value.reason, fault.value.workflow_sequence, fault.value.history_sequence) == (
+        "payload_type_mismatch", 1, 3,
+    )
+    assert isinstance(fault.value.__cause__, TypedValueError)
+    assert (fault.value.__cause__.path, fault.value.__cause__.expected) == ("activity result", "list[Item]")
 
 
 @workflow.defn(name="tests.typed.parallel-mismatch")
@@ -357,11 +363,12 @@ class ParallelMismatchWorkflow:
         return "decoded"
 
 
-def test_a_parallel_member_mismatch_is_raised_at_the_group_yield() -> None:
-    outcome = replay(ParallelMismatchWorkflow, corpus_history(), [], payload_codec="avro")
-    assert list(outcome.commands) == [
-        CompleteWorkflow({"first": "o-1", "path": "activity result", "detail": "got integer"}),
-    ]
+def test_a_parallel_member_mismatch_faults_the_task() -> None:
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(ParallelMismatchWorkflow, corpus_history(), [], payload_codec="avro")
+    assert (fault.value.workflow_sequence, fault.value.history_sequence) == (3, 6)
+    assert isinstance(fault.value.__cause__, TypedValueError)
+    assert fault.value.__cause__.detail == "got integer"
 
 
 def _selection_history() -> list[dict[str, Any]]:
@@ -409,9 +416,34 @@ def test_selection_members_are_decoded_to_their_result_type() -> None:
     })
 
 
-def test_a_selection_mismatch_is_the_winner_failure_and_raised_at_a_handle_await() -> None:
-    (command,) = replay(MismatchedSelectionWorkflow, _selection_history(), [], payload_codec="avro").commands
-    assert command == CompleteWorkflow({"winner": "fast", "winner_detail": "got object", "slow_detail": "got object"})
+def test_a_selection_winner_mismatch_faults_the_task() -> None:
+    # The committed winner's result cannot bind: no SelectionResult reaches workflow code.
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(MismatchedSelectionWorkflow, _selection_history(), [], payload_codec="avro")
+    assert fault.value.workflow_sequence == 2
+    assert isinstance(fault.value.__cause__, TypedValueError)
+    assert fault.value.__cause__.detail == "got object"
+
+
+@workflow.defn(name="tests.typed.selection-handle-mismatch")
+class MismatchedHandleWorkflow:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        selected = yield ctx.select({
+            "slow": ctx.schedule_activity("slow-activity", [], result_type=int),
+            "fast": ctx.schedule_activity("fast-activity", [], result_type=Item),
+        })
+        try:
+            yield selected.handles["slow"].await_result()
+        except TypedValueError:
+            return "caught"
+        return "decoded"
+
+
+def test_a_selection_handle_mismatch_faults_the_task() -> None:
+    with pytest.raises(PayloadTypeMismatch) as fault:
+        replay(MismatchedHandleWorkflow, _selection_history(), [], payload_codec="avro")
+    assert fault.value.workflow_sequence == 1
+    assert isinstance(fault.value.__cause__, TypedValueError)
 
 
 # Redaction and refusal follow-ups from the #247 review.

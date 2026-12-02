@@ -81,6 +81,7 @@ from .errors import (
     NexusOperationFailed,
     NonDeterministicReplayError,
     PayloadProtectionError,
+    PayloadTypeMismatch,
     QueryFailed,
     ReplayClockUnavailable,
     SagaCompensationFailed,
@@ -2854,9 +2855,12 @@ class WorkflowContext:
         annotation (the types :func:`durable_workflow.activity.defn` lists for
         ``typed=True``), in single calls, parallel groups and selections. It
         changes only the value this workflow receives; history keeps the
-        neutral payload. A result that does not match raises
-        :class:`~durable_workflow.errors.TypedValueError` at this yield, where
-        workflow code can catch it.
+        neutral payload. A recorded result that does not match is never
+        delivered to workflow code: the workflow task faults with
+        :class:`~durable_workflow.errors.PayloadTypeMismatch` (reason
+        ``payload_type_mismatch``) and the run waits for a worker whose
+        ``result_type`` accepts the value. Declare ``T | None`` or ``Any`` for
+        results that are legitimately optional or vary in shape.
         """
         return ScheduleActivity(
             activity_type=activity_type,
@@ -4243,7 +4247,7 @@ def apply_update(
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
         )
-    except NonDeterministicReplayError:
+    except (NonDeterministicReplayError, PayloadTypeMismatch):
         raise
     except Exception as exc:
         return _fail_update_from_exception(
@@ -6118,6 +6122,23 @@ def _replay_state(
 
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
+
+    def _bind_result(command: Any, value: Any, workflow_sequence: int) -> Any:
+        """Bind a recorded result to its declared type, or fault the workflow task.
+
+        A mismatch is never delivered to workflow code (sdk-python#421).
+        """
+        try:
+            return _typed_activity_result(command, value)
+        except TypedValueError as error:
+            history_sequence: int | None = None
+            for recorded in reversed(recorded_steps):
+                if recorded.workflow_sequence == workflow_sequence and recorded.history_index is not None:
+                    candidate = events[recorded.history_index].get("sequence")
+                    if type(candidate) is int and candidate > 0:
+                        history_sequence = candidate
+                    break
+            raise PayloadTypeMismatch(workflow_sequence, history_sequence, error) from error
     resolved_parallel_members: list[_ParallelGroupMember | None] = []
     recorded_wait_steps: list[_RecordedStep] = []
     recorded_pending_steps: list[_RecordedStep] = []
@@ -7682,8 +7703,11 @@ def _replay_state(
                 return True, None, value
             values.append(value)
         if leaves is not None:
-            # May raise TypedValueError; callers deliver it at the yield.
-            values = [_typed_activity_result(leaf, value) for leaf, value in zip(leaves, values, strict=True)]
+            # A binding mismatch faults the workflow task (PayloadTypeMismatch).
+            values = [
+                _bind_result(leaf, value, base_sequence + offset)
+                for offset, (leaf, value) in enumerate(zip(leaves, values, strict=True))
+            ]
         if shape is None:
             return True, values[0], None
         return True, _parallel_result_shape(shape, values), None
@@ -8870,20 +8894,15 @@ def _replay_state(
                     len(annotated),
                 )
                 winner_offset = winner.base_sequence - group_base
-                typed_failure: TypedValueError | None = None
-                try:
-                    resolved, value, failure = _selection_member_value(
-                        winner.base_sequence,
-                        winner.size,
-                        shapes[winner_key],
-                        outcome=str(marker.get("outcome")),
-                        resolution_sequence=resolution_sequence,
-                        leaves=annotated[winner_offset:winner_offset + winner.size],
-                    )
-                except TypedValueError as error:
-                    # The committed winner stands; only its typed decode failed.
-                    typed_failure = error
-                    resolved, value, failure = True, cast(Any, None), None
+                # A winner whose recorded result cannot bind faults the task.
+                resolved, value, failure = _selection_member_value(
+                    winner.base_sequence,
+                    winner.size,
+                    shapes[winner_key],
+                    outcome=str(marker.get("outcome")),
+                    resolution_sequence=resolution_sequence,
+                    leaves=annotated[winner_offset:winner_offset + winner.size],
+                )
                 if marker.get("outcome") == "completed" and failure is not None:
                     raise NonDeterministicReplayError(
                         winner.base_sequence,
@@ -8919,7 +8938,7 @@ def _replay_state(
                     kind=winner.kind,
                     identity=winner.identity,
                     value=value,
-                    failure=failure if typed_failure is None else typed_failure,
+                    failure=failure,
                     winner=winner,
                     handles=handles,
                 )
@@ -8998,25 +9017,17 @@ def _replay_state(
                         except StopIteration as stop:
                             return _terminal_state(stop.value, include_pending=record_decision)
                     _advance_cancellation_clock(step.history_index for step in consumed_steps)
-                    try:
-                        if settling:
-                            typed_values = [
-                                ParallelOutcome(failure=value)
-                                if isinstance(value, ActivityFailed | ChildWorkflowFailed)
-                                else ParallelOutcome(value=_typed_activity_result(leaf, value))
-                                for leaf, value in zip(cmd, vals, strict=True)
-                            ]
-                        else:
-                            typed_values = [_typed_activity_result(leaf, value)
-                                            for leaf, value in zip(cmd, vals, strict=True)]
-                    except TypedValueError as error:
-                        ctx._business_clock.unavailable()
-                        try:
-                            _refresh_replay_logging()
-                            advanced_cmd = _resume_business(gen.throw, error)
-                            continue
-                        except StopIteration as stop:
-                            return _terminal_state(stop.value, include_pending=False)
+                    # A member result that cannot bind faults the task.
+                    if settling:
+                        typed_values = [
+                            ParallelOutcome(failure=value)
+                            if isinstance(value, ActivityFailed | ChildWorkflowFailed)
+                            else ParallelOutcome(value=_bind_result(leaf, value, step.workflow_sequence))
+                            for leaf, value, step in zip(cmd, vals, consumed_steps, strict=True)
+                        ]
+                    else:
+                        typed_values = [_bind_result(leaf, value, step.workflow_sequence)
+                                        for leaf, value, step in zip(cmd, vals, consumed_steps, strict=True)]
                     if all(isinstance(leaf, ScheduleActivity) for leaf in cmd):
                         ctx._business_clock.observe_parallel_group(
                             [("activity", (step.history_index, step.workflow_sequence, leaf.activity_type,
@@ -9059,15 +9070,15 @@ def _replay_state(
                             if index is not None and failure_index is not None and index <= failure_index
                         ]
                     _advance_cancellation_clock(consumed_indexes)
-                    group_typed_failure: TypedValueError | None = None
                     if failed is None:
-                        try:
-                            vals = [_typed_activity_result(leaf, value) for leaf, value in zip(cmd, vals, strict=True)]
-                        except TypedValueError as error:
-                            group_typed_failure = error
+                        # A member result that cannot bind faults the task.
+                        vals = [
+                            _bind_result(leaf, value, step.workflow_sequence)
+                            for leaf, value, step in zip(cmd, vals, consumed_steps, strict=True)
+                        ]
                     if not cmd:
                         ctx._business_clock.preserve_boundary()
-                    elif group_typed_failure is None and all(
+                    elif all(
                         isinstance(leaf, ScheduleActivity | StartTimer | StartChildWorkflow) for leaf in cmd
                     ):
                         selected_failure = next(
@@ -9093,12 +9104,10 @@ def _replay_state(
                         )
                     else:
                         ctx._business_clock.unavailable()
-                    if failed is not None or group_typed_failure is not None:
+                    if failed is not None:
                         try:
                             _refresh_replay_logging()
-                            advanced_cmd = _resume_business(
-                                gen.throw, failed if failed is not None else group_typed_failure,
-                            )
+                            advanced_cmd = _resume_business(gen.throw, failed)
                             continue
                         except StopIteration as stop:
                             return _terminal_state(stop.value, include_pending=False)
@@ -9142,27 +9151,21 @@ def _replay_state(
                     )
                 else:
                     selection_leaves = [cmd.operation]
-                handle_typed_failure: TypedValueError | None = None
-                try:
-                    resolved, value, failure = _selection_member_value(
-                        cmd.base_sequence,
-                        cmd.size,
-                        selection_shape,
-                        leaves=selection_leaves,
-                    )
-                except TypedValueError as error:
-                    handle_typed_failure = error
-                    resolved, value, failure = True, cast(Any, None), None
+                # A recorded result that cannot bind faults the task.
+                resolved, value, failure = _selection_member_value(
+                    cmd.base_sequence,
+                    cmd.size,
+                    selection_shape,
+                    leaves=selection_leaves,
+                )
                 if not resolved:
                     _set_replaying(False)
                     return _state(pending)
                 _advance_selection_clock(cmd.base_sequence, cmd.size, failure)
-                if failure is not None or handle_typed_failure is not None:
+                if failure is not None:
                     try:
                         _refresh_replay_logging()
-                        advanced_cmd = _resume_business(
-                            gen.throw, failure if failure is not None else handle_typed_failure,
-                        )
+                        advanced_cmd = _resume_business(gen.throw, failure)
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=True)
@@ -9562,11 +9565,9 @@ def _replay_state(
                         _advance_cancellation_clock([recorded_steps[result_cursor].history_index])
                     result_cursor += 1
                     if not isinstance(val, ActivityFailed | ChildWorkflowFailed):
-                        try:
-                            val = _typed_activity_result(cmd, val)
-                        except TypedValueError as error:
-                            val = error
-                    if isinstance(val, ActivityFailed | ChildWorkflowFailed | TypedValueError):
+                        # A result that cannot bind faults the task.
+                        val = _bind_result(cmd, val, step.workflow_sequence)
+                    if isinstance(val, ActivityFailed | ChildWorkflowFailed):
                         try:
                             _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, val)
@@ -9607,9 +9608,14 @@ def _replay_state(
         except Exception as exc:
             if isinstance(exc, (
                 NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
+                PayloadTypeMismatch,
             )):
                 raise
             return _state(pending + [_fail_workflow_from_exception(exc)])
+    except PayloadTypeMismatch:
+        # A recorded result that cannot bind faults the workflow task; it is
+        # never a workflow failure (sdk-python#421).
+        raise
     except NonDeterministicReplayError as exc:
         if matching_yield and exc.workflow_source is None:
             exc.workflow_source = _authored_source(gen)

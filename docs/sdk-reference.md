@@ -1592,7 +1592,7 @@ Where a mismatch surfaces, by surface:
 | Surface | What a `TypedValueError` does |
 | --- | --- |
 | `typed=True` activity argument | Fails the activity without retries. |
-| `result_type` on an activity or child | Raised at the `yield`; workflow code can catch it. In `ctx.select`, it is the winner's `failure`. |
+| `result_type` on an activity or child | Faults the workflow task with `PayloadTypeMismatch` (`reason: payload_type_mismatch`) in a single call, a parallel group or `ctx.select`. Workflow code never receives it, and the run waits for a compatible worker. |
 | `run` argument of a `typed=True` workflow | Fails the workflow run. |
 | Signal argument of a `typed=True` workflow | Raised in the signal handler during replay, so it fails the workflow run. |
 | Update or update-validator argument | Fails or rejects that update; the run continues. |
@@ -1608,7 +1608,9 @@ fingerprinted as the method it wraps. Handlers must be instance methods;
 **Changing a dataclass while runs are in flight.** Replay decodes recorded
 payloads with the current code. Adding a field is safe only with a default (or
 `default_factory`); a new required field makes replay of older payloads fail
-with `TypedValueError`, which fails the run or the activity as described above.
+with `TypedValueError`, with the effect for that surface described above. For a
+`result_type`, the workflow task faults until a worker whose type accepts the
+recorded value takes over.
 Removing or renaming a field drops that recorded key silently, because
 undeclared keys are ignored.
 
@@ -1623,9 +1625,18 @@ ignored, and a missing field takes its default. A missing field with no
 default, a value of the wrong kind, or an unknown enum value raises
 `TypedValueError`, whose `path` names the field (for example
 `shipment.items[0].sku`). The message never includes the value. In a typed
-activity the error fails the activity without retries. With `result_type` it is
-raised at the `yield`, where workflow code can catch it; a selection winner
-reports it as `SelectionResult.failure`.
+activity the error fails the activity without retries.
+
+With `result_type`, a recorded result that does not match faults the workflow
+task instead of raising at the `yield`. A catchable error would let workflow
+code branch on a failed binding and record commands that a corrected worker
+could not reproduce on replay. The worker reports a fenced workflow-task
+failure with `reason: payload_type_mismatch` and the history `sequence` of the
+recorded result event. The run keeps waiting, and a worker whose `result_type`
+accepts the value resumes the original run. If a result is legitimately
+optional, declare `T | None`. If its shape varies, declare `Any` and inspect
+the value in workflow code. The `TypedValueError` that names the field path is
+the fault's `__cause__` in worker logs.
 
 ## Authentication
 
