@@ -5973,13 +5973,20 @@ class Worker:
         failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
         progress = asyncio.Event()
         described = asyncio.Condition()
-        rounds = {"started": 0, "finished": 0}
+        rounds = {"started": 0, "finished": 0, "closed": 0}
 
         async def report_progress() -> None:
+            # Python < 3.12 wait_for() can swallow a cancellation that races a
+            # completed wait, so a lane also stops on its own when the worker
+            # stops or this loop has exited.
+            if self._stop.is_set():
+                raise asyncio.CancelledError
             async with described:
                 needed = rounds["started"] + 1
                 progress.set()
-                await described.wait_for(lambda: rounds["finished"] >= needed)
+                await described.wait_for(lambda: rounds["finished"] >= needed or rounds["closed"] == 1)
+            if rounds["closed"] or self._stop.is_set():
+                raise asyncio.CancelledError
 
         async def terminal_description() -> WorkflowExecution | None:
             desc = await self.client.describe_workflow(workflow_id)
@@ -6117,9 +6124,12 @@ class Worker:
                     described.notify_all()
             raise asyncio.CancelledError
         finally:
+            rounds["closed"] = 1
             for lane in lanes:
                 lane.cancel()
             if lanes:
+                async with described:
+                    described.notify_all()
                 await asyncio.gather(*lanes, return_exceptions=True)
 
     async def _retry_run_until_poll_refusal(
