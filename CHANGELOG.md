@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.34.0]
+
 ### Changed
 
 - **Behaviour change:** a recorded activity or child-workflow result that
@@ -61,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stop. Direct remote, supervised remote and local activities all apply the
   rule. The raised exception's class and full chained traceback are still
   reported.
+- Release verification waits for PyPI's index to converge before checking the
+  unpinned default install, with the same bounded retry as the exact-version
+  checks. A newly published release no longer fails verification while the
+  index still offers the previous version (#414).
 
 ## [2.33.0]
 
