@@ -25,7 +25,9 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, cast
 
-from ._failure_reporting import activity_failure_identity, exception_message
+from . import serializer
+from ._failure_reporting import classify_activity_failure, exception_message
+from ._typed_values import to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .errors import ActivityCancelled
 from .interceptors import ActivityInterceptorContext, WorkerInterceptor
@@ -99,12 +101,31 @@ class CallbackFailure:
     stack_trace: str
     non_retryable: bool
     cancelled: bool = False
+    details: Any = None
+    details_unencodable: bool = False
 
 
 @dataclass(frozen=True)
 class CallbackOutcome:
     value: Any = None
     failure: CallbackFailure | None = None
+
+
+def _portable_failure_details(details: Any) -> tuple[Any, bool]:
+    """Return plain Avro-encodable details for the parent, or mark them unencodable.
+
+    Only portable values cross the process boundary. The parent reports
+    unencodable details the same way a direct remote activity does.
+    """
+    if details is None:
+        return None, False
+    try:
+        value = to_payload_value(details)
+        serializer.envelope(value, codec=serializer.AVRO_CODEC, size_warning=None)
+        pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        return None, True
+    return value, False
 
 
 def _write_payload(directory: str, name: str, payload: Any) -> None:
@@ -173,13 +194,15 @@ def _callback(directory: str, channel: socket.socket) -> None:
             _write_payload(directory, "outcome", CallbackOutcome(value=asyncio.run(invoke(invocation))))
         except BaseException as error:
             code = getattr(error, "code", None)
-            failure_type, non_retryable = activity_failure_identity(error)
+            classification = classify_activity_failure(error)
+            details, details_unencodable = _portable_failure_details(classification.details)
             _write_payload(directory, "outcome", CallbackOutcome(failure=CallbackFailure(
-                message=exception_message(error), failure_type=failure_type,
+                message=exception_message(classification.source), failure_type=classification.failure_type,
                 failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
                 failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
-                stack_trace=traceback.format_exc(), non_retryable=non_retryable,
+                stack_trace=traceback.format_exc(), non_retryable=classification.non_retryable,
                 cancelled=isinstance(error, ActivityCancelled),
+                details=details, details_unencodable=details_unencodable,
             )))
     finally:
         channel.close()

@@ -70,7 +70,12 @@ from ._activity_process import (
 )
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
-from ._failure_reporting import REQUEST_BYTES, activity_failure_identity, exception_message, normalize_local_failure
+from ._failure_reporting import (
+    REQUEST_BYTES,
+    classify_activity_failure,
+    exception_message,
+    normalize_local_failure,
+)
 from ._payload_protection import (
     BoundPayloadProtection,
     NamespacePayloadProtection,
@@ -107,7 +112,6 @@ from .client import (
 from .errors import (
     ActivityCancelled,
     ActivityFailed,
-    ActivityFailure,
     ActivityWorkerLost,
     AvroNotInstalledError,
     ContinueAsNewTargetUnsupported,
@@ -270,6 +274,11 @@ _R = TypeVar("_R")
 
 class _RemoteActivityExecutionAborted(Exception):
     """Ownership cannot authorize another remote callback boundary."""
+
+
+# Not Avro-encodable, so Client.fail_activity_task reports these details as
+# unencodable, exactly as for a direct activity whose details cannot encode.
+_UNENCODABLE_FAILURE_DETAILS = object()
 
 
 class _RemoteActivityApplicationFailure(Exception):
@@ -3235,8 +3244,12 @@ class Worker:
             except (Exception, ActivityCancelled) as exc:
                 timed_out = isinstance(exc, _LocalActivityTimedOut)
                 cancelled = isinstance(exc, ActivityCancelled)
-                exception_type, callback_non_retryable = activity_failure_identity(exc)
-                message = str(exc).strip() or f"local activity failed with {exception_type}"
+                # Local outcomes have no details carrier yet (server#1460); the
+                # type, message and retry flag follow the same nested rule.
+                classification = classify_activity_failure(exc)
+                exception_type = classification.failure_type
+                callback_non_retryable = classification.non_retryable
+                message = str(classification.source).strip() or f"local activity failed with {exception_type}"
                 try:
                     if len(exception_type.encode("utf-8")) > 255:
                         raise ValueError("local activity failure type exceeds the wire limit")
@@ -4280,12 +4293,19 @@ class Worker:
             return "claim_aborted"
         except _RemoteActivityApplicationFailure as error:
             failure = error.failure
+            reported: dict[str, Any] = {}
+            if not failure.cancelled:
+                details = self._activity_failure_details(
+                    _UNENCODABLE_FAILURE_DETAILS if failure.details_unencodable else failure.details,
+                )
+                if details is not None:
+                    reported["details"] = details
             await self._report_activity_task_failure(
                 task_id, attempt_id, "remote activity failure",
                 message="activity cancelled" if failure.cancelled else failure.message,
                 failure_type=failure.failure_type, failure_class=failure.failure_class,
                 failure_code=failure.failure_code, stack_trace=failure.stack_trace,
-                non_retryable=failure.non_retryable or failure.cancelled,
+                non_retryable=failure.non_retryable or failure.cancelled, **reported,
             )
             return self._remote_activity_failure_status(failure)
         except ActivityCancelled:
@@ -4296,15 +4316,6 @@ class Worker:
                 non_retryable=True,
             )
             return "cancelled"
-        except (ActivityFailure, NonRetryableError) as e:
-            failure_type, non_retryable = activity_failure_identity(e)
-            log.exception("activity failed%s", " (non-retryable)" if non_retryable else "")
-            await self._report_activity_task_failure(
-                task_id, attempt_id, "activity failure", message=exception_message(e), failure_type=failure_type,
-                failure_class=_exception_class_name(e), failure_code=_exception_code(e),
-                stack_trace=traceback.format_exc(), non_retryable=non_retryable,
-            )
-            return "failed_non_retryable" if non_retryable else "failed"
         except Exception as e:
             return await self._handle_activity_exception(task_id, attempt_id, e)
         finally:
@@ -4371,14 +4382,48 @@ class Worker:
     async def _handle_activity_exception(self, task_id: str, attempt_id: str, error: Exception) -> str:
         if _is_storage_admission_error(error):
             raise error
-        log.error("activity failed", exc_info=(type(error), error, error.__traceback__))
+        classification = classify_activity_failure(error)
+        non_retryable = classification.non_retryable
+        log.error(
+            "activity failed%s", " (non-retryable)" if non_retryable else "",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        failure: dict[str, Any] = {}
+        details = self._activity_failure_details(classification.details)
+        if details is not None:
+            failure["details"] = details
+        if classification.classified:
+            failure["non_retryable"] = non_retryable
+        # The portable type, message and details come from the innermost
+        # classified layer. The raised class, code and full chained stack stay
+        # language-local diagnostics.
         await self._report_activity_task_failure(
-            task_id, attempt_id, "activity failure", message=exception_message(error),
-            failure_type=type(error).__name__,
+            task_id, attempt_id, "activity failure", message=exception_message(classification.source),
+            failure_type=classification.failure_type,
             failure_class=_exception_class_name(error), failure_code=_exception_code(error),
             stack_trace="".join(traceback.format_exception(type(error), error, error.__traceback__)),
+            **failure,
         )
-        return "failed"
+        return "failed_non_retryable" if non_retryable else "failed"
+
+    def _activity_failure_details(self, details: Any) -> Any:
+        if details is None:
+            return None
+        if getattr(self.client, "_payload_protection", None) is not None:
+            # Failure details have no protected carrier. Report the failure
+            # itself rather than letting the refusal drop the whole report.
+            log.warning("activity failure details omitted: the namespace requires payload protection")
+            return None
+        if details is _UNENCODABLE_FAILURE_DETAILS:
+            return details
+        try:
+            return to_payload_value(details)
+        except Exception:
+            # Optional details never cost the failure itself. A value that
+            # cannot even be converted (for example a cycle) is reported as
+            # unencodable, so the request omits it and records the omission.
+            log.warning("activity failure details could not be converted; reporting the failure without them")
+            return _UNENCODABLE_FAILURE_DETAILS
 
     async def _decode_activity_arguments(
         self, task: dict[str, Any],

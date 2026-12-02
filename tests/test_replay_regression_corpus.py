@@ -920,6 +920,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
+    if workflow_type == "sdk.local-nested-activity-failure":
+        from tests.test_nested_failure_classification import observe_nested_local_failure
+
+        (case_id,) = workflow["input"]
+        first = asyncio.run(observe_nested_local_failure(case_id))
+        commands = [{"type": "local_nested_failure", "first_and_cold": first}]
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     assert workflow_type in WORKFLOW_TYPES, (
         f"replay fixture workflow {workflow_type!r} has no Python implementation; "
         "register its reproducer workflow in WORKFLOWS"

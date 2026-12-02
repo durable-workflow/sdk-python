@@ -275,6 +275,26 @@ Set `non_retryable=True` to stop after that attempt. A retry policy can also
 list the full type `ledger.period_closed` in `non_retryable_error_types`.
 Server and local activity retry policies match the reported type exactly.
 
+Pass `details=` to send a payload value with a remote activity failure. Local
+activity failures do not carry details yet.
+
+A classified failure keeps its classification when you wrap it with
+`raise ... from error`:
+
+```python
+try:
+    post_invoice()
+except ActivityFailure as error:
+    raise RuntimeError("Failed to post invoice") from error
+```
+
+`ActivityFailure` and `NonRetryableError` are classified failures. The
+innermost classified failure in the explicit cause chain supplies the reported
+type, message and details. The failure is non-retryable if any classified
+layer is: a wrapper can stop retries but cannot re-enable them. An exception
+raised while handling another one, without `from`, is not a wrapper. The
+raised exception's class and the full chained traceback are still reported.
+
 When replay raises `ActivityFailed`, the top-level attributes expose the
 stable cross-language fields: `activity_type`, `failure_category`,
 `exception_type`, `message`, `non_retryable`, and `code`. The

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ActivityFailure` accepts `details=`, a payload value reported with a remote
+  activity failure (#415). Local activity failures do not carry details yet
+  (durable-workflow/server#1460).
+
 ### Fixed
 
 - `Worker.run_until` now keeps its workflow and activity polls open at the
@@ -15,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   35 seconds with the default `poll_timeout`. Retries now start when their
   backoff expires. The workflow is still checked before the first poll and
   after every poll, and `timeout` keeps its meaning (#416).
+- A classified activity failure now keeps its classification through
+  `raise ... from error` wrappers (#415, durable-workflow/.github#543).
+  `ActivityFailure` and `NonRetryableError` are classified. The innermost
+  classified layer supplies the reported type, message and details. The
+  failure is non-retryable if any classified layer is, so a wrapper can stop
+  retries but never re-enable them. Previously the outermost exception
+  decided: an ordinary wrapper reported its own class as a retryable failure,
+  and a retryable `ActivityFailure` around a non-retryable one cleared the
+  stop. Direct remote, supervised remote and local activities all apply the
+  rule. The raised exception's class and full chained traceback are still
+  reported.
 
 ## [2.33.0]
 
