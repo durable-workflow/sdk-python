@@ -649,6 +649,17 @@ def _should_fail_workflow_task_after_completion_error(error: BaseException) -> b
     return isinstance(error, DurableWorkflowError)
 
 
+def _bare_confirmation_refused(error: BaseException) -> bool:
+    """Native's validation refusal of an empty-commands completion (422 ``errors.commands``)."""
+    if isinstance(error, InvalidArgument):
+        errors: Any = error.errors
+    elif isinstance(error, ServerError) and error.status == 422 and isinstance(error.body, Mapping):
+        errors = error.body.get("errors")
+    else:
+        return False
+    return isinstance(errors, Mapping) and "commands" in errors
+
+
 def _should_retry_workflow_task_completion_error(error: BaseException) -> bool:
     if _is_storage_admission_error(error):
         return False
@@ -3650,6 +3661,24 @@ class Worker:
                 await self._report_workflow_task_after_completion_error(
                     task_id, attempt, e, failure_reason=_continue_as_new.PROMOTED_BUILD_UNAVAILABLE,
                 )
+                return None
+            if not commands and _bare_confirmation_refused(e):
+                # A Server before server#1424 rule 6 refuses an empty completion
+                # that carries a confirmation. Acknowledge the task the way that
+                # Server expects; the wait stays open until a later task.
+                log.warning(
+                    "workflow task %s: the Server refused a condition wait confirmation with no commands "
+                    "(it predates bare confirmations, server#1424); reporting waiting for history instead",
+                    task_id,
+                )
+                try:
+                    await self.client.fail_workflow_task(
+                        task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                        message="Workflow task waiting for scheduled history.",
+                        failure_type="WorkflowTaskWaitingForHistory",
+                    )
+                except Exception as report_error:
+                    log.warning("failed to report workflow task %s waiting for history: %s", task_id, report_error)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):

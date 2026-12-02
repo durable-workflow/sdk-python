@@ -641,3 +641,29 @@ def test_the_worker_confirms_a_task_with_no_new_commands() -> None:
     assert asyncio.run(_workflow_task_completion_wire(completion)) == {
         "type": "workflow_task_completion", "route": "complete", "condition_wait_resolution_clock_wait_id": "wait-1",
     }
+
+
+def test_a_server_that_refuses_a_bare_confirmation_does_not_stop_the_worker() -> None:
+    # Native before server#1424 rule 6 answers 422 validation_failed with
+    # errors.commands; the worker reports waiting for history and carries on.
+    from durable_workflow.errors import InvalidArgument
+
+    async def run() -> AsyncMock:
+        client = AsyncMock(spec=Client)
+        client.complete_workflow_task.side_effect = InvalidArgument(
+            "The commands field is required.", {"commands": ["The commands field is required."]},
+        )
+        worker = Worker(client, task_queue="clock", workflows=[SelectionThenWait], worker_id="w-old-native")
+        result = await worker._run_workflow_task({
+            "task_id": "task-refused", "workflow_type": "tests.condition-resolution-clock-selection",
+            "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+            "history_events": _numbered(_selection_prefix()), "arguments": serializer.envelope([]),
+            "payload_codec": "avro", **_task(),
+        })
+        assert result is None
+        return client
+
+    client = asyncio.run(run())
+    client.complete_workflow_task.assert_awaited_once()
+    client.fail_workflow_task.assert_awaited_once()
+    assert client.fail_workflow_task.call_args.kwargs["failure_type"] == "WorkflowTaskWaitingForHistory"
