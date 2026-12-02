@@ -134,3 +134,81 @@ async def test_run_until_delivers_activity_retry_within_one_poll_window(mock_cli
     assert serializer.decode_envelope(commands[0]["result"], codec="avro") == FIXTURE["expected"]["result"]
     assert worker._stop.is_set()
     assert worker._workflow_reserved == 0
+
+
+async def _settle() -> None:
+    # Let every ready task run to its next suspension point. No wall-clock wait.
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_report_during_a_description_starts_the_next_description(mock_client: AsyncMock) -> None:  # noqa: F811
+    """A lane that reports while a description is running gets the next round promptly.
+
+    Both lanes park in held long-polls afterwards, so a lost report would leave
+    the loop waiting for another poll result that never comes.
+    """
+    described: list[asyncio.Event] = [asyncio.Event() for _ in range(4)]
+    release: list[asyncio.Event] = [asyncio.Event() for _ in range(4)]
+    release[0].set()
+    statuses = ["running", "running", "completed"]
+    calls = 0
+
+    async def describe(workflow_id: str) -> WorkflowExecution:
+        nonlocal calls
+        index = calls
+        calls += 1
+        described[index].set()
+        await release[index].wait()
+        return WorkflowExecution(workflow_id, "run", "test-wf", statuses[index])
+
+    polls = {"workflow": 0, "activity": 0}
+    first_poll_entered = {"workflow": asyncio.Event(), "activity": asyncio.Event()}
+    first_poll_return = {"workflow": asyncio.Event(), "activity": asyncio.Event()}
+
+    def poll(kind: str) -> Any:
+        async def held(**kwargs: Any) -> None:
+            polls[kind] += 1
+            if polls[kind] == 1:
+                first_poll_entered[kind].set()
+                await first_poll_return[kind].wait()
+                return None
+            await asyncio.get_running_loop().create_future()  # held until cancelled
+        return held
+
+    mock_client.describe_workflow.side_effect = describe
+    mock_client.poll_workflow_task.side_effect = poll("workflow")
+    mock_client.poll_activity_task.side_effect = poll("activity")
+    worker = Worker(
+        mock_client, task_queue="q1", workflows=[RecoveredWorkflow], activities=[charge_after_one_retry],
+        poll_timeout=30.0,
+    )
+    running = asyncio.create_task(worker.run_until(workflow_id="wf-1", timeout=10.0, poll_interval=0.0))
+    try:
+        await asyncio.wait_for(first_poll_entered["workflow"].wait(), timeout=2.0)
+        await asyncio.wait_for(first_poll_entered["activity"].wait(), timeout=2.0)
+
+        # Lane A's empty result starts description 1, which stays in flight.
+        first_poll_return["workflow"].set()
+        await asyncio.wait_for(described[1].wait(), timeout=2.0)
+        # Lane B reports while description 1 is still running.
+        first_poll_return["activity"].set()
+        await _settle()
+        assert polls["activity"] == 1  # B waits for a description that starts after its result
+        release[1].set()
+
+        # Description 2 must start from B's report alone: lane A is now held
+        # in its next long-poll and B has not polled again.
+        await asyncio.wait_for(described[2].wait(), timeout=2.0)
+        assert polls == {"workflow": 2, "activity": 1}
+        release[2].set()
+        execution = await asyncio.wait_for(running, timeout=2.0)
+        assert execution.status == "completed"
+        assert calls == 3
+    finally:
+        for event in release:
+            event.set()
+        if not running.done():
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)

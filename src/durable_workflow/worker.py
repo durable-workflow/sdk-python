@@ -5971,9 +5971,12 @@ class Worker:
         """
         deadline = time.monotonic() + timeout
         failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
-        progress = asyncio.Event()
-        described = asyncio.Condition()
-        rounds = {"started": 0, "finished": 0, "closed": 0}
+        # One condition guards two monotonic counters. A lane takes the next
+        # report ticket; the loop snapshots the latest ticket before each
+        # description and publishes it afterwards. No signal is ever cleared,
+        # so a report cannot be lost between rounds.
+        rounds = asyncio.Condition()
+        state = {"reported": 0, "described": 0, "closed": 0}
 
         async def report_progress() -> None:
             # Python < 3.12 wait_for() can swallow a cancellation that races a
@@ -5981,12 +5984,17 @@ class Worker:
             # stops or this loop has exited.
             if self._stop.is_set():
                 raise asyncio.CancelledError
-            async with described:
-                needed = rounds["started"] + 1
-                progress.set()
-                await described.wait_for(lambda: rounds["finished"] >= needed or rounds["closed"] == 1)
-            if rounds["closed"] or self._stop.is_set():
+            async with rounds:
+                state["reported"] += 1
+                ticket = state["reported"]
+                rounds.notify_all()
+                await rounds.wait_for(lambda: state["described"] >= ticket or state["closed"] == 1)
+            if state["closed"] or self._stop.is_set():
                 raise asyncio.CancelledError
+
+        async def wait_for_report() -> None:
+            async with rounds:
+                await rounds.wait_for(lambda: state["reported"] > state["described"])
 
         async def terminal_description() -> WorkflowExecution | None:
             desc = await self.client.describe_workflow(workflow_id)
@@ -6100,7 +6108,7 @@ class Worker:
         try:
             while not self._stop.is_set():
                 if lanes:
-                    waiter = asyncio.create_task(progress.wait())
+                    waiter = asyncio.create_task(wait_for_report())
                     try:
                         done, _ = await asyncio.wait([waiter, *lanes], return_when=asyncio.FIRST_COMPLETED)
                     finally:
@@ -6113,23 +6121,24 @@ class Worker:
                             raise asyncio.CancelledError
                 else:
                     await asyncio.sleep(poll_interval)
-                rounds["started"] += 1
-                current = rounds["started"]
-                progress.clear()
+                async with rounds:
+                    # Every report up to this ticket arrived before this
+                    # description starts; later reports wait for the next one.
+                    round_ticket = state["reported"]
                 desc = await terminal_description()
                 if desc is not None:
                     return desc
-                async with described:
-                    rounds["finished"] = current
-                    described.notify_all()
+                async with rounds:
+                    state["described"] = max(state["described"], round_ticket)
+                    rounds.notify_all()
             raise asyncio.CancelledError
         finally:
-            rounds["closed"] = 1
+            state["closed"] = 1
             for lane in lanes:
                 lane.cancel()
             if lanes:
-                async with described:
-                    described.notify_all()
+                async with rounds:
+                    rounds.notify_all()
                 await asyncio.gather(*lanes, return_exceptions=True)
 
     async def _retry_run_until_poll_refusal(
