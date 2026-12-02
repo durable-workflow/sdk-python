@@ -287,6 +287,23 @@ class _CooperativeCancellationObserved(LocalActivityExecutionAborted):
     """Return transport observation to the worker, never to authored cleanup."""
 
 
+class _ConditionClockRequiresCompletion(LocalActivityExecutionAborted):
+    """The engine refused retained-claim work until the task's confirmation completes."""
+
+
+def _requires_completion(error: BaseException | None) -> bool:
+    """Whether a refusal (or its cause) is ``condition_wait_resolution_clock_requires_completion``."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, _ConditionClockRequiresCompletion) or (
+            isinstance(error, ServerError) and error.reason() == _condition_resolution_clock.REQUIRES_COMPLETION
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
     """Server released this claim until cancellation acknowledgments resolve."""
 
@@ -2396,6 +2413,7 @@ class Worker:
                 raise LocalActivityExecutionAborted("canonical cancellation requires a negotiated capable worker")
             if state.delivery is not None:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
+            inline_local = task.get(_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES) is True
             try:
                 outcome = await asyncio.to_thread(
                     replay, cls, history, start_input, workflow_id=task.get("workflow_id"),
@@ -2408,8 +2426,10 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    prepare_local_activities=self._prepared_local_activities_supported,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                    prepare_local_activities=self._prepared_local_activities_supported and not inline_local,
+                    prepare_local_activity_groups=(
+                        self._prepared_local_activity_groups_supported and not inline_local
+                    ),
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     parallel_group_policies=self._parallel_group_policies,
                     allow_cancellation_scope_authoring=self._allow_cancellation_scope_authoring,
@@ -2473,18 +2493,43 @@ class Worker:
                             "candidate scope opening requires an original protocol 1.20 claim",
                         )
                     opening = outcome.cancellation_scope_opening
-                    opening_receipt = await self.client.open_cancellation_scope_on_claim(
-                        task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-                        workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
-                        parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                    )
+                    try:
+                        opening_receipt = await self.client.open_cancellation_scope_on_claim(
+                            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                            workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
+                            parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
+                        )
+                    except Exception as error:
+                        if (not _requires_completion(error)
+                                or outcome.condition_wait_resolution_clock_wait_id is None):
+                            raise
+                        # Complete the confirmation alone; its follow-up task
+                        # opens the scope on a claim with no open marked wait.
+                        log.info("workflow task %s confirms its condition wait before opening a scope",
+                                 task["task_id"])
+                        return ReplayOutcome(
+                            [], condition_wait_resolution_clock_wait_id=(
+                                outcome.condition_wait_resolution_clock_wait_id
+                            ),
+                        ), history
                     history = list(opening_receipt.history)
                     continue
-                if outcome.prepared_local_activity_group is not None:
-                    history = await self._execute_prepared_local_activity_group(task, history, outcome)
-                    continue
-                if outcome.prepared_local_activity is not None:
-                    history = await self._execute_prepared_local_activity(task, history, outcome)
+                if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
+                    try:
+                        if outcome.prepared_local_activity_group is not None:
+                            history = await self._execute_prepared_local_activity_group(task, history, outcome)
+                        else:
+                            history = await self._execute_prepared_local_activity(task, history, outcome)
+                    except LocalActivityExecutionAborted as error:
+                        if (not _requires_completion(error)
+                                or outcome.condition_wait_resolution_clock_wait_id is None or inline_local):
+                            raise
+                        # The engine prepares nothing before this claim's
+                        # confirmation completes: run the local work inline
+                        # and send it with the confirmation in one completion.
+                        log.info("workflow task %s runs local activities inline to complete its confirmation",
+                                 task["task_id"])
+                        task[_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES] = True
                     continue
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
@@ -2689,6 +2734,8 @@ class Worker:
             operation="checkpoint-group" if group else "checkpoint",
             body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
         )
+        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
+            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -2713,6 +2760,8 @@ class Worker:
             task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
             body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
         )
+        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
+            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         attempt = PreparedAttempt.admitted(
             receipt, task_id=task_id, run_id=task["run_id"], owner=self.worker_id, epoch=epoch, nonce=nonce,
             heartbeat_timeout=call.command.heartbeat_timeout, cleanup=call.cleanup, request_started=started,

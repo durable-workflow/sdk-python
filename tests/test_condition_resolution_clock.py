@@ -20,8 +20,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import Worker, serializer, workflow
+from durable_workflow import Worker, activity, serializer, workflow
 from durable_workflow.client import Client
+from durable_workflow.errors import InvalidArgument, ServerError
 from durable_workflow.workflow import (
     CompleteWorkflow,
     FailWorkflow,
@@ -667,3 +668,121 @@ def test_a_server_that_refuses_a_bare_confirmation_does_not_stop_the_worker() ->
     client.complete_workflow_task.assert_awaited_once()
     client.fail_workflow_task.assert_awaited_once()
     assert client.fail_workflow_task.call_args.kwargs["failure_type"] == "WorkflowTaskWaitingForHistory"
+
+
+# Engine refusals ------------------------------------------------------------
+
+
+_REFUSALS = [
+    ServerError(409, {"reason": "condition_wait_resolution_clock_confirmation_required"}),
+    ServerError(409, {"reason": "condition_wait_resolution_clock_wait_mismatch"}),
+    ServerError(409, {"reason": "condition_wait_resolution_clock_authoring_required"}),
+    ServerError(409, {"reason": "condition_wait_resolution_clock_requires_completion"}),
+    InvalidArgument("invalid_condition_wait_resolution_clock_confirmation",
+                    {"condition_wait_resolution_clock_wait_id": ["invalid"]}),
+]
+
+
+@pytest.mark.parametrize("refusal", _REFUSALS, ids=lambda error: getattr(error, "body", {}).get("reason", "422")
+                         if isinstance(error, ServerError) else "invalid_confirmation")
+def test_a_refused_task_releases_its_claim_and_the_worker_keeps_polling(
+    refusal: Exception, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from durable_workflow import worker as worker_module
+
+    async def run() -> AsyncMock:
+        client = AsyncMock(spec=Client)
+        worker = Worker(client, task_queue="clock", workflows=[ResolutionClockProbe], worker_id="w-refused")
+        marked = {"task_id": "refused", "workflow_type": "tests.condition-resolution-clock",
+                  "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+                  "history_events": _numbered(_prefix()), "arguments": serializer.envelope([]),
+                  "payload_codec": "avro", **_task()}
+        later = {**marked, "task_id": "later", "run_id": "other-run"}
+        responses: list[Any] = [
+            ServerError(409, {"reason": "condition_wait_resolution_clock_worker_required"}), marked, later,
+        ]
+        finished = asyncio.Event()
+
+        async def poll(**_: Any) -> Any:
+            if responses:
+                response = responses.pop(0)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            await finished.wait()
+            worker._stop.set()
+            return None
+
+        async def complete(**kwargs: Any) -> dict[str, Any]:
+            if kwargs["task_id"] == "refused":
+                raise refusal
+            finished.set()
+            return {}
+
+        async def no_sleep(_: float) -> None:
+            return None
+
+        client.poll_workflow_task.side_effect = poll
+        client.complete_workflow_task.side_effect = complete
+        monkeypatch.setattr(worker_module.asyncio, "sleep", no_sleep)
+        await asyncio.wait_for(worker._poll_workflow_tasks(), timeout=5)
+        await asyncio.gather(*worker._in_flight)
+        return client
+
+    client = asyncio.run(run())
+    completed = [call.kwargs["task_id"] for call in client.complete_workflow_task.await_args_list]
+    assert completed == ["refused", "later"]
+    # The refused claim is released for a retry; the worker never stopped.
+    released = [call.kwargs["task_id"] for call in client.fail_workflow_task.await_args_list]
+    assert released == ["refused"]
+
+
+@activity.defn(name="tests.condition-resolution-clock.local")
+def local_echo(value: str | None) -> str | None:
+    return value
+
+
+@workflow.defn(name="tests.condition-resolution-clock-local")
+class LocalAfterWait:
+    def __init__(self) -> None:
+        self.ready = False
+
+    @workflow.signal("approve")
+    def approve(self, outcome: str = "ok") -> None:
+        self.ready = True
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("clock.first", [])
+        yield ctx.wait_condition(lambda: self.ready, key="approval")
+        return (yield ctx.local_activity("tests.condition-resolution-clock.local", [clock_text(ctx)]))
+
+
+def test_a_refused_local_preparation_runs_inline_and_completes_with_the_confirmation() -> None:
+    # Core prepares no local activity on a signal task with an open marked
+    # wait; the worker sends the local work and the confirmation together.
+    async def run() -> AsyncMock:
+        client = AsyncMock(spec=Client)
+        client.prepared_local_activity_operation.side_effect = ServerError(
+            409, {"reason": "condition_wait_resolution_clock_requires_completion"},
+        )
+        worker = Worker(client, task_queue="clock", workflows=[LocalAfterWait], activities=[local_echo],
+                        worker_id="w-local")
+        worker._prepared_local_activities_supported = True
+        client.heartbeat_workflow_task.return_value = {
+            "task_id": "task-local", "lease_owner": "w-local", "workflow_task_attempt": 1, "renewed": True,
+        }
+        await worker._run_workflow_task({
+            "task_id": "task-local", "workflow_type": "tests.condition-resolution-clock-local",
+            "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
+            "history_events": _numbered(_prefix()), "arguments": serializer.envelope([]),
+            "payload_codec": "avro", **_task(),
+        })
+        return client
+
+    client = asyncio.run(run())
+    client.prepared_local_activity_operation.assert_awaited_once()
+    client.fail_workflow_task.assert_not_awaited()
+    completion = client.complete_workflow_task.call_args.kwargs
+    assert completion["condition_wait_resolution_clock_wait_id"] == "wait-1"
+    assert [command["type"] for command in completion["commands"]] == ["record_local_activity", "complete_workflow"]
+    assert serializer.decode_envelope(completion["commands"][-1]["result"]) == CANDIDATE_TEXT

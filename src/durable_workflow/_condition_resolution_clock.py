@@ -26,6 +26,11 @@ POLICY_FIELD = "condition_wait_resolution_clock_policy"
 POLICY = "task_start_v1"
 # Worker-local: the wait this claim already confirmed in an earlier replay pass.
 CONFIRMED_ON_CLAIM = "_condition_wait_resolution_clock_confirmed"
+# Worker-local: run local activities inline because the engine refused to
+# prepare one before the claim's confirmation was completed.
+INLINE_LOCAL_ACTIVITIES = "_condition_wait_resolution_clock_inline_local_activities"
+# Core refuses retained-claim work on a signal task with an open marked wait.
+REQUIRES_COMPLETION = "condition_wait_resolution_clock_requires_completion"
 SCHEMA = "durable-workflow.condition-wait-resolution-clock/v1"
 _CANONICAL = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
 
