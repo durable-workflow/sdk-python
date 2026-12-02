@@ -730,8 +730,9 @@ def test_a_refused_task_releases_its_claim_and_the_worker_keeps_polling(
         return client
 
     client = asyncio.run(run())
-    completed = [call.kwargs["task_id"] for call in client.complete_workflow_task.await_args_list]
-    assert completed == ["refused", "later"]
+    # The two tasks run concurrently, so only the set of completions is fixed.
+    completed = sorted(call.kwargs["task_id"] for call in client.complete_workflow_task.await_args_list)
+    assert completed == ["later", "refused"]
     # The refused claim is released for a retry; the worker never stopped.
     released = [call.kwargs["task_id"] for call in client.fail_workflow_task.await_args_list]
     assert released == ["refused"]
