@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The invocable-activity adapter (`InvocableActivityHandler`) applies the
+  same nested failure classification as managed workers (#419). The innermost
+  classified layer supplies `failure.type`, `failure.message` and
+  `failure.details`, and `outcome.retryable` is false if any classified layer
+  is non-retryable. It now honours `ActivityFailure` at all; it previously
+  reported one as a retryable failure of type `ActivityFailure`. Unusable
+  details are reported as `null` instead of losing the failure.
 - `Worker.run_until` now keeps its workflow and activity polls open at the
   same time, as `Worker.run` does. It used to poll one at a time and go back to
   the workflow poll after every activity. An activity retry schedules no
