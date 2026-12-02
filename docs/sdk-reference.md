@@ -1928,6 +1928,15 @@ adapter = InvocableActivityHandler({"billing.charge-card": charge_card})
 result_envelope = await adapter.handle(request_json)
 ```
 
+The adapter classifies handler failures the same way a managed worker does.
+The innermost `ActivityFailure` or `NonRetryableError` in an explicit
+`raise ... from` chain supplies `failure.type`, `failure.message` and
+`failure.details`. `outcome.retryable` is false if any classified layer is
+non-retryable. Classified failures are reported as application errors even
+inside timeout or `TypeError`/`ValueError` wrappers. Details are encoded with
+the adapter's result codec. Details that cannot be encoded, or that exceed
+64 KiB, are reported as `null`, and the failure itself is still reported.
+
 Bridge adapters can hand bounded webhook ingress into the server through
 `Client.send_webhook_bridge_event()`. The method returns the server's typed
 bridge outcome for accepted, duplicate, and rejected events, including

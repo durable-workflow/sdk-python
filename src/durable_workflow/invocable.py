@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import json
+import logging
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
@@ -12,8 +13,15 @@ from datetime import datetime, timezone
 from typing import Any, cast
 
 from . import serializer
-from ._failure_reporting import exception_message
-from .errors import ActivityCancelled, NonRetryableError
+from ._failure_reporting import (
+    DETAIL_BYTES,
+    ActivityFailureClassification,
+    classify_activity_failure,
+    encoded_json,
+    exception_message,
+)
+from ._typed_values import to_payload_value
+from .errors import ActivityCancelled
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .external_task_input import ExternalTaskInput, parse_external_task_input
 from .external_task_result import (
@@ -23,6 +31,8 @@ from .external_task_result import (
 )
 
 InvocableActivityCallable = Callable[..., Any | Awaitable[Any]]
+
+log = logging.getLogger(__name__)
 
 
 class InvocableActivityHandler:
@@ -100,51 +110,22 @@ class InvocableActivityHandler:
                 retryable=False,
                 cancelled=True,
             )
-        except NonRetryableError as exc:
-            return self._failure(
-                task_input,
-                started,
-                kind="application",
-                classification="application_error",
-                message=exception_message(exc),
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-                retryable=False,
-            )
-        except (asyncio.TimeoutError, TimeoutError) as exc:
-            return self._failure(
-                task_input,
-                started,
-                kind="timeout",
-                classification="deadline_exceeded",
-                message=exception_message(exc, fallback="Invocable activity handler exceeded its deadline."),
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-                timeout_type="deadline_exceeded",
-                retryable=True,
-            )
-        except (TypeError, ValueError) as exc:
-            return self._failure(
-                task_input,
-                started,
-                kind="decode_failure",
-                classification="decode_failure",
-                message=f"Carrier could not decode or encode the activity payload: {exc}",
-                failure_type=type(exc).__name__,
-                stack_trace=traceback.format_exc(),
-                retryable=False,
-                details={"codec": self._input_codec(task_input)},
-            )
         except Exception as exc:
+            classification = classify_activity_failure(exc)
+            if not classification.classified:
+                return self._unclassified_failure(task_input, started, exc)
+            # A classified failure keeps its classification through explicit
+            # wrappers, including timeout and TypeError/ValueError wrappers.
             return self._failure(
                 task_input,
                 started,
                 kind="application",
                 classification="application_error",
-                message=exception_message(exc),
-                failure_type=type(exc).__name__,
+                message=exception_message(classification.source),
+                failure_type=classification.failure_type,
                 stack_trace=traceback.format_exc(),
-                retryable=True,
+                retryable=not classification.non_retryable,
+                details=self._failure_details(classification),
             )
 
         deadline_failure = self._expired_deadline_failure(task_input, started, completed=True)
@@ -152,6 +133,63 @@ class InvocableActivityHandler:
             return deadline_failure
 
         return self._success(task_input, started, result)
+
+    def _unclassified_failure(self, task_input: ExternalTaskInput, started: float, exc: Exception) -> dict[str, Any]:
+        stack_trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            return self._failure(
+                task_input,
+                started,
+                kind="timeout",
+                classification="deadline_exceeded",
+                message=exception_message(exc, fallback="Invocable activity handler exceeded its deadline."),
+                failure_type=type(exc).__name__,
+                stack_trace=stack_trace,
+                timeout_type="deadline_exceeded",
+                retryable=True,
+            )
+        if isinstance(exc, (TypeError, ValueError)):
+            return self._failure(
+                task_input,
+                started,
+                kind="decode_failure",
+                classification="decode_failure",
+                message=f"Carrier could not decode or encode the activity payload: {exc}",
+                failure_type=type(exc).__name__,
+                stack_trace=stack_trace,
+                retryable=False,
+                details={"codec": self._input_codec(task_input)},
+            )
+        return self._failure(
+            task_input,
+            started,
+            kind="application",
+            classification="application_error",
+            message=exception_message(exc),
+            failure_type=type(exc).__name__,
+            stack_trace=stack_trace,
+            retryable=True,
+        )
+
+    def _failure_details(self, classification: ActivityFailureClassification) -> dict[str, str] | None:
+        """Encode the innermost classified details, or omit them without losing the failure.
+
+        The external-task result has no field for recording an omission, so
+        details that cannot convert, cannot encode, or exceed the optional
+        details budget are reported as ``null`` with a warning.
+        """
+        if classification.details is None:
+            return None
+        try:
+            details = serializer.envelope(
+                to_payload_value(classification.details), codec=self.result_codec, size_warning=None,
+            )
+            if len(encoded_json(details)) > DETAIL_BYTES:
+                raise ValueError("activity failure details exceed the optional details budget")
+        except Exception:
+            log.warning("invocable activity failure details omitted: they could not be encoded within the budget")
+            return None
+        return details
 
     def _decode_arguments(self, task_input: ExternalTaskInput) -> list[Any]:
         raw_args = task_input.payloads["arguments"]
