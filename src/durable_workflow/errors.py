@@ -1316,6 +1316,28 @@ class ActivityCancelled(BaseException):
         super().__init__(message)
 
 
+class ActivityFailure(DurableWorkflowError):
+    """An application failure carrying a portable activity retry type."""
+
+    def __init__(self, failure_type: str, message: str, *, non_retryable: bool = False) -> None:
+        if not isinstance(failure_type, str):
+            raise TypeError("activity failure type must be a string")
+        if not isinstance(non_retryable, bool):
+            raise TypeError("non_retryable must be a bool")
+        if (
+            not failure_type
+            or failure_type.strip(" \t\n\r\x00\v") != failure_type
+            or len(failure_type.encode("utf-8")) > 255
+        ):
+            raise ValueError(
+                "activity failure types must be nonempty UTF-8 strings, at most 255 bytes, "
+                "with no surrounding whitespace",
+            )
+        super().__init__(message)
+        self.failure_type = failure_type
+        self.non_retryable = non_retryable
+
+
 class NonRetryableError(DurableWorkflowError):
     """Marker an activity can raise to fail its workflow without further retries.
 

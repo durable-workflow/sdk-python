@@ -4,6 +4,7 @@ import pytest
 
 from durable_workflow.errors import (
     ActivityCancelled,
+    ActivityFailure,
     DurableWorkflowError,
     InvalidArgument,
     NamespaceNotFound,
@@ -21,6 +22,20 @@ from durable_workflow.errors import (
     WorkflowNotFound,
     _raise_for_status,
 )
+
+
+def test_activity_failure_preserves_a_type_at_the_wire_limit() -> None:
+    failure_type = "é" * 127 + "a"
+    failure = ActivityFailure(failure_type, "closed")
+    assert failure.failure_type == failure_type
+    assert failure.non_retryable is False
+    assert str(failure) == "closed"
+
+
+@pytest.mark.parametrize("failure_type", ["", " padded", "padded ", "é" * 128, "\ud800"])
+def test_activity_failure_rejects_a_type_that_cannot_cross_the_wire(failure_type: str) -> None:
+    with pytest.raises(ValueError):
+        ActivityFailure(failure_type, "closed")
 
 
 class TestRaiseForStatus:

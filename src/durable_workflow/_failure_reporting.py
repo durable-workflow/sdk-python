@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from .errors import FailureReportTooLarge
+from .errors import ActivityFailure, FailureReportTooLarge, NonRetryableError
 
 MESSAGE_BYTES = 62 * 1024
 STACK_BYTES = 128 * 1024
@@ -30,6 +30,12 @@ def exception_message(error: BaseException, *, fallback: str | None = None) -> s
     """Keep useful diagnostic text; blank exceptions still need a valid report."""
     message = str(error)
     return message if message.strip() else fallback or type(error).__name__
+
+
+def activity_failure_identity(error: BaseException) -> tuple[str, bool]:
+    if isinstance(error, ActivityFailure):
+        return error.failure_type, error.non_retryable
+    return type(error).__name__, isinstance(error, NonRetryableError)
 
 
 def encoded_json(value: Any) -> bytes:

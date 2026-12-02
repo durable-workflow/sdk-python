@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import serializer, workflow
+from durable_workflow import ActivityFailure, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.errors import NonRetryableError
 from durable_workflow.external_task_result import parse_external_task_result
@@ -22,6 +22,36 @@ async def application_failure(kind: str, message: str) -> None:
     if kind == "NonRetryableError":
         raise NonRetryableError(message)
     raise AssertionError(message)
+
+
+async def portable_failure(non_retryable: bool) -> None:
+    raise ActivityFailure("ledger.period_closed", "the period is closed", non_retryable=non_retryable)
+
+
+@pytest.mark.parametrize("non_retryable", [False, True])
+@pytest.mark.parametrize("supervised", [False, True])
+async def test_callback_reports_portable_failure_identity(
+    monkeypatch: pytest.MonkeyPatch, non_retryable: bool, supervised: bool,
+) -> None:
+    if supervised:
+        worker, client = await make_owner(monkeypatch)
+    else:
+        client = AsyncMock(spec=Client)
+        worker = Worker(client, task_queue="queue", worker_id="owner")
+    worker.activities["remote"] = portable_failure
+    try:
+        outcome = await worker._run_activity_task(task(non_retryable))
+        assert outcome == ("failed_non_retryable" if non_retryable else "failed")
+        client.fail_activity_task.assert_awaited_once()
+        report = client.fail_activity_task.await_args.kwargs
+        assert report["message"] == "the period is closed"
+        assert report["failure_type"] == "ledger.period_closed"
+        assert report["failure_class"] == "durable_workflow.errors.ActivityFailure"
+        assert report["non_retryable"] is non_retryable
+        assert report["lease_owner"] == "owner"
+        client.complete_activity_task.assert_not_awaited()
+    finally:
+        await worker.stop()
 
 
 @pytest.mark.parametrize("message", ["", " \t\n", "  original failure  "])

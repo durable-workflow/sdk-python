@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from durable_workflow import Client, NonRetryableError, Worker, activity, serializer
+from durable_workflow import (
+    ActivityFailed,
+    ActivityFailure,
+    Client,
+    NonRetryableError,
+    Worker,
+    activity,
+    serializer,
+    workflow,
+)
 from durable_workflow.workflow import replay
 from tests.failure_reporting_cases import LocalFailureObservation
 
@@ -72,6 +82,73 @@ async def observe_local_failure(non_retryable: bool, limit: int) -> dict[str, ob
 @pytest.mark.parametrize("limit", [1024 * 1024, 3500])
 async def test_local_failure_observation_matches_reported_and_cold_message(non_retryable: bool, limit: int) -> None:
     await observe_local_failure(non_retryable, limit)
+
+
+@workflow.defn(name="tests.local.portable-failure-observation")
+class PortableFailureObservation:
+    def run(self, ctx: Any, non_retryable: bool, exclusion: str) -> Any:
+        try:
+            yield ctx.local_activity(
+                "tests.local.portable-failure", [non_retryable],
+                retry_policy={"max_attempts": 3, "non_retryable_error_types": [exclusion]},
+            )
+        except ActivityFailed as error:
+            return [error.exception_type, error.non_retryable]
+        raise AssertionError("local activity unexpectedly succeeded")
+
+
+async def observe_portable_local_failure(non_retryable: bool, exclusion: str) -> dict[str, object]:
+    @activity.defn(name="tests.local.portable-failure")
+    async def fail(stop: bool) -> None:
+        raise ActivityFailure("ledger.period_closed", "closed", non_retryable=stop)
+
+    requests: list[httpx.Request] = []
+    arguments = [non_retryable, exclusion]
+    async with Client("http://test", worker_token="worker") as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(client, task_queue="queue", workflows=[PortableFailureObservation], activities=[fail])
+        worker._renew_local_workflow_lease = AsyncMock()  # type: ignore[method-assign]
+        await worker._run_workflow_task({
+            "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
+            "workflow_type": "tests.local.portable-failure-observation", "history_events": [],
+            "arguments": serializer.envelope(arguments), "payload_codec": "avro",
+        })
+
+    complete = next(request for request in requests if request.url.path.endswith("/complete"))
+    local, terminal = json.loads(complete.content)["commands"]
+    assert local["type"] == "record_local_activity"
+    assert terminal["type"] == "complete_workflow"
+    first = serializer.decode_envelope(terminal["result"])
+    assert first == [local["exception_type"], local["non_retryable"]]
+    history = [{"event_type": "ActivityFailed", "payload": {
+        "sequence": 1, "activity_type": "tests.local.portable-failure", "execution_mode": "local",
+        "message": local["message"], "exception_type": local["exception_type"],
+        "non_retryable": local["non_retryable"], "attempts": local["attempts"],
+    }}]
+    cold = replay(
+        PortableFailureObservation, history, arguments, run_id="run",
+        local_activity_executor=lambda _command: pytest.fail("cold replay reran the callback"),
+    )
+    assert len(cold.commands) == 1
+    assert serializer.decode_envelope(cold.commands[0].to_server_command("queue")["result"]) == first
+    return {"type": first[0], "non_retryable": first[1], "attempts": len(local["attempts"])}
+
+
+@pytest.mark.parametrize(("non_retryable", "exclusion", "attempt_count", "terminal_flag"), [
+    (True, "other", 1, True),
+    (False, "ledger.period_closed", 1, True),
+    (False, "period_closed", 3, False),
+    (False, "ActivityFailure", 3, False),
+])
+async def test_local_portable_failure_uses_exact_retry_type_and_replays(
+    non_retryable: bool, exclusion: str, attempt_count: int, terminal_flag: bool,
+) -> None:
+    assert await observe_portable_local_failure(non_retryable, exclusion) == {
+        "type": "ledger.period_closed", "non_retryable": terminal_flag, "attempts": attempt_count,
+    }
 
 
 def test_final_batch_refuses_to_change_a_workflow_observed_local_message() -> None:

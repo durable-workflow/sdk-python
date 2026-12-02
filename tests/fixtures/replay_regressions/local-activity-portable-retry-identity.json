@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "local-activity-portable-retry-identity",
+  "protocol_version": "1.20",
+  "bindings": ["python"],
+  "workflow": {
+    "type": "sdk.local-portable-activity-failure",
+    "input": [false, "ActivityFailure"],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "local_portable_failure",
+        "first_and_cold": {"type": "ledger.period_closed", "non_retryable": false, "attempts": 3}
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "local_portable_failure",
+      "first_and_cold": {"type": "ledger.period_closed", "non_retryable": false, "attempts": 3}
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#411",
+    "observation": "A class-name exclusion leaves a portable failure retryable. The runner checks the local report, first observation, and a replay that never invokes the callback."
+  }
+}

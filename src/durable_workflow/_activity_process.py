@@ -25,9 +25,9 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, cast
 
-from ._failure_reporting import exception_message
+from ._failure_reporting import activity_failure_identity, exception_message
 from .activity import ActivityContext, ActivityInfo, _set_context
-from .errors import ActivityCancelled, NonRetryableError
+from .errors import ActivityCancelled
 from .interceptors import ActivityInterceptorContext, WorkerInterceptor
 
 # A cooperative callback is two spawn-context interpreters (supervisor, then
@@ -173,11 +173,12 @@ def _callback(directory: str, channel: socket.socket) -> None:
             _write_payload(directory, "outcome", CallbackOutcome(value=asyncio.run(invoke(invocation))))
         except BaseException as error:
             code = getattr(error, "code", None)
+            failure_type, non_retryable = activity_failure_identity(error)
             _write_payload(directory, "outcome", CallbackOutcome(failure=CallbackFailure(
-                message=exception_message(error), failure_type=type(error).__name__,
+                message=exception_message(error), failure_type=failure_type,
                 failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
                 failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
-                stack_trace=traceback.format_exc(), non_retryable=isinstance(error, NonRetryableError),
+                stack_trace=traceback.format_exc(), non_retryable=non_retryable,
                 cancelled=isinstance(error, ActivityCancelled),
             )))
     finally:

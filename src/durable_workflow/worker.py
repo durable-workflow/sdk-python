@@ -70,7 +70,7 @@ from ._activity_process import (
 )
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
-from ._failure_reporting import REQUEST_BYTES, exception_message, normalize_local_failure
+from ._failure_reporting import REQUEST_BYTES, activity_failure_identity, exception_message, normalize_local_failure
 from ._payload_protection import (
     BoundPayloadProtection,
     NamespacePayloadProtection,
@@ -107,6 +107,7 @@ from .client import (
 from .errors import (
     ActivityCancelled,
     ActivityFailed,
+    ActivityFailure,
     ActivityWorkerLost,
     AvroNotInstalledError,
     ContinueAsNewTargetUnsupported,
@@ -3234,7 +3235,7 @@ class Worker:
             except (Exception, ActivityCancelled) as exc:
                 timed_out = isinstance(exc, _LocalActivityTimedOut)
                 cancelled = isinstance(exc, ActivityCancelled)
-                exception_type = type(exc).__name__
+                exception_type, callback_non_retryable = activity_failure_identity(exc)
                 message = str(exc).strip() or f"local activity failed with {exception_type}"
                 try:
                     if len(exception_type.encode("utf-8")) > 255:
@@ -3243,10 +3244,7 @@ class Worker:
                     raise LocalActivityExecutionAborted(
                         "local activity failure type cannot cross the HTTP boundary",
                     ) from error
-                non_retryable = (
-                    cancelled or isinstance(exc, NonRetryableError)
-                    or exception_type in non_retryable_types
-                )
+                non_retryable = cancelled or callback_non_retryable or exception_type in non_retryable_types
                 retry = not non_retryable and attempt_number < max_attempts
                 # Once the list runs out, keep the final entry, as Server-scheduled
                 # activities do (.github#219). The list already carries the
@@ -4298,14 +4296,15 @@ class Worker:
                 non_retryable=True,
             )
             return "cancelled"
-        except NonRetryableError as e:
-            log.exception("activity failed (non-retryable)")
+        except (ActivityFailure, NonRetryableError) as e:
+            failure_type, non_retryable = activity_failure_identity(e)
+            log.exception("activity failed%s", " (non-retryable)" if non_retryable else "")
             await self._report_activity_task_failure(
-                task_id, attempt_id, "activity failure", message=exception_message(e), failure_type=type(e).__name__,
+                task_id, attempt_id, "activity failure", message=exception_message(e), failure_type=failure_type,
                 failure_class=_exception_class_name(e), failure_code=_exception_code(e),
-                stack_trace=traceback.format_exc(), non_retryable=True,
+                stack_trace=traceback.format_exc(), non_retryable=non_retryable,
             )
-            return "failed_non_retryable"
+            return "failed_non_retryable" if non_retryable else "failed"
         except Exception as e:
             return await self._handle_activity_exception(task_id, attempt_id, e)
         finally:
