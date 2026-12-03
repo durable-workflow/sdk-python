@@ -812,19 +812,31 @@ workflow task replays it. When the worker replays it:
   repair.
 
 Every workflow task replays each received signal through its handler. The
-Server records `SignalApplied` once a workflow task has applied a signal. When
-the worker applies a signal:
+worker treats a signal as applied when history records its application by a
+completed workflow task. Any one of these rows is that record:
+
+- `SignalApplied` naming the signal. The Server writes it when the run's
+  captured contract declares the signal.
+- `ConditionWaitSatisfied` naming the signal (`workflow_signal_id`). The Server
+  writes it when a condition wait takes the signal, including on a run started
+  before any worker on its task queue registered, which has no captured
+  contract.
+- `MessageCursorAdvanced` that moves the run's instance message cursor to the
+  signal's message position. The Server writes it for a signal that no handler
+  takes too, so it shows the application but not that a handler took the
+  signal.
+
+A faulted task writes none of these rows. When the worker applies a signal:
 
 - If the worker cannot decode the recorded arguments, or the handler cannot
   bind them, the worker faults the workflow task with
   `reason: payload_type_mismatch` and the history `sequence` of the signal's
   `SignalReceived`. A payload codec the worker does not support is reported
   the same way.
-- If history records the signal as applied and the workflow class no longer
-  registers its handler, the worker faults the task with
-  `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`) at the
-  same sequence. A signal that has not been applied and has no handler is
-  skipped, as before.
+- If a `SignalApplied` or `ConditionWaitSatisfied` names the signal and the
+  workflow class no longer registers its handler, the worker faults the task
+  with `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`) at the
+  same sequence. Any other signal without a handler is skipped, as before.
 - If the handler raises before the signal is recorded as applied, the worker
   faults the task with `SignalHandlerFailed`
   (`reason: signal_handler_failed`) at the same sequence.
@@ -839,6 +851,14 @@ the worker applies a signal:
 The failure message is fixed SDK text. The handler's exception goes in the
 stack trace, capped at 4,096 bytes. Under payload protection the stack trace
 names only the exception class.
+
+A workflow task can run a signal's handler before any row records that
+signal's application. That happens when the signal arrives before a task for
+other work, such as an activity result, is leased: the task replays the signal
+and may record commands that depend on it, but the application is recorded
+only when the signal's own task completes. Until then, a handler that raises
+on that signal is reported as `signal_handler_failed`, not as
+`recorded_command_detail_mismatch`.
 
 `Client.update_workflow()` (and `WorkflowHandle.update()`) returns the Server
 receipt, not the decoded handler result. When `wait_for` is omitted the Server

@@ -3718,6 +3718,11 @@ class _ReceivedSignal:
     #: :class:`_SignalApplicationEvidence`), so a completed workflow task
     #: already committed its handler's effect.
     applied: bool
+    #: Whether that record also shows the signal was handled: a
+    #: ``SignalApplied`` (the run's contract declared it) or a
+    #: ``ConditionWaitSatisfied`` naming it. An instance cursor advance alone
+    #: is written for a signal no handler takes, too.
+    handled: bool = False
 
 
 @dataclass(frozen=True)
@@ -3733,7 +3738,9 @@ class _SignalApplicationEvidence:
     * ``ConditionWaitSatisfied`` names the signal that satisfied the wait
       (``workflow_signal_id``), including on a run without a captured contract.
     * ``MessageCursorAdvanced`` on the instance stream moves the cursor to the
-      signal's message position, whichever of the above was written.
+      signal's message position, whichever of the above was written. It is
+      also written for a signal that no handler takes, so it proves the
+      application but not that a handler existed.
     """
 
     signal_ids: frozenset[str]
@@ -3764,12 +3771,16 @@ class _SignalApplicationEvidence:
                     cursor_positions.add((stream, position))
         return cls(frozenset(signal_ids), frozenset(command_ids), frozenset(cursor_positions))
 
-    def records(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
-        """Whether this ``SignalReceived`` row's signal is recorded as applied."""
+    def handled(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+        """Whether a ``SignalApplied`` or ``ConditionWaitSatisfied`` names this ``SignalReceived`` row's signal."""
         if any(signal_id in self.signal_ids for signal_id in _nonempty_strings(payload.get("signal_id"))):
             return True
         command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
-        if any(command in self.command_ids for command in _nonempty_strings(command_id)):
+        return any(command in self.command_ids for command in _nonempty_strings(command_id))
+
+    def records(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+        """Whether this ``SignalReceived`` row's signal is recorded as applied."""
+        if self.handled(event, payload):
             return True
         command = payload.get("command")
         position = command.get("message_sequence") if isinstance(command, Mapping) else None
@@ -7148,6 +7159,7 @@ def _replay_state(
                     history_sequence=_history_row_sequence(ev),
                     workflow_sequence=workflow_sequence,
                     applied=signal_application_evidence.records(ev, payload),
+                    handled=signal_application_evidence.handled(ev, payload),
                 )
                 pending_receivers.append(_PendingReceiver(
                     history_index=event_index,
@@ -7263,10 +7275,10 @@ def _replay_state(
         method_name = signal_registry.get(receiver.name)
         handler = getattr(instance, method_name, None) if method_name is not None else None
         if handler is None:
-            if signal.applied:
+            if signal.handled:
                 raise SignalHandlerUnavailable(receiver.name, signal.history_sequence)
-            # Nothing recorded this signal as applied, so no handler effect is
-            # committed: an unregistered signal is skipped.
+            # Nothing shows that a handler took this signal, so no handler
+            # effect is committed: an unregistered signal is skipped.
             return
         assert method_name is not None
         try:

@@ -466,13 +466,23 @@ async def test_an_uncontracted_recorded_application_that_now_raises_blocks_repla
     assert failure["stack_trace"].startswith("RuntimeError: refused\n")
 
 
-@pytest.mark.parametrize("evidence", [("cursor", "satisfied"), ("satisfied",), ("cursor",)],
-                         ids=["both", "condition-satisfied", "cursor-advanced"])
+@pytest.mark.parametrize("evidence", [("cursor", "satisfied"), ("satisfied",)], ids=["both", "condition-satisfied"])
 async def test_an_uncontracted_recorded_application_without_its_handler_faults(evidence: tuple[str, ...]) -> None:
     failure = await fault_of(make_workflow(None, condition=True), uncontracted_history(evidence=evidence))
     assert (failure["type"], failure["reason"], failure["sequence"]) == (
         "SignalHandlerUnavailable", "signal_handler_unavailable", RECEIVED,
     )
+
+
+def test_a_cursor_advance_alone_does_not_make_an_unhandled_signal_unavailable() -> None:
+    """Native advances the cursor for a signal no handler takes, such as a misnamed one on an uncontracted run."""
+    events = uncontracted_history(evidence=())
+    events[RECEIVED - 1]["payload"]["signal_name"] = "misnamed"
+    events.append({"sequence": 5, "event_type": "MessageCursorAdvanced", "payload": {
+        "stream_key": "instance:signal-recovery", "previous_position": 0, "new_position": 1}})
+    outcome = replay(make_workflow("long", condition=True), events, [], payload_codec="avro")
+    # The misnamed signal is skipped and the wait stays open.
+    assert [type(command).__name__ for command in outcome.commands] == ["WaitCondition"]
 
 
 def test_a_cursor_on_another_stream_or_position_is_not_evidence() -> None:

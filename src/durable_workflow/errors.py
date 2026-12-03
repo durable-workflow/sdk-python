@@ -1506,8 +1506,9 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
 class SignalHandlerUnavailable(DurableWorkflowError):
     """A recorded signal application has no registered handler; the workflow task faults.
 
-    Raised by the replayer when history records ``SignalApplied`` for a
-    received signal whose name this worker's workflow class does not register.
+    Raised by the replayer when history records that a handler took a
+    received signal (a ``SignalApplied``, or a ``ConditionWaitSatisfied`` naming
+    the signal) whose name this worker's workflow class does not register.
     This is a worker incompatibility, such as a deployment missing the handler,
     not nondeterminism. The worker reports a fenced workflow-task failure with
     ``reason`` and the history ``sequence`` of the signal's ``SignalReceived``

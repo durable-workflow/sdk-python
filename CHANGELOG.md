@@ -17,14 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     worker does not support. Previously the worker sent an untyped replay
     failure, and the Server held the run for repair. A typed binding failure
     used to fail the run.
-  - A signal that history records as applied (`SignalApplied`) and whose
-    handler the workflow class no longer registers raises the new
+  - A signal is recorded as applied when history has a `SignalApplied` naming
+    it, a `ConditionWaitSatisfied` naming it (`workflow_signal_id`), or a
+    `MessageCursorAdvanced` that moves the instance message cursor to it. The
+    Server writes these only when a workflow task that applied the signal
+    completes.
+  - A signal that a `SignalApplied` or `ConditionWaitSatisfied` names, and
+    whose handler the workflow class no longer registers, raises the new
     `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`).
-    Previously the signal was skipped. A signal that was never applied and
-    has no handler is still skipped.
+    Previously the signal was skipped. Any other signal without a handler is
+    still skipped, including one that only a `MessageCursorAdvanced` records,
+    because the Server also advances the cursor for a signal that no handler
+    takes.
   - A handler that raises before the signal is recorded as applied raises the
     new `SignalHandlerFailed` (`reason: signal_handler_failed`). Previously
     the worker completed the task with a `fail_workflow` command.
+    This includes a handler that an earlier task ran before the signal's own
+    task completed, because no row records that application.
   - None of these faults blocks replay. The run stays open, and a worker
     that can apply the signal resumes it. Workflow code never receives them.
   - A handler that raises while replaying a signal that history records as
@@ -42,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NonDeterministicReplayError.history_sequence` is new. It is the history
   sequence the mismatch concerns, when there is one, and the worker reports
   it as the failure `sequence`.
+  `NonDeterministicReplayError.recorded_signal_application` is new and is
+  `True` when a signal handler raised while replaying a recorded application.
 
 ### Fixed
 

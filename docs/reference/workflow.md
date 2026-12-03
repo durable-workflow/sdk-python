@@ -37,9 +37,11 @@ update validators check a request before acceptance. Put durable activities,
 timers and child workflow commands in `run()`, not in a handler.
 
 An exception from a signal handler faults the workflow task instead of failing
-the run. Before the Server records the signal as applied, the fault is
-`SignalHandlerFailed` (`reason: signal_handler_failed`), and a worker with a
-fixed handler resumes the run. After that, it is a
+the run. While history has no record of the signal's application
+(`SignalApplied`, a `ConditionWaitSatisfied` naming the signal, or the instance
+message cursor advanced to it), the fault is `SignalHandlerFailed`
+(`reason: signal_handler_failed`), and a worker with a fixed handler resumes
+the run. Once history records the application, it is a
 `NonDeterministicReplayError` with `reason: recorded_command_detail_mismatch`,
 and the Server holds the run for repair. See
 [Workflow signals, queries, and updates](../sdk-reference.md#workflow-signals-queries-and-updates).
