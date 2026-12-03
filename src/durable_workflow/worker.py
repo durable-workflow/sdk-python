@@ -88,7 +88,7 @@ from ._payload_protection import (
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
-from ._typed_values import protected_diagnostics, to_payload_value
+from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .auth_composition import (
     AUTH_COMPOSITION_CONTRACT_SCHEMA,
@@ -4508,12 +4508,21 @@ class Worker:
             return None
         except (ValueError, TypeError) as error:
             log.exception("activity %s arguments decode failed (codec=%r)", task_id, codec)
+            message = (f"cannot decode activity arguments with codec {codec!r}: {error}. "
+                       "Verify the argument bytes match the declared codec and writer schema.")
+            stack_trace = traceback.format_exc()
+            if diagnostics_protected():
+                # Codec text and tracebacks can quote decrypted plaintext. Keep
+                # the error type and a protection error's fixed code only.
+                code = f" ({error})" if isinstance(error, PayloadProtectionError) else ""
+                message = (f"cannot decode protected activity arguments with codec {codec!r}: "
+                           f"{type(error).__name__}{code}; the protected value is not shown")
+                stack_trace = message
             await self._report_activity_task_failure(
                 task_id, attempt_id, "activity decode failure",
-                message=(f"cannot decode activity arguments with codec {codec!r}: {error}. "
-                         "Verify the argument bytes match the declared codec and writer schema."),
+                message=message,
                 failure_type=type(error).__name__, failure_class=_exception_class_name(error),
-                failure_code=_exception_code(error), stack_trace=traceback.format_exc(), non_retryable=True,
+                failure_code=_exception_code(error), stack_trace=stack_trace, non_retryable=True,
             )
             return None
         return codec, args if isinstance(args, list) else [args], payload_protection

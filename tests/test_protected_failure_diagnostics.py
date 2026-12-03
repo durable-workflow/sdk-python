@@ -231,3 +231,102 @@ async def observe_protected_result_fault() -> dict[str, Any]:
         "plaintext_in_failure": SECRET in text_of(sent["body"]) or "rejected card" in text_of(sent["body"]),
         "stack_trace": failure["stack_trace"],
     }
+
+
+def sealed_plaintext(plaintext: bytes, kind: BoundaryKind) -> dict[str, str]:
+    """A real XChaCha20-Poly1305 envelope around arbitrary (here undecodable) plaintext."""
+    import base64
+    import io
+
+    from fastavro import schemaless_writer
+
+    from durable_workflow._payload_protection import (
+        _ALGORITHM,
+        _PROTECTED_FRAME,
+        _VERSION,
+        ProtectionContext,
+        _protected_schema,
+    )
+
+    nonce = bytes(24)
+    context = ProtectionContext(NAMESPACE, kind)
+    ciphertext = PROTECTION._encrypt(plaintext, context._aad("v1"), nonce, KEY)
+    frame = io.BytesIO(_PROTECTED_FRAME)
+    frame.seek(len(_PROTECTED_FRAME))
+    schemaless_writer(frame, _protected_schema(), {
+        "dw_protected": _VERSION, "alg": _ALGORITHM, "key_id": "v1", "nonce": nonce, "ciphertext": ciphertext,
+    })
+    return {"codec": "avro", "blob": base64.b64encode(frame.getvalue()).decode("ascii")}
+
+
+@activity.defn(name="card.plain")
+def plain(*args: Any) -> str:
+    return "unreachable"
+
+
+class _Opaque:
+    def __repr__(self) -> str:
+        return f"<opaque {SECRET}>"
+
+
+@activity.defn(name="card.opaque-result")
+def opaque_result() -> Any:
+    return _Opaque()
+
+
+@activity.defn(name="card.cancelled")
+def cancelled() -> None:
+    from durable_workflow import ActivityCancelled
+
+    raise ActivityCancelled(f"cancelled while charging {SECRET}")
+
+
+async def protected_activity_requests(activity_fn: Any, arguments: dict[str, str]) -> list[httpx.Request]:
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker", namespace=NAMESPACE, payload_protection=PROTECTION) as c:
+        c._cluster_info = {}
+        c._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(c, task_queue="q", worker_id="owner", activities=[activity_fn])
+        try:
+            await worker._run_activity_task({
+                "task_id": "act", "activity_attempt_id": "attempt",
+                "activity_type": activity_fn.__activity_name__,
+                "namespace": NAMESPACE, "payload_codec": "avro", "arguments": arguments,
+            })
+        finally:
+            await worker.stop()
+    return [r for r in requests if "/activity-tasks/act/" in r.url.path]
+
+
+async def test_encrypted_activity_input_that_fails_to_decode_never_shows_the_plaintext() -> None:
+    from durable_workflow._payload_protection import _PLAIN_FRAME
+
+    # Authenticated ciphertext whose plaintext is not a valid Avro Value datum.
+    arguments = sealed_plaintext(_PLAIN_FRAME + SECRET.encode() * 4, "activity_input")
+    (fail,) = await protected_activity_requests(plain, arguments)
+    assert fail.url.path.endswith("/fail")
+    body = json.loads(fail.content)
+    assert SECRET not in text_of(body)
+    assert body["failure"]["message"] == (
+        "cannot decode protected activity arguments with codec 'avro': PayloadProtectionError "
+        "(payload_plaintext_invalid); the protected value is not shown"
+    )
+    assert body["failure"]["stack_trace"] == body["failure"]["message"]
+    assert body["failure"]["non_retryable"] is True
+
+
+async def test_protected_activity_result_encode_failure_sends_no_plaintext() -> None:
+    requests = await protected_activity_requests(opaque_result, sealed([], "activity_input"))
+    # The result cannot be encoded, so nothing is published for the attempt (its
+    # lease expires); in particular no body carries the value.
+    assert not [r for r in requests if r.url.path.endswith(("/complete", "/fail"))]
+    assert all(SECRET not in request.content.decode() for request in requests)
+
+
+async def test_protected_activity_cancellation_reports_fixed_text() -> None:
+    (fail,) = await protected_activity_requests(cancelled, sealed([], "activity_input"))
+    body = json.loads(fail.content)
+    assert SECRET not in text_of(body)
+    assert body["failure"]["message"] == "activity cancelled"
