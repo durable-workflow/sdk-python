@@ -254,6 +254,7 @@ jobs:
       - run: >-
           ruff check src/ tests/ scripts/ci/activity_acceptance_*.py
           scripts/ci/verify_activity_install.py scripts/ci/published-activity-acceptance.py
+          scripts/release/
       - run: mypy src/durable_workflow/
       - name: Enforce load-calibrated Avro Value regression budget
         run: python benchmarks/avro_value.py --enforce

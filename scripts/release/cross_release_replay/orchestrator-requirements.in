@@ -1,0 +1,4 @@
+# Release-pair orchestrator dependency (PEP 440 registry ordering).
+# Regenerate: uv pip compile --generate-hashes --python-version 3.12 --universal \
+#   orchestrator-requirements.in -o orchestrator-requirements.txt
+packaging==25.0

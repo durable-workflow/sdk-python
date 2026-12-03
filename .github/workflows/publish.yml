@@ -201,13 +201,139 @@ jobs:
           if-no-files-found: error
           path: dist-handoff.tar
 
+  cross-release-replay:
+    # Credential-free release gate (#443, durable-workflow/.github#533). It
+    # replays the previous stable PyPI release's retained histories on the
+    # exact candidate wheel and the candidate's histories on that release,
+    # offline and through a worker restarted at a persisted checkpoint on the
+    # pinned Native image. Publication needs it, and a build-only run that
+    # fails it does not conclude successfully, so it cannot be approved in a
+    # release-candidate descriptor.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Read the pinned corpus commit
+        id: corpus
+        run: |
+          set -euo pipefail
+          commit="$(jq -er '.commit' scripts/release/cross_release_replay/corpus.json)"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'corpus.json must pin a full durable-workflow/.github commit\n' >&2
+            exit 1
+          fi
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: durable-workflow/.github
+          ref: ${{ steps.corpus.outputs.commit }}
+          path: replay-corpus
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: isolated-replay-candidate
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.build.outputs.source-run-id }}
+
+      - name: Extract the exact candidate wheel
+        id: candidate
+        env:
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
+          RELEASE_VERSION: ${{ needs.build.outputs.release_tag }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.release_commit }}
+          PUBLISH_REQUESTED: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          observed="$(sha256sum isolated-replay-candidate/dist-handoff.tar)"
+          if [ "${observed%% *}" != "$EXPECTED_ARTIFACT_DIGEST" ]; then
+            printf 'candidate handoff differs from the build artifact digest\n' >&2
+            exit 1
+          fi
+          mkdir replay-candidate
+          wheel="durable_workflow-${RELEASE_VERSION}-py3-none-any.whl"
+          tar -xf isolated-replay-candidate/dist-handoff.tar -C replay-candidate -- "$wheel"
+          checksum="$(sha256sum "replay-candidate/$wheel")"
+          revision="$RELEASE_COMMIT"
+          if [ "$PUBLISH_REQUESTED" = true ]; then
+            # The tag adds only the approval file; the wheel was built from
+            # the approved source commit, which the build job verified.
+            revision="$(jq -er '.source_commit' ".github/release-candidates/${RELEASE_VERSION}.json")"
+          fi
+          {
+            printf 'wheel=replay-candidate/%s\n' "$wheel"
+            printf 'sha256=%s\n' "${checksum%% *}"
+            printf 'revision=%s\n' "$revision"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bootstrap patched pip trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python
+
+      - name: Install the hash-locked orchestrator dependency
+        run: >-
+          python -m pip install --require-hashes --only-binary :all:
+          -r scripts/release/cross_release_replay/orchestrator-requirements.txt
+
+      - name: Pull the pinned Native image
+        run: >-
+          docker pull
+          ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
+
+      - name: Replay the release pair in both directions
+        env:
+          CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
+          CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
+          CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
+          CONTAINER: sdkpy-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          python scripts/release/cross_release_replay/qualify.py
+          --corpus-checkout replay-corpus
+          --wheel "$CANDIDATE_WHEEL"
+          --checksum "$CANDIDATE_SHA256"
+          --revision "$CANDIDATE_REVISION"
+          --container "$CONTAINER"
+          --out cross-release-replay
+
+      - name: Summarize the release-pair evidence
+        run: |
+          {
+            printf '## Cross-release replay\n\n```json\n'
+            cat cross-release-replay/evidence.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain the candidate history set
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: cross-release-replay-${{ needs.build.outputs.release_tag }}
+          path: cross-release-replay/
+          if-no-files-found: error
+
   publish:
     # The only job that can mint a PyPI OIDC token. It runs no project code,
     # no build and no install: after the policy's credential-free checkout it
     # downloads the build job's artifact, checks its digest, extracts it and
     # uploads it. Verification and the GitHub Release run in later jobs
     # without id-token.
-    needs: build
+    needs: [build, cross-release-replay]
     runs-on: ubuntu-latest
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||

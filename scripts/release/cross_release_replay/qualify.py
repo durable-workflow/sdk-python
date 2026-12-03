@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Run the credential-free cross-release replay gate for one Python SDK wheel.
+
+The candidate is the approved wheel archive, or an exact PyPI release when
+the owner records a published release's set or bootstraps the first sets.
+The predecessor is the closest lower stable PyPI release of ``durable-workflow`` by PEP 440 order, excluding yanked
+releases. Its wheel is installed by exact registry identity and checked
+against the retained set in the durable-workflow/.github corpus
+(``conformance/cross-release-replay``). Both wheels are installed into
+separate virtual environments and ``run.py`` replays each release's
+histories on the other, offline and through a restarted worker on the
+pinned Native image.
+
+The output directory holds the candidate's new set at
+``sets/python/durable-workflow/<version>/sqlite/`` and ``evidence.json``.
+After publication the SDK owner commits that set to the corpus, unchanged,
+once PyPI serves the qualified wheel checksum (see
+``scripts/release/cross_release_replay/README.md``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import venv
+import zipfile
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+from urllib.request import urlopen
+
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+HERE = Path(__file__).resolve().parent
+PACKAGE = "durable-workflow"
+PACKAGE_KEY = "durable-workflow"
+SDK = "python"
+REGISTRY = "pypi"
+BACKEND = "sqlite"
+PYPI_JSON = "https://pypi.org/pypi/durable-workflow/json"
+NATIVE_VERSION = "3.35.0"
+NATIVE_INDEX = "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
+NATIVE_IMAGE = "ghcr.io/durable-workflow/server@" + NATIVE_INDEX
+REORDER = "reorder-after-restart"
+SHA256 = re.compile(r"[a-f0-9]{64}")
+REVISION = re.compile(r"[a-f0-9]{40}")
+WHEEL = re.compile(r"durable_workflow-(?P<version>[^-]+)-py3-none-any\.whl")
+
+
+def digest(path: Path) -> str:
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def artifact(version: str, checksum: str) -> dict[str, str]:
+    return {"registry": REGISTRY, "package": PACKAGE, "version": version, "artifact_sha256": checksum}
+
+
+def stable(raw: str) -> Version | None:
+    try:
+        version = Version(raw)
+    except InvalidVersion:
+        return None
+    return None if version.is_prerelease or version.is_devrelease else version
+
+
+def registry_wheel(files: list[dict[str, Any]], version: str) -> dict[str, Any] | None:
+    name = f"durable_workflow-{version}-py3-none-any.whl"
+    wheels = [entry for entry in files if entry.get("packagetype") == "bdist_wheel" and entry.get("filename") == name]
+    return wheels[0] if len(wheels) == 1 else None
+
+
+def registry_predecessor(candidate: str, releases: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """The closest lower stable, non-yanked release with exactly one universal wheel."""
+    target = Version(candidate)
+    eligible = []
+    for raw, files in releases.items():
+        version = stable(raw)
+        if version is None or version >= target or not files or any(entry.get("yanked") for entry in files):
+            continue
+        eligible.append((version, raw, files))
+    if not eligible:
+        raise RuntimeError(f"no eligible published predecessor below {candidate}")
+    _, raw, files = max(eligible, key=lambda entry: entry[0])
+    wheel = registry_wheel(files, raw)
+    if wheel is None or not SHA256.fullmatch(str((wheel.get("digests") or {}).get("sha256", ""))):
+        raise RuntimeError(f"predecessor {raw} has no single wheel with a SHA-256 digest")
+    return {"artifact": artifact(raw, wheel["digests"]["sha256"]), "url": wheel["url"]}
+
+
+def pypi_releases() -> dict[str, list[dict[str, Any]]]:
+    with urlopen(PYPI_JSON, timeout=30) as response:
+        document = json.load(response)
+    if canonicalize_name(document["info"]["name"]) != PACKAGE:
+        raise RuntimeError("PyPI returned a different project")
+    releases: dict[str, list[dict[str, Any]]] = document["releases"]
+    return releases
+
+
+def download(url: str, destination: Path, checksum: str) -> Path:
+    if not url.startswith("https://files.pythonhosted.org/"):
+        raise RuntimeError("registry wheel must come from the PyPI file host")
+    with urlopen(url, timeout=60) as response, destination.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    if digest(destination) != checksum:
+        raise RuntimeError(f"downloaded {destination.name} differs from its registry checksum")
+    return destination
+
+
+def wheel_version(path: Path) -> str:
+    match = WHEEL.fullmatch(path.name)
+    if match is None:
+        raise RuntimeError(f"{path.name} is not a durable-workflow universal wheel")
+    with zipfile.ZipFile(path) as archive:
+        metadata = archive.read(f"durable_workflow-{match['version']}.dist-info/METADATA").decode()
+    fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line and not line.startswith(" "))
+    if canonicalize_name(fields.get("Name", "")) != PACKAGE or fields.get("Version") != match["version"]:
+        raise RuntimeError(f"{path.name} metadata does not name {PACKAGE} {match['version']}")
+    return match["version"]
+
+
+def install(wheel: Path, directory: Path) -> Path:
+    """Install one exact wheel and its hash-locked dependencies into a fresh environment.
+
+    The environment has no pip of its own: this interpreter's pip installs
+    into it, so the release job's pinned installer is the only one used.
+    """
+    venv.EnvBuilder(with_pip=False, clear=True).create(directory)
+    python = directory / "bin" / "python"
+    pip = [sys.executable, "-I", "-m", "pip", "--disable-pip-version-check", "--no-input", "--python", str(python)]
+    environment = {**os.environ, "PIP_NO_CACHE_DIR": "1", "PIP_CONFIG_FILE": os.devnull}
+    subprocess.run([*pip, "install", "--quiet", "--require-hashes", "--no-deps", "--only-binary", ":all:",
+                    "-r", str(HERE / "requirements.txt")], check=True, env=environment, timeout=300)
+    subprocess.run([*pip, "install", "--quiet", "--no-deps", "--no-index", str(wheel)],
+                   check=True, env=environment, timeout=300)
+    subprocess.run([*pip, "check"], check=True, env=environment, timeout=120)
+    origin = subprocess.check_output(
+        [str(python), "-I", "-c", "import durable_workflow, importlib.metadata as m; "
+         "print(m.version('durable-workflow')); print(durable_workflow.__file__)"], text=True, timeout=60,
+    ).split()
+    if origin[0] != wheel_version(wheel) or not Path(origin[1]).resolve().is_relative_to(directory.resolve()):
+        raise RuntimeError(f"{directory.name} does not import the installed {wheel.name}")
+    return python
+
+
+def pinned_corpus(checkout: Path, pin_file: Path = HERE / "corpus.json") -> Path:
+    """Return the corpus directory only when the checkout is exactly the pinned commit.
+
+    The shared corpus is never read from a mutable branch: ``corpus.json``
+    names one full commit of durable-workflow/.github, and the checkout's
+    HEAD must be that commit with no local changes under the corpus.
+    """
+    pin = json.loads(pin_file.read_text())
+    commit = pin.get("commit")
+    if pin.get("repository") != "durable-workflow/.github" or not isinstance(commit, str) \
+            or not REVISION.fullmatch(commit):
+        raise RuntimeError("the corpus pin must name a full durable-workflow/.github commit")
+    if pin.get("path") != "conformance/cross-release-replay":
+        raise RuntimeError("the corpus pin names an unexpected corpus path")
+    git = ["git", "-c", "safe.directory=*", "-C", str(checkout)]
+    head = subprocess.run([*git, "rev-parse", "--verify", "HEAD^{commit}"], text=True, capture_output=True)
+    if head.returncode or head.stdout.strip() != commit:
+        raise RuntimeError(f"corpus checkout HEAD {head.stdout.strip() or 'unknown'} is not the pinned {commit}")
+    changes = subprocess.run(
+        [*git, "status", "--porcelain", "--untracked-files=all", "--", pin["path"]],
+        text=True, capture_output=True, check=True,
+    ).stdout
+    if changes.strip():
+        raise RuntimeError("corpus checkout differs from the pinned commit")
+    return checkout / pin["path"]
+
+
+def retained_set(corpus: Path, version: str) -> Path:
+    return corpus / "sets" / SDK / PACKAGE_KEY / version / BACKEND
+
+
+def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dict[str, Any]]:
+    directory = retained_set(corpus, predecessor["version"])
+    path = directory / "manifest.json"
+    if not path.is_file():
+        raise RuntimeError(f"missing retained set for predecessor {predecessor['version']} at {directory}")
+    manifest = json.loads(path.read_text())
+    if manifest.get("sdk") != SDK or manifest.get("package_key") != PACKAGE_KEY:
+        raise RuntimeError("retained predecessor set names a different SDK package")
+    if manifest.get("artifact") != predecessor:
+        raise RuntimeError("retained predecessor identity differs from the PyPI registry release")
+    runtime = manifest.get("runtime") or {}
+    if (runtime.get("kind"), runtime.get("backend"), runtime.get("version"), runtime.get("image_index")) != (
+        "native", BACKEND, NATIVE_VERSION, NATIVE_INDEX,
+    ):
+        raise RuntimeError("retained predecessor set used a different Native runtime pin")
+    return directory, manifest
+
+
+def retain_capture(
+    capture: Path, output: Path, contract: dict[str, Any], package: dict[str, str], revision: str,
+    predecessor: dict[str, str] | None,
+) -> Path:
+    """Write one immutable set in the contract layout."""
+    directory = output / "sets" / SDK / PACKAGE_KEY / package["version"] / BACKEND
+    (directory / "controls").mkdir(parents=True)
+    cases = {}
+    for family in contract["families"]:
+        name = f"{family}.json"
+        shutil.copyfile(capture / name, directory / name)
+        record = json.loads((capture / f"{family}.decisions.json").read_text())
+        cases[family] = {
+            "golden_family": contract["golden_family"][family], "variant": "default",
+            "sha256": digest(directory / name), **record,
+        }
+    control = f"controls/{REORDER}.json"
+    shutil.copyfile(capture / control, directory / control)
+    write_json(directory / "manifest.json", {
+        "schema": "durable-workflow.cross-release-replay-set.v1",
+        "sdk": SDK,
+        "package_key": PACKAGE_KEY,
+        "artifact": package,
+        "source_revision": revision,
+        "predecessor": predecessor,
+        "runtime": {"kind": "native", "backend": BACKEND, "version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
+        "cases": cases,
+        "controls": {REORDER: {
+            "sha256": digest(directory / control),
+            "expected": json.loads((capture / f"{REORDER}.expected.json").read_text()),
+        }},
+    })
+    return directory
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus-checkout", type=Path, required=True,
+                        help="durable-workflow/.github checked out at the commit in corpus.json")
+    parser.add_argument("--revision", required=True, help="exact source commit of the candidate wheel")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--wheel", type=Path, help="approved candidate wheel archive")
+    source.add_argument("--registry-version", help="qualify this exact published PyPI release")
+    parser.add_argument("--checksum", help="approved SHA-256 of --wheel")
+    parser.add_argument("--predecessor-revision",
+                        help="bootstrap only: exact source commit of a predecessor without a retained set")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--container", default="")
+    args = parser.parse_args()
+    if not REVISION.fullmatch(args.revision):
+        parser.error("--revision must be an exact 40-character commit")
+    bootstrap = args.predecessor_revision is not None
+    if (bootstrap and args.registry_version is None) or (args.wheel is not None) != (args.checksum is not None):
+        parser.error("--predecessor-revision needs --registry-version; --wheel needs --checksum")
+    corpus = pinned_corpus(args.corpus_checkout.resolve())
+    contract = json.loads((corpus / "manifest.json").read_text())
+    output = args.out.resolve()
+    if output.exists():
+        parser.error("--out must not exist")
+    releases = pypi_releases()
+    with tempfile.TemporaryDirectory(prefix="sdkpy-release-pair-") as temporary:
+        stage = Path(temporary)
+        if args.registry_version is not None:
+            version = args.registry_version
+            wheel = registry_wheel(releases.get(version, []), version)
+            if stable(version) is None or wheel is None or any(entry.get("yanked") for entry in releases[version]):
+                raise RuntimeError(f"{version} is not an eligible stable PyPI release")
+            checksum = wheel["digests"]["sha256"]
+            candidate_wheel = download(wheel["url"], stage / wheel["filename"], checksum)
+        else:
+            if not SHA256.fullmatch(args.checksum or ""):
+                parser.error("--checksum must be an exact SHA-256")
+            candidate_wheel, checksum = args.wheel.resolve(), args.checksum
+            if digest(candidate_wheel) != checksum:
+                raise RuntimeError("candidate wheel differs from the approved archive")
+            version = wheel_version(candidate_wheel)
+        candidate = artifact(version, checksum)
+        prior = registry_predecessor(version, releases)
+        predecessor = prior["artifact"]
+        retained = None
+        if bootstrap:
+            if retained_set(corpus, predecessor["version"]).exists():
+                raise RuntimeError("bootstrap is only for a package without a retained predecessor set")
+            predecessor_revision = args.predecessor_revision
+            if not REVISION.fullmatch(predecessor_revision):
+                parser.error("--predecessor-revision must be an exact 40-character commit")
+        else:
+            retained, manifest = check_retained(corpus, predecessor)
+            predecessor_revision = manifest["source_revision"]
+        predecessor_wheel = download(prior["url"], stage / Path(prior["url"]).name, predecessor["artifact_sha256"])
+        older = install(predecessor_wheel, stage / "predecessor")
+        newer = install(candidate_wheel, stage / "candidate")
+        command = [
+            sys.executable, "-I", str(HERE / "run.py"), "--image", NATIVE_IMAGE,
+            "--first", str(older), "--second", str(newer), "--contract", str(corpus / "manifest.json"),
+            "--out", str(stage / "capture"),
+        ]
+        if retained is not None:
+            command += ["--retained", str(retained)]
+        if args.container:
+            command += ["--container", args.container]
+        subprocess.run(command, check=True, timeout=2400)
+        output.mkdir(parents=True)
+        sets = []
+        if bootstrap:
+            sets.append(retain_capture(
+                stage / "capture" / "first", output, contract, predecessor, predecessor_revision, None,
+            ))
+        sets.append(retain_capture(
+            stage / "capture" / "second", output, contract, candidate, args.revision, predecessor,
+        ))
+        evidence = {
+            "schema": "sdk-python.cross-release-replay-evidence/v1",
+            "candidate": candidate,
+            "candidate_revision": args.revision,
+            "predecessor": predecessor,
+            "predecessor_revision": predecessor_revision,
+            "corpus_commit": json.loads((HERE / "corpus.json").read_text())["commit"],
+            "retained_predecessor_manifest_sha256": digest(retained / "manifest.json") if retained else None,
+            "native": {"version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
+            "python": ".".join(map(str, sys.version_info[:3])),
+            "directions": ["predecessor histories on candidate", "candidate histories on predecessor"],
+            "paths": ["offline replay", "restarted worker at the persisted checkpoint"],
+            "sets": {
+                path.relative_to(output).as_posix(): digest(path / "manifest.json") for path in sets
+            },
+        }
+        write_json(output / "evidence.json", evidence)
+        print(json.dumps(evidence, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,288 @@
+"""Contract checks for the cross-release replay release gate (#443).
+
+The live gate needs Docker, Native and two installed wheels, so it runs in
+``publish.yml``. These tests pin the parts that decide pass or fail: the
+registry predecessor, the corpus pin, the canonical decision record and the
+reorder control's four-field report.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from copy import deepcopy
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+import yaml
+
+from durable_workflow.errors import NonDeterministicReplayError
+
+ROOT = Path(__file__).resolve().parents[1]
+GATE = ROOT / "scripts" / "release" / "cross_release_replay"
+PUBLISH = ROOT / ".github" / "workflows" / "publish.yml"
+AVRO = {"codec": "avro", "blob": "wwHioz3/VYAiNwoSaGVsbG8gQWRh"}
+OTHER = {"codec": "avro", "blob": "wwHioz3/VYAiNwoMc2Vjb25k"}
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"cross_release_{name}", GATE / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+run = load("run")
+qualify = load("qualify")
+fixture = load("fixture")
+
+
+def wheel(version: str, *, yanked: bool = False) -> list[dict[str, Any]]:
+    return [{
+        "packagetype": "bdist_wheel", "filename": f"durable_workflow-{version}-py3-none-any.whl",
+        "digests": {"sha256": "a" * 64}, "yanked": yanked,
+        "url": f"https://files.pythonhosted.org/packages/durable_workflow-{version}-py3-none-any.whl",
+    }]
+
+
+def test_predecessor_is_the_closest_lower_stable_unyanked_release_in_pep440_order() -> None:
+    releases = {
+        "2.9.1": wheel("2.9.1"), "2.10.0": wheel("2.10.0"), "2.10.1": wheel("2.10.1", yanked=True),
+        "2.11.0rc1": wheel("2.11.0rc1"), "2.11.0": wheel("2.11.0"), "2.12.0": wheel("2.12.0"),
+        "2.10.2": [],
+    }
+    assert qualify.registry_predecessor("2.11.0", releases)["artifact"] == {
+        "registry": "pypi", "package": "durable-workflow", "version": "2.10.0", "artifact_sha256": "a" * 64,
+    }
+    assert qualify.registry_predecessor("2.10.0", releases)["artifact"]["version"] == "2.9.1"
+    with pytest.raises(RuntimeError, match="no eligible published predecessor"):
+        qualify.registry_predecessor("2.9.1", releases)
+
+
+def test_predecessor_needs_one_universal_wheel_with_a_digest() -> None:
+    releases = {"2.0.0": [{**wheel("2.0.0")[0], "digests": {}}]}
+    with pytest.raises(RuntimeError, match="no single wheel"):
+        qualify.registry_predecessor("2.1.0", releases)
+
+
+def git(repository: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repository), *args], text=True).strip()
+
+
+@pytest.fixture
+def corpus(tmp_path: Path) -> tuple[Path, str]:
+    repository = tmp_path / "dotgithub"
+    (repository / "conformance" / "cross-release-replay").mkdir(parents=True)
+    (repository / "conformance" / "cross-release-replay" / "manifest.json").write_text("{}")
+    git(repository, "init", "-q")
+    git(repository, "add", ".")
+    git(repository, "-c", "user.name=Gate test", "-c", "user.email=gate@example.invalid", "commit", "-qm", "corpus")
+    return repository, git(repository, "rev-parse", "HEAD")
+
+
+def pin(tmp_path: Path, commit: str, **changes: str) -> Path:
+    path = tmp_path / "corpus.json"
+    path.write_text(json.dumps({
+        "repository": "durable-workflow/.github", "commit": commit, "path": "conformance/cross-release-replay",
+        **changes,
+    }))
+    return path
+
+
+def test_the_corpus_is_read_only_at_the_exact_pinned_commit(tmp_path: Path, corpus: tuple[Path, str]) -> None:
+    repository, commit = corpus
+    assert qualify.pinned_corpus(repository, pin(tmp_path, commit)) == repository / "conformance/cross-release-replay"
+
+
+@pytest.mark.parametrize("ref", ["main", "refs/heads/main", "62a69df", "0" * 40])
+def test_an_unpinned_or_mismatched_corpus_ref_fails_the_gate(
+    tmp_path: Path, corpus: tuple[Path, str], ref: str,
+) -> None:
+    repository, _ = corpus
+    with pytest.raises(RuntimeError, match="full durable-workflow/.github commit|is not the pinned"):
+        qualify.pinned_corpus(repository, pin(tmp_path, ref))
+
+
+def test_a_moved_or_modified_corpus_checkout_fails_the_gate(tmp_path: Path, corpus: tuple[Path, str]) -> None:
+    repository, commit = corpus
+    manifest = repository / "conformance" / "cross-release-replay" / "manifest.json"
+    manifest.write_text('{"changed": true}')
+    with pytest.raises(RuntimeError, match="differs from the pinned commit"):
+        qualify.pinned_corpus(repository, pin(tmp_path, commit))
+    git(repository, "-c", "user.name=Gate test", "-c", "user.email=gate@example.invalid",
+        "commit", "-qam", "moved")
+    with pytest.raises(RuntimeError, match="is not the pinned"):
+        qualify.pinned_corpus(repository, pin(tmp_path, commit))
+    with pytest.raises(RuntimeError, match="unexpected corpus path"):
+        qualify.pinned_corpus(repository, pin(tmp_path, commit, path="conformance"))
+
+
+def test_the_committed_pin_is_a_full_commit() -> None:
+    document = json.loads((GATE / "corpus.json").read_text())
+    assert document["repository"] == "durable-workflow/.github"
+    assert len(document["commit"]) == 40 and all(char in "0123456789abcdef" for char in document["commit"])
+
+
+def event(number: int, kind: str, task: str | None = None, /, **body: Any) -> dict[str, Any]:
+    if task is not None:
+        body["task"] = {"id": task, "type": "workflow" if task.startswith("wf") else "activity"}
+    return {"sequence": number, "type": kind, "payload": body}
+
+
+def activity(number: int, kind: str, task: str, command: int, name: str, **body: Any) -> dict[str, Any]:
+    return event(number, kind, task, sequence=command, activity_type=name, activity={
+        "activity_type": name, "arguments": AVRO, "queue": "cross-release-replay", "local_activity": False,
+        "id": f"generated-{number}",
+    }, **body)
+
+
+def single_activity_export() -> dict[str, Any]:
+    return {"history_events": [
+        event(1, "StartAccepted"),
+        event(2, "WorkflowStarted"),
+        activity(3, "ActivityScheduled", "wf-1", 1, "golden.greet"),
+        activity(4, "ActivityStarted", "act-1", 1, "golden.greet"),
+        activity(5, "ActivityCompleted", "act-1", 1, "golden.greet", result=AVRO),
+        event(6, "ConditionWaitOpened", "wf-2", sequence=2, condition_key="resume",
+              condition_definition_fingerprint="dwpy2:sha256:" + "b" * 64,
+              condition_wait_occurrence_id="python:condition-wait:0", condition_wait_id="generated",
+              condition_wait_resolution_clock_policy="task_start_v1"),
+        event(7, "SignalReceived", signal_name="resume"),
+        event(8, "ConditionWaitSatisfied", "wf-3", sequence=2, condition_key="resume"),
+        activity(9, "ActivityScheduled", "wf-3", 3, "release-replay.after-checkpoint"),
+        activity(10, "ActivityStarted", "act-2", 3, "release-replay.after-checkpoint"),
+        activity(11, "ActivityCompleted", "act-2", 3, "release-replay.after-checkpoint", result=AVRO),
+        event(12, "WorkflowCompleted", "wf-4", output=OTHER, recorded_at="2026-12-03T00:00:00Z"),
+    ]}
+
+
+def test_the_decision_record_holds_authored_commands_at_their_last_input_event() -> None:
+    record = run.decision_record(single_activity_export())
+    assert record["checkpoint_history_sequence"] == 6
+    assert [(d["index"], d["history_sequence"]) for d in record["decisions"]] == [(1, 2), (2, 5), (3, 7), (4, 11)]
+    assert record["decisions"][0]["commands"] == [{
+        "sequence": 1, "command_type": "schedule_activity",
+        "authored": {"activity_type": "golden.greet", "arguments": AVRO, "options": {"queue": "cross-release-replay"}},
+    }]
+    assert record["decisions"][1]["commands"][0]["authored"] == {
+        "name": "resume", "predicate": "dwpy2:sha256:" + "b" * 64,
+        "options": {"condition_wait_occurrence_id": "python:condition-wait:0"},
+    }
+    assert record["decisions"][3]["commands"] == [
+        {"sequence": None, "command_type": "complete_workflow", "authored": {"result": OTHER}},
+    ]
+    assert record["terminal"] == {"status": "completed", "result": OTHER}
+    # Generated identities and timestamps never reach the record.
+    text = json.dumps(record)
+    for field in ("generated", "recorded_at", "condition_wait_id", "task"):
+        assert field not in text
+
+
+def test_offline_commands_take_the_next_workflow_sequence_and_compare_exactly() -> None:
+    export = single_activity_export()
+    record = run.decision_record(export)
+    wires = [{"type": "schedule_activity", "activity_type": "release-replay.after-checkpoint",
+              "arguments": AVRO, "queue": "cross-release-replay"}]
+    assert run.offline_decisions(export["history_events"], 7, wires) == record["decisions"][2]["commands"]
+    complete = [{"type": "complete_workflow", "result": OTHER}]
+    assert run.offline_decisions(export["history_events"], 11, complete) == record["decisions"][3]["commands"]
+    changed = [{**wires[0], "arguments": OTHER}]
+    assert run.offline_decisions(export["history_events"], 7, changed) != record["decisions"][2]["commands"]
+    with pytest.raises(run.GateFailure, match="unsupported command"):
+        run.offline_decisions(export["history_events"], 7, [{"type": "upsert_memo"}])
+
+
+def test_a_changed_live_decision_fails_the_comparison() -> None:
+    record = run.decision_record(single_activity_export())
+    changed = deepcopy(record)
+    changed["decisions"][2]["commands"][0]["authored"]["activity_type"] = "release-replay.changed"
+    run.compare(record, deepcopy(record), "same")
+    with pytest.raises(run.GateFailure, match="decisions changed"):
+        run.compare(changed, record, "changed")
+    missing = deepcopy(record)
+    missing["terminal"] = {"status": "completed", "result": AVRO}
+    with pytest.raises(run.GateFailure, match="terminal changed"):
+        run.compare(missing, record, "changed")
+
+
+def test_a_run_without_checkpoint_or_terminal_result_is_missing_evidence() -> None:
+    export = single_activity_export()
+    export["history_events"] = export["history_events"][:-1]
+    with pytest.raises(run.GateFailure, match="persisted checkpoint, later decisions and a terminal result"):
+        run.decision_record(export)
+
+
+def reorder_prefix() -> dict[str, Any]:
+    return {"history_events": [
+        event(1, "StartAccepted"),
+        event(2, "WorkflowStarted"),
+        activity(3, "ActivityScheduled", "wf-1", 1, "release-replay.echo"),
+        activity(4, "ActivityCompleted", "act-1", 1, "release-replay.echo", result=AVRO),
+        activity(5, "ActivityScheduled", "wf-2", 2, "release-replay.echo"),
+        activity(6, "ActivityCompleted", "act-2", 2, "release-replay.echo", result=OTHER),
+        event(7, "ConditionWaitOpened", "wf-3", sequence=3, condition_key="resume"),
+    ]}
+
+
+def test_the_reorder_control_delivers_the_second_result_first_and_expects_four_fields() -> None:
+    prefix = reorder_prefix()
+    control, expected, replacement = run.reorder_control(prefix)
+    assert replacement == OTHER
+    assert control["history_events"][3]["payload"]["result"] == OTHER
+    assert control["history_events"][5]["payload"]["result"] == OTHER
+    assert prefix["history_events"][3]["payload"]["result"] == AVRO
+    assert expected == {
+        "type": "workflow_history_shape_mismatch", "history_sequence": 5,
+        "recorded": "schedule_activity", "replayed": "start_timer",
+    }
+
+
+def test_the_shape_mismatch_is_classified_with_worker_protocol_command_types() -> None:
+    events = reorder_prefix()["history_events"]
+    error = NonDeterministicReplayError(2, "timer", ["ActivityScheduled"])
+    assert fixture.classify_mismatch(error, events) == {
+        "type": "workflow_history_shape_mismatch", "history_sequence": 5,
+        "recorded": "schedule_activity", "replayed": "start_timer",
+    }
+    with pytest.raises(RuntimeError, match="unclassified"):
+        fixture.classify_mismatch(NonDeterministicReplayError(2, "nexus", ["ActivityScheduled"]), events)
+
+
+def test_the_reorder_control_refuses_on_the_source_sdk_offline(tmp_path: Path) -> None:
+    """The fixture's own control workflow, replayed offline by this checkout's SDK."""
+    events = [
+        event(1, "WorkflowStarted", workflow_type="release-replay.reorder-after-restart"),
+        activity(2, "ActivityScheduled", "wf-1", 1, "release-replay.echo"),
+        activity(3, "ActivityCompleted", "act-1", 1, "release-replay.echo",
+                 result={"codec": "avro", "blob": "wwHioz3/VYAiNwoMc2Vjb25k"}),
+        activity(4, "ActivityScheduled", "wf-2", 2, "release-replay.echo"),
+    ]
+    history = tmp_path / "control.json"
+    history.write_text(json.dumps({"history_events": events}))
+    args = type("Args", (), {"history": str(history), "boundaries": "[4]", "case": "reorder-after-restart"})
+    assert fixture.offline(args) == {"failure": {
+        "type": "workflow_history_shape_mismatch", "history_sequence": 4,
+        "recorded": "schedule_activity", "replayed": "start_timer",
+    }}
+
+
+def test_publication_requires_the_credential_free_gate() -> None:
+    jobs = yaml.safe_load(PUBLISH.read_text())["jobs"]
+    gate = jobs["cross-release-replay"]
+    assert gate["permissions"] == {"contents": "read", "actions": "read"}
+    assert "build" in gate["needs"]
+    assert "cross-release-replay" in jobs["publish"]["needs"]
+    assert "environment" not in gate
+    text = yaml.safe_dump(gate)
+    assert "qualify.py" in text and "corpus.json" in text
+    checkout = next(
+        step for step in gate["steps"] if step.get("with", {}).get("repository") == "durable-workflow/.github"
+    )
+    assert checkout["with"]["ref"] == "${{ steps.corpus.outputs.commit }}"
+    assert checkout["with"]["persist-credentials"] is False
