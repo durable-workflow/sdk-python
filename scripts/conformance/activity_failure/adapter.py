@@ -4,7 +4,8 @@ Run this file with the interpreter of the published SDK installation:
 `python -I adapter.py worker {activity,workflow} QUEUE` or
 `python -I adapter.py run WORKFLOW_QUEUE ACTIVITY_QUEUE WORKFLOW_ID`.
 Set DW_REPLAY_ENDPOINT and DW_REPLAY_TOKEN_FILE for the isolated Native server.
-The run command writes a single JSON receipt. Workers shut down on SIGTERM.
+The activity call carries one empty map. The run command writes a single JSON
+receipt. Workers shut down on SIGTERM.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ WORKFLOW = "conformance.failure.workflow"
 
 
 @activity.defn(name=ACTIVITY)
-async def fail_with_wrapped_classification() -> None:
+async def fail_with_wrapped_classification(_request: dict[str, Any]) -> None:
     # Shared fixture case retryable_outer_classification_keeps_inner_stop.
     try:
         try:
@@ -51,7 +52,7 @@ class ObserveFailure:
     def run(self, ctx: WorkflowContext, request: dict[str, str]) -> Generator[Any, Any, dict[str, Any]]:
         try:
             yield ctx.schedule_activity(
-                ACTIVITY, [], queue=request["activity_queue"],
+                ACTIVITY, [{}], queue=request["activity_queue"],
                 retry_policy=ActivityRetryPolicy(max_attempts=2, backoff_seconds=[0]),
                 start_to_close_timeout=10,
             )
