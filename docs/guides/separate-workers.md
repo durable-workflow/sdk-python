@@ -18,18 +18,16 @@ of the SDK repository:
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install 'durable-workflow==2.6.0'
+python -m pip install durable-workflow
 export SERVER_URL=http://localhost:8080
 export WORKFLOW_NAMESPACE=default
 export WORKFLOW_TOKEN=your-local-development-token
 ```
 
-The qualification baseline is published Server **2.9.5** and Python SDK
-**2.6.0**. Start Server using its [self-hosted installation guide](https://github.com/durable-workflow/server#run-server).
-Its API, queue worker and scheduler must be running and `/api/ready` must be
-ready. The Python processes talk to Server over HTTP and do not connect to its
-database. `SERVER_URL` is the origin without `/api`. For Cloud, use the complete
-provisioned namespace runtime URL and credentials instead.
+Start Server using its [self-hosted installation guide](https://github.com/durable-workflow/server#run-server)
+and wait for `/api/ready` to report ready. The Python processes reach Server
+over HTTP. Set `SERVER_URL` to the Server origin, excluding `/api`. For Cloud,
+use the complete provisioned namespace runtime URL and credentials.
 
 The local example uses one development token. In a deployed application, set
 `WORKFLOW_TOKEN` separately for each process: a worker credential for worker
