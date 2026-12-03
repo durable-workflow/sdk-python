@@ -811,6 +811,68 @@ workflow task replays it. When the worker replays it:
   `reason: recorded_command_detail_mismatch`. The Server holds the run for
   repair.
 
+Every workflow task replays each received signal through its handler. The
+worker treats a signal as applied when history records its application by a
+completed workflow task. Any one of these rows is that record:
+
+- `SignalApplied` naming the signal. The Server writes it when the run's
+  contract declares the signal: the contract captured at start, or, for a
+  continue-as-new run or a run with ordered condition waits, the contract its
+  first accepted task bound.
+- `ConditionWaitSatisfied` naming the signal (`workflow_signal_id`). The Server
+  writes it when the signal satisfies a condition wait. For a wait under the
+  default resolution clock, that means the worker confirmed the satisfaction.
+  This is written whether or not the run has a contract.
+- `MessageCursorAdvanced` that moves the run's instance message cursor to the
+  signal's message position. The Server writes it whenever a task consumes the
+  signal, including for a signal that no handler takes. It shows the
+  application, but not that a handler took the signal.
+
+A faulted task writes none of these rows. When the worker applies a signal:
+
+- If the worker cannot decode the recorded arguments, or the handler cannot
+  bind them, the worker faults the workflow task with
+  `reason: payload_type_mismatch` and the history `sequence` of the signal's
+  `SignalReceived`. A payload codec the worker does not support is reported
+  the same way.
+- If a `SignalApplied` or `ConditionWaitSatisfied` names the signal and the
+  workflow class no longer registers its handler, the worker faults the task
+  with `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`) at the
+  same sequence. Any other signal without a handler is skipped, as before.
+- If the handler raises before the signal is recorded as applied, the worker
+  faults the task with `SignalHandlerFailed`
+  (`reason: signal_handler_failed`) at the same sequence.
+- In each of these cases the run stays open, and a worker that can apply the
+  signal resumes it. Workflow code never receives the error, and the run does
+  not fail.
+- If the handler raises while replaying a signal that history records as
+  applied, the worker raises `NonDeterministicReplayError` with
+  `reason: recorded_command_detail_mismatch` and the same sequence. The Server
+  holds the run for repair.
+
+The failure message is fixed SDK text. The handler's exception goes in the
+stack trace, capped at 4,096 bytes. Under payload protection the stack trace
+names only the exception class.
+
+A workflow task can run a signal's handler before any row records that
+signal's application. That happens when the signal arrives before a task for
+other work, such as an activity result, is leased: the task replays the signal
+and may record commands that depend on it, but the application is recorded
+only when the signal's own task completes. Until then, a handler that raises
+on that signal is reported as `signal_handler_failed`, not as
+`recorded_command_detail_mismatch`.
+
+A run without a contract has a second limit. On such a run, a handled signal
+that wakes a condition wait without satisfying it is recorded only by its
+cursor advance, for example the first of several signals that a predicate
+needs. A false wake under the default resolution clock is the same case. History
+cannot tell that signal apart from a misnamed signal that no handler took. A
+worker that no longer registers the signal's handler therefore skips it, and
+the handler's effect is lost without a fault. This is a deliberate trade-off:
+faulting would hold every run without a contract that receives a misnamed
+signal until a worker registers a handler with that name. Keep a signal handler
+registered while runs that used it are open.
+
 `Client.update_workflow()` (and `WorkflowHandle.update()`) returns the Server
 receipt, not the decoded handler result. When `wait_for` is omitted the Server
 answers at `accepted`. Read the receipt's `update_status`: `"completed"` carries
@@ -1620,7 +1682,7 @@ Where a mismatch surfaces, by surface:
 | `typed=True` activity argument | Fails the activity without retries. |
 | `result_type` on an activity or child | Faults the workflow task with `PayloadTypeMismatch` (`reason: payload_type_mismatch`) in a single call, a parallel group or `ctx.select`. Workflow code never receives it, and the run waits for a compatible worker. |
 | `run` argument of a `typed=True` workflow | Fails the workflow run. |
-| Signal argument of a `typed=True` workflow | Raised in the signal handler during replay, so it fails the workflow run. |
+| Signal argument of a `typed=True` workflow | Faults the workflow task with `reason: payload_type_mismatch` at the signal's `SignalReceived` sequence. The run waits for a compatible worker. |
 | Update or update-validator argument | Fails (`exception_type: update_argument_decode_failed`) or rejects that update; the run continues. On replay of an update that already succeeded, faults the workflow task with `reason: payload_type_mismatch`. |
 | Query argument | Fails that query. |
 | Client `result_type` | Raised by `handle.result(...)`; the workflow itself is unaffected. |

@@ -892,9 +892,15 @@ class NonDeterministicReplayError(DurableWorkflowError):
         *,
         detail: str | None = None,
         reason: str | None = None,
+        history_sequence: int | None = None,
+        recorded_signal_application: bool = False,
     ) -> None:
+        position = (
+            f"workflow sequence {workflow_sequence}" if workflow_sequence > 0 or history_sequence is None
+            else f"history sequence {history_sequence}"
+        )
         message = (
-            f"workflow history at workflow sequence {workflow_sequence} recorded "
+            f"workflow history at {position} recorded "
             f"{recorded_event_types!r}, but the current workflow yielded {expected_shape}."
         )
         if detail:
@@ -910,6 +916,12 @@ class NonDeterministicReplayError(DurableWorkflowError):
         #: The workflow-task failure reason, when the mismatch has a typed one
         #: (for example ``recorded_command_detail_mismatch``). It blocks replay.
         self.reason = reason
+        #: The history sequence of the event the mismatch concerns, when it has
+        #: one (for example the ``SignalReceived`` of a recorded signal application).
+        self.history_sequence = history_sequence
+        #: Whether a signal handler raised while replaying a signal that history
+        #: records as applied. The handler's exception is the ``__cause__``.
+        self.recorded_signal_application = recorded_signal_application
         self.workflow_source: WorkflowSourceLocation | None = None
 
     def __str__(self) -> str:
@@ -1390,9 +1402,15 @@ class PayloadTypeMismatch(DurableWorkflowError):
         history_sequence: int | None,
         error: BaseException,
         *,
-        recorded: Literal["result", "update_arguments", "update_result"] = "result",
+        recorded: Literal["result", "update_arguments", "update_result", "signal_arguments"] = "result",
     ) -> None:
-        if recorded == "update_arguments":
+        if recorded == "signal_arguments":
+            text = (
+                f"the recorded arguments of a received signal (history sequence {history_sequence}) cannot be "
+                f"decoded for its signal handler: {error}. Run this workflow on a build whose signal handler "
+                "accepts the recorded arguments."
+            )
+        elif recorded == "update_arguments":
             text = (
                 f"the recorded arguments of the successful update at workflow sequence {workflow_sequence} cannot "
                 f"be decoded for its update handler: {error}. Run this workflow on a build whose update handler "
@@ -1412,7 +1430,8 @@ class PayloadTypeMismatch(DurableWorkflowError):
         self.workflow_sequence = workflow_sequence
         self.history_sequence = history_sequence
         #: Which recorded value failed: an operation ``result``, the arguments
-        #: of a committed successful update, or that update's recorded result.
+        #: of a committed successful update, that update's recorded result, or
+        #: the arguments of a received signal.
         self.recorded = recorded
 
     def task_failure_message(self) -> str:
@@ -1423,6 +1442,11 @@ class PayloadTypeMismatch(DurableWorkflowError):
         field paths and decoder text are application-controlled, so they go
         in the failure's stack trace, which is not scanned, never here.
         """
+        if self.recorded == "signal_arguments":
+            return (
+                "The recorded arguments of a received signal cannot be decoded for the signal handler of this "
+                "worker. A worker whose signal handler accepts the recorded arguments can resume the run."
+            )
         if self.recorded == "update_arguments":
             return (
                 f"The recorded arguments of the successful update at workflow sequence {int(self.workflow_sequence)} "
@@ -1476,6 +1500,81 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
         return (
             f"The recorded successful update at workflow sequence {int(self.workflow_sequence)} has no handler "
             "registered on this worker. A worker that registers the update handler can resume the run."
+        )
+
+
+class SignalHandlerUnavailable(DurableWorkflowError):
+    """A recorded signal application has no registered handler; the workflow task faults.
+
+    Raised by the replayer when history records that a handler took a
+    received signal (a ``SignalApplied``, or a ``ConditionWaitSatisfied`` naming
+    the signal) whose name this worker's workflow class does not register.
+    This is a worker incompatibility, such as a deployment missing the handler,
+    not nondeterminism. The worker reports a fenced workflow-task failure with
+    ``reason`` and the history ``sequence`` of the signal's ``SignalReceived``
+    event. The failure does not block replay, so the run stays open for a
+    worker that registers the handler.
+    """
+
+    reason = "signal_handler_unavailable"
+    #: The reported workflow-task failure type. Fixed SDK text, never a class name.
+    task_failure_type = "SignalHandlerUnavailable"
+
+    def __init__(self, signal_name: str, history_sequence: int | None) -> None:
+        super().__init__(
+            f"workflow history records an application of signal {signal_name!r} (history sequence "
+            f"{history_sequence}), but this worker registers no handler for it. Run this workflow on a build "
+            "that registers the signal handler."
+        )
+        self.signal_name = signal_name
+        self.history_sequence = history_sequence
+
+    def task_failure_message(self) -> str:
+        """The workflow-task failure message: fixed SDK text only.
+
+        The signal name is application-controlled, so it goes in the failure's
+        stack trace, never here.
+        """
+        return (
+            "The recorded signal application has no handler registered on this worker. A worker that registers "
+            "the signal handler can resume the run."
+        )
+
+
+class SignalHandlerFailed(DurableWorkflowError):
+    """A signal handler raised on the signal's first application; the workflow task faults.
+
+    Raised by the replayer when a signal handler raises while it applies a
+    received signal that history does not yet record as applied. The worker
+    reports a fenced workflow-task failure with ``reason`` and the history
+    ``sequence`` of the signal's ``SignalReceived`` event. It does not fail the
+    run and does not block replay, so a worker with a fixed handler can resume
+    the run. Workflow code never receives it. The handler's exception is the
+    ``__cause__``; its text goes only in the bounded stack trace, and under
+    payload protection only its class name.
+
+    A recorded application whose handler now raises is a replay-blocking
+    :class:`NonDeterministicReplayError` with ``reason`` set to
+    ``recorded_command_detail_mismatch`` instead.
+    """
+
+    reason = "signal_handler_failed"
+    #: The reported workflow-task failure type. Fixed SDK text, never a class name.
+    task_failure_type = "SignalHandlerFailed"
+
+    def __init__(self, signal_name: str, history_sequence: int | None) -> None:
+        super().__init__(
+            f"the handler of signal {signal_name!r} (history sequence {history_sequence}) raised while applying "
+            "the received signal. Run this workflow on a build whose signal handler accepts the signal."
+        )
+        self.signal_name = signal_name
+        self.history_sequence = history_sequence
+
+    def task_failure_message(self) -> str:
+        """The workflow-task failure message: fixed SDK text only."""
+        return (
+            "The workflow signal handler raised while applying a received signal. A worker whose signal handler "
+            "accepts the signal can resume the run."
         )
 
 

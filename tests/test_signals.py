@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.errors import WorkflowPayloadDecodeError
+from durable_workflow.errors import PayloadTypeMismatch, WorkflowPayloadDecodeError
 from durable_workflow.workflow import (
     CompleteWorkflow,
     ScheduleActivity,
@@ -225,8 +225,13 @@ class TestSignalDispatchDuringReplay:
             },
         ]
 
-        with pytest.raises(WorkflowPayloadDecodeError, match="unsupported_payload_codec"):
+        # Recorded signal arguments this worker cannot decode fault the task
+        # with payload_type_mismatch; the decode error is the cause.
+        with pytest.raises(PayloadTypeMismatch) as exc_info:
             replay(ApprovalWorkflow, events, [])
+        assert exc_info.value.recorded == "signal_arguments"
+        assert isinstance(exc_info.value.__cause__, WorkflowPayloadDecodeError)
+        assert "unsupported_payload_codec" in str(exc_info.value.__cause__)
 
     def test_signal_payload_decode_failure_logs_workflow_context(
         self, caplog: pytest.LogCaptureFixture
@@ -245,11 +250,13 @@ class TestSignalDispatchDuringReplay:
 
         with (
             caplog.at_level(logging.ERROR, logger="durable_workflow.workflow.replay"),
-            pytest.raises(WorkflowPayloadDecodeError) as exc_info,
+            pytest.raises(PayloadTypeMismatch) as exc_info,
         ):
             replay(ApprovalWorkflow, events, [], workflow_id="wf-1", run_id="run-1", payload_codec="avro")
 
-        err = exc_info.value
+        assert exc_info.value.reason == "payload_type_mismatch"
+        err = exc_info.value.__cause__
+        assert isinstance(err, WorkflowPayloadDecodeError)
         assert err.workflow_id == "wf-1"
         assert err.run_id == "run-1"
         assert err.event_id == "evt-7"

@@ -70,9 +70,13 @@ def protected_decoder_text(error: BaseException) -> str | None:
     else:
         text = f"{typed.path}: expected {typed.expected}; the protected value is not shown"
     if isinstance(error, PayloadTypeMismatch):
-        sequences = f"workflow sequence {int(error.workflow_sequence)}"
+        # A received signal has no workflow sequence of its own.
+        positions = (
+            [] if error.recorded == "signal_arguments" else [f"workflow sequence {int(error.workflow_sequence)}"]
+        )
         if error.history_sequence is not None:
-            sequences += f", history sequence {int(error.history_sequence)}"
+            positions.append(f"history sequence {int(error.history_sequence)}")
+        sequences = ", ".join(positions) or "received signal"
         text = f"PayloadTypeMismatch ({sequences}): {text}"
     return text
 

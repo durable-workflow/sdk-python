@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "recorded-signal-application-handler-raises-blocks-replay",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.signal-delivery-recovery",
+    "input": [
+      "recorded_application_raises"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "signal_delivery_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "NonDeterministicReplayError",
+          "reason": "recorded_command_detail_mismatch",
+          "sequence": 4,
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "signal_delivery_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "NonDeterministicReplayError",
+        "reason": "recorded_command_detail_mismatch",
+        "sequence": 4,
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#439",
+    "observation": "A signal handler that raises while replaying a signal that history records as applied must report the replay-blocking recorded_command_detail_mismatch at the history sequence of the SignalReceived row. Python 2.37.0 completed the task with a fail_workflow command instead."
+  }
+}

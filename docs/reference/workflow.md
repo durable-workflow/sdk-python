@@ -36,7 +36,19 @@ Signal and update handlers mutate that replayed state; queries inspect it and
 update validators check a request before acceptance. Put durable activities,
 timers and child workflow commands in `run()`, not in a handler.
 
-An exception from a signal handler while replaying fails the workflow run.
+An exception from a signal handler faults the workflow task instead of failing
+the run. While history has no record of the signal's application
+(`SignalApplied`, a `ConditionWaitSatisfied` naming the signal, or the instance
+message cursor advanced to it), the fault is `SignalHandlerFailed`
+(`reason: signal_handler_failed`), and a worker with a fixed handler resumes
+the run. Once history records the application, it is a
+`NonDeterministicReplayError` with `reason: recorded_command_detail_mismatch`,
+and the Server holds the run for repair. A missing handler faults the task
+only when a `SignalApplied` or a `ConditionWaitSatisfied` names the signal.
+Otherwise the signal is skipped. On a run without a contract, that includes a
+handled signal that woke a condition wait without satisfying it, so keep a
+signal handler registered while runs that used it are open. See
+[Workflow signals, queries, and updates](../sdk-reference.md#workflow-signals-queries-and-updates).
 Update-handler exceptions fail the update, validator exceptions reject it,
 and query-handler exceptions fail the query. They do not silently succeed.
 

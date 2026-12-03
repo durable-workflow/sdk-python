@@ -131,6 +131,8 @@ from .errors import (
     QueryFailed,
     QueryTaskAuthorityLost,
     ServerError,
+    SignalHandlerFailed,
+    SignalHandlerUnavailable,
     TypedValueError,
     Unauthorized,
     UpdateHandlerUnavailable,
@@ -285,6 +287,37 @@ class _RemoteActivityExecutionAborted(Exception):
 # Not Avro-encodable, so Client.fail_activity_task reports these details as
 # unencodable, exactly as for a direct activity whose details cannot encode.
 _UNENCODABLE_FAILURE_DETAILS = object()
+
+
+#: Replay faults reported as a fenced workflow-task failure with fixed text, a
+#: typed ``reason`` and the history ``sequence``. None of them blocks replay.
+_FIXED_TEXT_TASK_FAULTS = (PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed)
+#: Bytes of signal handler detail a workflow-task failure carries in its stack trace.
+SIGNAL_HANDLER_TRACE_BYTES = 4096
+
+
+def _signal_handler_raised(error: BaseException) -> bool:
+    """Whether *error* reports a signal handler that raised: first or recorded application."""
+    return isinstance(error, SignalHandlerFailed) or (
+        isinstance(error, NonDeterministicReplayError) and error.recorded_signal_application
+    )
+
+
+def _signal_handler_stack_trace(error: BaseException) -> str:
+    """The handler's exception, bounded, for a signal handler that raised.
+
+    Under payload protection the handler's text can quote a decrypted
+    argument, so only its exception class is named.
+    """
+    cause = error.__cause__
+    if cause is None:
+        return type(error).__name__
+    if diagnostics_protected():
+        return f"the signal handler raised {type(cause).__name__}; the protected value is not shown"
+    text = f"{type(cause).__name__}: {cause}\n" + "".join(
+        traceback.format_exception(type(cause), cause, cause.__traceback__),
+    )
+    return text.encode("utf-8")[:SIGNAL_HANDLER_TRACE_BYTES].decode("utf-8", "ignore")
 
 
 def _protected_diagnostics_scope(method: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R]]:
@@ -3603,7 +3636,10 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                 )
-            except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable) as exc:
+            except (
+                NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
+                SignalHandlerFailed,
+            ) as exc:
                 log.exception("workflow update task %s replay failed for run %s", task_id, run_id)
                 mismatch: dict[str, Any] = {}
                 update_message = f"workflow replay failed before update {update_id!r}: {exc}"
@@ -3611,13 +3647,18 @@ class Worker:
                 update_stack_trace: str | None = None
                 if isinstance(exc, NonDeterministicReplayError) and exc.reason is not None:
                     mismatch["failure_reason"] = exc.reason
-                if isinstance(exc, PayloadTypeMismatch | UpdateHandlerUnavailable):
+                    if exc.history_sequence is not None:
+                        mismatch["failure_sequence"] = exc.history_sequence
+                    if _signal_handler_raised(exc):
+                        update_stack_trace = _signal_handler_stack_trace(exc)
+                if isinstance(exc, _FIXED_TEXT_TASK_FAULTS):
                     # Fixed text only; the update ID and binding details are
                     # application-controlled and go in the unscanned trace.
                     update_message = exc.task_failure_message()
                     update_failure_type = exc.task_failure_type
-                    update_stack_trace = protected_decoder_text(exc) or (
-                        f"before update {update_id!r}\n" + traceback.format_exc()
+                    update_stack_trace = (
+                        _signal_handler_stack_trace(exc) if _signal_handler_raised(exc)
+                        else protected_decoder_text(exc) or f"before update {update_id!r}\n" + traceback.format_exc()
                     )
                     mismatch["failure_reason"] = exc.reason
                     if exc.history_sequence is not None:
@@ -3727,10 +3768,18 @@ class Worker:
                 or isinstance(e, NonDeterministicReplayError) and e.reason is not None
                 else {}
             )
+            if isinstance(e, NonDeterministicReplayError) and e.history_sequence is not None:
+                failure_details["failure_sequence"] = e.history_sequence
             protected = protected_decoder_text(e)
             message = f"replay failed: {protected or e}"
             failure_type = type(e).__name__
-            if isinstance(e, PayloadTypeMismatch | UpdateHandlerUnavailable):
+            replay_stack_trace: str | None = (
+                None if isinstance(e, NonDeterministicReplayError) else protected or traceback.format_exc()
+            )
+            if _signal_handler_raised(e):
+                # The handler's detail goes only in the bounded stack trace.
+                replay_stack_trace = _signal_handler_stack_trace(e)
+            if isinstance(e, _FIXED_TEXT_TASK_FAULTS):
                 # Fenced task fault: the run waits for a compatible worker.
                 # Servers scan the failure type and message for replay-block
                 # phrases and would hold the run for repair instead of an
@@ -3749,9 +3798,7 @@ class Worker:
                     workflow_task_attempt=attempt,
                     message=message,
                     failure_type=failure_type,
-                    stack_trace=(
-                        None if isinstance(e, NonDeterministicReplayError) else protected or traceback.format_exc()
-                    ),
+                    stack_trace=replay_stack_trace,
                     **failure_details,
                 )
             except Exception as fe:

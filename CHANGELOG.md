@@ -6,6 +6,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Applying a received signal no longer fails the workflow run when the worker
+  cannot apply it. Each case faults the workflow task with a fixed message, a
+  typed `reason` and the history `sequence` of the signal's `SignalReceived`:
+  - Recorded signal arguments that this worker cannot decode, or that do not
+    bind to a `typed=True` handler's annotations, use
+    `reason: payload_type_mismatch`. This includes a payload codec that the
+    worker does not support. Previously the worker sent an untyped replay
+    failure, and the Server held the run for repair. A typed binding failure
+    used to fail the run.
+  - A signal is recorded as applied when history has a `SignalApplied` naming
+    it, a `ConditionWaitSatisfied` naming it (`workflow_signal_id`), or a
+    `MessageCursorAdvanced` that moves the instance message cursor to it. The
+    Server writes these only when a workflow task that applied the signal
+    completes. `SignalApplied` needs the run's captured contract, or the
+    contract bound by a continue-as-new or ordered-condition run, to declare
+    the signal. `ConditionWaitSatisfied` needs the signal to satisfy the wait.
+    The cursor advance is written whenever a task consumes the signal.
+  - A signal that a `SignalApplied` or `ConditionWaitSatisfied` names, and
+    whose handler the workflow class no longer registers, raises the new
+    `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`).
+    Previously the signal was skipped. Any other signal without a handler is
+    still skipped, including one that only a `MessageCursorAdvanced` records,
+    because the Server also advances the cursor for a signal that no handler
+    takes. This trade-off has a cost. On a run without a contract, a handled
+    signal that wakes a condition wait without satisfying it (a false wake
+    under the default resolution clock) is recorded only by the cursor
+    advance. A worker that no longer registers its handler skips it, and the
+    handler's effect is lost without a fault. Faulting instead would hold
+    every run without a contract that receives a misnamed signal. Keep a
+    signal handler registered while runs that used it are open.
+  - A handler that raises before the signal is recorded as applied raises the
+    new `SignalHandlerFailed` (`reason: signal_handler_failed`). Previously
+    the worker completed the task with a `fail_workflow` command.
+    This includes a handler that an earlier task ran before the signal's own
+    task completed, because no row records that application.
+  - None of these faults blocks replay. The run stays open, and a worker
+    that can apply the signal resumes it. Workflow code never receives them.
+  - A handler that raises while replaying a signal that history records as
+    applied raises `NonDeterministicReplayError` with
+    `reason: recorded_command_detail_mismatch` and the same sequence. This
+    blocks replay until the run is repaired.
+  - The handler's exception goes in the stack trace, capped at 4,096 bytes.
+    Under payload protection the stack trace names only the exception class.
+  - When replay for a newly claimed update reaches one of these faults, the
+    workflow task faults and the new update stays pending.
+- `workflow.replay()` now raises `PayloadTypeMismatch` (with
+  `recorded="signal_arguments"`) for recorded signal arguments that do not
+  decode. The `WorkflowPayloadDecodeError` that it used to raise is now the
+  `__cause__`.
+- `NonDeterministicReplayError.history_sequence` is new. It is the history
+  sequence the mismatch concerns, when there is one, and the worker reports
+  it as the failure `sequence`.
+  `NonDeterministicReplayError.recorded_signal_application` is new and is
+  `True` when a signal handler raised while replaying a recorded application.
+
 ### Fixed
 
 - A typed `dict` or `dict[str, T]` binding now reads an empty Avro list as an

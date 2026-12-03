@@ -22,10 +22,9 @@ import pytest
 
 from durable_workflow import Worker, activity, serializer, workflow
 from durable_workflow.client import Client
-from durable_workflow.errors import InvalidArgument, ServerError
+from durable_workflow.errors import InvalidArgument, ServerError, SignalHandlerFailed
 from durable_workflow.workflow import (
     CompleteWorkflow,
-    FailWorkflow,
     ScheduleActivity,
     WaitCondition,
     WorkflowContext,
@@ -260,10 +259,12 @@ def test_a_candidate_older_than_the_opening_is_unavailable_as_replay_would_find_
     assert echo.arguments == [ACTIVITY_TEXT, None]
 
 
-def test_a_failing_signal_handler_fails_the_workflow_without_confirmation() -> None:
-    commands, confirmation = _replay(_prefix(outcome="raise"), _task())
-    assert confirmation is None
-    assert len(commands) == 1 and isinstance(commands[0], FailWorkflow)
+def test_a_failing_signal_handler_faults_the_task_without_confirmation() -> None:
+    # The signal's first application raised: a task fault at its SignalReceived
+    # sequence that leaves the run open, never a workflow failure or a confirmation.
+    with pytest.raises(SignalHandlerFailed) as raised:
+        _replay(_prefix(outcome="raise"), _task())
+    assert (raised.value.reason, raised.value.history_sequence) == ("signal_handler_failed", 5)
 
 
 def test_a_false_wake_reopens_without_confirmation() -> None:
