@@ -21,6 +21,8 @@ once PyPI serves the qualified wheel checksum (see
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
 import json
 import os
 import re
@@ -240,10 +242,27 @@ def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dic
     return directory, manifest
 
 
+def payload_texts(value: Any) -> Any:
+    """Yield the decoded bytes of every base64 payload blob, as text."""
+    if isinstance(value, dict):
+        blob = value.get("blob")
+        if isinstance(blob, str):
+            with contextlib.suppress(ValueError):
+                yield base64.b64decode(blob, validate=True).decode("utf-8", "replace")
+        for item in value.values():
+            yield from payload_texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from payload_texts(item)
+
+
 def assert_no_host_paths(path: Path) -> None:
-    match = HOST_PATH.search(path.read_text(encoding="utf-8"))
-    if match:
-        raise RuntimeError(f"{path.name} contains a host path fragment {match.group(0)!r}; refusing to retain it")
+    """Refuse an export whose text or decoded payloads hold a host path."""
+    text = path.read_text(encoding="utf-8")
+    for candidate in (text, *payload_texts(json.loads(text))):
+        match = HOST_PATH.search(candidate)
+        if match:
+            raise RuntimeError(f"{path.name} contains a host path fragment {match.group(0)!r}; refusing to retain it")
 
 
 def retain_capture(

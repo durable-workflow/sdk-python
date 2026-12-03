@@ -496,13 +496,18 @@ def assert_control_offline(sdk: Sdk, path: Path, expected: dict[str, Any]) -> No
 
 
 def run_reorder(
-    producer: Sdk, consumer: Sdk, server: dict[str, str], directory: Path, retained: dict[str, Any] | None,
-) -> None:
+    producer: Sdk, consumer: Sdk, server: dict[str, str], directory: Path, reference: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Run the control with ``producer``'s checkpoint and ``consumer``'s replacement worker.
+
+    ``reference`` is the diagnostic the other recording expects: the retained
+    set's, or the first producer's when no set is retained yet.
+    """
     with producer.worker(server) as (first_worker, _):
         run, prefix = prepare(producer, server, REORDER)
     control, expected, replacement = reorder_control(prefix)
-    if retained is not None and retained["controls"][REORDER]["expected"] != expected:
-        raise GateFailure("the reordered delivery disagrees with the retained diagnostic")
+    if reference is not None and reference != expected:
+        raise GateFailure(f"{producer.label} reordered delivery expects {expected}, not the reference {reference}")
     (directory / "controls").mkdir()
     path = directory / "controls" / f"{REORDER}.json"
     write_json(path, control)
@@ -528,6 +533,7 @@ def run_reorder(
         raise GateFailure("reorder control persisted a command from the altered delivery")
     write_json(directory / f"{REORDER}.expected.json", expected)
     print(f"{directory.name} {REORDER}: offline and restarted {consumer.label} worker refused", flush=True)
+    return expected
 
 
 # Retained predecessor ---------------------------------------------------------
@@ -584,9 +590,15 @@ def compare(record: dict[str, Any], expected: dict[str, Any], what: str) -> None
 
 def record_direction(
     producer: Sdk, peer: Sdk, server: dict[str, str], directory: Path, families: list[str],
-    prior: dict[str, Any] | None,
+    reference: dict[str, dict[str, Any]] | None, source: str,
 ) -> dict[str, dict[str, Any]]:
-    """Record every case on ``producer`` and replay each export offline on ``peer``."""
+    """Record every case on ``producer`` and replay each export offline on ``peer``.
+
+    The fixture application is fixed, so every release must author the same
+    complete record, including decisions before the checkpoint. ``reference``
+    holds the records from ``source``: the retained predecessor set, or the
+    first producer's fresh recording when no set is retained yet.
+    """
     baseline: dict[str, dict[str, Any]] = {}
     for family in families:
         run, _ = prepare(producer, server, family)
@@ -594,9 +606,9 @@ def record_direction(
         history = directory / f"{family}.json"
         write_json(history, export)
         baseline[family] = decision_record(export, producer, server)
-        if prior is not None:
-            message = f"{family} differs from the retained predecessor decisions"
-            compare(baseline[family], prior["cases"][family], message)
+        if reference is not None:
+            message = f"{family} recorded by {producer.label} {producer.version} differs from {source}"
+            compare(baseline[family], reference[family], message)
         write_json(directory / f"{family}.decisions.json", baseline[family])
         assert_offline(peer, family, history, baseline[family])
         print(f"{producer.label} {family}: offline replay on {peer.label} passed", flush=True)
@@ -629,20 +641,28 @@ def run_pair(args: argparse.Namespace) -> None:
             raise GateFailure("retained set does not describe the installed predecessor")
         assert_retained_replay(sdks[1], args.retained, retained, families)
     args.out.mkdir(parents=True, exist_ok=False)
+    # Both producers' complete records must equal the retained predecessor
+    # set. Without one (bootstrap), the second must equal the first.
+    reference = retained["cases"] if retained is not None else None
+    control = retained["controls"][REORDER]["expected"] if retained is not None else None
+    source = f"the retained {sdks[0].version} set" if retained is not None else None
     with native(args.image, args.container) as server:
         for index, producer in enumerate(sdks):
             peer = sdks[1 - index]
             directory = args.out / producer.label
             directory.mkdir()
-            prior = retained if index == 0 else None
             with producer.worker(server) as (producer_worker, _):
-                baseline = record_direction(producer, peer, server, directory, families, prior)
+                baseline = record_direction(
+                    producer, peer, server, directory, families, reference, source or "the first recording",
+                )
                 pending = {family: prepare(producer, server, family) for family in families}
             with peer.worker(server) as (replacement, _):
                 if producer_worker == replacement:
                     raise GateFailure("worker identity did not change at restart")
                 resume_direction(peer, server, directory, pending, baseline)
-            run_reorder(producer, peer, server, directory, prior)
+            expected = run_reorder(producer, peer, server, directory, control)
+            if retained is None and index == 0:
+                reference, control, source = baseline, expected, f"the {producer.version} recording"
     write_json(args.out / "versions.json", {sdk.label: sdk.version for sdk in sdks})
 
 

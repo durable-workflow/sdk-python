@@ -147,6 +147,16 @@ def test_a_recorded_export_with_a_host_path_is_not_retained(tmp_path: Path, frag
         qualify.assert_no_host_paths(export)
 
 
+def test_a_host_path_inside_an_avro_payload_is_not_retained(tmp_path: Path) -> None:
+    import base64
+
+    blob = base64.b64encode(b"\xc3\x01" + b"/home/runner/work/app.py").decode()
+    export = tmp_path / "single-activity.json"
+    export.write_text(json.dumps({"history_events": [{"payload": {"result": {"codec": "avro", "blob": blob}}}]}))
+    with pytest.raises(RuntimeError, match="host path"):
+        qualify.assert_no_host_paths(export)
+
+
 def test_a_synthetic_export_is_retained(tmp_path: Path) -> None:
     export = tmp_path / "single-activity.json"
     export.write_text(json.dumps({"history_events": [{"payload": {"exception": {"file": "", "trace": []}}}]}))
@@ -326,3 +336,89 @@ def test_the_corpus_fetch_uses_the_exact_pinned_commit(monkeypatch: pytest.Monke
     fetch = next(command for command in calls if "fetch" in command)
     assert fetch[-2:] == ["https://github.com/durable-workflow/.github.git", "a" * 40]
     assert "credential.helper=" in fetch
+
+
+class FakeSdk:
+    """One release whose recording returns ``record`` for every case."""
+
+    records: dict[str, dict[str, Any]] = {}
+
+    def __init__(self, python: Path, label: str) -> None:
+        self.label = label
+        self.version = "2.38.0" if label == "first" else "2.39.0"
+
+    def worker(self, server: Any, control: Any = None) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext((f"{self.label}-worker", None))
+
+
+def fake_pair(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, records: dict[str, dict[str, Any]],
+    retained: dict[str, Any] | None,
+) -> Any:
+    from contextlib import nullcontext
+
+    families = ["single-activity"]
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"families": families}))
+    FakeSdk.records = records
+    monkeypatch.setattr(run, "Sdk", FakeSdk)
+    monkeypatch.setattr(run, "native", lambda image, name: nullcontext({}))
+    monkeypatch.setattr(run, "prepare", lambda sdk, server, case: ({"sdk": sdk.label}, {}))
+    monkeypatch.setattr(run, "finish", lambda sdk, server, handle: {"sdk": sdk.label})
+    monkeypatch.setattr(run, "decision_record", lambda export, *args, **kwargs: deepcopy(records[export["sdk"]]))
+    monkeypatch.setattr(run, "assert_offline", lambda *args: None)
+    monkeypatch.setattr(run, "assert_retained_replay", lambda *args: None)
+    monkeypatch.setattr(run, "resume_direction", lambda *args: None)
+    control = {"type": "workflow_history_shape_mismatch", "history_sequence": 6,
+               "recorded": "schedule_activity", "replayed": "start_timer"}
+    monkeypatch.setattr(run, "run_reorder", lambda *args: control)
+    arguments = type("Args", (), {
+        "contract": contract, "first": tmp_path / "first", "second": tmp_path / "second", "retained": None,
+        "out": tmp_path / "out", "image": "", "container": "",
+    })
+    if retained is not None:
+        directory = tmp_path / "retained"
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps({
+            "artifact": {"version": "2.38.0"}, "cases": {"single-activity": retained},
+            "controls": {"reorder-after-restart": {"expected": control}},
+        }))
+        arguments.retained = directory
+    return arguments
+
+
+def pre_checkpoint_change() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Two records that differ only in a pre-checkpoint activity argument."""
+    original = run.decision_record(single_activity_export())
+    changed = deepcopy(original)
+    changed["decisions"][0]["commands"][0]["authored"]["arguments"] = OTHER
+    assert changed["decisions"][0]["history_sequence"] < changed["checkpoint_history_sequence"]
+    assert changed["decisions"][1:] == original["decisions"][1:]
+    return original, changed
+
+
+def test_a_candidate_that_changes_a_pre_checkpoint_decision_fails_against_the_retained_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    original, changed = pre_checkpoint_change()
+    arguments = fake_pair(monkeypatch, tmp_path, {"first": original, "second": changed}, retained=original)
+    with pytest.raises(run.GateFailure, match="recorded by second 2.39.0 differs from the retained 2.38.0 set"):
+        run.run_pair(arguments)
+
+
+def test_a_candidate_that_changes_a_pre_checkpoint_decision_fails_at_bootstrap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    original, changed = pre_checkpoint_change()
+    arguments = fake_pair(monkeypatch, tmp_path, {"first": original, "second": changed}, retained=None)
+    with pytest.raises(run.GateFailure, match="recorded by second 2.39.0 differs from the 2.38.0 recording"):
+        run.run_pair(arguments)
+
+
+def test_identical_complete_records_pass_the_pair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    original, _ = pre_checkpoint_change()
+    arguments = fake_pair(monkeypatch, tmp_path, {"first": original, "second": deepcopy(original)}, retained=original)
+    run.run_pair(arguments)
+    assert json.loads((tmp_path / "out" / "versions.json").read_text()) == {"first": "2.38.0", "second": "2.39.0"}
