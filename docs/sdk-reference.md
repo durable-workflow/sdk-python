@@ -811,6 +811,35 @@ workflow task replays it. When the worker replays it:
   `reason: recorded_command_detail_mismatch`. The Server holds the run for
   repair.
 
+Every workflow task replays each received signal through its handler. The
+Server records `SignalApplied` once a workflow task has applied a signal. When
+the worker applies a signal:
+
+- If the worker cannot decode the recorded arguments, or the handler cannot
+  bind them, the worker faults the workflow task with
+  `reason: payload_type_mismatch` and the history `sequence` of the signal's
+  `SignalReceived`. A payload codec the worker does not support is reported
+  the same way.
+- If history records the signal as applied and the workflow class no longer
+  registers its handler, the worker faults the task with
+  `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`) at the
+  same sequence. A signal that has not been applied and has no handler is
+  skipped, as before.
+- If the handler raises before the signal is recorded as applied, the worker
+  faults the task with `SignalHandlerFailed`
+  (`reason: signal_handler_failed`) at the same sequence.
+- In each of these cases the run stays open, and a worker that can apply the
+  signal resumes it. Workflow code never receives the error, and the run does
+  not fail.
+- If the handler raises while replaying a signal that history records as
+  applied, the worker raises `NonDeterministicReplayError` with
+  `reason: recorded_command_detail_mismatch` and the same sequence. The Server
+  holds the run for repair.
+
+The failure message is fixed SDK text. The handler's exception goes in the
+stack trace, capped at 4,096 bytes. Under payload protection the stack trace
+names only the exception class.
+
 `Client.update_workflow()` (and `WorkflowHandle.update()`) returns the Server
 receipt, not the decoded handler result. When `wait_for` is omitted the Server
 answers at `accepted`. Read the receipt's `update_status`: `"completed"` carries
@@ -1620,7 +1649,7 @@ Where a mismatch surfaces, by surface:
 | `typed=True` activity argument | Fails the activity without retries. |
 | `result_type` on an activity or child | Faults the workflow task with `PayloadTypeMismatch` (`reason: payload_type_mismatch`) in a single call, a parallel group or `ctx.select`. Workflow code never receives it, and the run waits for a compatible worker. |
 | `run` argument of a `typed=True` workflow | Fails the workflow run. |
-| Signal argument of a `typed=True` workflow | Raised in the signal handler during replay, so it fails the workflow run. |
+| Signal argument of a `typed=True` workflow | Faults the workflow task with `reason: payload_type_mismatch` at the signal's `SignalReceived` sequence. The run waits for a compatible worker. |
 | Update or update-validator argument | Fails (`exception_type: update_argument_decode_failed`) or rejects that update; the run continues. On replay of an update that already succeeded, faults the workflow task with `reason: payload_type_mismatch`. |
 | Query argument | Fails that query. |
 | Client `result_type` | Raised by `handle.result(...)`; the workflow itself is unaffected. |

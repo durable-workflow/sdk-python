@@ -85,6 +85,8 @@ from .errors import (
     QueryFailed,
     ReplayClockUnavailable,
     SagaCompensationFailed,
+    SignalHandlerFailed,
+    SignalHandlerUnavailable,
     TypedValueError,
     UpdateHandlerUnavailable,
     WorkflowCancelled,
@@ -3696,6 +3698,56 @@ class _PendingReceiver:
     after_cancellation_delivery: bool = False
     receipt_sequence: int | None = None
     update: _RecordedUpdate | None = None
+    signal: _ReceivedSignal | None = None
+
+
+#: Replay faults that are never workflow failures: the workflow task faults and
+#: the run stays open for a compatible worker.
+_WORKFLOW_TASK_FAULTS = (PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed)
+
+
+@dataclass(frozen=True)
+class _ReceivedSignal:
+    """A ``SignalReceived`` row whose handler replay applies."""
+
+    #: History sequence of the ``SignalReceived`` row.
+    history_sequence: int | None
+    #: Workflow sequence recorded on the receipt, when it has one.
+    workflow_sequence: int | None
+    #: Whether history records the signal as applied (``SignalApplied``), so a
+    #: completed workflow task already committed its handler's effect.
+    applied: bool
+
+
+def _applied_signal_identities(events: list[dict[str, Any]]) -> tuple[frozenset[str], frozenset[str]]:
+    """The signal IDs and workflow command IDs that ``SignalApplied`` rows record."""
+    signal_ids: set[str] = set()
+    command_ids: set[str] = set()
+    for event in events:
+        if _history_event_type(event) != "SignalApplied":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        signal_id = payload.get("signal_id")
+        if isinstance(signal_id, str) and signal_id:
+            signal_ids.add(signal_id)
+        command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
+        if isinstance(command_id, str) and command_id:
+            command_ids.add(command_id)
+    return frozenset(signal_ids), frozenset(command_ids)
+
+
+def _received_signal_applied(
+    event: Mapping[str, Any], payload: Mapping[str, Any], applied: tuple[frozenset[str], frozenset[str]],
+) -> bool:
+    """Whether a ``SignalApplied`` row records this ``SignalReceived`` row's signal."""
+    signal_ids, command_ids = applied
+    signal_id = payload.get("signal_id")
+    command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
+    return (isinstance(signal_id, str) and bool(signal_id) and signal_id in signal_ids) or (
+        isinstance(command_id, str) and bool(command_id) and command_id in command_ids
+    )
 
 
 @dataclass(frozen=True)
@@ -4305,7 +4357,10 @@ def apply_update(
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
         )
-    except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable):
+    except (
+        NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
+        SignalHandlerFailed,
+    ):
         raise
     except Exception as exc:
         return _fail_update_from_exception(
@@ -5476,6 +5531,21 @@ def _recorded_update_mismatch(recorded: _RecordedUpdate, cause: str) -> NonDeter
     )
 
 
+def _recorded_signal_mismatch(signal: _ReceivedSignal) -> NonDeterministicReplayError:
+    """A recorded signal application whose handler now raises; this blocks replay."""
+    return NonDeterministicReplayError(
+        signal.workflow_sequence or 0,
+        "a different signal application",
+        ["SignalReceived", "SignalApplied"],
+        detail=(
+            f"{RECORDED_COMMAND_DETAIL_MISMATCH}: the signal handler no longer reproduces the recorded "
+            "signal application."
+        ),
+        reason=RECORDED_COMMAND_DETAIL_MISMATCH,
+        history_sequence=signal.history_sequence,
+    )
+
+
 def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
     if isinstance(command, SignalExternalWorkflow):
         recorded = step.details.get("external_signal")
@@ -6162,6 +6232,35 @@ def _replay_state(
     def _set_replaying(replaying: bool) -> None:
         ctx.logger._set_replaying(replaying or reconstruction_only)
 
+    def _decode_received_signal_args(
+        event: Mapping[str, Any], signal_name: str, received: _ReceivedSignal | None,
+    ) -> list[Any]:
+        """Decode a ``SignalReceived`` row's arguments, or fault the workflow task.
+
+        Recorded signal arguments that this worker cannot read, including a
+        payload codec it does not support, are a worker incompatibility: the
+        workflow task faults with ``payload_type_mismatch`` at the row's history
+        sequence and the run waits for a compatible worker.
+        """
+        try:
+            return _decode_receiver_args(
+                event,
+                receiver_kind="signal",
+                receiver_name=signal_name,
+                workflow_id=workflow_id,
+                run_id=run_id,
+                payload_codec=payload_codec,
+                external_storage=external_storage,
+                external_storage_cache=external_storage_cache,
+                payload_protection=payload_protection,
+            )
+        except WorkflowPayloadDecodeError as error:
+            history_sequence = received.history_sequence if received is not None else _history_row_sequence(event)
+            workflow_sequence = received.workflow_sequence if received is not None else None
+            raise PayloadTypeMismatch(
+                workflow_sequence or 0, history_sequence, error, recorded="signal_arguments",
+            ) from error
+
     # Continue-as-new cursor checkpoints describe instance state that predates
     # this run. Seed them before the workflow opens its first stream wait so
     # both the durable wait key and worker acknowledgement use the global
@@ -6172,17 +6271,7 @@ def _replay_state(
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping) or payload.get("signal_name") != MESSAGE_STREAM_SIGNAL:
             continue
-        arguments = _decode_receiver_args(
-            event,
-            receiver_kind="signal",
-            receiver_name=MESSAGE_STREAM_SIGNAL,
-            workflow_id=workflow_id,
-            run_id=run_id,
-            payload_codec=payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
-            payload_protection=payload_protection,
-        )
+        arguments = _decode_received_signal_args(event, MESSAGE_STREAM_SIGNAL, None)
         if (
             len(arguments) == 1
             and isinstance(arguments[0], Mapping)
@@ -6735,6 +6824,7 @@ def _replay_state(
 
     receiver_condition_wait_ids = _receiver_condition_wait_bindings()
     committed_update_receipts, committed_update_completions = _committed_update_rows(retained_events)
+    applied_signal_identities = _applied_signal_identities(retained_events)
 
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
@@ -7019,28 +7109,24 @@ def _replay_state(
                 if (condition_wait_id in ordered_condition_history.waits
                     and receipt_sequence not in ordered_condition_history.applied_signal_receipts):
                     continue
+                received_signal = _ReceivedSignal(
+                    history_sequence=_history_row_sequence(ev),
+                    workflow_sequence=workflow_sequence,
+                    applied=_received_signal_applied(ev, payload, applied_signal_identities),
+                )
                 pending_receivers.append(_PendingReceiver(
                     history_index=event_index,
                     result_index=len(resolved_results),
                     selection_marker_index=len(selection_markers),
                     kind="signal",
                     name=signal_name,
-                    args=_decode_receiver_args(
-                        ev,
-                        receiver_kind="signal",
-                        receiver_name=signal_name,
-                        workflow_id=workflow_id,
-                        run_id=run_id,
-                        payload_codec=payload_codec,
-                        external_storage=external_storage,
-                        external_storage_cache=external_storage_cache,
-                        payload_protection=payload_protection,
-                    ),
+                    args=_decode_received_signal_args(ev, signal_name, received_signal),
                     condition_wait_id=condition_wait_id,
                     receipt_sequence=receipt_sequence,
                     after_cancellation_delivery=(
                         cancellation.delivery_index is not None and event_index > cancellation.delivery_index
                     ),
+                    signal=received_signal,
                 ))
         elif etype == "UpdateApplied":
             update_name = payload.get("update_name")
@@ -7123,17 +7209,50 @@ def _replay_state(
             if receiver.name == MESSAGE_STREAM_SIGNAL:
                 ctx._accept_message_stream(receiver.args)
                 return
-            method_name = signal_registry.get(receiver.name)
-            if method_name is None:
-                return
-        else:
-            _replay_committed_update(receiver)
+            _apply_received_signal(receiver)
             return
-        handler = getattr(instance, method_name, None)
+        _replay_committed_update(receiver)
+
+    def _apply_received_signal(receiver: _PendingReceiver) -> None:
+        """Run a received signal's handler, or fault the workflow task.
+
+        Arguments that do not bind to the handler are a payload mismatch. A
+        signal that history records as applied needs its handler: a missing
+        one is a worker incompatibility, and a handler that now raises no
+        longer reproduces the recorded application, which blocks replay. A
+        handler that raises on the signal's first application faults the task
+        without blocking replay, so a fixed worker can resume the run. None of
+        these reaches workflow code or fails the run.
+        """
+        signal = receiver.signal or _ReceivedSignal(history_sequence=None, workflow_sequence=None, applied=False)
+        method_name = signal_registry.get(receiver.name)
+        handler = getattr(instance, method_name, None) if method_name is not None else None
         if handler is None:
+            if signal.applied:
+                raise SignalHandlerUnavailable(receiver.name, signal.history_sequence)
+            # Nothing recorded this signal as applied, so no handler effect is
+            # committed: an unregistered signal is skipped.
             return
+        assert method_name is not None
+        try:
+            bound, args = _bind_handler_arguments(handler, receiver.args)
+        except TypedValueError as error:
+            raise PayloadTypeMismatch(
+                signal.workflow_sequence or 0, signal.history_sequence, error, recorded="signal_arguments",
+            ) from error
         _set_replaying(True)
-        _invoke_workflow_handler(handler, receiver.args, workflow_cls, method_name)
+        try:
+            _invoke_workflow_handler(bound, args, workflow_cls, method_name)
+        except (
+            NonDeterministicReplayError, InvalidWorkflowDefinition, LocalActivityExecutionAborted,
+            ContinueAsNewTargetUnsupported, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
+            SignalHandlerFailed,
+        ):
+            raise
+        except Exception as error:
+            if signal.applied:
+                raise _recorded_signal_mismatch(signal) from error
+            raise SignalHandlerFailed(receiver.name, signal.history_sequence) from error
 
     def _replay_committed_update(receiver: _PendingReceiver) -> None:
         """Reproduce a recorded successful update, or fault the workflow task.
@@ -7161,7 +7280,10 @@ def _replay_state(
         _set_replaying(True)
         try:
             result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-        except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, InvalidWorkflowDefinition):
+        except (
+            NonDeterministicReplayError, InvalidWorkflowDefinition, PayloadTypeMismatch, UpdateHandlerUnavailable,
+            SignalHandlerUnavailable, SignalHandlerFailed,
+        ):
             raise
         except Exception as error:
             raise _recorded_update_mismatch(recorded, "the update handler failed") from error
@@ -7475,7 +7597,10 @@ def _replay_state(
         _refresh_replay_logging()
         with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
             gen = entry(ctx, *start_input)
-    except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable):
+    except (
+        NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
+        SignalHandlerFailed,
+    ):
         raise
     except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
         raise
@@ -9799,13 +9924,14 @@ def _replay_state(
         except Exception as exc:
             if isinstance(exc, (
                 NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
-                PayloadTypeMismatch, UpdateHandlerUnavailable,
+                PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
             return _state(pending + [_fail_workflow_from_exception(exc)])
-    except (PayloadTypeMismatch, UpdateHandlerUnavailable):
-        # A recorded value that cannot bind, or a committed update without its
-        # handler, faults the workflow task; it is never a workflow failure.
+    except _WORKFLOW_TASK_FAULTS:
+        # A recorded value that cannot bind, a recorded update or signal
+        # application without its handler, or a signal handler that raised
+        # faults the workflow task; it is never a workflow failure.
         raise
     except NonDeterministicReplayError as exc:
         if matching_yield and exc.workflow_source is None:
