@@ -235,6 +235,37 @@ the lease expires. Other retryable completion failures, such as a 5xx with a
 typed reason, keep the short budget of three attempts. Definitive 4xx refusals
 are never resent.
 
+### Backoff after a workflow-task fault
+
+When the worker reports a workflow-task failure, for example a fenced
+`payload_type_mismatch` fault, a Server that re-creates the task straight away
+would let the same worker fault it again many times a second. The real
+protection is a Server that delays the retried task for every worker. The
+worker adds a bounded client-side guard on top of that.
+
+After a fault, the worker holds the run's next workflow task for
+`min(5 s, 1 s · 2^(n-1))` plus up to 10 % jitter before running it. `n` counts
+the run's consecutive faults with the same failure reason and history
+sequence. A fault with a different reason or sequence starts again at `n = 1`,
+and so does a successful completion of one of the run's workflow tasks. A
+waiting-for-history acknowledgement is not a fault.
+
+- A held task uses one of the worker's `max_concurrent_workflow_tasks` slots,
+  so a worker never holds more tasks than it has slots. Other tasks stay
+  available to other workers.
+- The worker renews the held task's lease until the task runs. Because the
+  hold already has a slot, the task runs as soon as the hold ends.
+- The cap is short on purpose. While a task is held, no other worker can take
+  it. Once the hold ends the task runs, faults again if this worker still
+  can't replay it, and the Server makes it available again, so a compatible
+  worker gets a chance at the run every few seconds.
+- If the lease renewal fails or the Server reports a cancellation request, the
+  task runs straight away. A task still held at shutdown is left to its lease.
+
+The worker logs each fault at warning level with the run ID, the count and the
+hold. It tracks at most 4,096 runs and forgets a run 10 minutes after its last
+fault. Poll and transport failures keep their own backoff, described above.
+
 ### Server failover and `Retry-After`
 
 During a database failover a Server can answer HTTP 500 with reason

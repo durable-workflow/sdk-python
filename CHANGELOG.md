@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- After the worker reports a workflow-task failure, it holds that run's
+  re-delivered workflow task for `min(5 s, 1 s · 2^(n-1))` plus up to 10 %
+  jitter before running it, where `n` counts the run's consecutive faults with
+  the same failure reason and history sequence. A held task uses one of the
+  worker's `max_concurrent_workflow_tasks` slots, and its lease is renewed
+  until it runs. A successful completion of the run's workflow task resets the
+  count. The short cap gives other workers, such as a compatible replacement,
+  a chance at the run every few seconds. A Server that delays the retried task
+  remains the real protection; this hold is a bounded client-side guard.
+  Waiting-for-history acknowledgements and poll or transport failures are
+  unchanged. Previously a worker that could not replay a run, for example
+  after a `payload_type_mismatch` fault, could fault the same task many times
+  a second.
+
 ## [2.35.0] - 2026-12-03
 
 ### Changed

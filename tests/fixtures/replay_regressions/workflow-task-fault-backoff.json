@@ -1,0 +1,60 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "workflow-task-fault-backoff",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.workflow-task-fault-backoff",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "workflow_task_fault_backoff",
+        "observed": {
+          "endpoint": "fail",
+          "distinct_faults": [
+            {
+              "run_id": "stuck-run",
+              "reason": "payload_type_mismatch",
+              "sequence": 5
+            }
+          ],
+          "fault_reports": 9,
+          "gaps_seconds": [1.05, 2.1, 4.2, 5.25, 5.25, 5.25, 5.25, 5.25],
+          "lease_renewals": 0,
+          "consecutive_faults": 9,
+          "completions": 0
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "workflow_task_fault_backoff",
+      "observed": {
+        "endpoint": "fail",
+        "distinct_faults": [
+          {
+            "run_id": "stuck-run",
+            "reason": "payload_type_mismatch",
+            "sequence": 5
+          }
+        ],
+        "fault_reports": 9,
+        "gaps_seconds": [1.05, 2.1, 4.2, 5.25, 5.25, 5.25, 5.25, 5.25],
+        "lease_renewals": 0,
+        "consecutive_faults": 9,
+        "completions": 0
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/server#1500",
+    "observation": "A Server re-creates a faulted workflow task with available_at = now. A worker that reports the fenced payload_type_mismatch fault holds that run's re-delivered task for min(5 s, 1 s * 2^(n-1)) plus jitter before running it, using one of its workflow slots; with an injected 5 % jitter the gaps between fault reports are 1.05, 2.1, 4.2 and then 5.25 s. Python 2.35.0 against Native 3.34.0 sent 45 identical faults in about 3 s."
+  }
+}
