@@ -74,9 +74,13 @@ that offline replay does not author, so records leave it out.
 ## Fixture changes
 
 The workflow definitions, activity results and inputs in `fixture.py` are part
-of the recorded sets. Changing any of them is a new fixture version. Retained
-sets no longer describe the same application, so a release that changes them
-needs a new bootstrap under the contract.
+of the recorded sets. Changing any of them is a new fixture version. During
+the transition, the gate runs the original comparison with the retained
+predecessor's original fixture and Native image. It then compares the same
+two SDK wheels on the new fixture and its published Native image. The release
+evidence records both comparisons, and the gate retains the candidate's set
+from the new fixture only. Subsequent releases compare against that set
+directly. See the [shared fixture transition rules](https://github.com/durable-workflow/.github/blob/main/conformance/cross-release-replay/README.md#fixture-transitions).
 
 ## After publication
 

@@ -170,6 +170,55 @@ def test_the_committed_pin_is_a_full_commit() -> None:
     assert all(char in "0123456789abcdef" for char in document["commit"])
 
 
+def test_fixture_transition_runs_both_comparisons_in_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    first = qualify.FIXTURES[1]
+    second = qualify.Fixture(2, "3.35.1", "sha256:" + "a" * 64)
+    retained = tmp_path / "retained"
+    paths = [tmp_path / name for name in ("older", "newer", "corpus")]
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(qualify, "replay_pair", lambda *args: calls.append(args))
+
+    results = qualify.replay_fixtures(*paths, retained, tmp_path, "sdk-python-test", first, second)
+
+    assert calls == [
+        (*paths, retained, tmp_path / "original-capture", "sdk-python-test", first),
+        (*paths, None, tmp_path / "capture", "sdk-python-test", second),
+    ]
+    assert results == [
+        {"fixture_version": 1, "native": first.native(), "used_retained_predecessor": True},
+        {"fixture_version": 2, "native": second.native(), "used_retained_predecessor": False},
+    ]
+
+
+@pytest.mark.parametrize("failure_version", [1, 2])
+def test_fixture_transition_refuses_a_failure_in_either_comparison(
+    failure_version: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    first = qualify.FIXTURES[1]
+    second = qualify.Fixture(2, "3.35.1", "sha256:" + "a" * 64)
+    calls: list[int] = []
+
+    def replay_pair(*args: Any) -> None:
+        version = args[-1].version
+        calls.append(version)
+        if version == failure_version:
+            raise RuntimeError("comparison failed")
+
+    monkeypatch.setattr(qualify, "replay_pair", replay_pair)
+    with pytest.raises(RuntimeError, match="comparison failed"):
+        qualify.replay_fixtures(tmp_path, tmp_path, tmp_path, tmp_path / "retained", tmp_path, "", first, second)
+    assert calls == list(range(1, failure_version + 1))
+
+
+def test_fixture_transition_refuses_a_downgrade_or_missing_original_set(tmp_path: Path) -> None:
+    first = qualify.FIXTURES[1]
+    second = qualify.Fixture(2, "3.35.1", "sha256:" + "a" * 64)
+    with pytest.raises(RuntimeError, match="older fixture version"):
+        qualify.replay_fixtures(tmp_path, tmp_path, tmp_path, tmp_path / "retained", tmp_path, "", second, first)
+    with pytest.raises(RuntimeError, match="requires the original retained predecessor set"):
+        qualify.replay_fixtures(tmp_path, tmp_path, tmp_path, None, tmp_path, "", first, second)
+
+
 def event(number: int, kind: str, task: str | None = None, /, **body: Any) -> dict[str, Any]:
     if task is not None:
         body["task"] = {"id": task, "type": "workflow" if task.startswith("wf") else "activity"}
@@ -307,7 +356,8 @@ def test_the_reorder_control_refuses_on_the_source_sdk_offline(tmp_path: Path) -
     ]
     history = tmp_path / "control.json"
     history.write_text(json.dumps({"history_events": events}))
-    args = type("Args", (), {"history": str(history), "boundaries": "[4]", "case": "reorder-after-restart"})
+    args = type("Args", (), {"history": str(history), "boundaries": "[4]", "case": "reorder-after-restart",
+                             "fixture_version": 1})
     assert fixture.offline(args) == {"failure": {
         "type": "workflow_history_shape_mismatch", "history_sequence": 4,
         "recorded": "schedule_activity", "replayed": "start_timer",
@@ -343,7 +393,7 @@ class FakeSdk:
 
     records: dict[str, dict[str, Any]] = {}
 
-    def __init__(self, python: Path, label: str) -> None:
+    def __init__(self, python: Path, label: str, fixture_version: int) -> None:
         self.label = label
         self.version = "2.38.0" if label == "first" else "2.39.0"
 
@@ -376,7 +426,7 @@ def fake_pair(
     monkeypatch.setattr(run, "run_reorder", lambda *args: control)
     arguments = type("Args", (), {
         "contract": contract, "first": tmp_path / "first", "second": tmp_path / "second", "retained": None,
-        "out": tmp_path / "out", "image": "", "container": "",
+        "out": tmp_path / "out", "image": "", "container": "", "fixture_version": 1,
     })
     if retained is not None:
         directory = tmp_path / "retained"
@@ -422,3 +472,13 @@ def test_identical_complete_records_pass_the_pair(monkeypatch: pytest.MonkeyPatc
     arguments = fake_pair(monkeypatch, tmp_path, {"first": original, "second": deepcopy(original)}, retained=original)
     run.run_pair(arguments)
     assert json.loads((tmp_path / "out" / "versions.json").read_text()) == {"first": "2.38.0", "second": "2.39.0"}
+
+
+def test_a_retained_set_refuses_replay_with_a_different_fixture_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    original, _ = pre_checkpoint_change()
+    arguments = fake_pair(monkeypatch, tmp_path, {"first": original, "second": original}, retained=original)
+    arguments.fixture_version = 2
+    with pytest.raises(run.GateFailure, match="original fixture version"):
+        run.run_pair(arguments)

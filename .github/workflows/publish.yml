@@ -274,17 +274,12 @@ jobs:
           python -m pip install --require-hashes --only-binary :all:
           -r scripts/release/cross_release_replay/orchestrator-requirements.txt
 
-      - name: Pull the pinned Native image
-        run: >-
-          docker pull
-          ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
-
       - name: Replay the release pair in both directions
         env:
           CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
           CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
           CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
-          CONTAINER: sdkpy-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          CONTAINER: sdk-python-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
           python scripts/release/cross_release_replay/qualify.py
           --wheel "$CANDIDATE_WHEEL"
