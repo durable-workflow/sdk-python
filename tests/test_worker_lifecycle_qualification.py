@@ -1,0 +1,136 @@
+"""Contract checks for the worker lifecycle qualification (#447).
+
+The live cells need Docker, Native and the published wheel, so they run in
+the ``worker-lifecycle`` CI job. These tests pin what the receipt depends on:
+the declared budgets are the SDK's own defaults, the failure cell raises the
+shared fixture's wrapped failure, durable outcomes leave out retried
+attempts, and the runner is bound to the exact pinned artifacts.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import json
+import re
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import yaml
+
+from durable_workflow import Worker
+from durable_workflow._activity_process import SupervisedCallback
+from durable_workflow._failure_reporting import classify_activity_failure
+from durable_workflow.client import Client
+
+ROOT = Path(__file__).resolve().parents[1]
+CELLS = ROOT / "scripts" / "conformance" / "worker_lifecycle"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+FAILURES = ROOT / "tests" / "fixtures" / "failure_envelope" / "failure-envelope-v1.json"
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"worker_lifecycle_{name}", CELLS / f"{name}.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+harness = load("harness")
+fixture = load("fixture")
+runner = load("run")
+
+
+def test_declared_budgets_are_the_sdk_defaults() -> None:
+    assert inspect.signature(Worker).parameters["shutdown_timeout"].default * 1000 == harness.SHUTDOWN_TIMEOUT_MS
+    observe = inspect.getsource(Worker._execute_cooperative_remote_callable)
+    loop = observe[observe.index("async def observe_ownership"):]
+    interval = harness.BUDGET_MS["observation_interval_ms"] / 1000
+    assert f"await asyncio.sleep({interval})" in loop.split("await self._assert_remote_activity_claim")[0]
+    status = inspect.getsource(Client.activity_task_status)
+    timeout = harness.BUDGET_MS["observation_request_timeout_ms"] / 1000
+    assert status.count(f"timeout={timeout}") == 2
+    stop = inspect.getsource(SupervisedCallback.stop)
+    assert f"wait_for(wait_for_stop(), timeout={harness.BUDGET_MS['callback_cleanup_timeout_ms'] / 1000})" in stop
+    assert set(harness.BUDGET_SOURCES) == {"shutdown_timeout_ms", *harness.BUDGET_MS}
+
+
+def test_failure_cell_raises_the_shared_wrapped_non_retryable_failure() -> None:
+    cases = {case["id"]: case for case in json.loads(FAILURES.read_text())["application_cases"]}
+    case = cases["wrapped_non_retryable_failure"]
+    assert case["input"]["exception_type"] == fixture.FAILURE_TYPE
+    assert case["input"]["message"] == fixture.FAILURE_MESSAGE
+    assert list(fixture.FAILURE_WRAPPERS) == case["input"]["wrappers"]
+    error = fixture._wrapped_failure()
+    assert str(error) == case["input"]["wrappers"][-1]
+    classification = classify_activity_failure(error)
+    assert classification.failure_type == case["expected"]["exception_type"]
+    assert classification.non_retryable is case["expected"]["non_retryable"]
+    assert fixture.RETRY_POLICY == {"max_attempts": 2, "backoff_seconds": [0], "non_retryable_error_types": []}
+
+
+def event(kind: str, attempt: str, **payload: object) -> dict[str, object]:
+    return {"event_type": kind, "payload": {"activity_execution_id": "activity", "activity_attempt_id": attempt,
+                                            **payload}}
+
+
+def test_durable_outcomes_leave_out_retried_attempts() -> None:
+    run = {"workflow_id": "workflow", "run_id": "run"}
+    events = [
+        event("ActivityFailed", "one", exception_type="worker_lost", non_retryable=False),
+        event("ActivityRetryScheduled", "one", exception_type="worker_lost"),
+        event("ActivityCompleted", "two"),
+        event("ActivityCompleted", "other", activity_execution_id="other"),
+    ]
+    assert harness.outcomes(run, events, "activity") == [
+        {"run_id": "run", "activity_id": "activity", "attempt_id": "two", "kind": "completed"},
+    ]
+    failed = [event("ActivityFailed", "one", exception_type="ledger.period_closed", non_retryable=True)]
+    assert harness.outcomes(run, failed, "activity") == [{
+        "run_id": "run", "activity_id": "activity", "attempt_id": "one", "kind": "failed",
+        "exception_type": "ledger.period_closed", "non_retryable": True,
+    }]
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    ({"failure_reason": "worker_deregistered"}, "worker_deregistered"),
+    ({"failure_reason": "lease_expired", "exception_type": "ActivityLeaseExpired"}, "lease_expired"),
+    ({"exception_type": "worker_lost"}, "worker_lost"),
+])
+def test_retry_reason_prefers_the_runtime_lease_reason(payload: dict[str, str], reason: str) -> None:
+    record = harness.retry_record({"activity_attempt_id": "one", "activity_execution_id": "activity", **payload})
+    assert record == {"attempt_id": "one", "activity_id": "activity", "reason": reason}
+
+
+def test_timeline_is_integer_milliseconds_from_one_origin() -> None:
+    assert harness.timeline(10.0, claim=10.0004, retry=12.5) == {"claim": 0, "retry": 2500}
+    with pytest.raises(harness.LifecycleFailure):
+        harness.timeline(10.0, claim=None)
+
+
+def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
+    assert re.fullmatch(r"[0-9a-f]{40}", runner.CONTRACT_COMMIT)
+    release = json.loads((ROOT / ".github" / "release-candidates" / "2.38.0.json").read_text())
+    assert runner.SDK["sha256"] == release["files"]["durable_workflow-2.38.0-py3-none-any.whl"]
+    requirements = (CELLS / "requirements.txt").read_text()
+    assert f"durable-workflow=={runner.SDK['version']} \\\n    --hash=sha256:{runner.SDK['sha256']}\n" in requirements
+    assert release["source_commit"] == harness.RELEASE_SOURCE
+    replay = (ROOT / "scripts" / "release" / "cross_release_replay" / "qualify.py").read_text()
+    assert f'NATIVE_INDEX = "sha256:{runner.NATIVE_INDEX}"' in replay
+    assert runner.NATIVE_IMAGE.endswith(runner.NATIVE_INDEX) and runner.RUNTIME["version"] == "3.35.0"
+
+
+def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
+    job = yaml.safe_load(CI.read_text())["jobs"]["worker-lifecycle"]
+    steps = job["steps"]
+    contract = next(step for step in steps if step.get("with", {}).get("repository") == "durable-workflow/.github")
+    assert contract["with"]["ref"] == runner.CONTRACT_COMMIT
+    run = next(step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", ""))
+    assert f"--contract-checkout {contract['with']['path']}" in run
+    pulls = next(step["run"] for step in steps if "docker pull" in step.get("run", ""))
+    assert runner.NATIVE_IMAGE in pulls and runner.PYTHON_IMAGE in pulls

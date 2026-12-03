@@ -175,6 +175,41 @@ jobs:
           name: published-activity-acceptance-${{ github.sha }}
           path: published-activity-results/
           retention-days: 7
+  worker-lifecycle:
+    name: Worker lifecycle (published 2.38.0 on Native 3.35.0)
+    if: ${{ github.server_url == 'https://github.com' }}
+    needs: [action-policy, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - name: Check out the pinned lifecycle contract
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: durable-workflow/.github
+          ref: fe82fd46f1c8b10652d28a1e067d2f2a67995631
+          path: .lifecycle-contract
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.12"
+      - name: Pull the pinned Native and harness images
+        run: |
+          docker pull --quiet durableworkflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
+          docker pull --quiet docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+      - name: Run the lifecycle cells and validate the receipt
+        run: >-
+          python scripts/conformance/worker_lifecycle/run.py
+          --contract-checkout .lifecycle-contract --out worker-lifecycle-results
+      - name: Retain the receipt, validation and worker logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: worker-lifecycle-${{ github.sha }}
+          path: worker-lifecycle-results/
+          retention-days: 30
   action-policy:
     name: Central action policy preflight
     if: ${{ github.server_url == 'https://github.com' }}
@@ -254,7 +289,7 @@ jobs:
       - run: >-
           ruff check src/ tests/ scripts/ci/activity_acceptance_*.py
           scripts/ci/verify_activity_install.py scripts/ci/published-activity-acceptance.py
-          scripts/release/
+          scripts/release/ scripts/conformance/worker_lifecycle/
       - run: mypy src/durable_workflow/
       - name: Enforce load-calibrated Avro Value regression budget
         run: python benchmarks/avro_value.py --enforce

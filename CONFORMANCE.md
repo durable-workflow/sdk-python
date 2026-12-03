@@ -32,6 +32,7 @@ The Python SDK claims two targets from the suite's matrix:
 | `worker_versioning_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/worker-versioning-runtime-scenarios.json> | stable, parity-shared with PHP workers, CLI, Waterline, and server worker routing behavior |
 | `runtime_external_payload_transport` | `tests/test_runtime_external_payload_transport.py` and `durable-workflow-python-conformance --manifest` | release-blocking published-artifact proof for inline/externalized cross-language round trips on standalone Server and isolated Cloud |
 | `worker_task_lifecycle` | `tests/fixtures/external-task-input/`, `tests/fixtures/external-task-result/` | stable |
+| `worker_shutdown_lifecycle` | `scripts/conformance/worker_lifecycle/` and the `worker-lifecycle` CI job | published 2.38.0 on Native 3.35.0, validated against the shared [worker lifecycle fixture](https://github.com/durable-workflow/.github/tree/fe82fd46f1c8b10652d28a1e067d2f2a67995631/conformance/lifecycle) |
 | `history_replay_bundles` | `tests/fixtures/golden_history/` and the public replay scenario manifest at <https://durable-workflow.github.io/platform-conformance/replay-runtime-scenarios.json> | stable, parity-shared with `workflow` golden bundles and the full runtime replay scenario matrix |
 
 The fixtures in this repo are exercised today by:
