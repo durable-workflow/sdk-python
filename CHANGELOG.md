@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.36.0]
+
 ### Changed
 
 - After the worker reports a workflow-task failure, it holds that run's
@@ -16,13 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until it runs. A successful completion of the run's workflow task resets the
   count. The short cap gives other workers, such as a compatible replacement,
   a chance at the run every few seconds. A Server that delays the retried task
-  remains the real protection; this hold is a bounded client-side guard.
+  for every worker remains the real fix (durable-workflow/server#1500); this
+  hold is a bounded client-side guard.
   Waiting-for-history acknowledgements and poll or transport failures are
   unchanged. Previously a worker that could not replay a run, for example
   after a `payload_type_mismatch` fault, could fault the same task many times
   a second.
 
-## [2.35.0] - 2026-12-03
+## [2.35.0]
 
 ### Changed
 
