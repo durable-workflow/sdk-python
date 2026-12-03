@@ -10,6 +10,7 @@ completes the original run with the original bytes.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -307,4 +308,123 @@ async def observe_marker_named_fault(class_name: str) -> dict[str, Any]:
         "type": failure["type"], "reason": failure["reason"], "sequence": failure["sequence"],
         "scanned_markers": [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned],
         "declared_type_in_stack_trace": class_name in failure["stack_trace"],
+    }
+
+
+# A dataclass constructor error during result binding faults the workflow task
+# the same way, with or without payload protection (sdk-python#428).
+
+
+@dataclasses.dataclass
+class RefusingResult:
+    """Accepts any recorded map but refuses it in __post_init__ with a non-ValueError."""
+
+    def __post_init__(self) -> None:
+        raise LookupError("the recorded map is not a known receipt")
+
+
+@dataclasses.dataclass
+class Receipt:
+    number: str
+
+    def __post_init__(self) -> None:
+        # Application validation that quotes the recorded value.
+        if not self.number.isdigit():
+            raise LookupError(f"no receipt {self.number}")
+
+
+def make_catching_workflow(result_type: Any) -> type:
+    class DecodeRecovery:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            try:
+                value = yield ctx.schedule_activity("decode.recovery.map", [], result_type=result_type)
+            except (TypedValueError, LookupError):
+                # Never reached: a binding failure is not delivered to workflow code.
+                return {"caught": True}
+            yield ctx.sleep(1)
+            return value
+
+    return workflow.defn(name=WORKFLOW_TYPE)(DecodeRecovery)
+
+
+async def test_constructor_error_faults_the_task_and_a_compatible_worker_completes_the_run() -> None:
+    document = fixture()
+    expected_fault = document["expected"]["fault"]
+    fault_history = history(document, through=expected_fault["event"])
+
+    # Without payload protection: the constructor's LookupError used to fail the run.
+    (fault,) = await run_task(
+        make_catching_workflow(RefusingResult), fault_history,
+        task_id="task-1", attempt=1, worker_id="constructor-original",
+    )
+    assert fault.url.path.endswith("/worker/workflow-tasks/task-1/fail")
+    body = json.loads(fault.content)
+    assert (body["lease_owner"], body["workflow_task_attempt"]) == ("constructor-original", 1)
+    assert "commands" not in body
+    assert "fail_workflow" not in fault.content.decode()
+    failure = body["failure"]
+    assert failure["type"] == "PayloadTypeMismatch"
+    assert failure["reason"] == expected_fault["failure"]["reason"]
+    assert type(failure["sequence"]) is int
+    assert failure["sequence"] == expected_fault["failure"]["sequence"]
+    assert "not a known receipt" not in fault.content.decode()
+    assert "activity result: expected RefusingResult; the dataclass refused the decoded fields" in (
+        failure["stack_trace"]
+    )
+
+    # The run stayed open, so a compatible replacement resumes it from the same history.
+    (first,) = await run_task(
+        make_workflow(dict[str, str]), fault_history, task_id="task-1", attempt=2, worker_id="constructor-replacement",
+    )
+    assert first.url.path.endswith("/worker/workflow-tasks/task-1/complete")
+    assert [command["type"] for command in json.loads(first.content)["commands"]] == ["start_timer"]
+    (final,) = await run_task(
+        make_workflow(dict[str, str]), history(document, through="TimerFired"),
+        task_id="task-2", attempt=1, worker_id="constructor-replacement",
+    )
+    (complete,) = json.loads(final.content)["commands"]
+    assert complete["type"] == "complete_workflow"
+    assert complete["result"] == golden_frame(document["expected"]["recovery"]["result_golden_case"])
+
+
+async def test_unprotected_constructor_error_text_stays_out_of_the_task_fault() -> None:
+    events = history(fixture(), through="ActivityCompleted")
+    events[-1] = {**events[-1], "payload": {**events[-1]["payload"],
+                                            "result": serializer.encode({"number": "card-4111"})}}
+    (fault,) = await run_task(
+        make_catching_workflow(Receipt), events, task_id="task-r", attempt=1, worker_id="owner-r",
+    )
+    assert fault.url.path.endswith("/worker/workflow-tasks/task-r/fail")
+    failure = json.loads(fault.content)["failure"]
+    assert (failure["reason"], failure["sequence"]) == ("payload_type_mismatch", 5)
+    assert "card-4111" not in fault.content.decode()
+    assert "Traceback" in failure["stack_trace"]
+
+
+def test_only_result_binding_converts_a_non_value_error_constructor_failure() -> None:
+    from durable_workflow._typed_values import decode_payload_value
+
+    with pytest.raises(TypedValueError) as refused:
+        decode_payload_value({"number": "card-4111"}, Receipt, "activity result", result_binding=True)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+    assert str(refused.value) == "activity result: expected Receipt; the dataclass refused the decoded fields"
+    # Inputs still surface the application's error without protection, so the
+    # binding flag does not outlive the call above.
+    with pytest.raises(LookupError, match="no receipt card-4111"):
+        decode_payload_value({"number": "card-4111"}, Receipt, "card")
+
+
+async def observe_constructor_error_fault() -> dict[str, Any]:
+    """Regression-corpus runner: an unprotected constructor error during result binding."""
+    events = history(fixture(), through="ActivityCompleted")
+    (fault,) = await run_task(
+        make_catching_workflow(RefusingResult), events, task_id="task-k", attempt=1, worker_id="owner-k",
+    )
+    body = json.loads(fault.content)
+    return {
+        "endpoint": fault.url.path.rsplit("/", 1)[-1],
+        "type": body["failure"]["type"],
+        "reason": body["failure"]["reason"],
+        "sequence": body["failure"]["sequence"],
+        "fail_workflow_sent": "fail_workflow" in fault.content.decode(),
     }

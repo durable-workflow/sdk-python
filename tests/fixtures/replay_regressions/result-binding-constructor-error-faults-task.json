@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "result-binding-constructor-error-faults-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.result-binding-constructor-error",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "result_binding_constructor_error",
+        "reported": {
+          "endpoint": "fail",
+          "type": "PayloadTypeMismatch",
+          "reason": "payload_type_mismatch",
+          "sequence": 5,
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "result_binding_constructor_error",
+      "reported": {
+        "endpoint": "fail",
+        "type": "PayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#428",
+    "observation": "Without payload protection, a dataclass result type whose __post_init__ raises an exception other than ValueError while a recorded activity result binds must fault the workflow task with payload_type_mismatch and the result event's history sequence, leaving the run open. Python 2.34.2 completed the task with a fail_workflow command carrying the application's message instead."
+  }
+}

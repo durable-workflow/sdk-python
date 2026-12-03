@@ -131,6 +131,7 @@ from .errors import (
     QueryFailed,
     QueryTaskAuthorityLost,
     ServerError,
+    TypedValueError,
     Unauthorized,
     UpdateRejected,
     UpdateValidationFailed,
@@ -3430,17 +3431,28 @@ class Worker:
             return None
         except (ValueError, TypeError) as e:
             log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
+            message = (
+                f"cannot decode workflow start input with codec {codec!r}: {e}. "
+                f"Verify the start input bytes match the declared codec and writer schema."
+            )
+            stack_trace = traceback.format_exc()
+            if diagnostics_protected():
+                # Codec text and tracebacks can quote decrypted plaintext. Keep
+                # the error type and a protection error's fixed code only. The
+                # message prefix is unchanged, so the Server still classifies
+                # the failure as a replay block.
+                code = f" ({e})" if isinstance(e, PayloadProtectionError) else ""
+                message = (f"cannot decode workflow start input with codec {codec!r}: "
+                           f"{type(e).__name__}{code}; the protected value is not shown")
+                stack_trace = message
             try:
                 await self.client.fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
-                    message=(
-                        f"cannot decode workflow start input with codec {codec!r}: {e}. "
-                        f"Verify the start input bytes match the declared codec and writer schema."
-                    ),
+                    message=message,
                     failure_type=type(e).__name__,
-                    stack_trace=traceback.format_exc(),
+                    stack_trace=stack_trace,
                 )
             except Exception as fe:
                 log.warning("failed to report start input decode failure: %s", fe)
@@ -5223,6 +5235,7 @@ class Worker:
             self._record_poll_metrics(task_kind, "task", time.perf_counter() - poll_start)
             self._admit_workflow_work(task, task_kind)
 
+    @_protected_diagnostics_scope
     async def _dispatch_workflow_task(
         self, task: dict[str, Any]
     ) -> list[dict[str, Any]] | None:
@@ -5256,6 +5269,11 @@ class Worker:
         if not isinstance(attempt, int) or attempt < 1:
             attempt = 1
 
+        # Under payload protection a decode failure is reported by structure
+        # only; everything else is reported exactly as before.
+        protected = (
+            protected_decoder_text(error) if isinstance(error, TypedValueError | PayloadTypeMismatch) else None
+        )
         try:
             await self.client.fail_workflow_task(
                 task_id=task_id,
@@ -5263,12 +5281,10 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=(
                     "unhandled workflow task execution error: "
-                    f"{str(error) or type(error).__name__}"
+                    f"{protected or str(error) or type(error).__name__}"
                 ),
                 failure_type=type(error).__name__,
-                stack_trace="".join(
-                    traceback.format_exception(type(error), error, error.__traceback__)
-                ),
+                stack_trace=failure_stack_trace(error),
             )
         except Exception as report_error:
             log.warning(
@@ -5351,6 +5367,7 @@ class Worker:
         finally:
             _current_activity_claim.reset(claim)
 
+    @_protected_diagnostics_scope
     async def _dispatch_claimed_activity_task(self, task: dict[str, Any]) -> None:
         self._record_task_schedule_to_start("activity", task)
         task_start = time.perf_counter()
@@ -5424,6 +5441,7 @@ class Worker:
             else:
                 await self._dispatch_query_task(task, client=client)
 
+    @_protected_diagnostics_scope
     async def _dispatch_query_task(self, task: dict[str, Any], *, client: Client | None = None) -> None:
         task_start = time.perf_counter()
         outcome = "error"
@@ -5643,6 +5661,7 @@ class Worker:
     def _admit_update_validation_task(self, task: dict[str, Any]) -> asyncio.Task[Any]:
         return self._admit_workflow_work(task, "update_validation")
 
+    @_protected_diagnostics_scope
     async def _dispatch_update_validation_task(self, task: dict[str, Any]) -> None:
         task_start = time.perf_counter()
         outcome = "error"
@@ -6270,6 +6289,7 @@ class Worker:
             raise asyncio.TimeoutError
         return True
 
+    @_protected_diagnostics_scope
     async def _run_until_activity_task(self, task: dict[str, Any]) -> None:
         # run_until() dispatches activities here instead of through
         # _dispatch_activity_task, so record the Server-computed age too (#188).

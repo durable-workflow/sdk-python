@@ -46,6 +46,12 @@ def protected_diagnostics(active: bool) -> Iterator[None]:
 def diagnostics_protected() -> bool:
     return _PROTECTED_DIAGNOSTICS.get()
 
+
+# Set while a recorded activity or child result binds to its declared type. Any
+# refusal must then be a TypedValueError so the workflow task faults with
+# payload_type_mismatch instead of the error failing the run.
+_RESULT_BINDING: ContextVar[bool] = ContextVar("durable_workflow_result_binding", default=False)
+
 _SCALARS: tuple[type, ...] = (str, int, float, bool, bytes)
 _PASS_THROUGH = (Any, object, inspect.Parameter.empty)
 
@@ -157,12 +163,21 @@ def validate_annotation(annotation: Any, where: str, _seen: frozenset[type] = fr
     raise TypeError(f"{where}: typed values do not support {_type_name(annotation)}")
 
 
-def decode_payload_value(value: Any, annotation: Any, path: str = "value") -> Any:
-    """Decode an untrusted payload value; every refusal is a TypedValueError."""
+def decode_payload_value(value: Any, annotation: Any, path: str = "value", *, result_binding: bool = False) -> Any:
+    """Decode an untrusted payload value; every refusal is a TypedValueError.
+
+    With ``result_binding`` a dataclass constructor error of any type is also
+    reported as the structural TypedValueError, so a recorded result that
+    cannot bind faults the workflow task rather than failing the run.
+    """
+    token = _RESULT_BINDING.set(True) if result_binding else None
     try:
         return from_payload_value(value, annotation, path)
     except RecursionError:
         raise TypedValueError(path, _type_name(annotation), "the value is nested too deeply") from None
+    finally:
+        if token is not None:
+            _RESULT_BINDING.reset(token)
 
 
 def from_payload_value(value: Any, annotation: Any, path: str = "value") -> Any:
@@ -252,10 +267,12 @@ def _dataclass_from_payload(value: Any, cls: type, path: str) -> Any:
         # carry the values, so it is not repeated here.
         raise TypedValueError(path, cls.__qualname__, "the dataclass refused the decoded fields") from None
     except Exception:
-        if not diagnostics_protected():
+        if not (diagnostics_protected() or _RESULT_BINDING.get()):
             raise
         # With payload protection any constructor error can quote protected
-        # plaintext, so only the structural refusal is reported.
+        # plaintext, so only the structural refusal is reported. During result
+        # binding any constructor error is a binding refusal, so the workflow
+        # task faults instead of the run failing.
         raise TypedValueError(path, cls.__qualname__, "the dataclass refused the decoded fields") from None
 
 
