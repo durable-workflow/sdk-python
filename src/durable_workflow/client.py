@@ -38,7 +38,7 @@ from dataclasses import field as dataclass_field
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any, cast
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 import httpx
 
@@ -77,6 +77,7 @@ from ._poll_transport import POLL_PATHS as _POLL_PATHS
 from ._poll_transport import unwrap_response as _unwrap_poll_response
 from ._poll_transport import warn_early_cutoff as _warn_poll_cutoff
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
+from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
 from .errors import (
@@ -3166,7 +3167,7 @@ class Client:
             "X-Durable-Workflow-Payload-SHA256": reference.sha256,
         })
         path = _RUNTIME_EXTERNAL_PAYLOAD_FETCH_PATH_TEMPLATE.replace(
-            "{referenceId}", quote(reference.reference_id, safe="")
+            "{referenceId}", _path_segment(reference.reference_id)
         )
 
         async def _do_request() -> tuple[httpx.Headers, bytes]:
@@ -3675,9 +3676,9 @@ class Client:
             duplicate_start_policy=duplicate_start_policy,
         )
         path = (
-            f"/service-endpoints/{quote(endpoint_name, safe='')}"
-            f"/services/{quote(service_name, safe='')}"
-            f"/operations/{quote(operation_name, safe='')}/execute"
+            f"/service-endpoints/{_path_segment(endpoint_name)}"
+            f"/services/{_path_segment(service_name)}"
+            f"/operations/{_path_segment(operation_name)}/execute"
         )
         context = f"{endpoint_name}/{service_name}/{operation_name}"
 
@@ -3772,7 +3773,7 @@ class Client:
 
     async def describe_namespace(self, name: str) -> NamespaceDescription:
         """Return configuration and status for one namespace."""
-        data = await self._request("GET", f"/namespaces/{quote(name, safe='')}", context=name)
+        data = await self._request("GET", f"/namespaces/{_path_segment(name)}", context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -3825,7 +3826,7 @@ class Client:
         if retention_days is not None:
             body["retention_days"] = retention_days
 
-        data = await self._request("PUT", f"/namespaces/{quote(name, safe='')}", json=body, context=name)
+        data = await self._request("PUT", f"/namespaces/{_path_segment(name)}", json=body, context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -3838,7 +3839,7 @@ class Client:
 
     async def delete_namespace(self, name: str) -> NamespaceDescription:
         """Delete a namespace through the server lifecycle surface."""
-        data = await self._request("DELETE", f"/namespaces/{quote(name, safe='')}", context=name)
+        data = await self._request("DELETE", f"/namespaces/{_path_segment(name)}", context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -3881,7 +3882,7 @@ class Client:
 
         data = await self._request(
             "PUT",
-            f"/namespaces/{quote(name, safe='')}/external-storage",
+            f"/namespaces/{_path_segment(name)}/external-storage",
             json=body,
             context=name,
         )
@@ -4097,7 +4098,7 @@ class Client:
 
     async def describe_task_queue(self, name: str) -> TaskQueueDescription:
         """Return backlog, poller, lease, and admission detail for ``name``."""
-        data = await self._request("GET", f"/task-queues/{quote(name, safe='')}", context=name)
+        data = await self._request("GET", f"/task-queues/{_path_segment(name)}", context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -4117,7 +4118,7 @@ class Client:
         """
         data = await self._request(
             "GET",
-            f"/task-queues/{quote(task_queue, safe='')}/build-ids",
+            f"/task-queues/{_path_segment(task_queue)}/build-ids",
             context=task_queue,
         )
         if not isinstance(data, dict):
@@ -4195,7 +4196,7 @@ class Client:
     ) -> TaskQueueBuildIdRolloutState:
         data = await self._request(
             "POST",
-            f"/task-queues/{quote(task_queue, safe='')}/build-ids/{action}",
+            f"/task-queues/{_path_segment(task_queue)}/build-ids/{action}",
             json={"build_id": build_id},
             context=task_queue,
         )
@@ -4243,7 +4244,7 @@ class Client:
 
     async def delete_search_attribute(self, name: str) -> dict[str, Any]:
         """Remove a custom search attribute and return the server response."""
-        data = await self._request("DELETE", f"/search-attributes/{quote(name, safe='')}", context=name)
+        data = await self._request("DELETE", f"/search-attributes/{_path_segment(name)}", context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -4299,7 +4300,7 @@ class Client:
 
     async def describe_worker(self, worker_id: str) -> WorkerDescription:
         """Return runtime, capacity, heartbeat, and type support for one worker."""
-        data = await self._request("GET", f"/workers/{quote(worker_id, safe='')}", context=worker_id)
+        data = await self._request("GET", f"/workers/{_path_segment(worker_id)}", context=worker_id)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -4313,7 +4314,7 @@ class Client:
     async def deregister_worker(self, worker_id: str) -> dict[str, Any]:
         """Remove a stale or retired worker from the server roster."""
         self._continue_as_new_target_workers.discard((self.namespace, worker_id))
-        data = await self._request("DELETE", f"/workers/{quote(worker_id, safe='')}", context=worker_id)
+        data = await self._request("DELETE", f"/workers/{_path_segment(worker_id)}", context=worker_id)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -4443,9 +4444,9 @@ class Client:
     async def _describe_workflow_execution(
         self, workflow_id: str, run_id: str | None = None,
     ) -> WorkflowExecution:
-        path = f"/workflows/{quote(workflow_id, safe='')}"
+        path = f"/workflows/{_path_segment(workflow_id)}"
         if run_id is not None:
-            path += f"/runs/{quote(run_id, safe='')}"
+            path += f"/runs/{_path_segment(run_id)}"
         data = await self._request("GET", path, context=workflow_id)
         input_val = data.get("input")
         output_val = data.get("output")
@@ -4607,7 +4608,7 @@ class Client:
         if next_page_token is not None:
             params["next_page_token"] = next_page_token
         query = urlencode(params)
-        path = f"/workflows/{workflow_id}/runs/{run_id}/history"
+        path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history"
         if query:
             path += f"?{query}"
         return await self._request(
@@ -4650,12 +4651,13 @@ class Client:
     async def export_history(self, workflow_id: str, run_id: str) -> Any:
         """Export one workflow run history as a replay bundle."""
         return await self._request(
-            "GET", f"/workflows/{workflow_id}/runs/{run_id}/history/export", context=workflow_id
+            "GET", f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export",
+            context=workflow_id,
         )
 
     async def list_workflow_runs(self, workflow_id: str) -> WorkflowRunList:
         """List all durable runs in one workflow execution chain, oldest first."""
-        data = await self._request("GET", f"/workflows/{workflow_id}/runs", context=workflow_id)
+        data = await self._request("GET", f"/workflows/{_path_segment(workflow_id)}/runs", context=workflow_id)
         runs = [
             WorkflowRun.from_dict(item, workflow_id=data.get("workflow_id", workflow_id))
             for item in data.get("runs", [])
@@ -4674,7 +4676,7 @@ class Client:
         does not grant attempt authority. Payloads are not fetched or decoded.
         """
         data = await self._request(
-            "GET", f"/workflows/{quote(workflow_id, safe='._:-')}/runs/{quote(run_id, safe='._:-')}/activities",
+            "GET", f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/activities",
             context=workflow_id,
         )
         if (not isinstance(data, dict) or data.get("workflow_id") != workflow_id
@@ -4687,17 +4689,19 @@ class Client:
 
     async def describe_workflow_run(self, workflow_id: str, run_id: str) -> WorkflowRun:
         """Return detailed status, payload, and actionability for one specific workflow run."""
-        data = await self._request("GET", f"/workflows/{workflow_id}/runs/{run_id}", context=workflow_id)
+        data = await self._request(
+            "GET", f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}", context=workflow_id,
+        )
         return WorkflowRun.from_dict(data, workflow_id=workflow_id, run_id=run_id)
 
     @staticmethod
     def _workflow_stream_path(workflow_id: str, run_id: str, stream_name: str | None = None) -> str:
         path = (
-            f"/workflows/{quote(workflow_id, safe='')}/runs/"
-            f"{quote(run_id, safe='')}/streams"
+            f"/workflows/{_path_segment(workflow_id)}/runs/"
+            f"{_path_segment(run_id)}/streams"
         )
         if stream_name is not None:
-            path += f"/{quote(stream_name, safe='')}"
+            path += f"/{_path_segment(stream_name)}"
         return path
 
     async def list_workflow_streams(
@@ -5130,7 +5134,7 @@ class Client:
         """
         self._refuse_unprotected_payload_operation()
         data = await self._request(
-            "GET", f"/activities/{quote(activity_id, safe='._:-')}", context=activity_id
+            "GET", f"/activities/{_path_segment(activity_id)}", context=activity_id
         )
         result_envelope = data.get("result")
         result_value: Any = None
@@ -5255,7 +5259,7 @@ class Client:
             body["correlation"] = correlation
 
         data = await self._request_bridge_outcome(
-            f"/bridge-adapters/webhook/{quote(adapter, safe='._:-')}",
+            f"/bridge-adapters/webhook/{_path_segment(adapter)}",
             json=body,
             context=f"bridge adapter {adapter}",
         )
@@ -5364,10 +5368,10 @@ class Client:
                 body.update(command._start_options(), signal_input=signal)
             elif "external_storage" in envelope:
                 await self._require_direct_external_storage_support()
-            path = f"/workflows/{quote(command.workflow_id, safe='')}"
+            path = f"/workflows/{_path_segment(command.workflow_id)}"
             if command.run_id is not None:
-                path += f"/runs/{quote(command.run_id, safe='')}"
-            path += f"/{command.operation}/{quote(command.name, safe='')}"
+                path += f"/runs/{_path_segment(command.run_id)}"
+            path += f"/{command.operation}/{_path_segment(command.name)}"
             if command.wait_for is not None:
                 body["wait_for"] = command.wait_for
             if command.wait_timeout_seconds is not None:
@@ -5480,10 +5484,10 @@ class Client:
                 workflow_id, signal_name, args=args, request_id=request_id, run_id=run_id,
             )
             return await self.send_prepared_command(prepared)
-        path = f"/workflows/{quote(workflow_id, safe='')}"
+        path = f"/workflows/{_path_segment(workflow_id)}"
         if run_id is not None:
-            path += f"/runs/{quote(run_id, safe='')}"
-        path += f"/signal/{quote(signal_name, safe='')}"
+            path += f"/runs/{_path_segment(run_id)}"
+        path += f"/signal/{_path_segment(signal_name)}"
         key = _command_request_id(request_id, "signal")
         body: dict[str, Any] = {}
         if args:
@@ -5590,8 +5594,8 @@ class Client:
             fairness_key=fairness_key, fairness_weight=fairness_weight,
         )
         path = (
-            f"/workflows/{quote(workflow_id, safe='')}"
-            f"/signal-with-start/{quote(signal_name, safe='')}"
+            f"/workflows/{_path_segment(workflow_id)}"
+            f"/signal-with-start/{_path_segment(signal_name)}"
         )
         try:
             data = await self._request(
@@ -5734,7 +5738,7 @@ class Client:
             )
         result = await self._request(
             "POST",
-            f"/workflows/{quote(workflow_id, safe='._:-')}/message-streams/{quote(stream_name, safe='._:-')}/messages",
+            f"/workflows/{_path_segment(workflow_id)}/message-streams/{_path_segment(stream_name)}/messages",
             json=body,
             context=workflow_id,
         )
@@ -5764,7 +5768,7 @@ class Client:
                 workflow_id=workflow_id,
                 query_name=query_name,
             )
-        path = f"/workflows/{quote(workflow_id, safe='')}/query/{quote(query_name, safe='')}"
+        path = f"/workflows/{_path_segment(workflow_id)}/query/{_path_segment(query_name)}"
         response = await self._request(
             "POST", path, json=body, context=workflow_id, protected_payload_slots=(("input",),),
         )
@@ -5796,9 +5800,9 @@ class Client:
         ):
             raise ValueError("cleanup_timeout_seconds must be an integer from 1 to 3600")
         await self._require_cooperative_cancellation_support()
-        path = f"/workflows/{quote(workflow_id, safe='._:-')}"
+        path = f"/workflows/{_path_segment(workflow_id)}"
         if run_id is not None:
-            path += f"/runs/{quote(run_id, safe='._:-')}"
+            path += f"/runs/{_path_segment(run_id)}"
         body: dict[str, Any] = {}
         if reason is not None:
             body["reason"] = reason
@@ -5832,7 +5836,7 @@ class Client:
         if reason is not None:
             body["reason"] = reason
         await self._request(
-            "POST", f"/workflows/{workflow_id}/cancel",
+            "POST", f"/workflows/{_path_segment(workflow_id)}/cancel",
             json=self._with_observability_context(body), context=workflow_id,
         )
 
@@ -5846,11 +5850,15 @@ class Client:
         body: dict[str, Any] = {}
         if reason is not None:
             body["reason"] = reason
-        await self._request("POST", f"/workflows/{workflow_id}/terminate", json=body, context=workflow_id)
+        await self._request(
+            "POST", f"/workflows/{_path_segment(workflow_id)}/terminate", json=body, context=workflow_id,
+        )
 
     async def repair_workflow(self, workflow_id: str) -> WorkflowCommandResult:
         """Ask the server to repair a stalled workflow, returning the command outcome."""
-        data = await self._request("POST", f"/workflows/{workflow_id}/repair", json={}, context=workflow_id)
+        data = await self._request(
+            "POST", f"/workflows/{_path_segment(workflow_id)}/repair", json={}, context=workflow_id,
+        )
         return WorkflowCommandResult.from_dict(data, workflow_id=workflow_id)
 
     async def redrive_workflow(
@@ -5864,7 +5872,7 @@ class Client:
         body = {"request_id": request_id} if request_id is not None else {}
         data = await self._request(
             "POST",
-            f"/workflows/{workflow_id}/runs/{failed_run_id}/redrive",
+            f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(failed_run_id)}/redrive",
             json=body,
             context=workflow_id,
         )
@@ -5875,7 +5883,9 @@ class Client:
         body: dict[str, Any] = {}
         if reason is not None:
             body["reason"] = reason
-        data = await self._request("POST", f"/workflows/{workflow_id}/archive", json=body, context=workflow_id)
+        data = await self._request(
+            "POST", f"/workflows/{_path_segment(workflow_id)}/archive", json=body, context=workflow_id,
+        )
         return WorkflowCommandResult.from_dict(data, workflow_id=workflow_id)
 
     async def update_workflow(
@@ -5959,7 +5969,7 @@ class Client:
         if wait_timeout_seconds is not None:
             body["wait_timeout_seconds"] = wait_timeout_seconds
         body["request_id"] = key
-        path = f"/workflows/{quote(workflow_id, safe='')}/update/{quote(update_name, safe='')}"
+        path = f"/workflows/{_path_segment(workflow_id)}/update/{_path_segment(update_name)}"
         try:
             data = await self._request(
                 "POST", path,
@@ -6081,7 +6091,7 @@ class Client:
                 f"{operation} wait_timeout_seconds must be a positive integer, not {wait_timeout_seconds!r}"
             )
         await self._require_update_outcome_reads(operation)
-        path = f"/workflows/{quote(workflow_id, safe='')}/updates/{quote(update_id, safe='')}"
+        path = f"/workflows/{_path_segment(workflow_id)}/updates/{_path_segment(update_id)}"
         query: dict[str, Any] = {}
         if wait_for == "completed":
             query["wait_for"] = wait_for
@@ -6386,7 +6396,7 @@ class Client:
 
     async def describe_schedule(self, schedule_id: str) -> ScheduleDescription:
         """Return the server's current view of a schedule, including status and fire counters."""
-        data = await self._request("GET", f"/schedules/{schedule_id}", context=schedule_id)
+        data = await self._request("GET", f"/schedules/{_path_segment(schedule_id)}", context=schedule_id)
         return ScheduleDescription(
             schedule_id=data.get("schedule_id", schedule_id),
             status=data.get("status"),
@@ -6451,7 +6461,7 @@ class Client:
         if note is not None:
             body["note"] = note
         await self._request(
-            "PUT", f"/schedules/{schedule_id}", json=body, context=schedule_id,
+            "PUT", f"/schedules/{_path_segment(schedule_id)}", json=body, context=schedule_id,
             protected_payload_slots=(("action", "input"),) if action is not None else (),
         )
 
@@ -6464,14 +6474,14 @@ class Client:
         body: dict[str, Any] = {}
         if note is not None:
             body["note"] = note
-        await self._request("POST", f"/schedules/{schedule_id}/pause", json=body, context=schedule_id)
+        await self._request("POST", f"/schedules/{_path_segment(schedule_id)}/pause", json=body, context=schedule_id)
 
     async def resume_schedule(self, schedule_id: str, *, note: str | None = None) -> None:
         """Resume a paused schedule so it begins firing again."""
         body: dict[str, Any] = {}
         if note is not None:
             body["note"] = note
-        await self._request("POST", f"/schedules/{schedule_id}/resume", json=body, context=schedule_id)
+        await self._request("POST", f"/schedules/{_path_segment(schedule_id)}/resume", json=body, context=schedule_id)
 
     async def trigger_schedule(
         self, schedule_id: str, *, overlap_policy: str | None = None
@@ -6486,7 +6496,7 @@ class Client:
         if overlap_policy is not None:
             body["overlap_policy"] = overlap_policy
         data = await self._request(
-            "POST", f"/schedules/{schedule_id}/trigger", json=body, context=schedule_id,
+            "POST", f"/schedules/{_path_segment(schedule_id)}/trigger", json=body, context=schedule_id,
         )
         return ScheduleTriggerResult(
             schedule_id=data.get("schedule_id", schedule_id),
@@ -6499,7 +6509,7 @@ class Client:
 
     async def delete_schedule(self, schedule_id: str) -> None:
         """Delete a schedule. Running workflows the schedule already started are unaffected."""
-        await self._request("DELETE", f"/schedules/{schedule_id}", context=schedule_id)
+        await self._request("DELETE", f"/schedules/{_path_segment(schedule_id)}", context=schedule_id)
 
     async def backfill_schedule(
         self,
@@ -6525,7 +6535,7 @@ class Client:
         if overlap_policy is not None:
             body["overlap_policy"] = overlap_policy
         data = await self._request(
-            "POST", f"/schedules/{schedule_id}/backfill", json=body, context=schedule_id,
+            "POST", f"/schedules/{_path_segment(schedule_id)}/backfill", json=body, context=schedule_id,
         )
         return ScheduleBackfillResult(
             schedule_id=data.get("schedule_id", schedule_id),
@@ -6568,7 +6578,7 @@ class Client:
         if after_sequence is not None:
             params["after_sequence"] = str(after_sequence)
 
-        path = f"/schedules/{schedule_id}/history"
+        path = f"/schedules/{_path_segment(schedule_id)}/history"
         if params:
             path = f"{path}?{urlencode(params)}"
 
@@ -6725,7 +6735,7 @@ class Client:
         if lease_seconds < 1:
             raise ValueError("worker session lease_seconds must be positive")
         return cast(dict[str, Any], await self._request(
-            "POST", f"/worker/sessions/{quote(session_id, safe='')}/heartbeat", worker=True,
+            "POST", f"/worker/sessions/{_path_segment(session_id)}/heartbeat", worker=True,
             json={"worker_id": worker_id, "lease_seconds": lease_seconds},
         ))
 
@@ -6733,7 +6743,7 @@ class Client:
         self, worker_id: str, session_id: str, reason: str = "worker_shutdown"
     ) -> dict[str, Any]:
         return cast(dict[str, Any], await self._request(
-            "DELETE", f"/worker/sessions/{quote(session_id, safe='')}", worker=True,
+            "DELETE", f"/worker/sessions/{_path_segment(session_id)}", worker=True,
             json={"worker_id": worker_id, "reason": reason},
         ))
 
@@ -6765,7 +6775,7 @@ class Client:
         try:
             data = await self._request(
                 "POST" if fenced else "DELETE",
-                f"/worker/registrations/{quote(worker_id, safe='')}" + ("/deregister" if fenced else ""),
+                f"/worker/registrations/{_path_segment(worker_id)}" + ("/deregister" if fenced else ""),
                 worker=True,
                 context=worker_id,
                 json={"registration_token": registration_token} if fenced else None,
@@ -7022,7 +7032,7 @@ class Client:
         if condition_wait_resolution_clock_wait_id is not None:
             body["condition_wait_resolution_clock_wait_id"] = condition_wait_resolution_clock_wait_id
         return await self._request(
-            "POST", f"/worker/workflow-tasks/{task_id}/complete", worker=True, json=body,
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/complete", worker=True, json=body,
             context="task_completion",
             worker_protocol_version=continuation_protocol,
             protected_payload_slots=protected_slots,
@@ -7072,7 +7082,7 @@ class Client:
             "failure": failure,
         }
         return await self._request(
-            "POST", f"/worker/workflow-tasks/{task_id}/fail", worker=True, json=body,
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/fail", worker=True, json=body,
             worker_protocol_version=continuation_protocol,
         )
 
@@ -7086,7 +7096,7 @@ class Client:
         """Renew a leased workflow task while in-process work is running."""
         return await self._request(
             "POST",
-            f"/worker/workflow-tasks/{task_id}/heartbeat",
+            f"/worker/workflow-tasks/{_path_segment(task_id)}/heartbeat",
             worker=True,
             json={
                 "lease_owner": lease_owner,
@@ -7142,7 +7152,7 @@ class Client:
             body["operation_sequence"] = delivery.operation_sequence
             body["operation_sequence_span"] = delivery.operation_sequence_span
         result = await self._request(
-            "POST", f"/worker/workflow-tasks/{quote(task_id, safe='._:-')}/deliver-cancellation",
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/deliver-cancellation",
             worker=True, json=body,
         )
         if (
@@ -7217,7 +7227,7 @@ class Client:
             "workflow_task_attempt": workflow_task_attempt, "sequence": sequence,
             "parent_scope_id": parent_scope_id, "shield_parent": shield_parent, "namespace": self.namespace,
         }
-        path = f"/worker/workflow-tasks/{quote(task_id, safe='._:-')}"
+        path = f"/worker/workflow-tasks/{_path_segment(task_id)}"
         authority = {"lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt}
 
         async def prove() -> CancellationScopeOpenReceipt:
@@ -7304,7 +7314,7 @@ class Client:
             "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
             "namespace": self.namespace, **body,
         }
-        path = f"/worker/workflow-tasks/{quote(task_id, safe='._:-')}"
+        path = f"/worker/workflow-tasks/{_path_segment(task_id)}"
         authority = {"lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt}
 
         async def prove() -> CancellationScopeDeliveryReceipt:
@@ -7399,7 +7409,7 @@ class Client:
             "workflow_task_attempt": workflow_task_attempt,
         }
         return await self._request(
-            "POST", f"/worker/workflow-tasks/{task_id}/history", worker=True, json=body
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, json=body
         )
 
     async def _query_delivery_authority(self, task: dict[str, Any], request: Any) -> QueryTaskAuthority:
@@ -7441,7 +7451,7 @@ class Client:
             raise error_type("Client.query_task_status", capability_path,
                              "Query task observation requires Server query_task_authority=true discovery.")
         query = urlencode({"lease_owner": lease_owner, "query_task_attempt": query_task_attempt})
-        return await self._request("GET", f"/worker/query-tasks/{quote(query_task_id, safe='')}/status?{query}",
+        return await self._request("GET", f"/worker/query-tasks/{_path_segment(query_task_id)}/status?{query}",
                                    worker=True, timeout=5.0)
 
     async def poll_query_task(
@@ -7544,7 +7554,7 @@ class Client:
             else:
                 body["result"] = result
         return await self._request(
-            "POST", f"/worker/query-tasks/{query_task_id}/complete", worker=True, json=body,
+            "POST", f"/worker/query-tasks/{_path_segment(query_task_id)}/complete", worker=True, json=body,
             protected_payload_slots=(("result_envelope",),), expected_namespace=expected_namespace,
             protected_completion=_protected_completion,
         )
@@ -7571,7 +7581,9 @@ class Client:
             "query_task_attempt": query_task_attempt,
             "failure": failure,
         }
-        return await self._request("POST", f"/worker/query-tasks/{query_task_id}/fail", worker=True, json=body)
+        return await self._request(
+            "POST", f"/worker/query-tasks/{_path_segment(query_task_id)}/fail", worker=True, json=body,
+        )
 
     async def poll_update_validation_task(
         self,
@@ -7616,7 +7628,7 @@ class Client:
         """Approve one leased update validation task."""
         return await self._request(
             "POST",
-            f"/worker/update-validation-tasks/{quote(update_validation_task_id, safe='')}/approve",
+            f"/worker/update-validation-tasks/{_path_segment(update_validation_task_id)}/approve",
             worker=True,
             json={
                 "lease_owner": lease_owner,
@@ -7646,7 +7658,7 @@ class Client:
             failure["validation_errors"] = validation_errors
         return await self._request(
             "POST",
-            f"/worker/update-validation-tasks/{quote(update_validation_task_id, safe='')}/reject",
+            f"/worker/update-validation-tasks/{_path_segment(update_validation_task_id)}/reject",
             worker=True,
             json={
                 "lease_owner": lease_owner,
@@ -7732,7 +7744,7 @@ class Client:
             "result": envelope,
         }
         return await self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/complete", worker=True, json=body,
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/complete", worker=True, json=body,
             protected_payload_slots=(("result",),), protected_completion=_protected_completion,
             expected_namespace=expected_namespace,
         )
@@ -7794,7 +7806,7 @@ class Client:
             "failure": failure,
         }
         return await self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/fail", worker=True, json=body
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/fail", worker=True, json=body
         )
 
     async def renew_activity_task_lease(
@@ -7833,7 +7845,7 @@ class Client:
                 raise RuntimeDiscoveryUnavailable(operation, path, f"Runtime discovery must advertise {path}=true.")
 
             return await self._request(
-                "POST", f"/worker/activity-tasks/{quote(task_id, safe='')}/renew-lease", worker=True,
+                "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/renew-lease", worker=True,
                 json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner}, timeout=timeout,
             )
 
@@ -7857,7 +7869,7 @@ class Client:
         )):
             raise ValueError("activity ownership observation requires explicit worker protocol 1.20")
         return await asyncio.wait_for(self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/status", worker=True,
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/status", worker=True,
             json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner}, timeout=5.0,
         ), timeout=5.0)
 
@@ -7894,7 +7906,7 @@ class Client:
                 "activity cancellation acknowledgment requires bounded, nonempty claim and request identities"
             )
         result = await asyncio.wait_for(self._request(
-            "POST", f"/worker/activity-tasks/{quote(task_id, safe='._:-')}/acknowledge-cancellation",
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/acknowledge-cancellation",
             worker=True,
             json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner, "request_id": request_id},
             timeout=5.0,
@@ -7961,9 +7973,9 @@ class Client:
             raise ValueError("prepared local operation body cannot replace original workflow claim authority")
         payload = {"lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt, **payload}
         json_module.dumps(payload, allow_nan=False)
-        path = f"/worker/workflow-tasks/{quote(task_id, safe='._:-')}/local-activities/"
+        path = f"/worker/workflow-tasks/{_path_segment(task_id)}/local-activities/"
         if activity_attempt_id is not None:
-            path += quote(activity_attempt_id, safe="._:-") + "/"
+            path += _path_segment(activity_attempt_id) + "/"
         result = await asyncio.wait_for(
             self._request("POST", path + operation, worker=True, json=payload, timeout=timeout_seconds),
             timeout=timeout_seconds,
@@ -7997,5 +8009,5 @@ class Client:
         if details is not None:
             body["details"] = details
         return await self._request(
-            "POST", f"/worker/activity-tasks/{task_id}/heartbeat", worker=True, json=body
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/heartbeat", worker=True, json=body
         )

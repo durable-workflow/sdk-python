@@ -14,10 +14,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
-from urllib.parse import quote
 
 import httpx
 
+from ._request_path import path_segment
 from .errors import WORKER_LOST_FAILURE_TYPE, ActivityWorkerLost, ServerError
 
 _T = TypeVar("_T")
@@ -305,8 +305,9 @@ class ActivityLeaseAuthority:
                 and all(task.get(key) == value for key, value in self.task_identity.items()))
 
     def governs(self, client: Any, namespace: str, path: str) -> bool:
-        prefixes = (f"/worker/activity-tasks/{self.task_id}/",
-                    f"/worker/activity-tasks/{quote(self.task_id, safe='')}/")
+        prefixes = [f"/worker/activity-tasks/{self.task_id}/"]
+        if self.task_id not in ("", ".", ".."):  # the client refuses to send these
+            prefixes.append(f"/worker/activity-tasks/{path_segment(self.task_id)}/")
         return (self.client is client and self.namespace == namespace
                 and (any(path == prefix + action for prefix in prefixes
                          for action in ("complete", "fail", "heartbeat", "renew-lease"))
