@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A typed `dict` or `dict[str, T]` binding now reads an empty Avro list as an
+  empty map, so an ordinary empty PHP array reaches a typed activity argument,
+  workflow argument, handler argument, result type or nested dataclass map
+  field as `{}` (#440, durable-workflow/.github#529). A nonempty list is still
+  refused, null is still refused unless the map is `Optional`, and untyped
+  values and `list` bindings keep receiving the list.
+
 ## [2.37.0]
 
 ### Changed
