@@ -1728,6 +1728,33 @@ optional, declare `T | None`. If its shape varies, declare `Any` and inspect
 the value in workflow code. The `TypedValueError` that names the field path is
 the fault's `__cause__` in worker logs.
 
+A recorded activity, child-workflow or side-effect result that does not decode
+at all faults the workflow task the same way, before any workflow code runs.
+This includes an external payload whose stored bytes no longer match the size
+or SHA-256 of its recorded reference, whether the SDK or the Server detects it.
+The workflow task is still claimed; only replay refuses the object. Restore
+the object, or run a worker that can decode the result, and the same run
+resumes.
+
+Each `payload_type_mismatch` failure also carries `failure.codec_error`, a
+fixed code for the failed decode step, available as
+`PayloadTypeMismatch.codec_error`:
+
+| Code | Cause |
+| --- | --- |
+| `value_kind_mismatch` | The value decoded but does not bind to the declared type or handler. |
+| `external_payload_sha256_mismatch`, `external_payload_size_mismatch` | The SDK found that the external object differs from its recorded reference. |
+| `external_payload_integrity_mismatch` | The Server refused the external object without naming the failed check. |
+| `external_payload_unsupported` | The worker cannot read this kind of external reference. |
+| `invalid_payload_framing`, `unsupported_payload_codec`, `unsupported_payload_schema`, `payload_envelope_unsupported` | The recorded envelope or Avro frame does not decode. |
+| `payload_protection_required`, `payload_authentication_failed`, `payload_key_unavailable`, `payload_plaintext_invalid` | Payload protection refused the recorded value. |
+| `payload_decode_failed` | Any other decode failure. |
+
+The failure message and code never contain the value or the storage location.
+After a fault, Servers with workflow-task backoff report the pending retry in
+run describe. `WorkflowRun.workflow_task_retry` exposes its `available_at`
+and `consecutive_fault_count`.
+
 ## Authentication
 
 For local servers that use one shared bearer token, pass `token=`:

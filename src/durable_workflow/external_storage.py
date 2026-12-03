@@ -40,7 +40,11 @@ def _require_public_payload_codec(codec: object) -> str:
 
 
 class ExternalPayloadIntegrityError(ExternalPayloadIntegrityMismatch, ValueError):
-    """Raised when fetched external payload bytes do not match their reference."""
+    """Raised when fetched external payload bytes do not match their reference.
+
+    ``codec_error`` names the failed check: ``external_payload_size_mismatch``
+    or ``external_payload_sha256_mismatch``.
+    """
 
 
 class ExternalStorageDriver(Protocol):
@@ -591,11 +595,15 @@ def fetch_external_payload(
 
     data = driver.get(reference.uri)
     if len(data) != reference.size_bytes:
-        raise ExternalPayloadIntegrityError("external payload size does not match its reference")
+        raise ExternalPayloadIntegrityError(
+            "external payload size does not match its reference", codec_error="external_payload_size_mismatch",
+        )
 
     actual_sha256 = hashlib.sha256(data).hexdigest()
     if actual_sha256 != reference.sha256:
-        raise ExternalPayloadIntegrityError("external payload hash does not match its reference")
+        raise ExternalPayloadIntegrityError(
+            "external payload hash does not match its reference", codec_error="external_payload_sha256_mismatch",
+        )
     if cache is not None:
         cache.put(reference, data)
     return data

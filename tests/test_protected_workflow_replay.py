@@ -4,7 +4,14 @@ from copy import deepcopy
 
 import pytest
 
-from durable_workflow import PayloadProtection, PayloadProtectionError, Replayer, serializer, workflow
+from durable_workflow import (
+    PayloadProtection,
+    PayloadProtectionError,
+    PayloadTypeMismatch,
+    Replayer,
+    serializer,
+    workflow,
+)
 from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadProtection
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
@@ -70,8 +77,13 @@ def test_cold_replay_opens_original_values_without_running_side_effect_or_encryp
 
     swapped = deepcopy(events)
     swapped[3]["payload"]["result"] = events[4]["payload"]["result"]["blob"]
-    with pytest.raises(PayloadProtectionError, match="^payload_authentication_failed$"):
+    # A recorded result that does not open faults the workflow task like any other
+    # undecodable result (.github#534); the protection refusal is the cause.
+    with pytest.raises(PayloadTypeMismatch) as raised:
         replayer.replay(swapped, external_storage=storage)
+    assert raised.value.codec_error == "payload_authentication_failed"
+    assert isinstance(raised.value.__cause__, PayloadProtectionError)
+    assert str(raised.value.__cause__) == "payload_authentication_failed"
 
 
 @workflow.defn(name="protected-receivers")

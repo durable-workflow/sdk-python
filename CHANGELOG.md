@@ -6,6 +6,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A recorded activity, child-workflow or side-effect result that the worker
+  cannot decode no longer blocks the run. This covers an external payload
+  whose stored bytes no longer match the size or SHA-256 in its recorded
+  reference, a frame that does not decode, and an unsupported codec. The
+  worker faults the workflow task with `reason: payload_type_mismatch` and
+  the history `sequence` of the result event, before any workflow code runs.
+  Previously it sent an untyped `replay failed` failure, which the Server
+  held for repair. The run stays open. A worker that can decode the result,
+  or the restored external object, resumes the same run without repeating
+  the settled work. The failure message is fixed text that never contains
+  the value or the storage location.
+- A runtime external payload reference in a workflow task whose object fails
+  verification, either in the SDK or by the Server (HTTP 422
+  `external_payload_integrity_mismatch`), no longer fails the poll. The
+  worker keeps the claim and faults the workflow task at the event that
+  recorded the reference, as above. Previously the poll raised
+  `ExternalPayloadIntegrityMismatch`, the claim was abandoned to its lease,
+  and the Server delivered it again without any recorded fault.
+- Every `payload_type_mismatch` workflow-task failure now also reports
+  `failure.codec_error`, a fixed code for the decode step that failed.
+  A recorded value that does not bind to its declared type or handler
+  reports `value_kind_mismatch`. External payload bytes that differ from
+  the reference report `external_payload_sha256_mismatch` or
+  `external_payload_size_mismatch`, or `external_payload_integrity_mismatch`
+  when the Server refused the object without naming the check. Decoder and payload protection
+  failures report their own codes, such as `invalid_payload_framing` and
+  `payload_authentication_failed`. Any other decode failure reports
+  `payload_decode_failed`. `PayloadTypeMismatch.codec_error` carries the
+  same code, and `Client.fail_workflow_task()` accepts it as
+  `failure_codec_error`.
+
+### Added
+
+- `WorkflowRun.workflow_task_retry` reads the pending retry of a faulted
+  workflow task from run describe: `available_at` and
+  `consecutive_fault_count`. It is `None` when the Server does not report
+  one.
+
 ## [2.38.0]
 
 ### Changed

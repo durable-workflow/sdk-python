@@ -3663,6 +3663,8 @@ class Worker:
                     mismatch["failure_reason"] = exc.reason
                     if exc.history_sequence is not None:
                         mismatch["failure_sequence"] = exc.history_sequence
+                    if isinstance(exc, PayloadTypeMismatch):
+                        mismatch["failure_codec_error"] = exc.codec_error
                 try:
                     await self._fail_workflow_task(
                         task_id=task_id,
@@ -3791,6 +3793,8 @@ class Worker:
                 failure_details = {"failure_reason": e.reason}
                 if e.history_sequence is not None:
                     failure_details["failure_sequence"] = e.history_sequence
+                if isinstance(e, PayloadTypeMismatch):
+                    failure_details["failure_codec_error"] = e.codec_error
             try:
                 await self._fail_workflow_task(
                     task_id=task_id,
