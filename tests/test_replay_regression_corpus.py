@@ -931,6 +931,14 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
+    if workflow_type == "sdk.result-binding-constructor-error":
+        from tests.test_activity_result_decode_recovery import observe_constructor_error_fault
+
+        observed = asyncio.run(observe_constructor_error_fault())
+        commands = [{"type": "result_binding_constructor_error", "reported": observed}]
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     if workflow_type == "sdk.payload-type-mismatch-fault-report":
         from tests.test_activity_result_decode_recovery import observe_marker_named_fault
 

@@ -330,3 +330,151 @@ async def test_protected_activity_cancellation_reports_fixed_text() -> None:
     body = json.loads(fail.content)
     assert SECRET not in text_of(body)
     assert body["failure"]["message"] == "activity cancelled"
+
+
+# Failure reports built by the task dispatchers and for the workflow start
+# input (sdk-python#428).
+
+
+class _BindStartInput:
+    """Application interceptor that binds the start input itself and lets a refusal escape."""
+
+    def __init__(self, protected: bool) -> None:
+        self.protected = protected
+        self.errors: list[BaseException] = []
+
+    async def execute_workflow_task(self, context: Any, next: Any) -> Any:
+        start = serializer.decode_envelope(
+            context.task["arguments"], codec="avro",
+            protection=SEALING.bind("workflow_input") if self.protected else None,
+        )
+        try:
+            decode_payload_value(start[0], Card, "card")
+        except BaseException as error:
+            self.errors.append(error)
+            raise
+        return await next(context)
+
+    async def execute_activity(self, context: Any, next: Any) -> Any:
+        return await next(context)
+
+    async def execute_query_task(self, context: Any, next: Any) -> Any:
+        return await next(context)
+
+
+async def dispatch_workflow_task(*, protected: bool, arguments: dict[str, str],
+                                 interceptor: Any = None) -> dict[str, Any]:
+    """Drive a workflow task through the dispatcher and return the task request body."""
+    requests: list[httpx.Request] = []
+    options: dict[str, Any] = {"payload_protection": PROTECTION} if protected else {}
+    async with Client("http://test", worker_token="worker", namespace=NAMESPACE, **options) as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(client, task_queue="q", worker_id="owner", workflows=[TypedInput],
+                        interceptors=[interceptor] if interceptor is not None else [])
+        await worker._dispatch_workflow_task({
+            "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": "run",
+            "namespace": NAMESPACE, "workflow_type": TypedInput.__workflow_name__,
+            "history_events": [{"sequence": 1, "event_type": "WorkflowStarted",
+                                "payload": {"workflow_type": TypedInput.__workflow_name__, "input": arguments}}],
+            "payload_codec": "avro", "arguments": arguments,
+        })
+    (request,) = [r for r in requests if "/worker/workflow-tasks/task/" in r.url.path]
+    assert request.url.path.endswith("/fail")
+    return json.loads(request.content)
+
+
+async def test_protected_unhandled_workflow_task_error_reports_structure_only() -> None:
+    interceptor = _BindStartInput(protected=True)
+    body = await dispatch_workflow_task(protected=True, arguments=sealed([{"number": SECRET}], "workflow_input"),
+                                        interceptor=interceptor)
+    (error,) = interceptor.errors
+    assert isinstance(error, TypedValueError)
+    assert SECRET not in text_of(body)
+    assert "rejected card" not in text_of(body)
+    failure = body["failure"]
+    assert failure["message"] == (
+        "unhandled workflow task execution error: card: expected Card; the protected value is not shown"
+    )
+    assert failure["stack_trace"] == "card: expected Card; the protected value is not shown"
+    assert failure["type"] == "TypedValueError"
+
+
+async def test_unprotected_unhandled_workflow_task_error_report_is_unchanged() -> None:
+    import traceback
+
+    interceptor = _BindStartInput(protected=False)
+    body = await dispatch_workflow_task(protected=False, arguments=serializer.envelope([{"number": SECRET}]),
+                                        interceptor=interceptor)
+    (error,) = interceptor.errors
+    # Without protection the application's own error escapes and is reported verbatim.
+    assert isinstance(error, AssertionError)
+    failure = body["failure"]
+    assert failure["message"] == f"unhandled workflow task execution error: rejected card {SECRET}"
+    assert failure["type"] == "AssertionError"
+    assert failure["stack_trace"] == "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert failure["stack_trace"].startswith("Traceback (most recent call last):")
+
+
+async def test_unhandled_error_report_runs_inside_the_dispatcher_protected_scope() -> None:
+    from durable_workflow._typed_values import diagnostics_protected
+
+    seen: list[bool] = []
+    async with Client("http://test", worker_token="worker", namespace=NAMESPACE,
+                      payload_protection=PROTECTION) as client:
+        worker = Worker(client, task_queue="q", worker_id="owner", workflows=[TypedInput])
+
+        async def fail(task: dict[str, Any]) -> None:
+            raise RuntimeError("boom")
+
+        async def report(task: dict[str, Any], error: Exception) -> None:
+            seen.append(diagnostics_protected())
+
+        worker._run_workflow_task = fail  # type: ignore[method-assign]
+        worker._report_unhandled_workflow_task_error = report  # type: ignore[method-assign]
+        await worker._dispatch_workflow_task({"task_id": "task"})
+    assert seen == [True]
+    assert diagnostics_protected() is False
+
+
+async def test_protected_workflow_start_input_decode_failure_never_shows_the_plaintext() -> None:
+    from durable_workflow._payload_protection import _PLAIN_FRAME
+
+    # Authenticated ciphertext whose plaintext is not a valid Avro Value datum.
+    arguments = sealed_plaintext(_PLAIN_FRAME + SECRET.encode() * 4, "workflow_input")
+    body = await dispatch_workflow_task(protected=True, arguments=arguments)
+    assert SECRET not in text_of(body)
+    failure = body["failure"]
+    assert failure["message"] == (
+        "cannot decode workflow start input with codec 'avro': PayloadProtectionError "
+        "(payload_plaintext_invalid); the protected value is not shown"
+    )
+    assert failure["stack_trace"] == failure["message"]
+    assert failure["type"] == "PayloadProtectionError"
+    # The Server keys its replay-block classification on this message prefix.
+    assert failure["message"].startswith("cannot decode workflow start input")
+
+
+async def test_unprotected_workflow_start_input_decode_failure_report_is_unchanged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import base64
+    import traceback
+
+    arguments = {"codec": "avro", "blob": base64.b64encode(b"\xff" * 16).decode("ascii")}
+    with caplog.at_level("ERROR", logger="durable_workflow.worker"):
+        body = await dispatch_workflow_task(protected=False, arguments=arguments)
+    (record,) = [r for r in caplog.records if r.getMessage().startswith("task task start input decode failed")]
+    assert record.exc_info is not None
+    error = record.exc_info[1]
+    assert error is not None
+    failure = body["failure"]
+    assert failure["message"] == (
+        f"cannot decode workflow start input with codec 'avro': {error}. "
+        "Verify the start input bytes match the declared codec and writer schema."
+    )
+    assert failure["type"] == type(error).__name__
+    assert failure["stack_trace"] == "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert failure["stack_trace"].startswith("Traceback (most recent call last):")

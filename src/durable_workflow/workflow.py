@@ -3734,7 +3734,7 @@ def _typed_activity_result(command: Any, value: Any) -> Any:
     ):
         return value
     path = "activity result" if isinstance(command, ScheduleActivity) else "child workflow result"
-    return decode_payload_value(value, command.result_type, path)
+    return decode_payload_value(value, command.result_type, path, result_binding=True)
 
 
 def _decode_history_result(

@@ -6,6 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change:** while a recorded activity or child-workflow result
+  binds to its declared `result_type`, a dataclass constructor that raises
+  any exception, for example a `LookupError` or `AssertionError` from
+  `__post_init__`, now faults the workflow task like any other binding
+  failure, with or without payload protection. The worker sends a fenced
+  workflow-task failure with `failure.reason = "payload_type_mismatch"` and
+  the result event's `failure.sequence`, and no `fail_workflow` command. The
+  run keeps waiting until a worker whose `result_type` accepts the value
+  resumes it. Previously, without payload protection, an exception other than
+  `ValueError` failed the run with the constructor's message. Code that relied
+  on that run failure now sees the task fault and a waiting run instead.
+
+### Security
+
+- With payload protection enabled, two more failure reports carry only
+  structural text. An unhandled workflow-task error caused by a decode or
+  binding failure is reported as the field path and declared type, without
+  the traceback. A workflow start input that cannot be decoded is reported
+  with the error type and a payload protection error's fixed code, for example
+  `cannot decode workflow start input with codec 'avro': PayloadProtectionError
+  (payload_plaintext_invalid); the protected value is not shown`, without the
+  codec detail or traceback. The worker now applies protected diagnostics for
+  the whole task dispatch, including these reports. Without payload
+  protection, both reports are unchanged.
+
 ## [2.34.2]
 
 ### Security

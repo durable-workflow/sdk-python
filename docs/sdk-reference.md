@@ -1628,7 +1628,9 @@ default, a value of the wrong kind, or an unknown enum value raises
 activity the error fails the activity without retries.
 
 With `result_type`, a recorded result that does not match faults the workflow
-task instead of raising at the `yield`. A catchable error would let workflow
+task instead of raising at the `yield`. A dataclass constructor or
+`__post_init__` that raises any exception while the result binds counts as a
+mismatch too, with or without payload protection. A catchable error would let workflow
 code branch on a failed binding and record commands that a corrected worker
 could not reproduce on replay. The worker reports a fenced workflow-task
 failure with `reason: payload_type_mismatch` and the history `sequence` of the
