@@ -9,13 +9,14 @@ attempts, and the runner is bound to the exact pinned artifacts.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import json
 import re
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
@@ -125,6 +126,78 @@ def test_expiry_observation_requires_a_durable_retry_of_the_original_attempt(
             harness.lease_expiry_observed_at(claim, 10.0, status_reason, 11.0, {**retry, **changed})
     with pytest.raises(harness.LifecycleFailure, match="unexpected closure reason"):
         harness.lease_expiry_observed_at(claim, 10.0, "worker_lost", 11.0, retry)
+
+
+def test_stale_completion_requires_the_specific_native_refusal() -> None:
+    claim = {"task_id": "task", "activity_attempt_id": "original", "lease_owner": "worker"}
+    receipt = {"task_id": "task", "activity_attempt_id": "original", "reason": "stale_attempt", "recorded": False}
+    report = {"status": 409, "task_id": "task", "body": claim.copy(), "receipt": receipt}
+    assert harness.stale_attempt_refused(report, claim)
+    assert not harness.stale_attempt_refused({**report, "status": 503}, claim)
+    assert not harness.stale_attempt_refused({**report, "receipt": {"reason": "backend_unavailable"}}, claim)
+    wrong_attempt = {**receipt, "activity_attempt_id": "replacement"}
+    assert not harness.stale_attempt_refused({**report, "receipt": wrong_attempt}, claim)
+    assert not harness.stale_attempt_refused({**report, "receipt": {**receipt, "recorded": True}}, claim)
+
+
+async def test_delayed_history_does_not_change_the_callback_stop_measurement(monkeypatch: pytest.MonkeyPatch) -> None:
+    tick = 10.0
+    started = {"task_id": "activity-task", "owner": "worker", "attempt_id": "original", "number": 1, "pid": 42}
+    driver = SimpleNamespace(cancellation_deliveries=[])
+    proxies = iter((driver, SimpleNamespace()))
+
+    async def proxy() -> SimpleNamespace:
+        return next(proxies)
+
+    async def stage(_name: str) -> tuple[float, dict[str, object]]:
+        return 10.5, started
+
+    async def stop() -> None:
+        pass
+
+    async def worker(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(stage=stage, stop=stop, stages=lambda _name: [(10.5, started)])
+
+    async def start(*_args: object) -> dict[str, str]:
+        return {"workflow_id": "workflow", "run_id": "run"}
+
+    async def request_cancellation(**_kwargs: object) -> dict[str, object]:
+        nonlocal tick
+        tick = 11.0
+        driver.cancellation_deliveries.extend([
+            (11.5, {"workflow_run_id": "run", "request_id": "another", "call_kind": "activity", "sequence": 1}),
+            (12.0, {"workflow_run_id": "run", "request_id": "request", "call_kind": "activity", "sequence": 1,
+                    "task_id": "workflow-task"}),
+        ])
+        return {"cancellation_request": {"request_id": "request"}}
+
+    async def activity_status(**fence: object) -> dict[str, object]:
+        return {**fence, "can_continue": False, "cancel_requested": True}
+
+    def process_gone(_pid: int) -> bool:
+        nonlocal tick
+        tick = 13.0
+        return True
+
+    async def settled(_run: object) -> list[dict[str, object]]:
+        nonlocal tick
+        await asyncio.sleep(0)
+        tick = 90.0
+        return [
+            event("ActivityScheduled", "original"),
+            event("CooperativeCancellationDelivered", "original", workflow_command_id="request", sequence=1,
+                  task={"id": "workflow-task"}),
+            event("ActivityCancelled", "original"),
+        ]
+
+    handle = SimpleNamespace(request_cancellation=request_cancellation)
+    client = SimpleNamespace(get_workflow_handle=lambda *_args, **_kwargs: handle, activity_task_status=activity_status)
+    life = SimpleNamespace(proxy=proxy, worker=worker, start=start, settled=settled, client=client)
+    monkeypatch.setattr(harness, "now", lambda: tick)
+    monkeypatch.setattr(harness, "process_gone", process_gone)
+    receipt = await harness.cancellation_latency(life)
+    assert receipt["timeline_ms"] == {"callback_started": 500, "request_accepted": 1000,
+                                      "canonical_delivery": 2000, "callback_stopped": 3000}
 
 
 def test_runner_is_bound_to_the_exact_published_artifacts() -> None:

@@ -105,6 +105,7 @@ class Proxy:
         self.hold_reports = False
         self.release_reports = asyncio.Event()
         self.reports: list[dict[str, Any]] = []
+        self.cancellation_deliveries: list[tuple[float, dict[str, Any]]] = []
         self.report_held = asyncio.Event()
         self.hold_deregistration = False
         self.deregistered_at: float | None = None
@@ -214,10 +215,17 @@ class Proxy:
         response = await self._upstream(reader, method, target, headers, body, detach=report is not None)
         if response is None:
             return None
+        responded_at = now()
         content = response.content
         if report is not None:
             report["status"] = response.status_code
-            report["responded"] = now()
+            report["responded"] = responded_at
+            with contextlib.suppress(ValueError):
+                report["receipt"] = response.json()
+        if method == "POST" and path.endswith("/deliver-cancellation") and response.is_success:
+            delivery = response.json()
+            if isinstance(delivery, dict) and delivery.get("delivered") is True:
+                self.cancellation_deliveries.append((responded_at, delivery))
         if path.endswith("/deregister") and response.is_success:
             self.deregistered_at = now()
         if poll and response.is_success:
@@ -603,6 +611,19 @@ async def fenced_worker_release(life: Lifecycle) -> dict[str, Any]:
     return receipt
 
 
+def stale_attempt_refused(report: dict[str, Any], claim: dict[str, Any]) -> bool:
+    receipt = report.get("receipt")
+    attempt_id = claim["activity_attempt_id"]
+    return (
+        report.get("status") == 409 and report.get("task_id") == claim["task_id"]
+        and report["body"].get("activity_attempt_id") == attempt_id
+        and report["body"].get("lease_owner") == claim["lease_owner"]
+        and isinstance(receipt, dict) and receipt.get("reason") == "stale_attempt"
+        and receipt.get("recorded") is False and receipt.get("task_id") == claim["task_id"]
+        and receipt.get("activity_attempt_id") == attempt_id
+    )
+
+
 async def stale_report(life: Lifecycle) -> dict[str, Any]:
     queue = f"lifecycle-stale-{uuid.uuid4().hex[:8]}"
     await life.worker("driver", queue, "driver")
@@ -628,13 +649,18 @@ async def stale_report(life: Lifecycle) -> dict[str, Any]:
     receipt = recovery(run, events, original, replacement, proxy.claim, retry)
     original_id = proxy.claim["activity_attempt_id"]
     stale = [report for report in proxy.reports if report["body"].get("activity_attempt_id") == original_id]
-    if not stale:
-        raise LifecycleFailure("no original report reached the proxy")
-    accepted = any(200 <= report["status"] < 300 for report in stale) or any(
+    if not any(report["action"] == "complete" for report in stale):
+        raise LifecycleFailure("no original completion reached the proxy")
+    if not all(stale_attempt_refused(report, proxy.claim) for report in stale):
+        raise LifecycleFailure("Native did not return the expected stale_attempt refusal for the original fence")
+    if any(
         TERMINAL.get(event["event_type"]) and event["payload"].get("activity_attempt_id") == original_id
-        for event in events)
-    receipt["stale_report"] = {"attempt_id": original_id, "recorded": accepted}
+        for event in events
+    ):
+        raise LifecycleFailure("the original attempt recorded a terminal outcome")
+    receipt["stale_report"] = {"attempt_id": original_id, "recorded": False}
     receipt["stale_report_statuses"] = sorted({report["status"] for report in stale})
+    receipt["stale_report_reasons"] = sorted({report["receipt"]["reason"] for report in stale})
     return receipt
 
 
@@ -687,38 +713,49 @@ def process_gone(pid: int) -> bool:
 
 async def cancellation_latency(life: Lifecycle) -> dict[str, Any]:
     queue = f"lifecycle-cancel-{uuid.uuid4().hex[:8]}"
-    await life.worker("driver", queue, "driver")
+    driver = await life.proxy()
+    await life.worker("driver", queue, "driver", proxy=driver)
     original = await life.worker("activity", queue, "original", "cancel", await life.proxy())
     budget = dict(BUDGET_MS)  # declared before the run
     origin = now()
     run = await life.start(queue, CANCEL_WORKFLOW)
     started_at, started = await original.stage("callback_started")
-    stopped: dict[str, float] = {}
-
-    async def watch() -> None:
+    async def watch() -> float:
         while not process_gone(started["pid"]):
             await asyncio.sleep(0.002)
-        stopped["at"] = now()
+        return now()
 
     watcher = asyncio.create_task(watch())
     handle = life.client.get_workflow_handle(run["workflow_id"], run_id=run["run_id"])
-    await handle.request_cancellation(cleanup_timeout_seconds=60)
-    accepted_at = now()
-    delivered_at = None
-    observation = None
-    while delivered_at is None:
-        if now() - accepted_at > STEP_TIMEOUT:
-            raise LifecycleFailure("cancellation was not delivered")
-        events = await life.events(run["workflow_id"], run["run_id"])
-        if any(event["event_type"] == "CooperativeCancellationDelivered" for event in events):
-            delivered_at = now()
-            reply = await life.client.activity_task_status(
-                task_id=started["task_id"], activity_attempt_id=started["attempt_id"],
-                lease_owner=started["owner"])
-            observation = {key: reply.get(key) for key in ("cancel_requested", "can_continue")}
-    await asyncio.wait_for(watcher, STEP_TIMEOUT)
+    try:
+        request = await handle.request_cancellation(cleanup_timeout_seconds=60)
+        accepted_at = now()
+        request_id = request["cancellation_request"]["request_id"]
+        delivered_at, delivery = await until("the driver's canonical cancellation reply", lambda: next((
+            (at, reply) for at, reply in driver.cancellation_deliveries
+            if reply.get("workflow_run_id") == run["run_id"] and reply.get("request_id") == request_id
+            and reply.get("call_kind") == "activity" and reply.get("sequence") == 1
+        ), None))
+        fence = {"task_id": started["task_id"], "activity_attempt_id": started["attempt_id"],
+                 "lease_owner": started["owner"]}
+        reply = await life.client.activity_task_status(**fence)
+        if any(reply.get(field) != value for field, value in fence.items()):
+            raise LifecycleFailure("canonical cancellation status changed the original activity fence")
+        observation = {key: reply.get(key) for key in ("cancel_requested", "can_continue")}
+        stopped_at = await asyncio.wait_for(watcher, STEP_TIMEOUT)
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
     events = await life.settled(run)
     await original.stop()
+    if not any(
+        event["event_type"] == "CooperativeCancellationDelivered"
+        and event["payload"].get("workflow_command_id") == request_id
+        and event["payload"].get("sequence") == delivery["sequence"]
+        and event["payload"].get("task", {}).get("id") == delivery["task_id"]
+        for event in events
+    ):
+        raise LifecycleFailure("history did not confirm the driver's observed cancellation reply")
     activity_id = next(event["payload"]["activity_execution_id"] for event in events
                        if event["event_type"] == "ActivityScheduled")
     return {
@@ -728,7 +765,7 @@ async def cancellation_latency(life: Lifecycle) -> dict[str, Any]:
         "observation": observation,
         "budget_ms": budget,
         "timeline_ms": timeline(origin, callback_started=started_at, request_accepted=accepted_at,
-                                canonical_delivery=delivered_at, callback_stopped=stopped["at"]),
+                                canonical_delivery=delivered_at, callback_stopped=stopped_at),
     }
 
 

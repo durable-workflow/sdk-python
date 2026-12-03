@@ -69,9 +69,9 @@ the workers' callback lines and are kept apart from the history.
 | `shutdown_deregistration` | Holds the poll reply that carries the claim. Sends SIGTERM, releases the reply after the worker abandons the poll, then lets the fenced deregistration through. |
 | `shutdown_expiry` | Holds the claim's reply and kills the worker. Observes the original fence close and requires a durable `lease_expired` retry for that attempt. If the first refusal is already `attempt_closed`, the retry history also establishes when the harness observed expiry. |
 | `fenced_worker_release` | Answers renewals with 503 until the SDK stops its callback and releases the claim as `worker_lost`. `recorded` needs a 2xx reply and a `worker_lost` retry of the original attempt. |
-| `stale_report` | Holds the original completion and answers renewals with 503 so the lease expires. Releases the held reports while attempt two runs. All must be refused. |
+| `stale_report` | Holds the original completion and answers renewals with 503 so the lease expires. Releases the held reports while attempt two runs and requires HTTP 409 `stale_attempt` receipts for the original fence. |
 | `terminal_report` | Holds the failure report the handler selected, sends SIGTERM, then releases it. |
-| `cancellation_latency` | Requests cancellation, polls history for `CooperativeCancellationDelivered`, reads the original fence's status, and watches the callback process until it exits. |
+| `cancellation_latency` | Timestamps acceptance, a matching successful delivery reply on the workflow driver's proxy, and callback exit on one monotonic clock. Reads the original activity fence's status, then confirms the delivery and terminal outcome in history. |
 
 Native's activity lease is set to 10 s (`DW_ACTIVITY_TASK_TIMEOUT=10`, default
 300 s) so the expiry cells finish in seconds. This is runtime configuration.

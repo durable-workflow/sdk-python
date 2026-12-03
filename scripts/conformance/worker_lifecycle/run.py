@@ -79,6 +79,9 @@ def run(args: argparse.Namespace) -> int:
     if not re.fullmatch(r"[a-z\d][a-z\d-]{2,40}", args.name_prefix):
         raise SystemExit("unsafe container name prefix")
     native, harness = f"{args.name_prefix}-native", f"{args.name_prefix}-harness"
+    case_arguments = []
+    for case in args.case or ():
+        case_arguments.extend(("--case", case))
     source = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, capture_output=True,
                             check=False).stdout.strip()
     identity = {
@@ -113,8 +116,7 @@ def run(args: argparse.Namespace) -> int:
                 "--require-hashes --only-binary :all: --no-deps -r /app/harness/requirements.txt; "
                 "/tmp/sdk/bin/python -m pip check --disable-pip-version-check; "
                 "exec /tmp/sdk/bin/python -I /app/harness/harness.py --endpoint http://127.0.0.1:8080 "
-                "--token-file /app/secret/token --out /app/out --identity /app/out/identity.json"
-                + "".join(f" --case {case}" for case in args.case or ())
+                '--token-file /app/secret/token --out /app/out --identity /app/out/identity.json "$@"'
             )
             result = subprocess.run(
                 ["docker", "run", "--name", harness, "--network", f"container:{native}", "--user", user, *LIMITS,
@@ -122,7 +124,7 @@ def run(args: argparse.Namespace) -> int:
                  "--mount", f"type=bind,src={HERE},dst=/app/harness,readonly",
                  "--mount", f"type=bind,src={secret},dst=/app/secret,readonly",
                  "--mount", f"type=bind,src={out},dst=/app/out",
-                 PYTHON_IMAGE, "/bin/sh", "-c", script],
+                 PYTHON_IMAGE, "/bin/sh", "-c", script, "lifecycle-harness", *case_arguments],
                 text=True, capture_output=True, timeout=900, check=False,
             )
             (out / "harness.log").write_text(result.stdout + result.stderr)
@@ -137,9 +139,7 @@ def run(args: argparse.Namespace) -> int:
     text = receipt.read_text()
     if any(path in text for path in (str(ROOT), str(out), str(contract), str(Path.home()))):
         raise SystemExit("the receipt contains a host path")
-    command = [sys.executable, "-I", str(contract / VALIDATOR), str(receipt)]
-    for case in args.case or ():
-        command += ["--case", case]
+    command = [sys.executable, "-I", str(contract / VALIDATOR), str(receipt), *case_arguments]
     validation = subprocess.run(command, text=True, capture_output=True, check=False)
     (out / "validation.txt").write_text(validation.stdout + validation.stderr)
     sys.stdout.write(validation.stdout + validation.stderr)
