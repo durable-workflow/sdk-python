@@ -534,6 +534,102 @@ def _poll_error_summary(error: BaseException) -> str:
     return f"{error_class}: server returned {error.status} reason={reason[:64]!r}"
 
 
+#: Backoff before this worker leases a run's workflow task again after it
+#: reported a fault for that run: ``min(60 s, 1 s * 2**(n - 1))`` plus up to
+#: 10 % jitter, where ``n`` counts consecutive faults with the same fence.
+_TASK_FAULT_BACKOFF_BASE_SECONDS = 1.0
+_TASK_FAULT_BACKOFF_MAX_SECONDS = 60.0
+_TASK_FAULT_BACKOFF_JITTER = 0.1
+#: A run that has not faulted for this long starts again at ``n = 1``.
+_TASK_FAULT_BACKOFF_TTL_SECONDS = 600.0
+_TASK_FAULT_BACKOFF_MAX_RUNS = 4096
+#: A held task's lease is renewed every 20 s, or this long before a shorter
+#: lease would expire.
+_TASK_FAULT_BACKOFF_RENEW_SECONDS = 20.0
+_TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS = 10.0
+
+
+@dataclasses.dataclass
+class _TaskFaultStreak:
+    fence: tuple[str, int | None]
+    faults: int
+    ready_at: float
+    recorded_at: float
+
+
+class _WorkflowTaskFaultBackoff:
+    """Consecutive workflow-task faults per run, and when the run may run again.
+
+    The streak is keyed by run ID and failure fence (reason and history
+    sequence): a fault with a different fence starts a new streak at one.
+    A successful completion clears the run. Streaks expire after the TTL, and
+    the oldest are dropped beyond ``max_runs``.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        jitter: Callable[[], float] | None = None,
+        ttl: float = _TASK_FAULT_BACKOFF_TTL_SECONDS,
+        max_runs: int = _TASK_FAULT_BACKOFF_MAX_RUNS,
+    ) -> None:
+        self._clock = clock
+        self._jitter = jitter
+        self._ttl = ttl
+        self._max_runs = max_runs
+        self._streaks: dict[str, _TaskFaultStreak] = {}
+
+    def __len__(self) -> int:
+        return len(self._streaks)
+
+    def faults(self, run_id: str) -> int:
+        streak = self._streaks.get(run_id)
+        return streak.faults if streak is not None else 0
+
+    def record_fault(self, run_id: str, fence: tuple[str, int | None]) -> float:
+        """Count a reported fault and return how long the run now waits."""
+        now = self._clock()
+        self._expire(now)
+        previous = self._streaks.pop(run_id, None)
+        faults = previous.faults + 1 if previous is not None and previous.fence == fence else 1
+        delay = min(_TASK_FAULT_BACKOFF_MAX_SECONDS, _TASK_FAULT_BACKOFF_BASE_SECONDS * 2.0 ** min(faults - 1, 16))
+        jitter = self._jitter() if self._jitter is not None else random.uniform(0.0, 1.0)
+        delay *= 1.0 + _TASK_FAULT_BACKOFF_JITTER * min(max(jitter, 0.0), 1.0)
+        # Re-inserted last, so the dict stays ordered oldest fault first.
+        self._streaks[run_id] = _TaskFaultStreak(fence, faults, now + delay, now)
+        while len(self._streaks) > self._max_runs:
+            del self._streaks[next(iter(self._streaks))]
+        return delay
+
+    def remaining(self, run_id: str) -> float:
+        streak = self._streaks.get(run_id)
+        return max(0.0, streak.ready_at - self._clock()) if streak is not None else 0.0
+
+    def reset(self, run_id: str) -> None:
+        self._streaks.pop(run_id, None)
+
+    def _expire(self, now: float) -> None:
+        while self._streaks:
+            run_id = next(iter(self._streaks))
+            if now - self._streaks[run_id].recorded_at < self._ttl:
+                return
+            del self._streaks[run_id]
+
+
+@dataclasses.dataclass
+class _WorkflowTaskReport:
+    """What one workflow-task dispatch reported: a fault fence or a completion."""
+
+    fault: tuple[str, int | None] | None = None
+    completed: bool = False
+
+
+_WORKFLOW_TASK_REPORT: contextvars.ContextVar[_WorkflowTaskReport | None] = contextvars.ContextVar(
+    "durable_workflow_workflow_task_report", default=None,
+)
+
+
 class _PollFailureBackoff:
     """One failure streak per poller, independent of durable retry policies."""
 
@@ -1574,6 +1670,9 @@ class Worker:
     # failures (polls, outcomes, workflow-task completions), so tests can
     # observe the waits without spending them.
     _retry_sleep: Callable[[float], Awaitable[None]] | None = None
+    # Replaces ``asyncio.sleep`` while a re-delivered workflow task waits out
+    # its run's task-fault backoff, so tests can observe the waits.
+    _task_fault_backoff_sleep: Callable[[float], Awaitable[None]] | None = None
 
     def __init__(
         self,
@@ -1716,6 +1815,7 @@ class Worker:
         self._act_semaphore = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._shutdown_timeout = shutdown_timeout
         self._in_flight: set[asyncio.Task[Any]] = set()
+        self._task_fault_backoff = _WorkflowTaskFaultBackoff()
         self._poller_tasks: set[asyncio.Task[Any]] = set()
         self._registered = False
         self._deregistration_fenced = False
@@ -2162,7 +2262,7 @@ class Worker:
             attempt: int = task.get("workflow_task_attempt", 1)
             log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3415,7 +3515,7 @@ class Worker:
         except AvroNotInstalledError as e:
             log.exception("task %s start input Avro decode failed (avro dependency unavailable)", task_id)
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3446,7 +3546,7 @@ class Worker:
                            f"{type(e).__name__}{code}; the protected value is not shown")
                 stack_trace = message
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3465,7 +3565,7 @@ class Worker:
         if cls is None:
             log.warning("no workflow registered for %s; failing task", wf_type)
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3513,7 +3613,7 @@ class Worker:
                     if exc.history_sequence is not None:
                         mismatch["failure_sequence"] = exc.history_sequence
                 try:
-                    await self.client.fail_workflow_task(
+                    await self._fail_workflow_task(
                         task_id=task_id,
                         lease_owner=self.worker_id,
                         workflow_task_attempt=attempt,
@@ -3589,7 +3689,7 @@ class Worker:
         except AvroNotInstalledError as e:
             log.exception("replay failed: Avro dependency unavailable")
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3630,7 +3730,7 @@ class Worker:
                 if e.history_sequence is not None:
                     failure_details["failure_sequence"] = e.history_sequence
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3655,7 +3755,7 @@ class Worker:
             ]
         if (not workflow_commands and _condition_input_order.PENDING_INPUT in task
                 and outcome.condition_wait_resolution_clock_wait_id is None):
-            await self.client.fail_workflow_task(
+            await self._fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,
                 workflow_task_attempt=attempt,
@@ -3673,7 +3773,7 @@ class Worker:
                 "workflow memo update support"
             )
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3695,7 +3795,7 @@ class Worker:
                 "signal_external_workflow support; run this workflow against a Server that does"
             )
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -3715,7 +3815,7 @@ class Worker:
                 "cooperative_cancellation capability, worker protocol 1.20 and a compatible Server/Native backend"
             )
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                     message=message, failure_type="RuntimeCapabilityUnsupported",
                 )
@@ -3735,7 +3835,7 @@ class Worker:
                 "cooperative_cancellation capability, worker protocol 1.20 and a compatible Server/Native backend"
             )
             try:
-                await self.client.fail_workflow_task(
+                await self._fail_workflow_task(
                     task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                     message=message, failure_type="RuntimeCapabilityUnsupported",
                 )
@@ -3828,7 +3928,7 @@ class Worker:
                     task_id,
                 )
                 try:
-                    await self.client.fail_workflow_task(
+                    await self._fail_workflow_task(
                         task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                         message="Workflow task waiting for scheduled history.",
                         failure_type="WorkflowTaskWaitingForHistory",
@@ -3992,6 +4092,9 @@ class Worker:
                     message_stream_waits=message_stream_waits,
                     **completion_kwargs,
                 )
+                report = _WORKFLOW_TASK_REPORT.get()
+                if report is not None:
+                    report.completed = True
                 return
             except Exception as error:
                 if not _should_retry_workflow_task_completion_error(error):
@@ -4039,7 +4142,7 @@ class Worker:
     ) -> None:
         promoted_unavailable = failure_reason == _continue_as_new.PROMOTED_BUILD_UNAVAILABLE
         try:
-            await self.client.fail_workflow_task(
+            await self._fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,
                 workflow_task_attempt=attempt,
@@ -5119,6 +5222,136 @@ class Worker:
         except Exception as e:
             log.warning("failed to report query task failure %s: %s", query_task_id, e)
 
+    async def _fail_workflow_task(self, **report: Any) -> Any:
+        """Report a workflow-task failure and note its fence for the run's backoff.
+
+        A waiting-for-history acknowledgement is not a fault. A report that
+        raises is not noted: the Server keeps the task leased until it expires.
+        """
+        response = await self.client.fail_workflow_task(**report)
+        dispatch = _WORKFLOW_TASK_REPORT.get()
+        if dispatch is not None and report.get("failure_type") != "WorkflowTaskWaitingForHistory":
+            reason = report.get("failure_reason") or report.get("failure_type") or "workflow_task_failed"
+            sequence = report.get("failure_sequence")
+            dispatch.fault = (str(reason), sequence if type(sequence) is int else None)
+        return response
+
+    def _settle_task_fault_backoff(self, task: dict[str, Any], report: _WorkflowTaskReport) -> None:
+        run_id = _string_or_none(task.get("run_id"))
+        if run_id is None:
+            return
+        if report.fault is not None:
+            delay = self._task_fault_backoff.record_fault(run_id, report.fault)
+            log.warning(
+                "workflow task %s for run %s failed (%s, fault %d in a row); this worker leases the run's "
+                "workflow task again in %.2f s at the earliest",
+                task.get("task_id"), run_id, report.fault[0], self._task_fault_backoff.faults(run_id), delay,
+            )
+        elif report.completed:
+            self._task_fault_backoff.reset(run_id)
+
+    def _admit_or_hold_workflow_work(
+        self,
+        task: dict[str, Any],
+        task_kind: Literal["workflow", "update_validation"],
+    ) -> asyncio.Task[Any]:
+        """Admit polled workflow work, or hold a backed-off run's task first.
+
+        The caller holds one workflow capacity reservation. A held task gives
+        it back while it waits, so other runs keep their slots.
+        """
+        run_id = _string_or_none(task.get("run_id")) if task_kind == "workflow" else None
+        delay = self._task_fault_backoff.remaining(run_id) if run_id is not None else 0.0
+        if delay <= 0:
+            return self._admit_workflow_work(task, task_kind)
+        self._release_workflow_capacity()
+        log.info(
+            "holding workflow task %s for run %s for %.2f s after the run's last task fault",
+            task.get("task_id"), run_id, delay,
+        )
+        return self._track(self._admit_after_task_fault_backoff(task, str(run_id)))
+
+    async def _admit_after_task_fault_backoff(
+        self, task: dict[str, Any], run_id: str,
+    ) -> list[dict[str, Any]] | None:
+        if not await self._hold_workflow_task_through_backoff(task, run_id):
+            return None
+        await self._reserve_workflow_capacity()
+        if self._stop.is_set():
+            self._release_workflow_capacity()
+            return None
+        commands: list[dict[str, Any]] | None = await self._admit_workflow_work(task, "workflow")
+        return commands
+
+    async def _hold_workflow_task_through_backoff(self, task: dict[str, Any], run_id: str) -> bool:
+        """Keep the leased task until the run's backoff ends; ``False`` on shutdown.
+
+        The lease is renewed before it would expire, so the Server neither
+        re-delivers the task nor records a lost lease. If renewal fails or a
+        cancellation is observed, the task runs at once instead.
+        """
+        while True:
+            remaining = self._task_fault_backoff.remaining(run_id)
+            if remaining <= 0:
+                return True
+            # Renew at least every 20 s, earlier for a shorter lease, but never
+            # more often than once a second, even when clocks disagree.
+            renew_in = _TASK_FAULT_BACKOFF_RENEW_SECONDS
+            lease_left = _lease_seconds_left(task["lease_expires_at"]) if task.get("lease_expires_at") else None
+            if lease_left is not None:
+                renew_in = min(renew_in, max(1.0, lease_left - _TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS))
+            if remaining <= renew_in:
+                if not await self._sleep_task_fault_backoff(remaining):
+                    return False
+                continue
+            if not await self._sleep_task_fault_backoff(renew_in):
+                return False
+            if not await self._renew_held_workflow_task(task):
+                return True
+
+    async def _sleep_task_fault_backoff(self, delay: float) -> bool:
+        """Sleep, ending early on shutdown; ``False`` when the worker is stopping."""
+        if self._stop.is_set():
+            return False
+        sleep = self._task_fault_backoff_sleep if self._task_fault_backoff_sleep is not None else asyncio.sleep
+        sleeper = asyncio.ensure_future(sleep(delay))
+        stopping = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({sleeper, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in (sleeper, stopping):
+                waiter.cancel()
+            await asyncio.gather(sleeper, stopping, return_exceptions=True)
+        return not self._stop.is_set()
+
+    async def _renew_held_workflow_task(self, task: dict[str, Any]) -> bool:
+        task_id = task.get("task_id")
+        attempt = task.get("workflow_task_attempt", 1)
+        try:
+            response = await self.client.heartbeat_workflow_task(
+                task_id=str(task_id), lease_owner=self.worker_id, workflow_task_attempt=attempt,
+            )
+        except Exception as error:
+            log.warning("workflow task %s lease renewal failed during its fault backoff (%s); running it now",
+                        task_id, _poll_error_summary(error))
+            return False
+        if not isinstance(response, Mapping) or any((
+            response.get("task_id") != task_id,
+            response.get("lease_owner") != self.worker_id,
+            response.get("workflow_task_attempt") != attempt,
+            response.get("renewed") is not True,
+        )):
+            log.warning("workflow task %s lease renewal was not acknowledged during its fault backoff; "
+                        "running it now", task_id)
+            return False
+        if response.get("cancellation_request") is not None:
+            # A cancellation is delivered by running the task, not after the backoff.
+            return False
+        expires = response.get("lease_expires_at")
+        if isinstance(expires, str) and expires:
+            task["lease_expires_at"] = expires
+        return True
+
     async def _sleep_before_retry(self, delay: float) -> None:
         """Wait out a retry backoff; tests inject ``_retry_sleep`` to observe it."""
         sleep = self._retry_sleep if self._retry_sleep is not None else asyncio.sleep
@@ -5233,7 +5466,7 @@ class Worker:
                 self._release_workflow_capacity()
                 raise
             self._record_poll_metrics(task_kind, "task", time.perf_counter() - poll_start)
-            self._admit_workflow_work(task, task_kind)
+            self._admit_or_hold_workflow_work(task, task_kind)
 
     @_protected_diagnostics_scope
     async def _dispatch_workflow_task(
@@ -5244,6 +5477,8 @@ class Worker:
         outcome = "error"
         commands: list[dict[str, Any]] | None = None
         self._workflow_inflight += 1
+        report = _WorkflowTaskReport()
+        report_token = _WORKFLOW_TASK_REPORT.set(report)
         try:
             commands = await self._run_workflow_task(task)
             outcome = "completed" if commands is not None else "failed"
@@ -5252,6 +5487,8 @@ class Worker:
             await self._report_unhandled_workflow_task_error(task, exc)
             outcome = "failed"
         finally:
+            _WORKFLOW_TASK_REPORT.reset(report_token)
+            self._settle_task_fault_backoff(task, report)
             self._workflow_inflight = max(0, self._workflow_inflight - 1)
             self._record_task_metrics("workflow", outcome, time.perf_counter() - task_start)
         return commands
@@ -5275,7 +5512,7 @@ class Worker:
             protected_decoder_text(error) if isinstance(error, TypedValueError | PayloadTypeMismatch) else None
         )
         try:
-            await self.client.fail_workflow_task(
+            await self._fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,
                 workflow_task_attempt=attempt,
@@ -6180,7 +6417,7 @@ class Worker:
                     "task",
                     time.perf_counter() - poll_start,
                 )
-                dispatched = self._admit_workflow_work(task, workflow_task_kind)
+                dispatched = self._admit_or_hold_workflow_work(task, workflow_task_kind)
                 await asyncio.shield(dispatched)
                 await report_progress()
             raise asyncio.CancelledError

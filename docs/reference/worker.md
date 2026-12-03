@@ -235,6 +235,28 @@ the lease expires. Other retryable completion failures, such as a 5xx with a
 typed reason, keep the short budget of three attempts. Definitive 4xx refusals
 are never resent.
 
+### Backoff after a workflow-task fault
+
+When the worker reports a workflow-task failure, for example a fenced
+`payload_type_mismatch` fault, the Server can deliver the run's next workflow
+task straight away. The worker does not run that run's task again until
+`min(60 s, 1 s · 2^(n-1))` has passed, plus up to 10 % jitter. `n` counts the
+run's consecutive faults with the same failure reason and history sequence. A
+fault with a different reason or sequence starts again at `n = 1`, and so does
+a successful completion of one of the run's workflow tasks. A waiting-for-history
+acknowledgement is not a fault.
+
+A task that arrives during the wait is held, and the worker renews its lease
+before the lease expires. The held task doesn't use a
+`max_concurrent_workflow_tasks` slot, so other runs and activities keep
+running. Once the wait ends, the task runs normally. If the lease renewal fails
+or the Server reports a cancellation request, the task runs straight away. A
+task still held at shutdown is left to its lease.
+
+The worker logs each fault at warning level with the run ID, the count and the
+wait. It tracks at most 4,096 runs and forgets a run 10 minutes after its last
+fault. Poll and transport failures keep their own backoff, described above.
+
 ### Server failover and `Retry-After`
 
 During a database failover a Server can answer HTTP 500 with reason

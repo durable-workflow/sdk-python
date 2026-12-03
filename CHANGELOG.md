@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- After the worker reports a workflow-task failure, it no longer runs that
+  run's workflow task again straight away when the Server re-delivers it. It
+  waits `min(60 s, 1 s · 2^(n-1))` plus up to 10 % jitter, where `n` counts
+  the run's consecutive faults with the same failure reason and history
+  sequence. A re-delivered task is held under a renewed lease during the wait
+  and doesn't take a `max_concurrent_workflow_tasks` slot, so other runs and
+  activities keep running. A successful completion of the run's workflow task
+  resets the count. Waiting-for-history acknowledgements and poll or transport
+  failures are unchanged. Previously a worker that could not replay a run, for
+  example after a `payload_type_mismatch` fault, could fault the same task
+  many times a second.
+
 ## [2.35.0] - 2026-12-03
 
 ### Changed
