@@ -49,6 +49,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repair. Waiting is right for a codec or protection key that a newer or
   differently keyed worker wrote. A history in a legacy codec that no current
   worker can decode keeps retrying instead of being held for repair.
+- The `route` label on `durable_workflow_client_requests` and
+  `durable_workflow_client_request_duration_seconds` changes value for these
+  requests:
+  - A run-scoped signal now reports
+    `/workflows/{workflow_id}/runs/{run_id}/signal/{name}`, signal-with-start
+    reports `/workflows/{workflow_id}/signal-with-start/{name}`, and
+    `Client.get_run_activities()` reports
+    `/workflows/{workflow_id}/runs/{run_id}/activities`. Each was `unknown`.
+  - A path with an empty segment, including a trailing `/` after an
+    identifier, now reports `unknown` instead of the shorter operation's
+    template.
+
+  Every `route` value is one of a fixed set of templates or `unknown`.
+  Identifiers, query strings and fragments never appear in it.
 
 ## [2.36.0]
 
