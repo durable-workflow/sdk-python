@@ -120,17 +120,21 @@ def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     requirements = (CELLS / "requirements.txt").read_text()
     assert f"durable-workflow=={runner.SDK['version']} \\\n    --hash=sha256:{runner.SDK['sha256']}\n" in requirements
     assert release["source_commit"] == harness.RELEASE_SOURCE
-    replay = (ROOT / "scripts" / "release" / "cross_release_replay" / "qualify.py").read_text()
-    assert f'NATIVE_INDEX = "sha256:{runner.NATIVE_INDEX}"' in replay
-    assert runner.NATIVE_IMAGE.endswith(runner.NATIVE_INDEX) and runner.RUNTIME["version"] == "3.35.0"
+    assert re.fullmatch(r"[0-9a-f]{64}", runner.RUNTIME["sha256"])
+    receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
+    assert receipt_image == runner.NATIVE_IMAGE
+    assert runner.RUNTIME["version"] == "3.35.0"
 
 
 def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
     job = yaml.safe_load(CI.read_text())["jobs"]["worker-lifecycle"]
     steps = job["steps"]
-    contract = next(step for step in steps if step.get("with", {}).get("repository") == "durable-workflow/.github")
-    assert contract["with"]["ref"] == runner.CONTRACT_COMMIT
+    contract = next(step["run"] for step in steps if "checkout-public-repository.py" in step.get("run", ""))
+    assert contract.split() == [
+        "python", "scripts/ci/checkout-public-repository.py", ".github", ".lifecycle-contract",
+        "--commit", runner.CONTRACT_COMMIT,
+    ]
     run = next(step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", ""))
-    assert f"--contract-checkout {contract['with']['path']}" in run
+    assert "--contract-checkout .lifecycle-contract" in run
     pulls = next(step["run"] for step in steps if "docker pull" in step.get("run", ""))
     assert runner.NATIVE_IMAGE in pulls and runner.PYTHON_IMAGE in pulls
