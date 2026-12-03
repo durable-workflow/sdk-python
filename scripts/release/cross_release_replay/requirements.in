@@ -1,0 +1,6 @@
+# Runtime dependencies of the installed SDK wheels under qualification.
+# Regenerate: uv pip compile --generate-hashes --python-version 3.12 --universal \
+#   requirements.in -o requirements.txt
+certifi==2026.11.20
+fastavro==1.14.0
+httpx==0.29.0

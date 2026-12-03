@@ -46,3 +46,15 @@ step rechecks both files against digests captured before that execution.
 Missing, expired, changed or unreviewed artifacts
 refuse publication before upload. Finish registry installation and stable
 portal readback after publication.
+
+### Cross-release replay gate
+
+Both the build-only run and the tagged run include the credential-free
+`cross-release-replay` job, and `publish` needs it. The job replays the
+previous stable PyPI release's retained histories on the candidate wheel and
+the candidate's histories on that release. Each direction runs offline and
+through a worker restarted at a persisted checkpoint. A build-only run that
+fails the gate does not conclude successfully, so it cannot be recorded as a
+reviewed release. See
+[`scripts/release/cross_release_replay/README.md`](scripts/release/cross_release_replay/README.md)
+for the corpus pin and the post-publication set commit.

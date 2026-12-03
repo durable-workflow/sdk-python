@@ -70,7 +70,8 @@ def test_the_publish_job_has_exactly_the_permissions_publication_needs() -> None
     publish = jobs()["publish"]
     assert publish["permissions"] == {"actions": "read", "id-token": "write"}
     assert publish["environment"] == "pypi"
-    assert needs(publish) == ["build"]
+    # The credential-free cross-release replay gate (#443) must pass first.
+    assert needs(publish) == ["build", "cross-release-replay"]
 
 
 def test_the_publish_job_only_downloads_checks_and_uploads() -> None:
