@@ -5,12 +5,21 @@ retry policy remain exact, even when that makes the complete report unfit.
 """
 from __future__ import annotations
 
+import traceback
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from .errors import ActivityCancelled, ActivityFailure, FailureReportTooLarge, NonRetryableError
+from ._typed_values import diagnostics_protected
+from .errors import (
+    ActivityCancelled,
+    ActivityFailure,
+    FailureReportTooLarge,
+    NonRetryableError,
+    PayloadTypeMismatch,
+    TypedValueError,
+)
 
 MESSAGE_BYTES = 62 * 1024
 STACK_BYTES = 128 * 1024
@@ -26,10 +35,59 @@ _EXCEPTION_IDENTITY = frozenset({
 })
 
 
+_DIAGNOSTIC_CHAIN_LIMIT = 64
+
+
+def decoder_diagnostic(error: BaseException) -> TypedValueError | None:
+    """The TypedValueError behind a decode or binding failure, if any."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(seen) < _DIAGNOSTIC_CHAIN_LIMIT:
+        seen.add(id(current))
+        if isinstance(current, TypedValueError):
+            return current
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return None
+
+
+def protected_decoder_text(error: BaseException) -> str | None:
+    """Value-free text for a decode failure while payload protection is active.
+
+    Only structure is kept: sequences, the field path (map entries are named by
+    position) and the declared type. Decoder detail, constructor messages and
+    tracebacks can quote decrypted plaintext, so they are never included.
+    Returns ``None`` when protection is off or the error is not a decode failure.
+    """
+    if not diagnostics_protected():
+        return None
+    typed = decoder_diagnostic(error)
+    if typed is None:
+        return None
+    text = f"{typed.path}: expected {typed.expected}; the protected value is not shown"
+    if isinstance(error, PayloadTypeMismatch):
+        sequences = f"workflow sequence {int(error.workflow_sequence)}"
+        if error.history_sequence is not None:
+            sequences += f", history sequence {int(error.history_sequence)}"
+        text = f"PayloadTypeMismatch ({sequences}): {text}"
+    return text
+
+
 def exception_message(error: BaseException, *, fallback: str | None = None) -> str:
     """Keep useful diagnostic text; blank exceptions still need a valid report."""
+    if isinstance(error, TypedValueError | PayloadTypeMismatch):
+        protected = protected_decoder_text(error)
+        if protected is not None:
+            return protected
     message = str(error)
     return message if message.strip() else fallback or type(error).__name__
+
+
+def failure_stack_trace(error: BaseException) -> str:
+    """The chained traceback, or value-free decode text under payload protection."""
+    protected = protected_decoder_text(error)
+    if protected is not None:
+        return protected
+    return "".join(traceback.format_exception(type(error), error, error.__traceback__))
 
 
 _CLASSIFIED_CAUSE_DEPTH = 64

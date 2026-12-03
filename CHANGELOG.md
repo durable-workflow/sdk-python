@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- With payload protection enabled, failures sent to the Server no longer
+  include decoder or validation text that could quote decrypted payload
+  values. Previously a decoded value could reach the Server in plaintext
+  through a constructor or `__post_init__` message, the decoder detail, or a
+  traceback. This covered the `payload_type_mismatch` fault, typed activity
+  arguments, typed workflow, update and query inputs, and local and
+  supervised activities. Those failures now report only the field path, the
+  declared type and the sequences, for example
+  `card: expected Card; the protected value is not shown`. A dataclass
+  constructor error of any type is reported as that structural
+  `TypedValueError`. Without payload protection, diagnostics are unchanged.
+
 ## [2.34.1]
 
 ### Fixed

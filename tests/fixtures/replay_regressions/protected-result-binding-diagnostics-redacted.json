@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "protected-result-binding-diagnostics-redacted",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.protected-decode-diagnostics",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "protected_decode_diagnostics",
+        "reported": {
+          "reason": "payload_type_mismatch",
+          "sequence": 3,
+          "plaintext_in_failure": false,
+          "stack_trace": "PayloadTypeMismatch (workflow sequence 1, history sequence 3): activity result: expected Card; the protected value is not shown"
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "protected_decode_diagnostics",
+      "reported": {
+        "reason": "payload_type_mismatch",
+        "sequence": 3,
+        "plaintext_in_failure": false,
+        "stack_trace": "PayloadTypeMismatch (workflow sequence 1, history sequence 3): activity result: expected Card; the protected value is not shown"
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python 2.34.2 protected diagnostics",
+    "observation": "With payload protection, a protected activity result whose dataclass __post_init__ quotes the decrypted value must fault the task with only structural text. Python 2.34.1 reported the constructor message, carrying the decrypted value, in plaintext."
+  }
+}
