@@ -15,15 +15,36 @@ and the expected type but never the value.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import inspect
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 
 from .errors import TypedValueError
+
+# Set while a worker whose client uses payload protection runs a task. Decoded
+# values are then plaintext of protected payloads, so no diagnostic text that
+# could echo them may reach a failure sent to the server.
+_PROTECTED_DIAGNOSTICS: ContextVar[bool] = ContextVar("durable_workflow_protected_diagnostics", default=False)
+
+
+@contextlib.contextmanager
+def protected_diagnostics(active: bool) -> Iterator[None]:
+    """Mark the current context as handling protected payload plaintext."""
+    token = _PROTECTED_DIAGNOSTICS.set(bool(active) or _PROTECTED_DIAGNOSTICS.get())
+    try:
+        yield
+    finally:
+        _PROTECTED_DIAGNOSTICS.reset(token)
+
+
+def diagnostics_protected() -> bool:
+    return _PROTECTED_DIAGNOSTICS.get()
 
 _SCALARS: tuple[type, ...] = (str, int, float, bool, bytes)
 _PASS_THROUGH = (Any, object, inspect.Parameter.empty)
@@ -229,6 +250,12 @@ def _dataclass_from_payload(value: Any, cls: type, path: str) -> Any:
     except ValueError:
         # A __post_init__ check refused the decoded fields. Its message can
         # carry the values, so it is not repeated here.
+        raise TypedValueError(path, cls.__qualname__, "the dataclass refused the decoded fields") from None
+    except Exception:
+        if not diagnostics_protected():
+            raise
+        # With payload protection any constructor error can quote protected
+        # plaintext, so only the structural refusal is reported.
         raise TypedValueError(path, cls.__qualname__, "the dataclass refused the decoded fields") from None
 
 

@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -74,7 +75,9 @@ from ._failure_reporting import (
     REQUEST_BYTES,
     classify_activity_failure,
     exception_message,
+    failure_stack_trace,
     normalize_local_failure,
+    protected_decoder_text,
 )
 from ._payload_protection import (
     BoundPayloadProtection,
@@ -85,7 +88,7 @@ from ._payload_protection import (
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
-from ._typed_values import to_payload_value
+from ._typed_values import protected_diagnostics, to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .auth_composition import (
     AUTH_COMPOSITION_CONTRACT_SCHEMA,
@@ -280,6 +283,17 @@ class _RemoteActivityExecutionAborted(Exception):
 # Not Avro-encodable, so Client.fail_activity_task reports these details as
 # unencodable, exactly as for a direct activity whose details cannot encode.
 _UNENCODABLE_FAILURE_DETAILS = object()
+
+
+def _protected_diagnostics_scope(method: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R]]:
+    """Run a task method with value-free decode diagnostics if the client protects payloads."""
+
+    @functools.wraps(method)
+    async def wrapper(self: Worker, *args: Any, **kwargs: Any) -> _R:
+        with protected_diagnostics(isinstance(getattr(self.client, "_payload_protection", None), PayloadProtection)):
+            return await method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class _RemoteActivityApplicationFailure(Exception):
@@ -2137,6 +2151,7 @@ class Worker:
         self._status.registered()
         log.info("worker %s registered on %s", self.worker_id, self.task_queue)
 
+    @_protected_diagnostics_scope
     async def _run_workflow_task(self, task: dict[str, Any]) -> list[dict[str, Any]] | None:
         codec = task.get("payload_codec")
         try:
@@ -3250,7 +3265,8 @@ class Worker:
                 classification = classify_activity_failure(exc)
                 exception_type = classification.failure_type
                 callback_non_retryable = classification.non_retryable
-                message = str(classification.source).strip() or f"local activity failed with {exception_type}"
+                message = (protected_decoder_text(classification.source)
+                           or str(classification.source).strip() or f"local activity failed with {exception_type}")
                 try:
                     if len(exception_type.encode("utf-8")) > 255:
                         raise ValueError("local activity failure type exceeds the wire limit")
@@ -3478,7 +3494,9 @@ class Worker:
                     # application-controlled and go in the unscanned trace.
                     update_message = exc.task_failure_message()
                     update_failure_type = exc.task_failure_type
-                    update_stack_trace = f"before update {update_id!r}\n" + traceback.format_exc()
+                    update_stack_trace = protected_decoder_text(exc) or (
+                        f"before update {update_id!r}\n" + traceback.format_exc()
+                    )
                     mismatch["failure_reason"] = exc.reason
                     if exc.history_sequence is not None:
                         mismatch["failure_sequence"] = exc.history_sequence
@@ -3584,7 +3602,8 @@ class Worker:
             failure_details: dict[str, Any] = (
                 {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
             )
-            message = f"replay failed: {e}"
+            protected = protected_decoder_text(e)
+            message = f"replay failed: {protected or e}"
             failure_type = type(e).__name__
             if isinstance(e, PayloadTypeMismatch):
                 # Fenced task fault: the run waits for a compatible worker.
@@ -3605,7 +3624,9 @@ class Worker:
                     workflow_task_attempt=attempt,
                     message=message,
                     failure_type=failure_type,
-                    stack_trace=None if isinstance(e, NonDeterministicReplayError) else traceback.format_exc(),
+                    stack_trace=(
+                        None if isinstance(e, NonDeterministicReplayError) else protected or traceback.format_exc()
+                    ),
                     **failure_details,
                 )
             except Exception as fe:
@@ -4204,6 +4225,7 @@ class Worker:
             # An unconfirmed callback retains its capacity and never emits a
             # stop receipt, result or failure. Owner shutdown closes its channel.
 
+    @_protected_diagnostics_scope
     async def _run_activity_task(self, task: dict[str, Any]) -> str:
         authority = current_activity_authority.get()
         if authority is None and not activity_lease_renewal_supported(self.client):
@@ -4430,7 +4452,7 @@ class Worker:
             task_id, attempt_id, "activity failure", message=exception_message(classification.source),
             failure_type=classification.failure_type,
             failure_class=_exception_class_name(error), failure_code=_exception_code(error),
-            stack_trace="".join(traceback.format_exception(type(error), error, error.__traceback__)),
+            stack_trace=failure_stack_trace(error),
             **failure,
         )
         return "failed_non_retryable" if non_retryable else "failed"
@@ -4727,6 +4749,7 @@ class Worker:
 
         return await handler(context)
 
+    @_protected_diagnostics_scope
     async def _run_query_task(self, task: dict[str, Any], *, client: Client | None = None) -> str:
         client = client or self.client
         token = None
@@ -5402,6 +5425,7 @@ class Worker:
         finally:
             self._record_task_metrics("query", outcome, time.perf_counter() - task_start)
 
+    @_protected_diagnostics_scope
     async def _run_update_validation_task(self, task: dict[str, Any]) -> str:
         task_id = _string_or_none(task.get("update_validation_task_id"))
         attempt = task.get("update_validation_attempt", 1)

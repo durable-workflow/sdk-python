@@ -153,7 +153,13 @@ protected envelope and its public key ID without access to the key.
 
 Workflow IDs, type and command names, namespace, task queue, searchable fields,
 memo and application error text remain visible. Keep sensitive values out of
-these fields and logs. Heartbeat details, checkpoints, managed ingress and
+these fields and logs. When the SDK itself cannot decode a protected value into its
+declared type, the failure it sends shows only the field path, the declared
+type and the sequence numbers, for example
+`card: expected Card; the protected value is not shown`. Decoder detail,
+messages from dataclass constructors and `__post_init__`, and tracebacks are
+left out, because they can quote the decrypted value. A message your own code
+raises is still sent as written. Heartbeat details, checkpoints, managed ingress and
 server-side projections have separate contracts and lie outside this scope.
 For ambiguous responses to protected commands, retry the retained prepared
 command with its original request ID and envelope.

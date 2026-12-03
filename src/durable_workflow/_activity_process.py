@@ -20,14 +20,14 @@ import tempfile
 import threading
 import traceback
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, cast
 
 from . import serializer
-from ._failure_reporting import classify_activity_failure, exception_message
-from ._typed_values import to_payload_value
+from ._failure_reporting import classify_activity_failure, exception_message, protected_decoder_text
+from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .errors import ActivityCancelled
 from .interceptors import ActivityInterceptorContext, WorkerInterceptor
@@ -81,6 +81,9 @@ class CallbackInvocation:
     observability_supported: bool = False
     remote: bool = False
     execution_context: dict[str, Any] | None = None
+    # Captured from the creating worker task: the child must not report
+    # protected plaintext in decoder diagnostics either.
+    protected_diagnostics: bool = field(default_factory=diagnostics_protected)
 
     def serialize(self) -> bytes:
         try:
@@ -190,20 +193,22 @@ def _callback(directory: str, channel: socket.socket) -> None:
         if not isinstance(invocation, CallbackInvocation):
             raise TypeError("invalid callback invocation")
         channel.sendall(b"B")
-        try:
-            _write_payload(directory, "outcome", CallbackOutcome(value=asyncio.run(invoke(invocation))))
-        except BaseException as error:
-            code = getattr(error, "code", None)
-            classification = classify_activity_failure(error)
-            details, details_unencodable = _portable_failure_details(classification.details)
-            _write_payload(directory, "outcome", CallbackOutcome(failure=CallbackFailure(
-                message=exception_message(classification.source), failure_type=classification.failure_type,
-                failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
-                failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
-                stack_trace=traceback.format_exc(), non_retryable=classification.non_retryable,
-                cancelled=isinstance(error, ActivityCancelled),
-                details=details, details_unencodable=details_unencodable,
-            )))
+        with protected_diagnostics(invocation.protected_diagnostics):
+            try:
+                _write_payload(directory, "outcome", CallbackOutcome(value=asyncio.run(invoke(invocation))))
+            except BaseException as error:
+                code = getattr(error, "code", None)
+                classification = classify_activity_failure(error)
+                details, details_unencodable = _portable_failure_details(classification.details)
+                _write_payload(directory, "outcome", CallbackOutcome(failure=CallbackFailure(
+                    message=exception_message(classification.source), failure_type=classification.failure_type,
+                    failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
+                    failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
+                    stack_trace=protected_decoder_text(error) or traceback.format_exc(),
+                    non_retryable=classification.non_retryable,
+                    cancelled=isinstance(error, ActivityCancelled),
+                    details=details, details_unencodable=details_unencodable,
+                )))
     finally:
         channel.close()
 
