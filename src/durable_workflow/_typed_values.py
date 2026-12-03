@@ -411,4 +411,7 @@ def typed_method(fn: Callable[..., Any], skip: int) -> Callable[..., Any]:
 
         wrapper = typed_sync
     wrapper.__typed_workflow_method__ = fn
+    # The converter alone, so a caller can tell an argument that does not bind
+    # from an error raised by the method body.
+    wrapper.__typed_workflow_convert__ = convert
     return cast(Callable[..., Any], wrapper)

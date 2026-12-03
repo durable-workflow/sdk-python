@@ -6,6 +6,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A claimed update whose arguments do not decode, or do not bind to a
+  `typed=True` handler's annotations, now fails with
+  `exception_type: update_argument_decode_failed` and the fixed message "The
+  update arguments could not be decoded for the update handler. The update
+  was not applied." The handler does not run, and the workflow run continues.
+  The failure never includes the caller's value or the decoder's diagnostic.
+  Previously the failure type was the decoder's exception class, the message
+  quoted its diagnostic, and a typed binding failure was reported as
+  `update handler failed`.
+- Replaying an update that already succeeded no longer fails the workflow run:
+  - Recorded arguments that this worker cannot decode or bind to its handler
+    fault the workflow task with `reason: payload_type_mismatch` and the
+    history `sequence` of the update's `UpdateAccepted`. A recorded result
+    that cannot be decoded uses the sequence of its `UpdateCompleted`.
+  - A workflow class that no longer registers the update handler faults the
+    task with the new `UpdateHandlerUnavailable`
+    (`reason: update_handler_unavailable`) at the same sequence.
+  - Both faults use fixed failure text and leave the run open for a
+    compatible worker. The update name and decoder detail go in the stack
+    trace, which is value-free under payload protection.
+  - A handler that now raises, returns a result that cannot be encoded, or
+    returns a different result from the recorded one raises
+    `NonDeterministicReplayError` with
+    `reason: recorded_command_detail_mismatch`, which blocks replay until the
+    run is repaired. `NonDeterministicReplayError.reason` is new and is `None`
+    for other mismatches.
+  - Previously each of these cases completed the task with a `fail_workflow`
+    command, apart from undecodable arguments, which sent an untyped replay
+    failure.
+  - A newly claimed update whose earlier committed update cannot be replayed
+    now faults the workflow task instead of failing the new update.
+- `workflow.replay()` now raises `PayloadTypeMismatch` (with
+  `recorded="update_arguments"`) for committed update arguments that do not
+  decode. The `WorkflowPayloadDecodeError` that it used to raise is now the
+  `__cause__`.
+- Committed update arguments in a payload codec that this worker does not
+  support now fault the workflow task with `payload_type_mismatch`, and the
+  run waits for a compatible worker. Previously the run was held for operator
+  repair. Waiting is right for a codec or protection key that a newer or
+  differently keyed worker wrote. A history in a legacy codec that no current
+  worker can decode keeps retrying instead of being held for repair.
+
 ## [2.36.0]
 
 ### Changed

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "committed-update-handler-unavailable-faults-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.update-decode-recovery",
+    "input": [
+      "missing_handler"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "update_decode_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "UpdateHandlerUnavailable",
+          "reason": "update_handler_unavailable",
+          "sequence": 7,
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "update_decode_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "UpdateHandlerUnavailable",
+        "reason": "update_handler_unavailable",
+        "sequence": 7,
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/.github#548",
+    "observation": "A replacement worker that registers no handler for a committed successful update must fault the workflow task with update_handler_unavailable and the history sequence of that update's UpdateAccepted, leaving the run open. Python 2.36.0 completed the task with a fail_workflow command for an unknown update instead."
+  }
+}

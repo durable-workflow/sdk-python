@@ -133,6 +133,7 @@ from .errors import (
     ServerError,
     TypedValueError,
     Unauthorized,
+    UpdateHandlerUnavailable,
     UpdateRejected,
     UpdateValidationFailed,
     WorkflowEntryArgumentsMismatchError,
@@ -3602,13 +3603,15 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                 )
-            except (NonDeterministicReplayError, PayloadTypeMismatch) as exc:
+            except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable) as exc:
                 log.exception("workflow update task %s replay failed for run %s", task_id, run_id)
                 mismatch: dict[str, Any] = {}
                 update_message = f"workflow replay failed before update {update_id!r}: {exc}"
                 update_failure_type = type(exc).__name__
                 update_stack_trace: str | None = None
-                if isinstance(exc, PayloadTypeMismatch):
+                if isinstance(exc, NonDeterministicReplayError) and exc.reason is not None:
+                    mismatch["failure_reason"] = exc.reason
+                if isinstance(exc, PayloadTypeMismatch | UpdateHandlerUnavailable):
                     # Fixed text only; the update ID and binding details are
                     # application-controlled and go in the unscanned trace.
                     update_message = exc.task_failure_message()
@@ -3719,12 +3722,15 @@ class Worker:
                 return None
             log.exception("replay failed")
             failure_details: dict[str, Any] = (
-                {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
+                {"failure_reason": e.reason}
+                if isinstance(e, WorkflowEntryArgumentsMismatchError)
+                or isinstance(e, NonDeterministicReplayError) and e.reason is not None
+                else {}
             )
             protected = protected_decoder_text(e)
             message = f"replay failed: {protected or e}"
             failure_type = type(e).__name__
-            if isinstance(e, PayloadTypeMismatch):
+            if isinstance(e, PayloadTypeMismatch | UpdateHandlerUnavailable):
                 # Fenced task fault: the run waits for a compatible worker.
                 # Servers scan the failure type and message for replay-block
                 # phrases and would hold the run for repair instead of an

@@ -86,6 +86,7 @@ from .errors import (
     ReplayClockUnavailable,
     SagaCompensationFailed,
     TypedValueError,
+    UpdateHandlerUnavailable,
     WorkflowCancelled,
     WorkflowEntryArgumentsMismatchError,
     WorkflowPayloadDecodeError,
@@ -193,6 +194,21 @@ def _invoke_workflow_handler(
     handler: Callable[..., Any], args: list[Any], cls: type, method: str, *, allow_async: bool = False,
 ) -> Any:
     return _validate_workflow_handler_result(handler(*args), cls, method, allow_async=allow_async)
+
+
+def _bind_handler_arguments(handler: Callable[..., Any], args: list[Any]) -> tuple[Callable[..., Any], list[Any]]:
+    """Convert a typed handler's arguments before calling it.
+
+    Returns the undecorated bound method and its converted arguments, so a
+    :class:`TypedValueError` raised here means the arguments do not bind, never
+    that the handler body failed. Untyped handlers are returned unchanged.
+    """
+    convert = getattr(handler, "__typed_workflow_convert__", None)
+    original = getattr(handler, "__typed_workflow_method__", None)
+    owner = getattr(handler, "__self__", None)
+    if convert is None or original is None or owner is None:
+        return handler, list(args)
+    return original.__get__(owner), convert(tuple(args))
 
 
 def _validate_workflow_handler_result(result: Any, cls: type, method: str, *, allow_async: bool = False) -> Any:
@@ -3679,6 +3695,48 @@ class _PendingReceiver:
     condition_wait_id: str | None = None
     after_cancellation_delivery: bool = False
     receipt_sequence: int | None = None
+    update: _RecordedUpdate | None = None
+
+
+@dataclass(frozen=True)
+class _RecordedUpdate:
+    """A committed successful update, which replay must reproduce."""
+
+    workflow_sequence: int
+    #: History sequence of the update's ``UpdateAccepted`` (``UpdateApplied`` when absent).
+    receipt_history_sequence: int | None
+    completion: Mapping[str, Any] | None = None
+    completion_history_sequence: int | None = None
+
+
+def _history_row_sequence(event: Mapping[str, Any]) -> int | None:
+    """A history row's valid signed 64-bit sequence, or ``None``."""
+    candidate = event.get("sequence")
+    return candidate if type(candidate) is int and 0 < candidate <= 2**63 - 1 else None
+
+
+def _committed_update_rows(
+    events: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, tuple[Mapping[str, Any], int | None]]]:
+    """Index each update's ``UpdateAccepted`` sequence and ``UpdateCompleted`` row by update ID."""
+    receipts: dict[str, int] = {}
+    completions: dict[str, tuple[Mapping[str, Any], int | None]] = {}
+    for event in events:
+        kind = _history_event_type(event)
+        if kind not in ("UpdateAccepted", "update_accepted", "UpdateCompleted", "update_completed"):
+            continue
+        payload = event.get("payload")
+        update_id = payload.get("update_id") if isinstance(payload, Mapping) else None
+        if not isinstance(update_id, str) or not update_id:
+            continue
+        assert isinstance(payload, Mapping)
+        if kind in ("UpdateAccepted", "update_accepted"):
+            sequence = _history_row_sequence(event)
+            if sequence is not None:
+                receipts.setdefault(update_id, sequence)
+        else:
+            completions.setdefault(update_id, (payload, _history_row_sequence(event)))
+    return receipts, completions
 
 
 @dataclass(frozen=True)
@@ -4247,7 +4305,7 @@ def apply_update(
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
         )
-    except (NonDeterministicReplayError, PayloadTypeMismatch):
+    except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable):
         raise
     except Exception as exc:
         return _fail_update_from_exception(
@@ -4293,7 +4351,8 @@ def apply_update(
             payload_protection=payload_protection,
         )
     except Exception as exc:
-        return _fail_update_from_exception(update_id, "update argument decode failed", exc)
+        state.outcome.close()
+        return _update_argument_decode_failed(update_id, exc)
 
     update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
     method_name = update_registry.get(update_name)
@@ -4313,9 +4372,13 @@ def apply_update(
         )
 
     try:
+        try:
+            bound, args = _bind_handler_arguments(handler, args)
+        except TypedValueError as exc:
+            return _update_argument_decode_failed(update_id, exc)
         if state.outcome._lifetime is not None:
             state.outcome._lifetime.logger._set_replaying(False)
-        result = _invoke_workflow_handler(handler, args, workflow_cls, method_name)
+        result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
         return CompleteUpdate(update_id=update_id, result=deepcopy(result))
     except Exception as exc:
         return _fail_update_from_exception(update_id, "update handler failed", exc)
@@ -4499,6 +4562,32 @@ def _accepted_update_payload(
         if payload.get("update_id") == update_id:
             return payload
     return None
+
+
+#: ``exception_type`` of a claimed update whose arguments do not decode or bind.
+UPDATE_ARGUMENT_DECODE_FAILED = "update_argument_decode_failed"
+_UPDATE_ARGUMENT_DECODE_FAILED_MESSAGE = (
+    "The update arguments could not be decoded for the update handler. The update was not applied."
+)
+
+
+def _update_argument_decode_failed(update_id: str, exc: Exception) -> FailUpdate:
+    """Fail a claimed update whose arguments are caller input that does not decode.
+
+    The message is fixed SDK text: it never carries the caller's value or the
+    decoder's diagnostic, which can quote it, so it stays value-free under
+    payload protection. The workflow task completes and the run continues.
+    """
+    _REPLAY_LOGGER.warning(
+        "update %s arguments could not be decoded (%s); failing the update",
+        update_id, type(exc).__name__,
+    )
+    return FailUpdate(
+        update_id=update_id,
+        message=_UPDATE_ARGUMENT_DECODE_FAILED_MESSAGE,
+        exception_type=UPDATE_ARGUMENT_DECODE_FAILED,
+        exception_class=_exception_class_name(exc),
+    )
 
 
 def _fail_update_from_exception(update_id: str, prefix: str, exc: Exception) -> FailUpdate:
@@ -5371,6 +5460,20 @@ def _command_diagnostic_shape(command: Any) -> str:
     if isinstance(command, SignalExternalWorkflow):
         return f"{shape}:{command.workflow_id}/{command.signal_name}"
     return shape
+
+
+RECORDED_COMMAND_DETAIL_MISMATCH = "recorded_command_detail_mismatch"
+
+
+def _recorded_update_mismatch(recorded: _RecordedUpdate, cause: str) -> NonDeterministicReplayError:
+    """A recorded successful update that replay no longer reproduces; this blocks replay."""
+    return NonDeterministicReplayError(
+        recorded.workflow_sequence,
+        "a different update outcome",
+        ["UpdateApplied", "UpdateCompleted"],
+        detail=f"{RECORDED_COMMAND_DETAIL_MISMATCH}: {cause} for a recorded successful update.",
+        reason=RECORDED_COMMAND_DETAIL_MISMATCH,
+    )
 
 
 def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
@@ -6631,6 +6734,7 @@ def _replay_state(
         return bindings
 
     receiver_condition_wait_ids = _receiver_condition_wait_bindings()
+    committed_update_receipts, committed_update_completions = _committed_update_rows(retained_events)
 
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
@@ -6953,13 +7057,22 @@ def _replay_state(
                     condition_wait_id = condition_wait_ids_by_sequence.get(workflow_sequence)
                 else:
                     condition_wait_id = None
-                pending_receivers.append(_PendingReceiver(
-                    history_index=event_index,
-                    result_index=len(resolved_results),
-                    selection_marker_index=len(selection_markers),
-                    kind="update",
-                    name=update_name,
-                    args=_decode_receiver_args(
+                applied_update_id = payload.get("update_id")
+                completion = (
+                    committed_update_completions.get(applied_update_id)
+                    if isinstance(applied_update_id, str) else None
+                )
+                recorded_update = _RecordedUpdate(
+                    workflow_sequence=workflow_sequence if workflow_sequence is not None else 0,
+                    receipt_history_sequence=(
+                        committed_update_receipts.get(applied_update_id)
+                        if isinstance(applied_update_id, str) else None
+                    ) or _history_row_sequence(ev),
+                    completion=completion[0] if completion is not None else None,
+                    completion_history_sequence=completion[1] if completion is not None else None,
+                )
+                try:
+                    update_args = _decode_receiver_args(
                         ev,
                         receiver_kind="update",
                         receiver_name=update_name,
@@ -6969,12 +7082,27 @@ def _replay_state(
                         external_storage=external_storage,
                         external_storage_cache=external_storage_cache,
                         payload_protection=payload_protection,
-                    ),
+                    )
+                except WorkflowPayloadDecodeError as error:
+                    # Committed history this worker cannot decode: a fenced task
+                    # fault that leaves the run open for a compatible worker.
+                    raise PayloadTypeMismatch(
+                        recorded_update.workflow_sequence, recorded_update.receipt_history_sequence, error,
+                        recorded="update_arguments",
+                    ) from error
+                pending_receivers.append(_PendingReceiver(
+                    history_index=event_index,
+                    result_index=len(resolved_results),
+                    selection_marker_index=len(selection_markers),
+                    kind="update",
+                    name=update_name,
+                    args=update_args,
                     condition_wait_id=condition_wait_id,
                     receipt_sequence=receipt_sequence,
                     after_cancellation_delivery=(
                         cancellation.delivery_index is not None and event_index > cancellation.delivery_index
                     ),
+                    update=recorded_update,
                 ))
 
     resolved_results, recorded_steps = _reorder_completed_parallel_groups(
@@ -6999,16 +7127,67 @@ def _replay_state(
             if method_name is None:
                 return
         else:
-            method_name = update_registry.get(receiver.name)
-            if method_name is None:
-                raise TypeError(f"unknown update {receiver.name!r} in workflow history")
+            _replay_committed_update(receiver)
+            return
         handler = getattr(instance, method_name, None)
         if handler is None:
-            if receiver.kind == "signal":
-                return
-            raise TypeError(f"update handler {receiver.name!r} is not available")
+            return
         _set_replaying(True)
         _invoke_workflow_handler(handler, receiver.args, workflow_cls, method_name)
+
+    def _replay_committed_update(receiver: _PendingReceiver) -> None:
+        """Reproduce a recorded successful update, or fault the workflow task.
+
+        A missing handler is a worker incompatibility and arguments that no
+        longer decode are a payload mismatch; both leave the run open for a
+        compatible worker. A handler that now fails, or whose result cannot be
+        encoded or differs from the recorded one, is a replay-blocking
+        ``recorded_command_detail_mismatch``.
+        """
+        recorded = receiver.update or _RecordedUpdate(workflow_sequence=0, receipt_history_sequence=None)
+        method_name = update_registry.get(receiver.name)
+        handler = getattr(instance, method_name, None) if method_name is not None else None
+        if handler is None:
+            raise UpdateHandlerUnavailable(
+                receiver.name, recorded.workflow_sequence, recorded.receipt_history_sequence,
+            )
+        assert method_name is not None
+        try:
+            bound, args = _bind_handler_arguments(handler, receiver.args)
+        except TypedValueError as error:
+            raise PayloadTypeMismatch(
+                recorded.workflow_sequence, recorded.receipt_history_sequence, error, recorded="update_arguments",
+            ) from error
+        _set_replaying(True)
+        try:
+            result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
+        except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, InvalidWorkflowDefinition):
+            raise
+        except Exception as error:
+            raise _recorded_update_mismatch(recorded, "the update handler failed") from error
+        try:
+            current = serializer.decode(
+                serializer.encode(to_payload_value(result), size_warning=None), codec=serializer.AVRO_CODEC,
+            )
+        except Exception as error:
+            raise _recorded_update_mismatch(recorded, "the update result cannot be encoded") from error
+        completion = recorded.completion
+        if completion is None or "result" not in completion:
+            return
+        try:
+            expected = serializer.decode_envelope(
+                completion["result"],
+                codec=cast(str | None, completion.get("payload_codec", payload_codec)),
+                external_storage=external_storage,
+                external_storage_cache=external_storage_cache,
+                protection=payload_protection.bind("update_result") if payload_protection else None,
+            )
+        except Exception as error:
+            raise PayloadTypeMismatch(
+                recorded.workflow_sequence, recorded.completion_history_sequence, error, recorded="update_result",
+            ) from error
+        if expected != current:
+            raise _recorded_update_mismatch(recorded, "the update returned a different result")
 
     def _receiver_due(receiver: _PendingReceiver, *, before_consuming_result: bool) -> bool:
         if receiver.after_cancellation_delivery and not cancellation_consumed:
@@ -7296,7 +7475,7 @@ def _replay_state(
         _refresh_replay_logging()
         with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
             gen = entry(ctx, *start_input)
-    except NonDeterministicReplayError:
+    except (NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable):
         raise
     except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
         raise
@@ -9620,13 +9799,13 @@ def _replay_state(
         except Exception as exc:
             if isinstance(exc, (
                 NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
-                PayloadTypeMismatch,
+                PayloadTypeMismatch, UpdateHandlerUnavailable,
             )):
                 raise
             return _state(pending + [_fail_workflow_from_exception(exc)])
-    except PayloadTypeMismatch:
-        # A recorded result that cannot bind faults the workflow task; it is
-        # never a workflow failure (sdk-python#421).
+    except (PayloadTypeMismatch, UpdateHandlerUnavailable):
+        # A recorded value that cannot bind, or a committed update without its
+        # handler, faults the workflow task; it is never a workflow failure.
         raise
     except NonDeterministicReplayError as exc:
         if matching_yield and exc.workflow_source is None:

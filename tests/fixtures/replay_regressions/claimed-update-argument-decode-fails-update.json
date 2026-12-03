@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "claimed-update-argument-decode-fails-update",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.update-decode-recovery",
+    "input": [
+      "claimed_input"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "update_decode_recovery",
+        "reported": {
+          "endpoint": "complete",
+          "command": "fail_update",
+          "exception_type": "update_argument_decode_failed",
+          "message": "The update arguments could not be decoded for the update handler. The update was not applied."
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "update_decode_recovery",
+      "reported": {
+        "endpoint": "complete",
+        "command": "fail_update",
+        "exception_type": "update_argument_decode_failed",
+        "message": "The update arguments could not be decoded for the update handler. The update was not applied."
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/.github#548",
+    "observation": "A newly claimed update whose argument does not bind to the handler's declared type is caller input: the worker completes the workflow task with one fail_update carrying exception_type update_argument_decode_failed and fixed SDK text, and the run continues. Python 2.36.0 sent the TypedValueError class name and the decoder diagnostic as the failure type and message."
+  }
+}
