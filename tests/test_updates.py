@@ -7,7 +7,7 @@ import pytest
 
 from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
 from durable_workflow._payload_protection import NamespacePayloadProtection
-from durable_workflow.errors import UpdateRejected, WorkflowPayloadDecodeError
+from durable_workflow.errors import PayloadTypeMismatch, UpdateRejected, WorkflowPayloadDecodeError
 from durable_workflow.workflow import (
     CompleteUpdate,
     FailUpdate,
@@ -415,8 +415,13 @@ class TestUpdateApplicationReplay:
             },
         ]
 
-        with pytest.raises(WorkflowPayloadDecodeError, match="unsupported_payload_codec"):
+        # Committed update arguments this worker cannot decode fault the task
+        # with payload_type_mismatch; the decode error is the cause.
+        with pytest.raises(PayloadTypeMismatch) as exc_info:
             replay(StatefulUpdateReceiver, history, [])
+        assert exc_info.value.recorded == "update_arguments"
+        assert isinstance(exc_info.value.__cause__, WorkflowPayloadDecodeError)
+        assert "unsupported_payload_codec" in str(exc_info.value.__cause__)
 
     def test_replay_update_payload_decode_failure_logs_workflow_context(
         self, caplog: pytest.LogCaptureFixture
@@ -436,11 +441,13 @@ class TestUpdateApplicationReplay:
 
         with (
             caplog.at_level(logging.ERROR, logger="durable_workflow.workflow.replay"),
-            pytest.raises(WorkflowPayloadDecodeError) as exc_info,
+            pytest.raises(PayloadTypeMismatch) as exc_info,
         ):
             replay(StatefulUpdateReceiver, history, [], workflow_id="wf-2", run_id="run-2", payload_codec="avro")
 
-        err = exc_info.value
+        assert exc_info.value.reason == "payload_type_mismatch"
+        err = exc_info.value.__cause__
+        assert isinstance(err, WorkflowPayloadDecodeError)
         assert err.workflow_id == "wf-2"
         assert err.run_id == "run-2"
         assert err.event_id == "evt-8"
@@ -482,7 +489,11 @@ class TestUpdateApplicationReplay:
             payload_codec="avro",
         )
 
+        # Caller input that does not decode fails the update with fixed text.
         assert isinstance(command, FailUpdate)
         assert command.update_id == "upd-bad"
-        assert command.exception_type == "WorkflowPayloadDecodeError"
-        assert "update 'increment' payload decode failed" in command.message
+        assert command.exception_type == "update_argument_decode_failed"
+        assert command.exception_class == "durable_workflow.errors.WorkflowPayloadDecodeError"
+        assert command.message == (
+            "The update arguments could not be decoded for the update handler. The update was not applied."
+        )

@@ -30,7 +30,8 @@ class GroupAfterSelection:
 class GroupAfterUpdate:
     @workflow.update("report")
     def report(self, *_: Any) -> dict[str, str]:
-        return {"compensating": "failed"}
+        # Replay reproduces the update's recorded result in the captured history.
+        return {"compensating": "fail-m0"}
 
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
         with suppress(ActivityFailed):

@@ -18,7 +18,7 @@ https://github.com/temporalio/sdk-python/issues/1292.
 
 from __future__ import annotations
 
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from .cancellation import CancellationContext, ScopedCancellationContext
 
@@ -891,6 +891,7 @@ class NonDeterministicReplayError(DurableWorkflowError):
         recorded_event_types: list[str],
         *,
         detail: str | None = None,
+        reason: str | None = None,
     ) -> None:
         message = (
             f"workflow history at workflow sequence {workflow_sequence} recorded "
@@ -906,6 +907,9 @@ class NonDeterministicReplayError(DurableWorkflowError):
         self.workflow_sequence = workflow_sequence
         self.expected_shape = expected_shape
         self.recorded_event_types = list(recorded_event_types)
+        #: The workflow-task failure reason, when the mismatch has a typed one
+        #: (for example ``recorded_command_detail_mismatch``). It blocks replay.
+        self.reason = reason
         self.workflow_source: WorkflowSourceLocation | None = None
 
     def __str__(self) -> str:
@@ -1380,13 +1384,36 @@ class PayloadTypeMismatch(DurableWorkflowError):
     #: The reported workflow-task failure type. Fixed SDK text, never a class name.
     task_failure_type = "PayloadTypeMismatch"
 
-    def __init__(self, workflow_sequence: int, history_sequence: int | None, error: BaseException) -> None:
-        super().__init__(
-            f"the recorded result for workflow sequence {workflow_sequence} cannot bind to its declared "
-            f"result type: {error}. Run this workflow on a build whose result_type accepts the recorded value."
-        )
+    def __init__(
+        self,
+        workflow_sequence: int,
+        history_sequence: int | None,
+        error: BaseException,
+        *,
+        recorded: Literal["result", "update_arguments", "update_result"] = "result",
+    ) -> None:
+        if recorded == "update_arguments":
+            text = (
+                f"the recorded arguments of the successful update at workflow sequence {workflow_sequence} cannot "
+                f"be decoded for its update handler: {error}. Run this workflow on a build whose update handler "
+                "accepts the recorded arguments."
+            )
+        elif recorded == "update_result":
+            text = (
+                f"the recorded result of the successful update at workflow sequence {workflow_sequence} cannot "
+                f"be decoded: {error}. Run this workflow on a worker that can decode the recorded result."
+            )
+        else:
+            text = (
+                f"the recorded result for workflow sequence {workflow_sequence} cannot bind to its declared "
+                f"result type: {error}. Run this workflow on a build whose result_type accepts the recorded value."
+            )
+        super().__init__(text)
         self.workflow_sequence = workflow_sequence
         self.history_sequence = history_sequence
+        #: Which recorded value failed: an operation ``result``, the arguments
+        #: of a committed successful update, or that update's recorded result.
+        self.recorded = recorded
 
     def task_failure_message(self) -> str:
         """The workflow-task failure message: fixed SDK text and integer sequences only.
@@ -1396,10 +1423,59 @@ class PayloadTypeMismatch(DurableWorkflowError):
         field paths and decoder text are application-controlled, so they go
         in the failure's stack trace, which is not scanned, never here.
         """
+        if self.recorded == "update_arguments":
+            return (
+                f"The recorded arguments of the successful update at workflow sequence {int(self.workflow_sequence)} "
+                "cannot be decoded for the update handler of this worker. A worker whose update handler accepts "
+                "the recorded arguments can resume the run."
+            )
+        if self.recorded == "update_result":
+            return (
+                f"The recorded result of the successful update at workflow sequence {int(self.workflow_sequence)} "
+                "cannot be decoded by this worker. A worker that can decode the recorded result can resume the run."
+            )
         return (
             f"The recorded result for workflow sequence {int(self.workflow_sequence)} cannot bind to the "
             "declared result type of this worker. A worker whose declared type accepts the recorded value "
             "can resume the run."
+        )
+
+
+class UpdateHandlerUnavailable(DurableWorkflowError):
+    """A committed successful update has no registered handler; the workflow task faults.
+
+    Raised by the replayer when history records ``UpdateApplied`` for an
+    update name that this worker's workflow class does not register. This is
+    a worker incompatibility, such as a deployment missing the handler, not
+    nondeterminism. The worker reports a fenced workflow-task failure with
+    ``reason`` and the history ``sequence`` of the update's ``UpdateAccepted``
+    event. The failure does not block replay, so the run stays open for a
+    worker that registers the handler.
+    """
+
+    reason = "update_handler_unavailable"
+    #: The reported workflow-task failure type. Fixed SDK text, never a class name.
+    task_failure_type = "UpdateHandlerUnavailable"
+
+    def __init__(self, update_name: str, workflow_sequence: int, history_sequence: int | None) -> None:
+        super().__init__(
+            f"workflow history records a successful update {update_name!r} at workflow sequence "
+            f"{workflow_sequence}, but this worker registers no handler for it. Run this workflow on a build "
+            "that registers the update handler."
+        )
+        self.update_name = update_name
+        self.workflow_sequence = workflow_sequence
+        self.history_sequence = history_sequence
+
+    def task_failure_message(self) -> str:
+        """The workflow-task failure message: fixed SDK text and integer sequences only.
+
+        The update name is application-controlled, so it goes in the failure's
+        stack trace, never here.
+        """
+        return (
+            f"The recorded successful update at workflow sequence {int(self.workflow_sequence)} has no handler "
+            "registered on this worker. A worker that registers the update handler can resume the run."
         )
 
 

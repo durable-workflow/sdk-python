@@ -62,8 +62,13 @@ def protected_decoder_text(error: BaseException) -> str | None:
         return None
     typed = decoder_diagnostic(error)
     if typed is None:
-        return None
-    text = f"{typed.path}: expected {typed.expected}; the protected value is not shown"
+        if not isinstance(error, PayloadTypeMismatch):
+            return None
+        # An envelope that does not decode: name the failing decoder only.
+        cause = error.__cause__
+        text = f"{type(cause).__name__ if cause is not None else 'decode failure'}; the protected value is not shown"
+    else:
+        text = f"{typed.path}: expected {typed.expected}; the protected value is not shown"
     if isinstance(error, PayloadTypeMismatch):
         sequences = f"workflow sequence {int(error.workflow_sequence)}"
         if error.history_sequence is not None:
