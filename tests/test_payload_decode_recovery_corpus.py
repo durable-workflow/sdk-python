@@ -658,3 +658,16 @@ async def test_a_runtime_reference_that_fails_verification_faults_at_its_event(c
     ((_, path, report),) = await claim(3)
     assert path.endswith("/complete")
     assert [command["type"] for command in report["commands"]] == ["start_timer"]
+
+
+async def observe_corpus_case(case_id: str) -> dict[str, Any]:
+    """Regression-corpus runner: the worker's report for one shared case at its fault checkpoint."""
+    entry = case(case_id)
+    recorded = [row for row in adapter_history(entry) if row["sequence"] <= entry["fault_checkpoint_sequence"]]
+    faulting, storage = faulting_setup(entry)
+    (fault,) = await run_task(entry, faulting, recorded, task_id="task-corpus", attempt=1,
+                              worker_id=f"corpus-{case_id}-{next(_WORKER_IDS)}", storage=storage)
+    failure = json.loads(fault.content)["failure"]
+    return {"endpoint": fault.url.path.rsplit("/", 1)[-1], "type": failure["type"], "reason": failure["reason"],
+            "sequence": failure.get("sequence"), "codec_error": failure.get("codec_error"),
+            "fail_workflow_sent": "fail_workflow" in fault.content.decode()}

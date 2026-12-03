@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "external-payload-sha256-mismatch-faults-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.payload-decode-recovery",
+    "input": [
+      "external_payload"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "payload_decode_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "PayloadTypeMismatch",
+          "reason": "payload_type_mismatch",
+          "sequence": 5,
+          "codec_error": "external_payload_sha256_mismatch",
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "payload_decode_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "PayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "codec_error": "external_payload_sha256_mismatch",
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#446",
+    "observation": "An external activity result whose stored object no longer matches its recorded SHA-256 must fault the workflow task with payload_type_mismatch, the ActivityCompleted history sequence and codec_error external_payload_sha256_mismatch, leaving the run open for the restored object. Python 2.38.0 sent an untyped 'replay failed' ExternalPayloadIntegrityError that Native holds for repair."
+  }
+}

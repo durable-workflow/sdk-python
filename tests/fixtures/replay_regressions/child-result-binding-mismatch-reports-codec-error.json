@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "child-result-binding-mismatch-reports-codec-error",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.payload-decode-recovery",
+    "input": [
+      "child_result"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "payload_decode_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "PayloadTypeMismatch",
+          "reason": "payload_type_mismatch",
+          "sequence": 5,
+          "codec_error": "value_kind_mismatch",
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "payload_decode_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "PayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "codec_error": "value_kind_mismatch",
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#446",
+    "observation": "A recorded child-workflow result that does not bind to the declared result_type must fault the workflow task with payload_type_mismatch, the ChildRunCompleted history sequence and codec_error value_kind_mismatch. Python 2.38.0 omitted failure.codec_error."
+  }
+}
