@@ -4384,8 +4384,8 @@ class Client:
         task_queue: str,
         workflow_id: str,
         input: list[Any] | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         duplicate_policy: str | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
@@ -4417,7 +4417,9 @@ class Client:
         ``run`` method; the SDK encodes the list with the default payload
         codec (Avro). ``execution_timeout_seconds`` covers the entire workflow
         execution across all runs (including continue-as-new), while
-        ``run_timeout_seconds`` applies to this single run only.
+        ``run_timeout_seconds`` applies to this single run only. Both default
+        to ``None`` and are omitted from the request. A Server with configured
+        namespace time limits can still set the effective deadlines.
 
         ``memo`` and ``search_attributes`` attach operator-facing metadata to
         the instance; see the main docs site for the key/value rules.
@@ -4447,9 +4449,11 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             ),
-            "execution_timeout_seconds": execution_timeout_seconds,
-            "run_timeout_seconds": run_timeout_seconds,
         }
+        if execution_timeout_seconds is not None:
+            body["execution_timeout_seconds"] = execution_timeout_seconds
+        if run_timeout_seconds is not None:
+            body["run_timeout_seconds"] = run_timeout_seconds
         if duplicate_policy is not None:
             body["duplicate_policy"] = duplicate_policy
         if memo is not None:
@@ -5576,8 +5580,8 @@ class Client:
         request_id: str | None = None,
         duplicate_policy: str | None = None,
         closed_run_policy: str | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
         business_key: str | None = None,
@@ -5611,6 +5615,10 @@ class Client:
         ``workflow_type`` must be the instance's type and ``task_queue`` the
         open run's queue. ``signal_args`` are the signal's arguments, encoded
         like :meth:`signal_workflow`'s ``args``.
+
+        Execution and run timeouts default to ``None`` and are omitted from
+        the request. A Server with configured namespace time limits can still
+        set the effective deadlines on a new run.
 
         ``request_id`` is the signal's command key (1-255 opaque,
         case-sensitive characters). When omitted the client generates
@@ -5675,8 +5683,8 @@ class Client:
         signal_args: list[Any] | None = None,
         duplicate_policy: str | None = None,
         closed_run_policy: str | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
         business_key: str | None = None,
@@ -5695,8 +5703,6 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             ),
-            "execution_timeout_seconds": execution_timeout_seconds,
-            "run_timeout_seconds": run_timeout_seconds,
             "request_id": key,
         }
         if signal_args or self._payload_protection is not None:
@@ -5707,6 +5713,8 @@ class Client:
                 signal_name=signal_name,
             )
         optional: dict[str, Any] = {
+            "execution_timeout_seconds": execution_timeout_seconds,
+            "run_timeout_seconds": run_timeout_seconds,
             "duplicate_policy": duplicate_policy,
             "closed_run_policy": closed_run_policy,
             "memo": memo,
@@ -5741,6 +5749,7 @@ class Client:
         Takes the options from :meth:`signal_with_start`. Save the returned
         record and send it with :meth:`send_prepared_command` so retries use
         the original request key, both inputs, and the same start options.
+        The prepared request includes timeouts only when you supply values.
         """
         if self._payload_protection is None:
             raise PayloadProtectionError("payload_protection_required")

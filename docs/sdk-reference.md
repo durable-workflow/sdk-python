@@ -131,6 +131,19 @@ For a fuller deployable example, see
 [`examples/order_processing`](https://github.com/durable-workflow/sdk-python/tree/main/examples/order_processing), which runs a
 multi-activity order workflow against a local server with Docker Compose.
 
+### Workflow deadlines
+
+`execution_timeout_seconds` bounds the full execution, including runs created
+by continue-as-new. `run_timeout_seconds` bounds one run. On both the async and
+sync clients, `start_workflow()`, `signal_with_start()` and
+`prepare_signal_with_start()` omit each timeout when its value is `None`. A
+workflow can wait indefinitely when neither the caller nor the Server sets a
+deadline. A Server with namespace timeout limits can apply them to omitted
+values and cap explicit ones. To keep the former one-hour execution and
+ten-minute run limits, pass `execution_timeout_seconds=3600` and
+`run_timeout_seconds=600` explicitly. Sending a command prepared before the
+upgrade keeps its saved options.
+
 ## Inspect a run's activities (unreleased)
 
 Read a run's activities alongside its description, without parsing raw history:
