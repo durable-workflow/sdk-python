@@ -203,6 +203,11 @@ def from_payload_value(value: Any, annotation: Any, path: str = "value") -> Any:
         return [from_payload_value(item, item_type, f"{path}[{index}]") for index, item in enumerate(value)]
 
     if annotation is dict or origin is dict:
+        if isinstance(value, list) and not value:
+            # An ordinary empty PHP array travels as an empty Avro list, so a
+            # declared map reads an empty list as an empty map. A nonempty list
+            # is still refused below.
+            return {}
         if not isinstance(value, dict):
             raise TypedValueError(path, _type_name(annotation), f"got {_json_kind(value)}")
         _, item_type = get_args(annotation) or (str, Any)
