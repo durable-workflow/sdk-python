@@ -113,6 +113,20 @@ def test_timeline_is_integer_milliseconds_from_one_origin() -> None:
         harness.timeline(10.0, claim=None)
 
 
+@pytest.mark.parametrize(("status_reason", "observed_at"), [("lease_expired", 10.0), ("attempt_closed", 11.0)])
+def test_expiry_observation_requires_a_durable_retry_of_the_original_attempt(
+    status_reason: str, observed_at: float,
+) -> None:
+    claim = {"activity_attempt_id": "original", "activity_execution_id": "activity"}
+    retry = {**claim, "failure_reason": "lease_expired"}
+    assert harness.lease_expiry_observed_at(claim, 10.0, status_reason, 11.0, retry) == observed_at
+    for changed in ({"failure_reason": "worker_deregistered"}, {"activity_attempt_id": "another"}):
+        with pytest.raises(harness.LifecycleFailure, match="lease_expired for the original attempt"):
+            harness.lease_expiry_observed_at(claim, 10.0, status_reason, 11.0, {**retry, **changed})
+    with pytest.raises(harness.LifecycleFailure, match="unexpected closure reason"):
+        harness.lease_expiry_observed_at(claim, 10.0, "worker_lost", 11.0, retry)
+
+
 def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     assert re.fullmatch(r"[0-9a-f]{40}", runner.CONTRACT_COMMIT)
     release = json.loads((ROOT / ".github" / "release-candidates" / "2.38.0.json").read_text())

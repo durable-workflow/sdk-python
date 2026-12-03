@@ -67,7 +67,7 @@ the workers' callback lines and are kept apart from the history.
 | --- | --- |
 | `sigterm_drain` | Sends SIGTERM while the callback runs and a poll is open, then lets the callback finish. Counts polls that reach the proxy after the signal. |
 | `shutdown_deregistration` | Holds the poll reply that carries the claim. Sends SIGTERM, releases the reply after the worker abandons the poll, then lets the fenced deregistration through. |
-| `shutdown_expiry` | Holds the claim's reply and kills the worker. Reads the original fence's status until the lease has expired, then waits for the retry. |
+| `shutdown_expiry` | Holds the claim's reply and kills the worker. Observes the original fence close and requires a durable `lease_expired` retry for that attempt. If the first refusal is already `attempt_closed`, the retry history also establishes when the harness observed expiry. |
 | `fenced_worker_release` | Answers renewals with 503 until the SDK stops its callback and releases the claim as `worker_lost`. `recorded` needs a 2xx reply and a `worker_lost` retry of the original attempt. |
 | `stale_report` | Holds the original completion and answers renewals with 503 so the lease expires. Releases the held reports while attempt two runs. All must be refused. |
 | `terminal_report` | Holds the failure report the handler selected, sends SIGTERM, then releases it. |

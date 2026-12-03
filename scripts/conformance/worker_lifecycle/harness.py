@@ -439,6 +439,19 @@ def retry_record(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": reason}
 
 
+def lease_expiry_observed_at(claim: dict[str, Any], closed_at: float, reason: str | None,
+                             retry_at: float, retry: dict[str, Any]) -> float:
+    if reason not in ("lease_expired", "attempt_closed"):
+        raise LifecycleFailure(f"original fence reported unexpected closure reason {reason!r}")
+    expected = {"attempt_id": claim["activity_attempt_id"], "activity_id": claim["activity_execution_id"],
+                "reason": "lease_expired"}
+    if retry_record(retry) != expected:
+        raise LifecycleFailure("history did not record lease_expired for the original attempt")
+    # If Native already closed the attempt at the first status read, the retry
+    # event is the first observation that establishes expiry as the cause.
+    return closed_at if reason == "lease_expired" else retry_at
+
+
 async def sigterm_drain(life: Lifecycle) -> dict[str, Any]:
     queue = f"lifecycle-drain-{uuid.uuid4().hex[:8]}"
     await life.worker("driver", queue, "driver")
@@ -544,27 +557,17 @@ async def shutdown_expiry(life: Lifecycle) -> dict[str, Any]:
     await proxy.close()
     fence = {"task_id": claim["task_id"], "activity_attempt_id": claim["activity_attempt_id"],
              "lease_owner": claim["lease_owner"]}
-    expired_at = retry_at = None
-    retry: dict[str, Any] | None = None
-    deadline = now() + STEP_TIMEOUT
-    while retry is None:
-        if now() > deadline:
-            raise LifecycleFailure("the expired lease was not retried")
-        if expired_at is None:
-            status = await life.client.activity_task_status(**fence)
-            if status.get("can_continue") is False:
-                expired_at = now()
-                expired_reason = status.get("reason")
-        events = await life.events(run["workflow_id"], run["run_id"])
-        found = [event["payload"] for event in events if event["event_type"] == "ActivityRetryScheduled"]
-        if found:
-            retry_at, retry = now(), found[0]
-            if expired_at is None:
-                raise LifecycleFailure("the retry preceded an observed lease expiry")
-        else:
-            await asyncio.sleep(0.05)
-    if expired_reason != "lease_expired":
-        raise LifecycleFailure(f"original fence reported {expired_reason!r} instead of lease_expired")
+
+    async def closed_fence() -> tuple[float, str | None] | None:
+        status = await life.client.activity_task_status(**fence)
+        if status.get("can_continue") is False:
+            return now(), status.get("reason")
+        return None
+
+    closed_at, reason = await until("the original activity fence to close", closed_fence, interval=0.05)
+    retry_at, retry = await life.first_event(run, "ActivityRetryScheduled")
+    expired_at = lease_expiry_observed_at(claim, closed_at, reason, retry_at, retry)
+    print(f"shutdown_expiry: original fence {reason}, durable retry lease_expired", flush=True)
     replacement, events = await replace(life, queue, run)
     receipt = recovery(run, events, original, replacement, claim, retry)
     receipt["timeline_ms"] = timeline(origin, claim=proxy.claim_at, process_stopped=stopped_at,
