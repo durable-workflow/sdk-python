@@ -21,14 +21,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     it, a `ConditionWaitSatisfied` naming it (`workflow_signal_id`), or a
     `MessageCursorAdvanced` that moves the instance message cursor to it. The
     Server writes these only when a workflow task that applied the signal
-    completes.
+    completes. `SignalApplied` needs the run's captured contract, or the
+    contract bound by a continue-as-new or ordered-condition run, to declare
+    the signal. `ConditionWaitSatisfied` needs the signal to satisfy the wait.
+    The cursor advance is written whenever a task consumes the signal.
   - A signal that a `SignalApplied` or `ConditionWaitSatisfied` names, and
     whose handler the workflow class no longer registers, raises the new
     `SignalHandlerUnavailable` (`reason: signal_handler_unavailable`).
     Previously the signal was skipped. Any other signal without a handler is
     still skipped, including one that only a `MessageCursorAdvanced` records,
     because the Server also advances the cursor for a signal that no handler
-    takes.
+    takes. This trade-off has a cost. On a run without a contract, a handled
+    signal that wakes a condition wait without satisfying it (a false wake
+    under the default resolution clock) is recorded only by the cursor
+    advance. A worker that no longer registers its handler skips it, and the
+    handler's effect is lost without a fault. Faulting instead would hold
+    every run without a contract that receives a misnamed signal. Keep a
+    signal handler registered while runs that used it are open.
   - A handler that raises before the signal is recorded as applied raises the
     new `SignalHandlerFailed` (`reason: signal_handler_failed`). Previously
     the worker completed the task with a `fail_workflow` command.

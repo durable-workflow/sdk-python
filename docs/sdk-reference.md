@@ -816,15 +816,17 @@ worker treats a signal as applied when history records its application by a
 completed workflow task. Any one of these rows is that record:
 
 - `SignalApplied` naming the signal. The Server writes it when the run's
-  captured contract declares the signal.
+  contract declares the signal: the contract captured at start, or, for a
+  continue-as-new run or a run with ordered condition waits, the contract its
+  first accepted task bound.
 - `ConditionWaitSatisfied` naming the signal (`workflow_signal_id`). The Server
-  writes it when a condition wait takes the signal, including on a run started
-  before any worker on its task queue registered, which has no captured
-  contract.
+  writes it when the signal satisfies a condition wait. For a wait under the
+  default resolution clock, that means the worker confirmed the satisfaction.
+  This is written whether or not the run has a contract.
 - `MessageCursorAdvanced` that moves the run's instance message cursor to the
-  signal's message position. The Server writes it for a signal that no handler
-  takes too, so it shows the application but not that a handler took the
-  signal.
+  signal's message position. The Server writes it whenever a task consumes the
+  signal, including for a signal that no handler takes. It shows the
+  application, but not that a handler took the signal.
 
 A faulted task writes none of these rows. When the worker applies a signal:
 
@@ -859,6 +861,17 @@ and may record commands that depend on it, but the application is recorded
 only when the signal's own task completes. Until then, a handler that raises
 on that signal is reported as `signal_handler_failed`, not as
 `recorded_command_detail_mismatch`.
+
+A run without a contract has a second limit. On such a run, a handled signal
+that wakes a condition wait without satisfying it is recorded only by its
+cursor advance, for example the first of several signals that a predicate
+needs. A false wake under the default resolution clock is the same case. History
+cannot tell that signal apart from a misnamed signal that no handler took. A
+worker that no longer registers the signal's handler therefore skips it, and
+the handler's effect is lost without a fault. This is a deliberate trade-off:
+faulting would hold every run without a contract that receives a misnamed
+signal until a worker registers a handler with that name. Keep a signal handler
+registered while runs that used it are open.
 
 `Client.update_workflow()` (and `WorkflowHandle.update()`) returns the Server
 receipt, not the decoded handler result. When `wait_for` is omitted the Server
