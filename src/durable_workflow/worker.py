@@ -534,17 +534,24 @@ def _poll_error_summary(error: BaseException) -> str:
     return f"{error_class}: server returned {error.status} reason={reason[:64]!r}"
 
 
-#: Backoff before this worker leases a run's workflow task again after it
-#: reported a fault for that run: ``min(60 s, 1 s * 2**(n - 1))`` plus up to
+#: How long this worker holds a run's re-delivered workflow task after it
+#: reported a fault for that run: ``min(5 s, 1 s * 2**(n - 1))`` plus up to
 #: 10 % jitter, where ``n`` counts consecutive faults with the same fence.
+#:
+#: This is a bounded client-side guard against a hot fault loop. The real
+#: backoff belongs to the Server, which can delay the retry's availability for
+#: every worker alike. A held task is leased to this worker, so a compatible
+#: worker can't take the run meanwhile. The short cap keeps that window to a
+#: few seconds: once the hold ends the task runs, faults again, and is
+#: re-created for whichever worker polls next.
 _TASK_FAULT_BACKOFF_BASE_SECONDS = 1.0
-_TASK_FAULT_BACKOFF_MAX_SECONDS = 60.0
+_TASK_FAULT_BACKOFF_MAX_SECONDS = 5.0
 _TASK_FAULT_BACKOFF_JITTER = 0.1
 #: A run that has not faulted for this long starts again at ``n = 1``.
 _TASK_FAULT_BACKOFF_TTL_SECONDS = 600.0
 _TASK_FAULT_BACKOFF_MAX_RUNS = 4096
-#: A held task's lease is renewed every 20 s, or this long before a shorter
-#: lease would expire.
+#: A held task's lease is renewed at least every 20 s, and before half of a
+#: shorter lease (or its last 10 s) has passed.
 _TASK_FAULT_BACKOFF_RENEW_SECONDS = 20.0
 _TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS = 10.0
 
@@ -5243,8 +5250,8 @@ class Worker:
         if report.fault is not None:
             delay = self._task_fault_backoff.record_fault(run_id, report.fault)
             log.warning(
-                "workflow task %s for run %s failed (%s, fault %d in a row); this worker leases the run's "
-                "workflow task again in %.2f s at the earliest",
+                "workflow task %s for run %s failed (%s, fault %d in a row); this worker holds the run's "
+                "next workflow task for up to %.2f s before running it",
                 task.get("task_id"), run_id, report.fault[0], self._task_fault_backoff.faults(run_id), delay,
             )
         elif report.completed:
@@ -5255,40 +5262,38 @@ class Worker:
         task: dict[str, Any],
         task_kind: Literal["workflow", "update_validation"],
     ) -> asyncio.Task[Any]:
-        """Admit polled workflow work, or hold a backed-off run's task first.
+        """Admit polled workflow work, holding a backed-off run's task first.
 
-        The caller holds one workflow capacity reservation. A held task gives
-        it back while it waits, so other runs keep their slots.
+        The caller's workflow capacity reservation covers the hold and the
+        dispatch that follows it, so a worker never holds more tasks than its
+        ``max_concurrent_workflow_tasks`` and the task runs as soon as its
+        hold ends, with no unrenewed wait for a slot.
         """
         run_id = _string_or_none(task.get("run_id")) if task_kind == "workflow" else None
         delay = self._task_fault_backoff.remaining(run_id) if run_id is not None else 0.0
-        if delay <= 0:
+        if run_id is None or delay <= 0:
             return self._admit_workflow_work(task, task_kind)
-        self._release_workflow_capacity()
         log.info(
             "holding workflow task %s for run %s for %.2f s after the run's last task fault",
             task.get("task_id"), run_id, delay,
         )
-        return self._track(self._admit_after_task_fault_backoff(task, str(run_id)))
+        return self._admit_workflow_work(task, task_kind, hold_run_id=run_id)
 
-    async def _admit_after_task_fault_backoff(
+    async def _dispatch_held_workflow_task(
         self, task: dict[str, Any], run_id: str,
     ) -> list[dict[str, Any]] | None:
         if not await self._hold_workflow_task_through_backoff(task, run_id):
             return None
-        await self._reserve_workflow_capacity()
-        if self._stop.is_set():
-            self._release_workflow_capacity()
-            return None
-        commands: list[dict[str, Any]] | None = await self._admit_workflow_work(task, "workflow")
-        return commands
+        return await self._dispatch_workflow_task(task)
 
     async def _hold_workflow_task_through_backoff(self, task: dict[str, Any], run_id: str) -> bool:
-        """Keep the leased task until the run's backoff ends; ``False`` on shutdown.
+        """Keep the leased task until the run's capped backoff ends; ``False`` on shutdown.
 
-        The lease is renewed before it would expire, so the Server neither
-        re-delivers the task nor records a lost lease. If renewal fails or a
-        cancellation is observed, the task runs at once instead.
+        The caller's slot reservation covers the hold, so the task is
+        dispatched as soon as it returns ``True``. The lease is renewed until
+        then, so the Server neither re-delivers the task nor records a lost
+        lease. If renewal fails or a cancellation is observed, the task runs at
+        once instead.
         """
         while True:
             remaining = self._task_fault_backoff.remaining(run_id)
@@ -5299,7 +5304,8 @@ class Worker:
             renew_in = _TASK_FAULT_BACKOFF_RENEW_SECONDS
             lease_left = _lease_seconds_left(task["lease_expires_at"]) if task.get("lease_expires_at") else None
             if lease_left is not None:
-                renew_in = min(renew_in, max(1.0, lease_left - _TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS))
+                margin = min(_TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS, lease_left / 2)
+                renew_in = min(renew_in, max(1.0, lease_left - margin))
             if remaining <= renew_in:
                 if not await self._sleep_task_fault_backoff(remaining):
                     return False
@@ -5393,9 +5399,13 @@ class Worker:
         self,
         task: dict[str, Any],
         task_kind: Literal["workflow", "update_validation"],
+        *,
+        hold_run_id: str | None = None,
     ) -> asyncio.Task[Any]:
         if task_kind == "update_validation":
             dispatched = self._track(self._dispatch_update_validation_task(task))
+        elif hold_run_id is not None:
+            dispatched = self._track(self._dispatch_held_workflow_task(task, hold_run_id))
         else:
             dispatched = self._track(self._dispatch_workflow_task(task))
 

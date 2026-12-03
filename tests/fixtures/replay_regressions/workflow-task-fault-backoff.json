@@ -25,8 +25,8 @@
             }
           ],
           "fault_reports": 9,
-          "gaps_seconds": [1.05, 2.1, 4.2, 8.4, 16.8, 33.6, 63.0, 63.0],
-          "lease_renewed_while_held": true,
+          "gaps_seconds": [1.05, 2.1, 4.2, 5.25, 5.25, 5.25, 5.25, 5.25],
+          "lease_renewals": 0,
           "consecutive_faults": 9,
           "completions": 0
         }
@@ -46,8 +46,8 @@
           }
         ],
         "fault_reports": 9,
-        "gaps_seconds": [1.05, 2.1, 4.2, 8.4, 16.8, 33.6, 63.0, 63.0],
-        "lease_renewed_while_held": true,
+        "gaps_seconds": [1.05, 2.1, 4.2, 5.25, 5.25, 5.25, 5.25, 5.25],
+        "lease_renewals": 0,
         "consecutive_faults": 9,
         "completions": 0
       }
@@ -55,6 +55,6 @@
   ],
   "provenance": {
     "issue": "durable-workflow/server#1500",
-    "observation": "A Server re-creates a faulted workflow task with available_at = now. A worker that reports the fenced payload_type_mismatch fault must not run that run's re-delivered task again until min(60 s, 1 s * 2^(n-1)) plus jitter has passed; with an injected 5 % jitter the gaps between fault reports are 1.05, 2.1, 4.2, 8.4, 16.8, 33.6, 63 and 63 s, and the held task's lease is renewed. Python 2.35.0 against Native 3.34.0 sent 45 identical faults in about 3 s."
+    "observation": "A Server re-creates a faulted workflow task with available_at = now. A worker that reports the fenced payload_type_mismatch fault holds that run's re-delivered task for min(5 s, 1 s * 2^(n-1)) plus jitter before running it, using one of its workflow slots; with an injected 5 % jitter the gaps between fault reports are 1.05, 2.1, 4.2 and then 5.25 s. Python 2.35.0 against Native 3.34.0 sent 45 identical faults in about 3 s."
   }
 }
