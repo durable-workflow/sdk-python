@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.37.0]
+
 ### Changed
 
 - A claimed update whose arguments do not decode, or do not bind to a
