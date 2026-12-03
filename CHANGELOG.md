@@ -64,6 +64,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every `route` value is one of a fixed set of templates or `unknown`.
   Identifiers, query strings and fragments never appear in it.
 
+### Security
+
+- Every identifier the client places in a request path is now sent as exactly
+  one percent-encoded path segment, so a value containing `/`, `?`, `#` or `%`
+  can no longer reach a different endpoint. Previously, for example,
+  `cancel_workflow("other/terminate?")` sent
+  `POST /api/workflows/other/terminate`. This covers schedule IDs, workflow
+  and run IDs in cancel, terminate, repair, archive, redrive, run listing,
+  run description and history export, and workflow, activity and query task
+  IDs in worker calls, which were sent unescaped. Letters, digits and
+  `.`, `_`, `:`, `-` and `~` are sent as-is and everything else is
+  percent-encoded as UTF-8, the same rule for every path, so an ID containing
+  `:` is now sent literally where some calls sent `%3A`. An empty identifier,
+  `.` or `..` raises `ValueError` before any request is sent, because no
+  encoding keeps it in place. The metric `route` label of an escaped request
+  stays its operation's template.
+
 ## [2.36.0]
 
 ### Changed
