@@ -5578,10 +5578,12 @@ def _recorded_update_mismatch(recorded: _RecordedUpdate, cause: str) -> NonDeter
 
 def _recorded_signal_mismatch(signal: _ReceivedSignal) -> NonDeterministicReplayError:
     """A recorded signal application whose handler now raises; this blocks replay."""
+    # Named by the SignalReceived row: the record of its application differs
+    # by run (SignalApplied, ConditionWaitSatisfied or a cursor advance).
     return NonDeterministicReplayError(
-        signal.workflow_sequence or 0,
+        0,
         "a different signal application",
-        ["SignalReceived", "SignalApplied"],
+        ["SignalReceived"],
         detail=(
             f"{RECORDED_COMMAND_DETAIL_MISMATCH}: the signal handler no longer reproduces the recorded "
             "signal application."
