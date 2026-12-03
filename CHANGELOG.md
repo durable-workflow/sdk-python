@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.34.1]
+
 ### Fixed
 
 - A `payload_type_mismatch` workflow-task fault now reports a fixed SDK message
