@@ -52,6 +52,11 @@ REORDER = "reorder-after-restart"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 REVISION = re.compile(r"[a-f0-9]{40}")
 WHEEL = re.compile(r"durable_workflow-(?P<version>[^-]+)-py3-none-any\.whl")
+# A stable release string that is also safe as one path segment.
+SAFE_VERSION = re.compile(r"\d+(?:\.\d+)*(?:\.post\d+)?")
+MANIFEST = "manifest.json"
+CORPUS_REPOSITORY = "durable-workflow/.github"
+CORPUS_PATH = "conformance/cross-release-replay"
 
 
 def digest(path: Path) -> str:
@@ -67,6 +72,8 @@ def artifact(version: str, checksum: str) -> dict[str, str]:
 
 
 def stable(raw: str) -> Version | None:
+    if not SAFE_VERSION.fullmatch(raw):
+        return None
     try:
         version = Version(raw)
     except InvalidVersion:
@@ -107,7 +114,11 @@ def pypi_releases() -> dict[str, list[dict[str, Any]]]:
     return releases
 
 
-def download(url: str, destination: Path, checksum: str) -> Path:
+def download(url: str, directory: Path, version: str, checksum: str) -> Path:
+    """Download one registry wheel under its canonical name and check its digest."""
+    if not SAFE_VERSION.fullmatch(version):
+        raise RuntimeError(f"unexpected registry version {version!r}")
+    destination = directory / f"durable_workflow-{version}-py3-none-any.whl"
     if not url.startswith("https://files.pythonhosted.org/"):
         raise RuntimeError("registry wheel must come from the PyPI file host")
     with urlopen(url, timeout=60) as response, destination.open("wb") as output:
@@ -123,7 +134,11 @@ def wheel_version(path: Path) -> str:
         raise RuntimeError(f"{path.name} is not a durable-workflow universal wheel")
     with zipfile.ZipFile(path) as archive:
         metadata = archive.read(f"durable_workflow-{match['version']}.dist-info/METADATA").decode()
-    fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line and not line.startswith(" "))
+    fields = {
+        key: value for key, _, value in (
+            line.partition(": ") for line in metadata.splitlines() if ": " in line and not line.startswith(" ")
+        )
+    }
     if canonicalize_name(fields.get("Name", "")) != PACKAGE or fields.get("Version") != match["version"]:
         raise RuntimeError(f"{path.name} metadata does not name {PACKAGE} {match['version']}")
     return match["version"]
@@ -153,6 +168,29 @@ def install(wheel: Path, directory: Path) -> Path:
     return python
 
 
+def read_pin(pin_file: Path = HERE / "corpus.json") -> str:
+    """The full durable-workflow/.github commit that holds the corpus for this gate."""
+    pin = json.loads(pin_file.read_text())
+    commit = pin.get("commit")
+    if pin.get("repository") != CORPUS_REPOSITORY or not isinstance(commit, str) or not REVISION.fullmatch(commit):
+        raise RuntimeError("the corpus pin must name a full durable-workflow/.github commit")
+    if pin.get("path") != CORPUS_PATH:
+        raise RuntimeError("the corpus pin names an unexpected corpus path")
+    return commit
+
+
+def fetch_corpus(destination: Path, commit: str) -> Path:
+    """Fetch exactly the pinned commit, without credentials, into a new repository."""
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    git = ["git", "-c", "credential.helper=", "-C", str(destination)]
+    destination.mkdir()
+    subprocess.run([*git, "init", "--quiet"], check=True, env=environment, timeout=60)
+    subprocess.run([*git, "fetch", "--quiet", "--depth=1", "--no-tags", f"https://github.com/{CORPUS_REPOSITORY}.git",
+                    commit], check=True, env=environment, timeout=300)
+    subprocess.run([*git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], check=True, env=environment, timeout=120)
+    return destination
+
+
 def pinned_corpus(checkout: Path, pin_file: Path = HERE / "corpus.json") -> Path:
     """Return the corpus directory only when the checkout is exactly the pinned commit.
 
@@ -160,24 +198,18 @@ def pinned_corpus(checkout: Path, pin_file: Path = HERE / "corpus.json") -> Path
     names one full commit of durable-workflow/.github, and the checkout's
     HEAD must be that commit with no local changes under the corpus.
     """
-    pin = json.loads(pin_file.read_text())
-    commit = pin.get("commit")
-    if pin.get("repository") != "durable-workflow/.github" or not isinstance(commit, str) \
-            or not REVISION.fullmatch(commit):
-        raise RuntimeError("the corpus pin must name a full durable-workflow/.github commit")
-    if pin.get("path") != "conformance/cross-release-replay":
-        raise RuntimeError("the corpus pin names an unexpected corpus path")
+    commit = read_pin(pin_file)
     git = ["git", "-c", "safe.directory=*", "-C", str(checkout)]
     head = subprocess.run([*git, "rev-parse", "--verify", "HEAD^{commit}"], text=True, capture_output=True)
     if head.returncode or head.stdout.strip() != commit:
         raise RuntimeError(f"corpus checkout HEAD {head.stdout.strip() or 'unknown'} is not the pinned {commit}")
     changes = subprocess.run(
-        [*git, "status", "--porcelain", "--untracked-files=all", "--", pin["path"]],
+        [*git, "status", "--porcelain", "--untracked-files=all", "--", CORPUS_PATH],
         text=True, capture_output=True, check=True,
     ).stdout
     if changes.strip():
         raise RuntimeError("corpus checkout differs from the pinned commit")
-    return checkout / pin["path"]
+    return checkout / CORPUS_PATH
 
 
 def retained_set(corpus: Path, version: str) -> Path:
@@ -186,7 +218,7 @@ def retained_set(corpus: Path, version: str) -> Path:
 
 def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dict[str, Any]]:
     directory = retained_set(corpus, predecessor["version"])
-    path = directory / "manifest.json"
+    path = directory / MANIFEST
     if not path.is_file():
         raise RuntimeError(f"missing retained set for predecessor {predecessor['version']} at {directory}")
     manifest = json.loads(path.read_text())
@@ -220,7 +252,7 @@ def retain_capture(
         }
     control = f"controls/{REORDER}.json"
     shutil.copyfile(capture / control, directory / control)
-    write_json(directory / "manifest.json", {
+    write_json(directory / MANIFEST, {
         "schema": "durable-workflow.cross-release-replay-set.v1",
         "sdk": SDK,
         "package_key": PACKAGE_KEY,
@@ -237,10 +269,10 @@ def retain_capture(
     return directory
 
 
-def main() -> None:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--corpus-checkout", type=Path, required=True,
-                        help="durable-workflow/.github checked out at the commit in corpus.json")
+    parser.add_argument("--corpus-checkout", type=Path,
+                        help="durable-workflow/.github at the corpus.json commit (default: fetch that commit)")
     parser.add_argument("--revision", required=True, help="exact source commit of the candidate wheel")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--wheel", type=Path, help="approved candidate wheel archive")
@@ -253,60 +285,81 @@ def main() -> None:
     args = parser.parse_args()
     if not REVISION.fullmatch(args.revision):
         parser.error("--revision must be an exact 40-character commit")
-    bootstrap = args.predecessor_revision is not None
-    if (bootstrap and args.registry_version is None) or (args.wheel is not None) != (args.checksum is not None):
-        parser.error("--predecessor-revision needs --registry-version; --wheel needs --checksum")
-    corpus = pinned_corpus(args.corpus_checkout.resolve())
-    contract = json.loads((corpus / "manifest.json").read_text())
-    output = args.out.resolve()
-    if output.exists():
+    if args.predecessor_revision is not None and (
+        args.registry_version is None or not REVISION.fullmatch(args.predecessor_revision)
+    ):
+        parser.error("--predecessor-revision must be an exact commit and needs --registry-version")
+    if args.wheel is not None and not SHA256.fullmatch(args.checksum or ""):
+        parser.error("--wheel needs --checksum, an exact SHA-256")
+    if args.out.exists():
         parser.error("--out must not exist")
+    return args
+
+
+def resolve_candidate(
+    args: argparse.Namespace, releases: dict[str, list[dict[str, Any]]], stage: Path,
+) -> tuple[dict[str, str], Path]:
+    """The candidate identity and its local wheel."""
+    if args.registry_version is None:
+        candidate_wheel = args.wheel.resolve()
+        if digest(candidate_wheel) != args.checksum:
+            raise RuntimeError("candidate wheel differs from the approved archive")
+        return artifact(wheel_version(candidate_wheel), args.checksum), candidate_wheel
+    version = args.registry_version
+    wheel = registry_wheel(releases.get(version, []), version)
+    if stable(version) is None or wheel is None or any(entry.get("yanked") for entry in releases[version]):
+        raise RuntimeError(f"{version} is not an eligible stable PyPI release")
+    checksum = wheel["digests"]["sha256"]
+    return artifact(version, checksum), download(wheel["url"], stage, version, checksum)
+
+
+def resolve_predecessor(
+    args: argparse.Namespace, corpus: Path, prior: dict[str, Any],
+) -> tuple[Path | None, str]:
+    """The retained predecessor set (None when bootstrapping) and its source revision."""
+    predecessor = prior["artifact"]
+    if args.predecessor_revision is None:
+        retained, manifest = check_retained(corpus, predecessor)
+        return retained, str(manifest["source_revision"])
+    if retained_set(corpus, predecessor["version"]).exists():
+        raise RuntimeError("bootstrap is only for a package without a retained predecessor set")
+    return None, str(args.predecessor_revision)
+
+
+def replay_pair(older: Path, newer: Path, corpus: Path, retained: Path | None, capture: Path, container: str) -> None:
+    command = [
+        sys.executable, "-I", str(HERE / "run.py"), "--image", NATIVE_IMAGE,
+        "--first", str(older), "--second", str(newer), "--contract", str(corpus / MANIFEST),
+        "--out", str(capture),
+    ]
+    if retained is not None:
+        command += ["--retained", str(retained)]
+    if container:
+        command += ["--container", container]
+    subprocess.run(command, check=True, timeout=2400)
+
+
+def main() -> None:
+    args = parse_args()
+    output = args.out.resolve()
     releases = pypi_releases()
     with tempfile.TemporaryDirectory(prefix="sdkpy-release-pair-") as temporary:
         stage = Path(temporary)
-        if args.registry_version is not None:
-            version = args.registry_version
-            wheel = registry_wheel(releases.get(version, []), version)
-            if stable(version) is None or wheel is None or any(entry.get("yanked") for entry in releases[version]):
-                raise RuntimeError(f"{version} is not an eligible stable PyPI release")
-            checksum = wheel["digests"]["sha256"]
-            candidate_wheel = download(wheel["url"], stage / wheel["filename"], checksum)
-        else:
-            if not SHA256.fullmatch(args.checksum or ""):
-                parser.error("--checksum must be an exact SHA-256")
-            candidate_wheel, checksum = args.wheel.resolve(), args.checksum
-            if digest(candidate_wheel) != checksum:
-                raise RuntimeError("candidate wheel differs from the approved archive")
-            version = wheel_version(candidate_wheel)
-        candidate = artifact(version, checksum)
-        prior = registry_predecessor(version, releases)
+        commit = read_pin()
+        checkout = args.corpus_checkout.resolve() if args.corpus_checkout else fetch_corpus(stage / "corpus", commit)
+        corpus = pinned_corpus(checkout)
+        contract = json.loads((corpus / MANIFEST).read_text())
+        candidate, candidate_wheel = resolve_candidate(args, releases, stage)
+        prior = registry_predecessor(candidate["version"], releases)
         predecessor = prior["artifact"]
-        retained = None
-        if bootstrap:
-            if retained_set(corpus, predecessor["version"]).exists():
-                raise RuntimeError("bootstrap is only for a package without a retained predecessor set")
-            predecessor_revision = args.predecessor_revision
-            if not REVISION.fullmatch(predecessor_revision):
-                parser.error("--predecessor-revision must be an exact 40-character commit")
-        else:
-            retained, manifest = check_retained(corpus, predecessor)
-            predecessor_revision = manifest["source_revision"]
-        predecessor_wheel = download(prior["url"], stage / Path(prior["url"]).name, predecessor["artifact_sha256"])
+        retained, predecessor_revision = resolve_predecessor(args, corpus, prior)
+        predecessor_wheel = download(prior["url"], stage, predecessor["version"], predecessor["artifact_sha256"])
         older = install(predecessor_wheel, stage / "predecessor")
         newer = install(candidate_wheel, stage / "candidate")
-        command = [
-            sys.executable, "-I", str(HERE / "run.py"), "--image", NATIVE_IMAGE,
-            "--first", str(older), "--second", str(newer), "--contract", str(corpus / "manifest.json"),
-            "--out", str(stage / "capture"),
-        ]
-        if retained is not None:
-            command += ["--retained", str(retained)]
-        if args.container:
-            command += ["--container", args.container]
-        subprocess.run(command, check=True, timeout=2400)
+        replay_pair(older, newer, corpus, retained, stage / "capture", args.container)
         output.mkdir(parents=True)
         sets = []
-        if bootstrap:
+        if retained is None:
             sets.append(retain_capture(
                 stage / "capture" / "first", output, contract, predecessor, predecessor_revision, None,
             ))
@@ -319,15 +372,13 @@ def main() -> None:
             "candidate_revision": args.revision,
             "predecessor": predecessor,
             "predecessor_revision": predecessor_revision,
-            "corpus_commit": json.loads((HERE / "corpus.json").read_text())["commit"],
-            "retained_predecessor_manifest_sha256": digest(retained / "manifest.json") if retained else None,
+            "corpus_commit": commit,
+            "retained_predecessor_manifest_sha256": digest(retained / MANIFEST) if retained else None,
             "native": {"version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
             "python": ".".join(map(str, sys.version_info[:3])),
             "directions": ["predecessor histories on candidate", "candidate histories on predecessor"],
             "paths": ["offline replay", "restarted worker at the persisted checkpoint"],
-            "sets": {
-                path.relative_to(output).as_posix(): digest(path / "manifest.json") for path in sets
-            },
+            "sets": {path.relative_to(output).as_posix(): digest(path / MANIFEST) for path in sets},
         }
         write_json(output / "evidence.json", evidence)
         print(json.dumps(evidence, indent=2))

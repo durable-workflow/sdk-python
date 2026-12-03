@@ -77,7 +77,7 @@ def native(image: str, name: str) -> Iterator[dict[str, str]]:
     """Start one disposable Native server on loopback and remove it by exact name."""
     if not re.fullmatch(re.escape(NATIVE) + "[a-f0-9]{64}", image):
         raise ValueError("expected an immutable published Native image index")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,62}", name):
+    if not re.fullmatch(r"[a-z\d][a-z\d-]{2,62}", name):
         raise ValueError("unsafe container name")
     with tempfile.TemporaryDirectory(prefix=name + "-") as directory:
         token_file = Path(directory) / "token"
@@ -322,6 +322,27 @@ def child_identity(sdk: Sdk, server: dict[str, str], body: dict[str, Any]) -> di
     }
 
 
+def decision_boundary(event: dict[str, Any], boundaries: dict[str, int]) -> int:
+    """The last history event a command's workflow task could have read."""
+    body = event["payload"]
+    task = body.get("task") if isinstance(body.get("task"), dict) else {}
+    sequence = int(event["sequence"])
+    if task.get("type") == "workflow" and task.get("id"):
+        return boundaries.setdefault(str(task["id"]), sequence - 1)
+    return sequence - 1
+
+
+def remember_child(
+    event: dict[str, Any], children: dict[str, dict[str, Any]], sdk: Sdk | None, server: dict[str, str] | None,
+) -> None:
+    body = event["payload"]
+    if event_type(event) != "ChildWorkflowScheduled" or body["child_workflow_run_id"] in children:
+        return
+    if sdk is None or server is None:
+        raise GateFailure("child workflow identity is unavailable offline")
+    children[body["child_workflow_run_id"]] = child_identity(sdk, server, body)
+
+
 def decision_record(export: dict[str, Any], sdk: Sdk | None = None, server: dict[str, str] | None = None,
                     children: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Build the contract's canonical record from one completed export.
@@ -333,28 +354,16 @@ def decision_record(export: dict[str, Any], sdk: Sdk | None = None, server: dict
     children = {} if children is None else children
     boundaries: dict[str, int] = {}
     decisions: dict[int, list[dict[str, Any]]] = {}
-    checkpoint = None
-    terminal = None
-    for event in events_of(export):
-        body = event["payload"]
-        task = body.get("task") if isinstance(body.get("task"), dict) else {}
-        sequence = int(event["sequence"])
-        if task.get("type") == "workflow" and task.get("id"):
-            boundary = boundaries.setdefault(str(task["id"]), sequence - 1)
-        else:
-            boundary = sequence - 1
-        if event_type(event) == "ChildWorkflowScheduled" and body["child_workflow_run_id"] not in children:
-            if sdk is None or server is None:
-                raise GateFailure("child workflow identity is unavailable offline")
-            children[body["child_workflow_run_id"]] = child_identity(sdk, server, body)
+    events = events_of(export)
+    for event in events:
+        boundary = decision_boundary(event, boundaries)
+        remember_child(event, children, sdk, server)
         command = history_command(event, children)
         if command is not None:
             decisions.setdefault(boundary, []).append(command)
-        if is_wait(event, "resume"):
-            checkpoint = sequence
-        if event_type(event) == "WorkflowCompleted":
-            terminal = {"status": "completed", "result": payload(body["output"])}
-    if checkpoint is None or terminal is None or not any(boundary >= checkpoint for boundary in decisions):
+    checkpoint = next((event["sequence"] for event in events if is_wait(event, "resume")), None)
+    completed = [event for event in events if event_type(event) == "WorkflowCompleted"]
+    if checkpoint is None or not completed or not any(boundary >= checkpoint for boundary in decisions):
         raise GateFailure("the recorded run needs a persisted checkpoint, later decisions and a terminal result")
     return {
         "checkpoint_history_sequence": checkpoint,
@@ -362,7 +371,7 @@ def decision_record(export: dict[str, Any], sdk: Sdk | None = None, server: dict
             {"index": index, "history_sequence": boundary, "commands": commands}
             for index, (boundary, commands) in enumerate(sorted(decisions.items()), start=1)
         ],
-        "terminal": terminal,
+        "terminal": {"status": "completed", "result": payload(completed[-1]["payload"]["output"])},
     }
 
 
@@ -573,6 +582,42 @@ def compare(record: dict[str, Any], expected: dict[str, Any], what: str) -> None
             raise GateFailure(f"{what}: {field} changed\nexpected {expected[field]}\nobserved {record[field]}")
 
 
+def record_direction(
+    producer: Sdk, peer: Sdk, server: dict[str, str], directory: Path, families: list[str],
+    prior: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Record every case on ``producer`` and replay each export offline on ``peer``."""
+    baseline: dict[str, dict[str, Any]] = {}
+    for family in families:
+        run, _ = prepare(producer, server, family)
+        export = finish(producer, server, run)
+        history = directory / f"{family}.json"
+        write_json(history, export)
+        baseline[family] = decision_record(export, producer, server)
+        if prior is not None:
+            message = f"{family} differs from the retained predecessor decisions"
+            compare(baseline[family], prior["cases"][family], message)
+        write_json(directory / f"{family}.decisions.json", baseline[family])
+        assert_offline(peer, family, history, baseline[family])
+        print(f"{producer.label} {family}: offline replay on {peer.label} passed", flush=True)
+    return baseline
+
+
+def resume_direction(
+    peer: Sdk, server: dict[str, str], directory: Path, pending: dict[str, tuple[dict[str, str], dict[str, Any]]],
+    baseline: dict[str, dict[str, Any]],
+) -> None:
+    """Let ``peer`` finish every run its predecessor stopped at the checkpoint."""
+    for family, (run, prefix) in pending.items():
+        resumed = finish(peer, server, run)
+        if events_of(resumed)[:len(events_of(prefix))] != events_of(prefix):
+            raise GateFailure(f"{family} changed the persisted checkpoint prefix")
+        record = decision_record(resumed, peer, server)
+        write_json(directory / f"{family}.resumed-decisions.json", record)
+        compare(record, baseline[family], f"{family} changed authored decisions under replacement")
+        print(f"{directory.name} {family}: restarted {peer.label} worker continued the run", flush=True)
+
+
 def run_pair(args: argparse.Namespace) -> None:
     policy = json.loads(args.contract.read_text())
     families: list[str] = policy["families"]
@@ -589,33 +634,14 @@ def run_pair(args: argparse.Namespace) -> None:
             peer = sdks[1 - index]
             directory = args.out / producer.label
             directory.mkdir()
-            baseline: dict[str, dict[str, Any]] = {}
             prior = retained if index == 0 else None
             with producer.worker(server) as (producer_worker, _):
-                for family in families:
-                    run, _ = prepare(producer, server, family)
-                    export = finish(producer, server, run)
-                    history = directory / f"{family}.json"
-                    write_json(history, export)
-                    baseline[family] = decision_record(export, producer, server)
-                    if prior is not None:
-                        compare(baseline[family], prior["cases"][family],
-                                f"{family} differs from the retained predecessor decisions")
-                    write_json(directory / f"{family}.decisions.json", baseline[family])
-                    assert_offline(peer, family, history, baseline[family])
-                    print(f"{producer.label} {family}: offline replay on {peer.label} passed", flush=True)
+                baseline = record_direction(producer, peer, server, directory, families, prior)
                 pending = {family: prepare(producer, server, family) for family in families}
             with peer.worker(server) as (replacement, _):
                 if producer_worker == replacement:
                     raise GateFailure("worker identity did not change at restart")
-                for family, (run, prefix) in pending.items():
-                    resumed = finish(peer, server, run)
-                    if events_of(resumed)[:len(events_of(prefix))] != events_of(prefix):
-                        raise GateFailure(f"{family} changed the persisted checkpoint prefix")
-                    record = decision_record(resumed, peer, server)
-                    write_json(directory / f"{family}.resumed-decisions.json", record)
-                    compare(record, baseline[family], f"{family} changed authored decisions under replacement")
-                    print(f"{producer.label} {family}: restarted {peer.label} worker continued the run", flush=True)
+                resume_direction(peer, server, directory, pending, baseline)
             run_reorder(producer, peer, server, directory, prior)
     write_json(args.out / "versions.json", {sdk.label: sdk.version for sdk in sdks})
 

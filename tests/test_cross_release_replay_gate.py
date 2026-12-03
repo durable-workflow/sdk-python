@@ -31,7 +31,8 @@ OTHER = {"codec": "avro", "blob": "wwHioz3/VYAiNwoMc2Vjb25k"}
 
 def load(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(f"cross_release_{name}", GATE / f"{name}.py")
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -105,28 +106,41 @@ def test_an_unpinned_or_mismatched_corpus_ref_fails_the_gate(
     tmp_path: Path, corpus: tuple[Path, str], ref: str,
 ) -> None:
     repository, _ = corpus
+    pinned = pin(tmp_path, ref)
     with pytest.raises(RuntimeError, match="full durable-workflow/.github commit|is not the pinned"):
-        qualify.pinned_corpus(repository, pin(tmp_path, ref))
+        qualify.pinned_corpus(repository, pinned)
 
 
-def test_a_moved_or_modified_corpus_checkout_fails_the_gate(tmp_path: Path, corpus: tuple[Path, str]) -> None:
+def test_a_modified_corpus_checkout_fails_the_gate(tmp_path: Path, corpus: tuple[Path, str]) -> None:
     repository, commit = corpus
-    manifest = repository / "conformance" / "cross-release-replay" / "manifest.json"
-    manifest.write_text('{"changed": true}')
+    (repository / "conformance" / "cross-release-replay" / "manifest.json").write_text('{"changed": true}')
+    pinned = pin(tmp_path, commit)
     with pytest.raises(RuntimeError, match="differs from the pinned commit"):
-        qualify.pinned_corpus(repository, pin(tmp_path, commit))
+        qualify.pinned_corpus(repository, pinned)
+
+
+def test_a_moved_corpus_checkout_fails_the_gate(tmp_path: Path, corpus: tuple[Path, str]) -> None:
+    repository, commit = corpus
+    (repository / "conformance" / "cross-release-replay" / "manifest.json").write_text('{"changed": true}')
     git(repository, "-c", "user.name=Gate test", "-c", "user.email=gate@example.invalid",
         "commit", "-qam", "moved")
+    pinned = pin(tmp_path, commit)
     with pytest.raises(RuntimeError, match="is not the pinned"):
-        qualify.pinned_corpus(repository, pin(tmp_path, commit))
+        qualify.pinned_corpus(repository, pinned)
+
+
+def test_a_pin_for_another_corpus_path_fails_the_gate(tmp_path: Path, corpus: tuple[Path, str]) -> None:
+    repository, commit = corpus
+    pinned = pin(tmp_path, commit, path="conformance")
     with pytest.raises(RuntimeError, match="unexpected corpus path"):
-        qualify.pinned_corpus(repository, pin(tmp_path, commit, path="conformance"))
+        qualify.pinned_corpus(repository, pinned)
 
 
 def test_the_committed_pin_is_a_full_commit() -> None:
     document = json.loads((GATE / "corpus.json").read_text())
     assert document["repository"] == "durable-workflow/.github"
-    assert len(document["commit"]) == 40 and all(char in "0123456789abcdef" for char in document["commit"])
+    assert len(document["commit"]) == 40
+    assert all(char in "0123456789abcdef" for char in document["commit"])
 
 
 def event(number: int, kind: str, task: str | None = None, /, **body: Any) -> dict[str, Any]:
@@ -250,8 +264,9 @@ def test_the_shape_mismatch_is_classified_with_worker_protocol_command_types() -
         "type": "workflow_history_shape_mismatch", "history_sequence": 5,
         "recorded": "schedule_activity", "replayed": "start_timer",
     }
+    unknown = NonDeterministicReplayError(2, "nexus", ["ActivityScheduled"])
     with pytest.raises(RuntimeError, match="unclassified"):
-        fixture.classify_mismatch(NonDeterministicReplayError(2, "nexus", ["ActivityScheduled"]), events)
+        fixture.classify_mismatch(unknown, events)
 
 
 def test_the_reorder_control_refuses_on_the_source_sdk_offline(tmp_path: Path) -> None:
@@ -279,10 +294,18 @@ def test_publication_requires_the_credential_free_gate() -> None:
     assert "build" in gate["needs"]
     assert "cross-release-replay" in jobs["publish"]["needs"]
     assert "environment" not in gate
-    text = yaml.safe_dump(gate)
-    assert "qualify.py" in text and "corpus.json" in text
-    checkout = next(
-        step for step in gate["steps"] if step.get("with", {}).get("repository") == "durable-workflow/.github"
-    )
-    assert checkout["with"]["ref"] == "${{ steps.corpus.outputs.commit }}"
-    assert checkout["with"]["persist-credentials"] is False
+    # The corpus is fetched by qualify.py at the pinned commit, never checked
+    # out from a ref that a workflow step computes.
+    checkouts = [step for step in gate["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+    assert [step["with"] for step in checkouts] == [{"persist-credentials": False, "ref": "${{ github.sha }}"}]
+    qualify_step = next(step for step in gate["steps"] if "qualify.py" in step.get("run", ""))
+    assert "--corpus-checkout" not in qualify_step["run"]
+
+
+def test_the_corpus_fetch_uses_the_exact_pinned_commit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(qualify.subprocess, "run", lambda command, **_: calls.append(command))
+    qualify.fetch_corpus(tmp_path / "corpus", "a" * 40)
+    fetch = next(command for command in calls if "fetch" in command)
+    assert fetch[-2:] == ["https://github.com/durable-workflow/.github.git", "a" * 40]
+    assert "credential.helper=" in fetch

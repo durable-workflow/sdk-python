@@ -221,24 +221,6 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
 
-      - name: Read the pinned corpus commit
-        id: corpus
-        run: |
-          set -euo pipefail
-          commit="$(jq -er '.commit' scripts/release/cross_release_replay/corpus.json)"
-          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-            printf 'corpus.json must pin a full durable-workflow/.github commit\n' >&2
-            exit 1
-          fi
-          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          repository: durable-workflow/.github
-          ref: ${{ steps.corpus.outputs.commit }}
-          path: replay-corpus
-          persist-credentials: false
-
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
         with:
           python-version: "3.12"
@@ -305,7 +287,6 @@ jobs:
           CONTAINER: sdkpy-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
           python scripts/release/cross_release_replay/qualify.py
-          --corpus-checkout replay-corpus
           --wheel "$CANDIDATE_WHEEL"
           --checksum "$CANDIDATE_SHA256"
           --revision "$CANDIDATE_REVISION"

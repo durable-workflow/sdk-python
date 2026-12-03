@@ -10,10 +10,10 @@ histories, and the previous release must replay the candidate's histories.
 The `cross-release-replay` job in `.github/workflows/publish.yml` runs after
 `build`, and `publish` needs it. It has no publication credential. The job:
 
-1. Checks out `durable-workflow/.github` at the full commit in
-   [`corpus.json`](corpus.json). `qualify.py` refuses a checkout whose `HEAD`
-   is not that commit or whose corpus files have changed. The corpus is never
-   read from a branch.
+1. Fetches `durable-workflow/.github` at the full commit in
+   [`corpus.json`](corpus.json), without credentials. `qualify.py` refuses a
+   corpus whose `HEAD` is not that commit or whose corpus files have changed.
+   The corpus is never read from a branch.
 2. Extracts the candidate wheel from the build job's `dist-handoff.tar` after
    checking the artifact digest.
 3. Resolves the predecessor on PyPI. It is the closest lower stable release
@@ -100,7 +100,6 @@ Use Python 3.12, Docker, and an environment with
 
 ```bash
 python scripts/release/cross_release_replay/qualify.py \
-  --corpus-checkout <durable-workflow/.github at the corpus.json commit> \
   --wheel dist/durable_workflow-<version>-py3-none-any.whl \
   --checksum <sha256 of that wheel> \
   --revision <source commit> \
@@ -113,3 +112,6 @@ Use it to record a release that was published before its own gate ran. The
 first sets for a package also add `--predecessor-revision <commit>`. That
 mode qualifies the release against a predecessor that has no retained set
 and writes both sets. The predecessor set has a null predecessor.
+
+To use an existing `durable-workflow/.github` checkout instead of fetching,
+pass `--corpus-checkout <path>`. Its `HEAD` must still be the pinned commit.

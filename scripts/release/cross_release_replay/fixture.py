@@ -46,6 +46,7 @@ START_INPUT: dict[str, list[Any]] = {
 }
 WORKFLOW_TYPE = {case: f"release-replay.{case}" for case in START_INPUT}
 CHILD_WORKFLOW_TYPE = "release-replay.charge-customer"
+AFTER_CHECKPOINT = "release-replay.after-checkpoint"
 
 
 # Activities ------------------------------------------------------------------
@@ -86,7 +87,7 @@ def echo(value: str) -> str:
     return value
 
 
-@activity.defn(name="release-replay.after-checkpoint")
+@activity.defn(name=AFTER_CHECKPOINT)
 def after_checkpoint(value: Any) -> dict[str, Any]:
     return {"after-checkpoint": value}
 
@@ -115,7 +116,7 @@ class SingleActivity:
     def run(self, ctx, name):  # type: ignore[no-untyped-def]
         greeting = yield ctx.schedule_activity("golden.greet", [name])
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [greeting])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [greeting])
         return {"outcome": greeting, "after": after}
 
 
@@ -139,7 +140,7 @@ class SignalWait:
             return "timed-out"
         notified = yield ctx.schedule_activity("golden.notify", [self.approved_by])
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [notified])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [notified])
         return {"outcome": notified, "after": after}
 
 
@@ -156,7 +157,7 @@ class ConditionTimeout:
         satisfied = yield ctx.wait_condition(lambda: False, key="approval", timeout=1)
         outcome = "satisfied" if satisfied else "timed-out"
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [outcome])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [outcome])
         return {"outcome": outcome, "after": after}
 
 
@@ -186,7 +187,7 @@ class UpdateWait:
     def run(self, ctx):  # type: ignore[no-untyped-def]
         yield ctx.wait_condition(lambda: self.recorded is not None, key="until-update")
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [self.recorded])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [self.recorded])
         return {"outcome": self.recorded, "after": after}
 
 
@@ -204,15 +205,16 @@ class VersionMarker:
         path = "golden.version-new-path" if version >= 2 else "golden.version-old-path"
         chosen = yield ctx.schedule_activity(path, [])
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [chosen])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [chosen])
         return {"outcome": chosen, "after": after}
 
 
 @workflow.defn(name=CHILD_WORKFLOW_TYPE)
 class ChargeCustomer:
     def run(self, ctx, order_id, reservation_id):  # type: ignore[no-untyped-def]
+        """Decline every charge so the parent compensates."""
+        yield from ()
         raise RuntimeError("card declined")
-        yield  # pragma: no cover - makes run a generator
 
 
 @workflow.defn(name=WORKFLOW_TYPE["saga-compensation"])
@@ -233,7 +235,7 @@ class SagaCompensation:
                 "golden.release-inventory", [order_id, reservation_id, "charge failed"],
             )
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [outcome])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [outcome])
         return {"outcome": outcome, "after": after}
 
 
@@ -256,7 +258,7 @@ class ReorderAfterRestart:
             yield ctx.start_timer(1)
             second = "timer"
         yield ctx.wait_condition(lambda: self.resumed, key="resume")
-        after = yield ctx.schedule_activity("release-replay.after-checkpoint", [[first, second]])
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [[first, second]])
         return {"outcome": [first, second], "after": after}
 
 
@@ -485,7 +487,7 @@ def main() -> None:
     sub.add_argument("case", choices=sorted(START_INPUT))
     sub.add_argument("history")
     sub.add_argument("boundaries", help="JSON list of history sequences that end a decision")
-    sub = commands.add_parser("version")
+    commands.add_parser("version")
     args = parser.parse_args()
     if args.command == "worker":
         asyncio.run(run_worker(args))
