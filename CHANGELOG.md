@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `payload_type_mismatch` workflow-task fault now reports a fixed SDK message
+  and type. Declared type names, field paths, decoder text and update IDs
+  appear only in `failure.stack_trace`. Servers scan the failure type and
+  message for replay-block phrases such as `ServerError` or `InvalidArgument`.
+  In 2.34.0 a declared type with such a name could turn the fault into a
+  replay block that needs operator repair, instead of a retry that a
+  compatible worker can resume.
+
 ## [2.34.0]
 
 ### Changed

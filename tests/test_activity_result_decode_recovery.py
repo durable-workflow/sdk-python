@@ -220,3 +220,91 @@ async def test_client_sends_the_largest_signed_64_bit_failure_sequence() -> None
             task_id="t", lease_owner="o", workflow_task_attempt=1, message="m", failure_sequence=2**63 - 1,
         )
     assert json.loads(requests[-1].content)["failure"]["sequence"] == 2**63 - 1
+
+
+def _server_scanned_text(failure: dict[str, Any]) -> str:
+    """Native task_failures::blocks_replay and PHP workflowTaskFailureBlocksReplay scan this text."""
+    failure_type = (failure.get("type") or "").encode()[:512].decode(errors="ignore")
+    message = failure["message"].encode()[:4096].decode(errors="ignore")
+    return (failure_type + " " + message).lower()
+
+
+@pytest.mark.parametrize("class_name", [
+    "PaymentServerError", "InvalidArgument", "NondeterministicReceipt", "ValidationExceptionRecord",
+])
+async def test_marker_like_declared_type_names_stay_out_of_the_scanned_failure_text(class_name: str) -> None:
+    from dataclasses import make_dataclass
+
+    # The declared type name matches a server replay-block marker. The golden map
+    # has no "amount" field, so binding fails and names this type and field.
+    declared = make_dataclass(class_name, [("amount", int)])
+    events = history(fixture(), through="ActivityCompleted")
+    (fault,) = await run_task(
+        make_workflow(list[declared]), events, task_id="task-m", attempt=1, worker_id="owner-m",
+    )
+    failure = json.loads(fault.content)["failure"]
+    assert failure["reason"] == "payload_type_mismatch"
+    assert failure["type"] == "PayloadTypeMismatch"
+    scanned = _server_scanned_text(failure)
+    assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned]
+    assert class_name not in failure["message"]
+    # The application-controlled detail is still reported, in the unscanned trace.
+    assert class_name in failure["stack_trace"]
+    assert "TypedValueError" in failure["stack_trace"]
+
+
+def test_the_fault_message_is_fixed_text_whatever_the_cause() -> None:
+    from durable_workflow import PayloadTypeMismatch, TypedValueError
+
+    first = PayloadTypeMismatch(7, 9, TypedValueError("a.b", "list[PaymentServerError]", "got object"))
+    second = PayloadTypeMismatch(7, None, TypedValueError("x", "InvalidArgument", "the field is missing"))
+    assert first.task_failure_message() == second.task_failure_message()
+    assert "PaymentServerError" not in first.task_failure_message()
+    assert first.task_failure_type == "PayloadTypeMismatch"
+
+
+async def test_update_replay_fault_keeps_the_update_id_out_of_the_scanned_text() -> None:
+    from dataclasses import make_dataclass
+
+    declared = make_dataclass("PaymentServerError", [("amount", int)])
+    events = history(fixture(), through="ActivityCompleted")
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker") as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+        )
+        worker = Worker(client, task_queue="decode", worker_id="owner-u", workflows=[make_workflow(list[declared])])
+        await worker._run_workflow_task({
+            "task_id": "task-u", "workflow_task_attempt": 1, "workflow_id": "decode-recovery",
+            "run_id": "decode-run", "workflow_type": WORKFLOW_TYPE, "history_events": events,
+            "arguments": serializer.envelope([]), "payload_codec": "avro",
+            "workflow_update_id": "update-replay-failed-InvalidArgument",
+        })
+    (fault,) = [request for request in requests if request.url.path.endswith("/workflow-tasks/task-u/fail")]
+    failure = json.loads(fault.content)["failure"]
+    assert (failure["reason"], failure["type"], failure["sequence"]) == (
+        "payload_type_mismatch", "PayloadTypeMismatch", 5,
+    )
+    scanned = _server_scanned_text(failure)
+    assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned]
+    assert "update-replay-failed-InvalidArgument" in failure["stack_trace"]
+    assert "PaymentServerError" in failure["stack_trace"]
+
+
+async def observe_marker_named_fault(class_name: str) -> dict[str, Any]:
+    """Regression-corpus runner: the reported fault for a marker-named declared result type."""
+    from dataclasses import make_dataclass
+
+    declared = make_dataclass(class_name, [("amount", int)])
+    events = history(fixture(), through="ActivityCompleted")
+    (fault,) = await run_task(
+        make_workflow(list[declared]), events, task_id="task-c", attempt=1, worker_id="owner-c",
+    )
+    failure = json.loads(fault.content)["failure"]
+    scanned = _server_scanned_text(failure)
+    return {
+        "type": failure["type"], "reason": failure["reason"], "sequence": failure["sequence"],
+        "scanned_markers": [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned],
+        "declared_type_in_stack_trace": class_name in failure["stack_trace"],
+    }

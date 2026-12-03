@@ -922,6 +922,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
+    if workflow_type == "sdk.payload-type-mismatch-fault-report":
+        from tests.test_activity_result_decode_recovery import observe_marker_named_fault
+
+        (class_name,) = workflow["input"]
+        observed = asyncio.run(observe_marker_named_fault(class_name))
+        commands = [{"type": "payload_type_mismatch_fault_report", "reported": observed}]
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     if workflow_type == "sdk.local-nested-activity-failure":
         from tests.test_nested_failure_classification import observe_nested_local_failure
 

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "payload-type-mismatch-fault-marker-named-type",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.payload-type-mismatch-fault-report",
+    "input": [
+      "PaymentServerError"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "payload_type_mismatch_fault_report",
+        "reported": {
+          "type": "PayloadTypeMismatch",
+          "reason": "payload_type_mismatch",
+          "sequence": 5,
+          "scanned_markers": [],
+          "declared_type_in_stack_trace": true
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "payload_type_mismatch_fault_report",
+      "reported": {
+        "type": "PayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "scanned_markers": [],
+        "declared_type_in_stack_trace": true
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python 2.34.1 follow-up to #421",
+    "shared_fixture": "durable-workflow/.github#546 conformance/payloads/activity-result-decode-recovery-v1.json",
+    "observation": "A declared result type named PaymentServerError must not reach the scanned failure type or message: Native task_failures::blocks_replay and PHP workflowTaskFailureBlocksReplay treat 'servererror' as a replay block needing repair. Python 2.34.0 put the declared type name in the message."
+  }
+}

@@ -3471,8 +3471,14 @@ class Worker:
                 log.exception("workflow update task %s replay failed for run %s", task_id, run_id)
                 mismatch: dict[str, Any] = {}
                 update_message = f"workflow replay failed before update {update_id!r}: {exc}"
+                update_failure_type = type(exc).__name__
+                update_stack_trace: str | None = None
                 if isinstance(exc, PayloadTypeMismatch):
-                    update_message = f"workflow task faulted before update {update_id!r}: {exc}"
+                    # Fixed text only; the update ID and binding details are
+                    # application-controlled and go in the unscanned trace.
+                    update_message = exc.task_failure_message()
+                    update_failure_type = exc.task_failure_type
+                    update_stack_trace = f"before update {update_id!r}\n" + traceback.format_exc()
                     mismatch["failure_reason"] = exc.reason
                     if exc.history_sequence is not None:
                         mismatch["failure_sequence"] = exc.history_sequence
@@ -3482,8 +3488,8 @@ class Worker:
                         lease_owner=self.worker_id,
                         workflow_task_attempt=attempt,
                         message=update_message,
-                        failure_type=type(exc).__name__,
-                        stack_trace=None,
+                        failure_type=update_failure_type,
+                        stack_trace=update_stack_trace,
                         **mismatch,
                     )
                 except Exception as failure_error:
@@ -3579,12 +3585,16 @@ class Worker:
                 {"failure_reason": e.reason} if isinstance(e, WorkflowEntryArgumentsMismatchError) else {}
             )
             message = f"replay failed: {e}"
+            failure_type = type(e).__name__
             if isinstance(e, PayloadTypeMismatch):
-                # Fenced task fault: the run waits for a compatible worker. The
-                # message is not worded as a replay failure, which a runtime
-                # may treat as a replay block needing repair instead of an
-                # ordinary task retry (durable-workflow/.github#546).
-                message = str(e)
+                # Fenced task fault: the run waits for a compatible worker.
+                # Servers scan the failure type and message for replay-block
+                # phrases and would hold the run for repair instead of an
+                # ordinary retry (durable-workflow/.github#546). Both are fixed
+                # SDK text; type names, field paths and decoder text are
+                # application-controlled and stay in the unscanned stack trace.
+                message = e.task_failure_message()
+                failure_type = e.task_failure_type
                 failure_details = {"failure_reason": e.reason}
                 if e.history_sequence is not None:
                     failure_details["failure_sequence"] = e.history_sequence
@@ -3594,7 +3604,7 @@ class Worker:
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
                     message=message,
-                    failure_type=type(e).__name__,
+                    failure_type=failure_type,
                     stack_trace=None if isinstance(e, NonDeterministicReplayError) else traceback.format_exc(),
                     **failure_details,
                 )
