@@ -1377,6 +1377,8 @@ class PayloadTypeMismatch(DurableWorkflowError):
     """
 
     reason = "payload_type_mismatch"
+    #: The reported workflow-task failure type. Fixed SDK text, never a class name.
+    task_failure_type = "PayloadTypeMismatch"
 
     def __init__(self, workflow_sequence: int, history_sequence: int | None, error: BaseException) -> None:
         super().__init__(
@@ -1385,6 +1387,20 @@ class PayloadTypeMismatch(DurableWorkflowError):
         )
         self.workflow_sequence = workflow_sequence
         self.history_sequence = history_sequence
+
+    def task_failure_message(self) -> str:
+        """The workflow-task failure message: fixed SDK text and integer sequences only.
+
+        Servers scan the failure type and message for replay-block phrases
+        (``ServerError``, ``InvalidArgument``, ...). Declared type names,
+        field paths and decoder text are application-controlled, so they go
+        in the failure's stack trace, which is not scanned, never here.
+        """
+        return (
+            f"The recorded result for workflow sequence {int(self.workflow_sequence)} cannot bind to the "
+            "declared result type of this worker. A worker whose declared type accepts the recorded value "
+            "can resume the run."
+        )
 
 
 class TypedValueError(NonRetryableError, TypeError):
