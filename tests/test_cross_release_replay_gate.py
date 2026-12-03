@@ -219,6 +219,17 @@ def test_fixture_transition_refuses_a_downgrade_or_missing_original_set(tmp_path
         qualify.replay_fixtures(tmp_path, tmp_path, tmp_path, None, tmp_path, "", first, second)
 
 
+@pytest.mark.parametrize(("version", "argument"), [(1, "1"), (2, "2")])
+def test_fixture_worker_receives_only_a_supported_version_literal(
+    version: int, argument: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(run.Sdk, "call", lambda *_args: {"sdk_version": "2.38.0"})
+    sdk = run.Sdk(tmp_path / "python", "installed", version)
+    assert sdk.argv("version")[-3:] == ["--fixture-version", argument, "version"]
+    with pytest.raises(run.GateFailure, match="unsupported fixture version"):
+        run.Sdk(tmp_path / "python", "installed", 0)
+
+
 def event(number: int, kind: str, task: str | None = None, /, **body: Any) -> dict[str, Any]:
     if task is not None:
         body["task"] = {"id": task, "type": "workflow" if task.startswith("wf") else "activity"}

@@ -124,13 +124,16 @@ class Sdk:
     """One exact SDK install, driven through its fixture process."""
 
     def __init__(self, python: Path, label: str, fixture_version: int) -> None:
+        if type(fixture_version) is not int or fixture_version not in (1, 2):
+            raise GateFailure("unsupported fixture version")
         self.python = python
         self.label = label
         self.fixture_version = fixture_version
         self.version = self.call(None, "version")["sdk_version"]
 
     def argv(self, *args: str) -> list[str]:
-        return [str(self.python), "-I", str(FIXTURE), "--fixture-version", str(self.fixture_version), *args]
+        version = "1" if self.fixture_version == 1 else "2"
+        return [str(self.python), "-I", str(FIXTURE), "--fixture-version", version, *args]
 
     def call(self, server: dict[str, str] | None, command: str, *args: str) -> Any:
         connection = ["--endpoint", server["endpoint"], "--token-file", server["token_file"]] if server else []
