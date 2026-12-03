@@ -1,4 +1,4 @@
-# Platform Conformance — Python SDK Claim
+# Python SDK platform conformance
 
 The `durable_workflow` Python SDK participates in the platform
 conformance suite specified in
@@ -24,15 +24,15 @@ The Python SDK claims two targets from the suite's matrix:
 | Category | Source path | Status |
 | --- | --- | --- |
 | `control_plane_request_response` | `tests/fixtures/control-plane/` | stable request/response contract coverage |
-| `signal_query_runtime_contract` | `tests/test_signals.py`, `tests/test_queries.py`, `tests/test_worker.py` and the public scenario manifest at <https://durable-workflow.github.io/platform-conformance/signal-query-runtime-scenarios.json> | stable, parity-shared with PHP worker, CLI, and server routes |
-| `search_attribute_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/search-attribute-runtime-scenarios.json> | stable, parity-shared with PHP worker, CLI, Waterline, and server query behavior |
-| `namespace_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/namespace-runtime-scenarios.json> | stable, suite v12 runtime coverage for namespace isolation and SDK namespace selection |
-| `child_workflow_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/child-workflow-runtime-scenarios.json> | stable, parity-shared with PHP worker and server child-workflow runtime behavior |
-| `saga_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/saga-runtime-scenarios.json> | stable, parity-shared with PHP workflow compensation, cross-language activities, replay, CLI, and Waterline visibility |
-| `worker_versioning_runtime_contract` | public scenario manifest at <https://durable-workflow.github.io/platform-conformance/worker-versioning-runtime-scenarios.json> | stable, parity-shared with PHP workers, CLI, Waterline, and server worker routing behavior |
+| `signal_query_runtime_contract` | `tests/test_signals.py`, `tests/test_queries.py`, `tests/test_worker.py` and the public scenario manifest at <https://durable-workflow.com/platform-conformance/signal-query-runtime-scenarios.json> | stable, parity-shared with PHP worker, CLI, and server routes |
+| `search_attribute_runtime_contract` | public scenario manifest at <https://durable-workflow.com/platform-conformance/search-attribute-runtime-scenarios.json> | stable, parity-shared with PHP worker, CLI, Waterline, and server query behavior |
+| `namespace_runtime_contract` | public scenario manifest at <https://durable-workflow.com/platform-conformance/namespace-runtime-scenarios.json> | stable coverage for namespace isolation and SDK namespace selection |
+| `child_workflow_runtime_contract` | public scenario manifest at <https://durable-workflow.com/platform-conformance/child-workflow-runtime-scenarios.json> | stable, parity-shared with PHP worker and server child-workflow runtime behavior |
+| `saga_runtime_contract` | public scenario manifest at <https://durable-workflow.com/platform-conformance/saga-runtime-scenarios.json> | stable, parity-shared with PHP workflow compensation, cross-language activities, replay, CLI, and Waterline visibility |
+| `worker_versioning_runtime_contract` | public scenario manifest at <https://durable-workflow.com/platform-conformance/worker-versioning-runtime-scenarios.json> | stable, parity-shared with PHP workers, CLI, Waterline, and server worker routing behavior |
 | `runtime_external_payload_transport` | `tests/test_runtime_external_payload_transport.py` and `durable-workflow-python-conformance --manifest` | release-blocking published-artifact proof for inline/externalized cross-language round trips on standalone Server and isolated Cloud |
 | `worker_task_lifecycle` | `tests/fixtures/external-task-input/`, `tests/fixtures/external-task-result/` | stable |
-| `history_replay_bundles` | `tests/fixtures/golden_history/` and the public replay scenario manifest at <https://durable-workflow.github.io/platform-conformance/replay-runtime-scenarios.json> | stable, parity-shared with `workflow` golden bundles and the full runtime replay scenario matrix |
+| `history_replay_bundles` | `tests/fixtures/golden_history/` and the public replay scenario manifest at <https://durable-workflow.com/platform-conformance/replay-runtime-scenarios.json> | stable, parity-shared with `workflow` golden bundles and the full runtime replay scenario matrix |
 
 The fixtures in this repo are exercised today by:
 
@@ -111,34 +111,42 @@ isolated Cloud artifacts. Evidence must show ordinary runtime credentials and
 the absence of SDK-side provider configuration; a source-checkout smoke or a
 single-environment pass does not satisfy it.
 
-This SDK claim follows the currently published platform conformance
-contract and public scenario manifests. Draft categories are not
-release-blocking here until the published contract advertises them and
-their manifests resolve publicly.
+The [published platform suite manifest](https://durable-workflow.com/platform-conformance-contract.json)
+defines the current suite version and the complete required fixture categories
+for each target. The table above identifies selected Python coverage.
 
-## Release gate
+## Release checks
 
-A release of `durable_workflow` (PyPI) must produce a passing harness
-result document before tag, with the conformance level at `full` or
-`provisional` (provisional categories enumerated in release notes).
+The shared suite requires a signed harness result for a release that publishes
+a compatibility claim. The result covers `official_sdk` and
+`worker_protocol_implementation`, uses the suite version under test and records
+the outcome as `full` or `provisional`. Release reviewers confirm that result
+before tagging and the GitHub release attaches it. A `nonconforming` result
+blocks that release. See the [suite's release gates](https://durable-workflow.com/platform-conformance-contract.json).
 
-| Field | Value |
-| --- | --- |
-| Required claimed targets | `official_sdk`, `worker_protocol_implementation` |
-| Required suite version | `PlatformConformanceSuite::VERSION` (currently `12`, mirrored at `/platform-conformance-contract.json`) |
-| CI job | `platform-conformance` (lands when the harness reference implementation publishes; until then `cli-parity`, `test_history_event_contract.py`, and `durable-workflow-python-conformance --evaluate` cover the same ground) |
-| Block on `nonconforming` | yes |
-| Artifact attached to release | harness result document, schema `durable-workflow.v2.platform-conformance.result` |
+In this repository, [source CI](.github/workflows/ci.yml) runs the Python test
+matrix, including the history event contract and golden history replay tests.
+The following command runs those two suites after you install the development
+dependencies.
 
-A `nonconforming` result blocks the release. A failure in a provisional
-category emits a warning and does not block.
+```bash
+python -m pytest tests/test_history_event_contract.py tests/test_golden_history_replay.py
+```
+
+The [publication workflow](.github/workflows/publish.yml) requires the build and
+`cross-release-replay` jobs before uploading to PyPI. The replay job compares the
+candidate wheel with the nearest eligible stable PyPI wheel, using offline replay
+and restarted workers against the pinned Native runtime. It retains the
+candidate's history set and comparison evidence for the next release. See the
+[replay gate runbook](scripts/release/cross_release_replay/README.md) for the
+local command and corpus update.
 
 ## SDK neutrality posture
 
 Python is the highest-value non-PHP first-party SDK and is treated as a
 `priority` posture under the platform-wide SDK neutrality contract
 (schema `durable-workflow.v2.sdk-neutrality.contract`, mirrored at
-[`/sdk-neutrality-contract.json`](https://durable-workflow.github.io/sdk-neutrality-contract.json)
+[`/sdk-neutrality-contract.json`](https://durable-workflow.com/sdk-neutrality-contract.json)
 on the docs site). The contract's purpose is to keep public Durable
 contracts implementable in any language without protocol redesign;
 this SDK exists in part to validate that the worker protocol, control
@@ -164,26 +172,26 @@ no test in this repo notices.
 - SDK neutrality authority:
   `workflow/docs/architecture/sdk-neutrality.md`, manifest class
   `Workflow\V2\Support\SdkNeutralityContract`, public docs page at
-  <https://durable-workflow.github.io/docs/2.0/sdk-neutrality>
+  <https://durable-workflow.com/docs/2.0/sdk-neutrality/>
 - Public conformance docs page:
-  <https://durable-workflow.github.io/docs/2.0/platform-conformance>
+  <https://durable-workflow.com/docs/2.0/platform-conformance/>
 - Public static suite manifest:
-  <https://durable-workflow.github.io/platform-conformance-contract.json>
+  <https://durable-workflow.com/platform-conformance-contract.json>
 - Signal/query runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/signal-query-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/signal-query-runtime-scenarios.json>
 - Search-attribute runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/search-attribute-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/search-attribute-runtime-scenarios.json>
 - Replay runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/replay-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/replay-runtime-scenarios.json>
 - Namespace runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/namespace-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/namespace-runtime-scenarios.json>
 - Child workflow runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/child-workflow-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/child-workflow-runtime-scenarios.json>
 - Saga runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/saga-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/saga-runtime-scenarios.json>
 - Worker-versioning runtime scenarios:
-  <https://durable-workflow.github.io/platform-conformance/worker-versioning-runtime-scenarios.json>
+  <https://durable-workflow.com/platform-conformance/worker-versioning-runtime-scenarios.json>
 - Compatibility authority:
-  <https://durable-workflow.github.io/docs/2.0/compatibility>
+  <https://durable-workflow.com/docs/2.0/compatibility/>
 - Existing per-repo gates: `tests/test_control_plane_parity_fixtures.py` and
   `tests/test_history_event_contract.py`.
