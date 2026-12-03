@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.34.2]
+
 ### Security
 
 - With payload protection enabled, failures sent to the Server no longer
