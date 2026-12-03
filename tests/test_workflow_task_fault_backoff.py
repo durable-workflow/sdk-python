@@ -135,7 +135,12 @@ async def drain(worker: Worker) -> None:
     assert worker._workflow_reserved == 0
 
 
-async def test_redelivered_faulting_task_is_spaced_by_growing_delays_up_to_the_cap() -> None:
+async def observe_fault_backoff() -> dict[str, Any]:
+    """Run a worker against a Server that re-delivers one faulting task nine times.
+
+    Also the evidence behind ``workflow-task-fault-backoff.json`` in the replay
+    regression corpus.
+    """
     clock = Clock()
     server = FakeServer(clock, "strict-worker")
     server.enqueue("stuck-run", WORKFLOW_TYPE, fault_history())
@@ -154,18 +159,36 @@ async def test_redelivered_faulting_task_is_spaced_by_growing_delays_up_to_the_c
 
     times = [at for at, *_ in server.faults]
     gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+    assert sum(holds) == pytest.approx(sum(gaps))
+    return {
+        "endpoint": "fail",
+        "distinct_faults": [
+            {"run_id": run, "reason": reason, "sequence": sequence}
+            for run, reason, sequence in sorted({fault[1:] for fault in server.faults})
+        ],
+        "fault_reports": len(server.faults),
+        # Injected jitter of 0.5 adds 5 %.
+        "gaps_seconds": [round(gap, 6) for gap in gaps],
+        "lease_renewed_while_held": bool(server.heartbeats),
+        "consecutive_faults": worker._task_fault_backoff.faults("stuck-run"),
+        "completions": len(server.completions),
+    }
+
+
+async def test_redelivered_faulting_task_is_spaced_by_growing_delays_up_to_the_cap() -> None:
+    observed = await observe_fault_backoff()
+    gaps = observed["gaps_seconds"]
     # 1 s base doubling to the 60 s cap, each with the injected 5 % jitter.
     assert gaps == pytest.approx([1.05, 2.1, 4.2, 8.4, 16.8, 33.6, 63.0, 63.0])
     assert all(later >= earlier for earlier, later in zip(gaps, gaps[1:], strict=False))
-    assert sum(holds) == pytest.approx(sum(gaps))
     # Every fault is the same fenced fault of the same run.
-    assert {(run, reason, sequence) for _, run, reason, sequence in server.faults} == {
-        ("stuck-run", "payload_type_mismatch", 5),
-    }
+    assert observed["distinct_faults"] == [
+        {"run_id": "stuck-run", "reason": "payload_type_mismatch", "sequence": 5},
+    ]
+    assert observed["fault_reports"] == observed["consecutive_faults"] == 9
     # Holds longer than the renewal window kept the lease instead of losing it.
-    assert server.heartbeats
-    assert worker._task_fault_backoff.faults("stuck-run") == 9
-    assert server.completions == []
+    assert observed["lease_renewed_while_held"] is True
+    assert observed["completions"] == 0
 
 
 async def test_other_runs_progress_while_a_faulting_run_is_held() -> None:
