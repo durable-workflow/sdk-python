@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "committed-signal-argument-mismatch-faults-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.signal-delivery-recovery",
+    "input": [
+      "committed_arguments"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "signal_delivery_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "PayloadTypeMismatch",
+          "reason": "payload_type_mismatch",
+          "sequence": 4,
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "signal_delivery_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "PayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 4,
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#439",
+    "observation": "Recorded signal arguments that a replacement worker cannot bind to its handler must fault the workflow task with payload_type_mismatch and the history sequence of the SignalReceived row, leaving the run open. Python 2.37.0 failed the workflow run with the handler's TypedValueError instead."
+  }
+}

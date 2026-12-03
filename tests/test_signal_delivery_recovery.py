@@ -400,3 +400,17 @@ async def test_an_update_task_faults_on_a_signal_it_cannot_replay(
     failure = report["failure"]
     assert (failure["reason"], failure["sequence"], failure["type"]) == (reason, RECEIVED, failure_type)
     assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned_text(failure)]
+
+
+async def observe_signal_case(scenario: str) -> dict[str, Any]:
+    """Regression-corpus runner: the worker's report for one sdk-python#439 case."""
+    workflow_cls, events = {
+        "committed_arguments": lambda: (make_workflow("map"), history()),
+        "recorded_handler_unavailable": lambda: (make_workflow(None), history()),
+        "first_application_raises": lambda: (make_workflow("long", raises="refused"), history(applied=False)),
+        "recorded_application_raises": lambda: (make_workflow("long", raises="refused"), history()),
+    }[scenario]()
+    (fault,) = await run_task(workflow_cls, events, worker_id=f"corpus-{scenario}-{next(_WORKER_IDS)}")
+    failure = body(fault)["failure"]
+    return {"endpoint": fault.url.path.rsplit("/", 1)[-1], "type": failure["type"], "reason": failure["reason"],
+            "sequence": failure.get("sequence"), "fail_workflow_sent": "fail_workflow" in fault.content.decode()}

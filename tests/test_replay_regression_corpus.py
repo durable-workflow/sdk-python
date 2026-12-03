@@ -957,6 +957,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
+    if workflow_type == "sdk.signal-delivery-recovery":
+        from tests.test_signal_delivery_recovery import observe_signal_case
+
+        (scenario,) = workflow["input"]
+        observed = asyncio.run(observe_signal_case(scenario))
+        commands = [{"type": "signal_delivery_recovery", "reported": observed}]
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     if workflow_type == "sdk.payload-type-mismatch-fault-report":
         from tests.test_activity_result_decode_recovery import observe_marker_named_fault
 

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "first-signal-application-handler-raises-faults-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.signal-delivery-recovery",
+    "input": [
+      "first_application_raises"
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "signal_delivery_recovery",
+        "reported": {
+          "endpoint": "fail",
+          "type": "SignalHandlerFailed",
+          "reason": "signal_handler_failed",
+          "sequence": 4,
+          "fail_workflow_sent": false
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "signal_delivery_recovery",
+      "reported": {
+        "endpoint": "fail",
+        "type": "SignalHandlerFailed",
+        "reason": "signal_handler_failed",
+        "sequence": 4,
+        "fail_workflow_sent": false
+      }
+    }
+  ],
+  "provenance": {
+    "issue": "durable-workflow/sdk-python#439",
+    "observation": "A signal handler that raises before history records the signal as applied must fault the workflow task with the non-blocking signal_handler_failed and the history sequence of the SignalReceived row. Python 2.37.0 completed the task with a fail_workflow command instead."
+  }
+}
