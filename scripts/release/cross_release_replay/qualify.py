@@ -57,6 +57,12 @@ SAFE_VERSION = re.compile(r"\d+(?:\.\d+)*(?:\.post\d+)?")
 MANIFEST = "manifest.json"
 CORPUS_REPOSITORY = "durable-workflow/.github"
 CORPUS_PATH = "conformance/cross-release-replay"
+# Retained exports are synthetic. Host paths (for example from a traceback)
+# would publish runner or workstation layout, so a set that holds one fails.
+HOST_PATH = re.compile(
+    r"(?:/home/|/tmp/|/root/|/Users/|/private/var/|/var/folders/|/opt/hostedtoolcache/|site-packages"
+    r"|[A-Za-z]:\\\\(?:Users|Windows))"
+)
 
 
 def digest(path: Path) -> str:
@@ -234,6 +240,12 @@ def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dic
     return directory, manifest
 
 
+def assert_no_host_paths(path: Path) -> None:
+    match = HOST_PATH.search(path.read_text(encoding="utf-8"))
+    if match:
+        raise RuntimeError(f"{path.name} contains a host path fragment {match.group(0)!r}; refusing to retain it")
+
+
 def retain_capture(
     capture: Path, output: Path, contract: dict[str, Any], package: dict[str, str], revision: str,
     predecessor: dict[str, str] | None,
@@ -244,6 +256,7 @@ def retain_capture(
     cases = {}
     for family in contract["families"]:
         name = f"{family}.json"
+        assert_no_host_paths(capture / name)
         shutil.copyfile(capture / name, directory / name)
         record = json.loads((capture / f"{family}.decisions.json").read_text())
         cases[family] = {
@@ -251,6 +264,7 @@ def retain_capture(
             "sha256": digest(directory / name), **record,
         }
     control = f"controls/{REORDER}.json"
+    assert_no_host_paths(capture / control)
     shutil.copyfile(capture / control, directory / control)
     write_json(directory / MANIFEST, {
         "schema": "durable-workflow.cross-release-replay-set.v1",

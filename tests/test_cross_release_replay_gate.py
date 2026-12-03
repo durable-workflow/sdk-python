@@ -136,6 +136,23 @@ def test_a_pin_for_another_corpus_path_fails_the_gate(tmp_path: Path, corpus: tu
         qualify.pinned_corpus(repository, pinned)
 
 
+@pytest.mark.parametrize("fragment", [
+    "/home/runner/work/sdk-python/fixture.py", "/tmp/sdkpy-release-pair-x/candidate/lib", "/root/.cache",
+    "venv/lib/python3.12/site-packages/durable_workflow/worker.py", "C:\\Users\\ci",
+])
+def test_a_recorded_export_with_a_host_path_is_not_retained(tmp_path: Path, fragment: str) -> None:
+    export = tmp_path / "single-activity.json"
+    export.write_text(json.dumps({"history_events": [{"payload": {"exception": {"trace": [fragment]}}}]}))
+    with pytest.raises(RuntimeError, match="host path"):
+        qualify.assert_no_host_paths(export)
+
+
+def test_a_synthetic_export_is_retained(tmp_path: Path) -> None:
+    export = tmp_path / "single-activity.json"
+    export.write_text(json.dumps({"history_events": [{"payload": {"exception": {"file": "", "trace": []}}}]}))
+    qualify.assert_no_host_paths(export)
+
+
 def test_the_committed_pin_is_a_full_commit() -> None:
     document = json.loads((GATE / "corpus.json").read_text())
     assert document["repository"] == "durable-workflow/.github"
