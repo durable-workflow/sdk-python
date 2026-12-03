@@ -3714,40 +3714,74 @@ class _ReceivedSignal:
     history_sequence: int | None
     #: Workflow sequence recorded on the receipt, when it has one.
     workflow_sequence: int | None
-    #: Whether history records the signal as applied (``SignalApplied``), so a
-    #: completed workflow task already committed its handler's effect.
+    #: Whether history records the signal as applied (see
+    #: :class:`_SignalApplicationEvidence`), so a completed workflow task
+    #: already committed its handler's effect.
     applied: bool
 
 
-def _applied_signal_identities(events: list[dict[str, Any]]) -> tuple[frozenset[str], frozenset[str]]:
-    """The signal IDs and workflow command IDs that ``SignalApplied`` rows record."""
-    signal_ids: set[str] = set()
-    command_ids: set[str] = set()
-    for event in events:
-        if _history_event_type(event) != "SignalApplied":
-            continue
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        signal_id = payload.get("signal_id")
-        if isinstance(signal_id, str) and signal_id:
-            signal_ids.add(signal_id)
+@dataclass(frozen=True)
+class _SignalApplicationEvidence:
+    """History rows that record a received signal as applied by a completed workflow task.
+
+    The Server writes each of these only in the completion of the task that
+    applied the signal, and never for a faulted task:
+
+    * ``SignalApplied`` names the signal (``signal_id``, ``workflow_command_id``).
+      Native writes it when the run's captured contract declares the signal or
+      a named signal wait takes it.
+    * ``ConditionWaitSatisfied`` names the signal that satisfied the wait
+      (``workflow_signal_id``), including on a run without a captured contract.
+    * ``MessageCursorAdvanced`` on the instance stream moves the cursor to the
+      signal's message position, whichever of the above was written.
+    """
+
+    signal_ids: frozenset[str]
+    command_ids: frozenset[str]
+    cursor_positions: frozenset[tuple[str, int]]
+
+    @classmethod
+    def read(cls, events: list[dict[str, Any]]) -> _SignalApplicationEvidence:
+        signal_ids: set[str] = set()
+        command_ids: set[str] = set()
+        cursor_positions: set[tuple[str, int]] = set()
+        for event in events:
+            kind = _history_event_type(event)
+            payload = event.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            if kind == "SignalApplied":
+                signal_ids.update(_nonempty_strings(payload.get("signal_id")))
+                command_ids.update(_nonempty_strings(
+                    payload.get("workflow_command_id") or event.get("workflow_command_id"),
+                ))
+            elif kind == "ConditionWaitSatisfied":
+                signal_ids.update(_nonempty_strings(payload.get("workflow_signal_id"), payload.get("signal_id")))
+            elif kind == "MessageCursorAdvanced":
+                stream = payload.get("stream_key")
+                position = payload.get("new_position")
+                if isinstance(stream, str) and stream.startswith("instance:") and type(position) is int:
+                    cursor_positions.add((stream, position))
+        return cls(frozenset(signal_ids), frozenset(command_ids), frozenset(cursor_positions))
+
+    def records(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+        """Whether this ``SignalReceived`` row's signal is recorded as applied."""
+        if any(signal_id in self.signal_ids for signal_id in _nonempty_strings(payload.get("signal_id"))):
+            return True
         command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
-        if isinstance(command_id, str) and command_id:
-            command_ids.add(command_id)
-    return frozenset(signal_ids), frozenset(command_ids)
+        if any(command in self.command_ids for command in _nonempty_strings(command_id)):
+            return True
+        command = payload.get("command")
+        position = command.get("message_sequence") if isinstance(command, Mapping) else None
+        instance = payload.get("workflow_instance_id")
+        return (
+            type(position) is int and isinstance(instance, str) and bool(instance)
+            and (f"instance:{instance}", position) in self.cursor_positions
+        )
 
 
-def _received_signal_applied(
-    event: Mapping[str, Any], payload: Mapping[str, Any], applied: tuple[frozenset[str], frozenset[str]],
-) -> bool:
-    """Whether a ``SignalApplied`` row records this ``SignalReceived`` row's signal."""
-    signal_ids, command_ids = applied
-    signal_id = payload.get("signal_id")
-    command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
-    return (isinstance(signal_id, str) and bool(signal_id) and signal_id in signal_ids) or (
-        isinstance(command_id, str) and bool(command_id) and command_id in command_ids
-    )
+def _nonempty_strings(*values: Any) -> list[str]:
+    return [value for value in values if isinstance(value, str) and value]
 
 
 @dataclass(frozen=True)
@@ -5543,6 +5577,7 @@ def _recorded_signal_mismatch(signal: _ReceivedSignal) -> NonDeterministicReplay
         ),
         reason=RECORDED_COMMAND_DETAIL_MISMATCH,
         history_sequence=signal.history_sequence,
+        recorded_signal_application=True,
     )
 
 
@@ -6824,7 +6859,7 @@ def _replay_state(
 
     receiver_condition_wait_ids = _receiver_condition_wait_bindings()
     committed_update_receipts, committed_update_completions = _committed_update_rows(retained_events)
-    applied_signal_identities = _applied_signal_identities(retained_events)
+    signal_application_evidence = _SignalApplicationEvidence.read(retained_events)
 
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
@@ -7112,7 +7147,7 @@ def _replay_state(
                 received_signal = _ReceivedSignal(
                     history_sequence=_history_row_sequence(ev),
                     workflow_sequence=workflow_sequence,
-                    applied=_received_signal_applied(ev, payload, applied_signal_identities),
+                    applied=signal_application_evidence.records(ev, payload),
                 )
                 pending_receivers.append(_PendingReceiver(
                     history_index=event_index,

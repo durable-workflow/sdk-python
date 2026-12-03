@@ -893,6 +893,7 @@ class NonDeterministicReplayError(DurableWorkflowError):
         detail: str | None = None,
         reason: str | None = None,
         history_sequence: int | None = None,
+        recorded_signal_application: bool = False,
     ) -> None:
         position = (
             f"workflow sequence {workflow_sequence}" if workflow_sequence > 0 or history_sequence is None
@@ -918,6 +919,9 @@ class NonDeterministicReplayError(DurableWorkflowError):
         #: The history sequence of the event the mismatch concerns, when it has
         #: one (for example the ``SignalReceived`` of a recorded signal application).
         self.history_sequence = history_sequence
+        #: Whether a signal handler raised while replaying a signal that history
+        #: records as applied. The handler's exception is the ``__cause__``.
+        self.recorded_signal_application = recorded_signal_application
         self.workflow_source: WorkflowSourceLocation | None = None
 
     def __str__(self) -> str:

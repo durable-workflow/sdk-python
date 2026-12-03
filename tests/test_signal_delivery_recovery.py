@@ -57,28 +57,39 @@ _WORKER_IDS = itertools.count()
 _BINDINGS: dict[str, Any] = {"long": int, "map": dict[str, int]}
 
 
-def make_workflow(record_kind: str | None, *, raises: str | None = None, catch: bool = False) -> type:
+def make_workflow(record_kind: str | None, *, raises: str | None = None, catch: bool = False,
+                  condition: bool = False, caught: list[str] | None = None) -> type:
     """The workflow, with ``record`` bound to *record_kind* (``None``: not registered).
 
     ``raises`` makes the registered handler raise with that message. ``catch``
     wraps the workflow's wait in a broad ``except`` to show that workflow code
-    never receives a signal fault.
+    never receives a signal fault. ``condition`` waits for the signal with
+    ``wait_condition`` inside ``except BaseException`` instead of sleeping, and
+    then sleeps; anything caught is appended to *caught*.
     """
+    seen = caught if caught is not None else []
 
     class SignalRecovery:
         def __init__(self) -> None:
             self.value: Any = None
-            self.caught: list[str] = []
+            self.caught = seen
 
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-            if catch:
+            if condition:
+                try:
+                    yield ctx.wait_condition(lambda: self.value is not None, key="record")
+                except BaseException as error:  # pragma: no cover - asserted never reached
+                    self.caught.append(type(error).__name__)
+                    raise
+                yield ctx.sleep(600)
+            elif catch:
                 try:
                     yield ctx.sleep(10)
                 except Exception as error:  # pragma: no cover - asserted never reached
                     self.caught.append(type(error).__name__)
             else:
                 yield ctx.sleep(10)
-            return {"Value": self.value, "caught": self.caught}
+            return {"Value": self.value, "caught": list(self.caught)}
 
     if record_kind is not None:
         record_input = dataclasses.make_dataclass("RecordInput", [("Value", _BINDINGS[record_kind])])
@@ -91,6 +102,40 @@ def make_workflow(record_kind: str | None, *, raises: str | None = None, catch: 
         record.__annotations__ = {"request": record_input, "return": None}
         SignalRecovery.record = workflow.signal("record")(record)  # type: ignore[attr-defined]
     return workflow.defn(name=WORKFLOW_TYPE, typed=True)(SignalRecovery)
+
+
+def uncontracted_history(*, evidence: tuple[str, ...] = ("cursor", "satisfied")) -> list[dict[str, Any]]:
+    """Native 3.35.0's history for a run started before any worker registered (no captured contract).
+
+    A condition wait takes the signal: Native records ``MessageCursorAdvanced``
+    and ``ConditionWaitSatisfied`` naming the signal, and no ``SignalApplied``.
+    *evidence* selects which of those two rows remain.
+    """
+    instance = "signal-recovery"
+    wait = {"condition_wait_id": "wait-1", "condition_wait_occurrence_id": "python:condition-wait:0",
+            "condition_key": "record", "sequence": 1}
+    rows: list[tuple[str, dict[str, Any]]] = [
+        ("StartAccepted", {}),
+        ("WorkflowStarted", {"workflow_type": WORKFLOW_TYPE}),
+        ("ConditionWaitOpened", wait),
+        ("SignalReceived", {"workflow_command_id": "command-1", "signal_id": "signal-1",
+                            "workflow_instance_id": instance, "workflow_run_id": "signal-run",
+                            "signal_name": "record", "signal_wait_id": "signal-command:command-1",
+                            "arguments": serializer.envelope([{"Value": VALUE}]), "payload_codec": "avro",
+                            "command": {"id": "command-1", "message_sequence": 1}}),
+    ]
+    if "cursor" in evidence:
+        rows.append(("MessageCursorAdvanced", {"stream_key": f"instance:{instance}", "previous_position": 0,
+                                               "new_position": 1}))
+    if "satisfied" in evidence:
+        rows.append(("ConditionWaitSatisfied", {**wait, "workflow_signal_id": "signal-1", "signal_name": "record",
+                                                "signal_wait_id": "signal-command:command-1"}))
+    if evidence:
+        rows.append(("TimerScheduled", {"sequence": 2, "timer_id": "after-signal", "delay_seconds": 600}))
+    events = [{"sequence": index, "event_type": event_type, "payload": payload}
+              for index, (event_type, payload) in enumerate(rows, start=1)]
+    assert events[RECEIVED - 1]["event_type"] == "SignalReceived"
+    return events
 
 
 def history(*, applied: bool = True, fired: bool = True, protected: bool = False, arguments: Any = None,
@@ -402,6 +447,61 @@ async def test_an_update_task_faults_on_a_signal_it_cannot_replay(
     assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned_text(failure)]
 
 
+# -- runs without a captured contract: ConditionWaitSatisfied / MessageCursorAdvanced --
+
+
+def test_an_uncontracted_run_replays_with_a_compatible_worker() -> None:
+    outcome = replay(make_workflow("long", condition=True), uncontracted_history(), [], payload_codec="avro")
+    assert outcome.commands == []
+
+
+@pytest.mark.parametrize("evidence", [("cursor", "satisfied"), ("satisfied",), ("cursor",)],
+                         ids=["both", "condition-satisfied", "cursor-advanced"])
+async def test_an_uncontracted_recorded_application_that_now_raises_blocks_replay(evidence: tuple[str, ...]) -> None:
+    failure = await fault_of(make_workflow("long", raises="refused", condition=True),
+                             uncontracted_history(evidence=evidence))
+    assert (failure["type"], failure["reason"], failure["sequence"]) == (
+        "NonDeterministicReplayError", "recorded_command_detail_mismatch", RECEIVED,
+    )
+    assert failure["stack_trace"].startswith("RuntimeError: refused\n")
+
+
+@pytest.mark.parametrize("evidence", [("cursor", "satisfied"), ("satisfied",), ("cursor",)],
+                         ids=["both", "condition-satisfied", "cursor-advanced"])
+async def test_an_uncontracted_recorded_application_without_its_handler_faults(evidence: tuple[str, ...]) -> None:
+    failure = await fault_of(make_workflow(None, condition=True), uncontracted_history(evidence=evidence))
+    assert (failure["type"], failure["reason"], failure["sequence"]) == (
+        "SignalHandlerUnavailable", "signal_handler_unavailable", RECEIVED,
+    )
+
+
+def test_a_cursor_on_another_stream_or_position_is_not_evidence() -> None:
+    events = uncontracted_history(evidence=("cursor",))
+    cursor = next(event for event in events if event["event_type"] == "MessageCursorAdvanced")
+    for change in ({"new_position": 2}, {"stream_key": "orders"}, {"stream_key": "instance:another-workflow"}):
+        moved = [dict(event) for event in events]
+        moved[events.index(cursor)] = {**cursor, "payload": {**cursor["payload"], **change}}
+        with pytest.raises(SignalHandlerFailed):
+            replay(make_workflow("long", raises="refused", condition=True), moved, [], payload_codec="avro")
+
+
+def test_except_base_exception_around_wait_condition_never_receives_a_signal_fault() -> None:
+    caught: list[str] = []
+    first = uncontracted_history(evidence=())
+    with pytest.raises(SignalHandlerFailed):
+        replay(make_workflow("long", raises="refused", condition=True, caught=caught), first, [],
+               payload_codec="avro")
+    with pytest.raises(NonDeterministicReplayError) as recorded:
+        replay(make_workflow("long", raises="refused", condition=True, caught=caught), uncontracted_history(), [],
+               payload_codec="avro")
+    assert recorded.value.recorded_signal_application is True
+    with pytest.raises(SignalHandlerUnavailable):
+        replay(make_workflow(None, condition=True, caught=caught), uncontracted_history(), [], payload_codec="avro")
+    # Replay closes the suspended generator after the fault, so a bare
+    # ``except BaseException`` sees only that teardown, never the fault.
+    assert set(caught) <= {"GeneratorExit"}
+
+
 async def observe_signal_case(scenario: str) -> dict[str, Any]:
     """Regression-corpus runner: the worker's report for one sdk-python#439 case."""
     workflow_cls, events = {
@@ -409,6 +509,9 @@ async def observe_signal_case(scenario: str) -> dict[str, Any]:
         "recorded_handler_unavailable": lambda: (make_workflow(None), history()),
         "first_application_raises": lambda: (make_workflow("long", raises="refused"), history(applied=False)),
         "recorded_application_raises": lambda: (make_workflow("long", raises="refused"), history()),
+        "uncontracted_application_raises": lambda: (
+            make_workflow("long", raises="refused", condition=True), uncontracted_history()),
+        "uncontracted_handler_unavailable": lambda: (make_workflow(None, condition=True), uncontracted_history()),
     }[scenario]()
     (fault,) = await run_task(workflow_cls, events, worker_id=f"corpus-{scenario}-{next(_WORKER_IDS)}")
     failure = body(fault)["failure"]

@@ -299,8 +299,7 @@ SIGNAL_HANDLER_TRACE_BYTES = 4096
 def _signal_handler_raised(error: BaseException) -> bool:
     """Whether *error* reports a signal handler that raised: first or recorded application."""
     return isinstance(error, SignalHandlerFailed) or (
-        isinstance(error, NonDeterministicReplayError) and error.history_sequence is not None
-        and error.__cause__ is not None
+        isinstance(error, NonDeterministicReplayError) and error.recorded_signal_application
     )
 
 
