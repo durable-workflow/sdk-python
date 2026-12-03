@@ -1,0 +1,84 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "runtime-external-payload-refused-object-faults-replay",
+  "protocol": {
+    "codec": "runtime-external-payload",
+    "schema": "durable-workflow.v2.runtime-external-payload-reference.v1",
+    "version": "1",
+    "fingerprint": null
+  },
+  "bindings": [
+    "python"
+  ],
+  "value": {
+    "type": "map",
+    "entries": [
+      {
+        "key": "codec",
+        "value": {
+          "type": "string",
+          "value": "avro"
+        }
+      },
+      {
+        "key": "external_payload",
+        "value": {
+          "type": "map",
+          "entries": [
+            {
+              "key": "schema",
+              "value": {
+                "type": "string",
+                "value": "durable-workflow.v2.runtime-external-payload-reference.v1"
+              }
+            },
+            {
+              "key": "reference_id",
+              "value": {
+                "type": "string",
+                "value": "ep_00000000000000000000000001"
+              }
+            },
+            {
+              "key": "codec",
+              "value": {
+                "type": "string",
+                "value": "avro"
+              }
+            },
+            {
+              "key": "size_bytes",
+              "value": {
+                "type": "long",
+                "value": "40"
+              }
+            },
+            {
+              "key": "sha256",
+              "value": {
+                "type": "string",
+                "value": "fb2354b4efd7648da15ed728a96cf7c1bba7467543fd63a55b5db78cdcace3b4"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "key": "durable_workflow_refused_external_payload",
+        "value": {
+          "type": "string",
+          "value": "external_payload_integrity_mismatch"
+        }
+      }
+    ]
+  },
+  "framing": {
+    "encoding": "utf8-json-envelope",
+    "wire_base64": "eyJjb2RlYyI6ImF2cm8iLCJleHRlcm5hbF9wYXlsb2FkIjp7InNjaGVtYSI6ImR1cmFibGUtd29ya2Zsb3cudjIucnVudGltZS1leHRlcm5hbC1wYXlsb2FkLXJlZmVyZW5jZS52MSIsInJlZmVyZW5jZV9pZCI6ImVwXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxIiwiY29kZWMiOiJhdnJvIiwic2l6ZV9ieXRlcyI6NDAsInNoYTI1NiI6ImZiMjM1NGI0ZWZkNzY0OGRhMTVlZDcyOGE5NmNmN2MxYmJhNzQ2NzU0M2ZkNjNhNTViNWRiNzhjZGNhY2UzYjQifSwiZHVyYWJsZV93b3JrZmxvd19yZWZ1c2VkX2V4dGVybmFsX3BheWxvYWQiOiJleHRlcm5hbF9wYXlsb2FkX2ludGVncml0eV9taXNtYXRjaCJ9"
+  },
+  "failure_policy": {
+    "operation": "decode_reject",
+    "error": "external_payload_integrity_mismatch"
+  }
+}

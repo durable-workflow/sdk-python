@@ -288,9 +288,20 @@ class ExternalPayloadUnsupported(ExternalPayloadError):
 
 
 class ExternalPayloadIntegrityMismatch(ExternalPayloadError):
-    """Fetched bytes or metadata do not match the opaque reference."""
+    """Fetched bytes or metadata do not match the opaque reference.
+
+    ``codec_error`` names the failed check when the SDK verified the bytes
+    itself: ``external_payload_size_mismatch`` or
+    ``external_payload_sha256_mismatch``. Otherwise, such as when the runtime
+    refused the object, it is ``external_payload_integrity_mismatch``.
+    """
 
     reason = "external_payload_integrity_mismatch"
+
+    def __init__(self, message: str, *, codec_error: str = "external_payload_integrity_mismatch",
+                 **details: Any) -> None:
+        super().__init__(message, **details)
+        self.codec_error = codec_error
 
 
 class ServerError(DurableWorkflowError):
@@ -1390,6 +1401,12 @@ class PayloadTypeMismatch(DurableWorkflowError):
     result event's history ``sequence``, so a compatible worker can resume the
     original run. The :class:`TypedValueError` that names the field path is the
     exception's ``__cause__``.
+
+    :attr:`codec_error` names the decode failure with a fixed code from
+    :data:`PAYLOAD_CODEC_ERRORS`, such as ``value_kind_mismatch`` for a value
+    that does not bind and ``external_payload_sha256_mismatch`` for an
+    external object whose bytes differ from its recorded reference. The
+    worker reports it as ``failure.codec_error``.
     """
 
     reason = "payload_type_mismatch"
@@ -1421,12 +1438,19 @@ class PayloadTypeMismatch(DurableWorkflowError):
                 f"the recorded result of the successful update at workflow sequence {workflow_sequence} cannot "
                 f"be decoded: {error}. Run this workflow on a worker that can decode the recorded result."
             )
-        else:
+        elif payload_codec_error(error) == "value_kind_mismatch":
             text = (
                 f"the recorded result for workflow sequence {workflow_sequence} cannot bind to its declared "
                 f"result type: {error}. Run this workflow on a build whose result_type accepts the recorded value."
             )
+        else:
+            text = (
+                f"the recorded result for workflow sequence {workflow_sequence} cannot be decoded: {error}. "
+                "Run this workflow on a worker that can decode the recorded result."
+            )
         super().__init__(text)
+        #: The fixed decode failure code reported as ``failure.codec_error``.
+        self.codec_error = payload_codec_error(error)
         self.workflow_sequence = workflow_sequence
         self.history_sequence = history_sequence
         #: Which recorded value failed: an operation ``result``, the arguments
@@ -1457,6 +1481,17 @@ class PayloadTypeMismatch(DurableWorkflowError):
             return (
                 f"The recorded result of the successful update at workflow sequence {int(self.workflow_sequence)} "
                 "cannot be decoded by this worker. A worker that can decode the recorded result can resume the run."
+            )
+        if self.codec_error.startswith("external_payload_"):
+            return (
+                f"The recorded result for workflow sequence {int(self.workflow_sequence)} references an "
+                "external payload whose stored bytes do not match the recorded reference. Restore the "
+                "referenced object, or run a worker that can read it, to resume the run."
+            )
+        if self.codec_error != "value_kind_mismatch":
+            return (
+                f"The recorded result for workflow sequence {int(self.workflow_sequence)} cannot be decoded "
+                "by this worker. A worker that can decode the recorded value can resume the run."
             )
         return (
             f"The recorded result for workflow sequence {int(self.workflow_sequence)} cannot bind to the "
@@ -1854,3 +1889,52 @@ def _control_plane_operation(body: object) -> str | None:
         return operation
 
     return None
+
+
+#: The fixed ``failure.codec_error`` codes a :class:`PayloadTypeMismatch` reports.
+#: They name the failing decode step and never carry a value, type name or
+#: storage location.
+PAYLOAD_CODEC_ERRORS = frozenset({
+    # The value decoded but does not bind to the declared type or handler.
+    "value_kind_mismatch",
+    # External payload bytes differ from the recorded reference.
+    "external_payload_sha256_mismatch",
+    "external_payload_size_mismatch",
+    "external_payload_integrity_mismatch",
+    "external_payload_unsupported",
+    # The recorded envelope or frame does not decode.
+    "invalid_payload_framing",
+    "unsupported_payload_codec",
+    "unsupported_payload_schema",
+    "payload_envelope_unsupported",
+    # Payload protection refused the recorded value.
+    "payload_protection_required",
+    "payload_authentication_failed",
+    "payload_key_unavailable",
+    "payload_plaintext_invalid",
+    # Any other decode failure.
+    "payload_decode_failed",
+})
+
+
+def payload_codec_error(error: BaseException | None) -> str:
+    """The fixed :data:`PAYLOAD_CODEC_ERRORS` code for a payload decode failure.
+
+    Follows the explicit cause chain to the first failure with a known code:
+    a binding refusal, an external payload integrity check, a payload
+    protection refusal or a decoder error whose message starts with its code.
+    """
+    seen: set[int] = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, TypedValueError):
+            return "value_kind_mismatch"
+        for code in (getattr(current, "codec_error", None), getattr(current, "reason", None)):
+            if isinstance(code, str) and code in PAYLOAD_CODEC_ERRORS:
+                return code
+        prefix = str(current).split(":", 1)[0] if isinstance(current, ValueError) else None
+        if prefix in PAYLOAD_CODEC_ERRORS:
+            return prefix
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return "payload_decode_failed"
