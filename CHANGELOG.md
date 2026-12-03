@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `recorded="update_arguments"`) for committed update arguments that do not
   decode. The `WorkflowPayloadDecodeError` that it used to raise is now the
   `__cause__`.
+- Committed update arguments in a payload codec that this worker does not
+  support now fault the workflow task with `payload_type_mismatch`, and the
+  run waits for a compatible worker. Previously the run was held for operator
+  repair. Waiting is right for a codec or protection key that a newer or
+  differently keyed worker wrote. A history in a legacy codec that no current
+  worker can decode keeps retrying instead of being held for repair.
 
 ## [2.36.0]
 
