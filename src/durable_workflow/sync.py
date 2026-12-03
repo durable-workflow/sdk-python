@@ -373,8 +373,6 @@ class Client:
         task_queue: str,
         workflow_id: str,
         input: list[Any] | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
         duplicate_policy: str | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
@@ -383,6 +381,8 @@ class Client:
         fairness_weight: int | None = None,
         build_id: str | None = None,
         compatibility: str | None = None,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
     ) -> SyncWorkflowHandle:
         handle = self._runner.run(
             self._async.start_workflow(

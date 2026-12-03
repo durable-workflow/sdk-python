@@ -46,6 +46,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `consecutive_fault_count`. It is `None` when the Server does not report
   one.
 
+### Upgrade note
+
+- The SDK omits workflow execution and run timeouts unless you set them.
+  A Server with namespace timeout limits can still set effective deadlines.
+  To keep the former one-hour execution and ten-minute run limits, set them
+  explicitly on each start, including signal-with-start.
+
+  ```python
+  handle = await client.start_workflow(
+      workflow_type="orders.process",
+      task_queue="orders",
+      workflow_id="order-42",
+      execution_timeout_seconds=3600,
+      run_timeout_seconds=600,
+  )
+  ```
+
 ## [2.38.0]
 
 ### Changed
