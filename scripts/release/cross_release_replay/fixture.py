@@ -191,6 +191,28 @@ class UpdateWait:
         return {"outcome": self.recorded, "after": after}
 
 
+@workflow.defn(name=WORKFLOW_TYPE["update-wait"])
+class UpdateWaitV2:
+    def __init__(self) -> None:
+        self.recorded: str | None = None
+        self.resumed = False
+
+    @workflow.update("record")
+    def record(self, value: str) -> dict[str, str]:
+        self.recorded = value
+        return {"recorded": value}
+
+    @workflow.signal("resume")
+    def resume(self) -> None:
+        self.resumed = True
+
+    def run(self, ctx):  # type: ignore[no-untyped-def]
+        yield ctx.wait_condition(lambda: self.recorded is not None, key="until-update")
+        yield ctx.wait_condition(lambda: self.resumed, key="resume")
+        after = yield ctx.schedule_activity(AFTER_CHECKPOINT, [self.recorded])
+        return {"outcome": self.recorded, "after": after}
+
+
 @workflow.defn(name=WORKFLOW_TYPE["version-marker"])
 class VersionMarker:
     def __init__(self) -> None:
@@ -269,6 +291,12 @@ WORKFLOWS = [
 CLASS_BY_TYPE = {cls.__workflow_name__: cls for cls in WORKFLOWS}  # type: ignore[attr-defined]
 
 
+def fixture_workflow(workflow_type: str, fixture_version: int) -> type:
+    if fixture_version == 2 and workflow_type == WORKFLOW_TYPE["update-wait"]:
+        return UpdateWaitV2
+    return CLASS_BY_TYPE[workflow_type]
+
+
 # Shape mismatch classification ------------------------------------------------
 # NonDeterministicReplayError names the recorded event types and the replayed
 # command shape. The contract reports worker-protocol command types and the
@@ -328,11 +356,12 @@ def history_events(export: Any) -> list[dict[str, Any]]:
 # Offline replay ---------------------------------------------------------------
 
 
-def replayed_commands(case: str, events: list[dict[str, Any]], through: int) -> list[dict[str, Any]]:
+def replayed_commands(case: str, events: list[dict[str, Any]], through: int,
+                      fixture_version: int) -> list[dict[str, Any]]:
     """Replay the history prefix ending at ``through`` and encode the next commands."""
     prefix = [event for event in events if int(event["sequence"]) <= through]
     outcome = workflow.replay(
-        CLASS_BY_TYPE[WORKFLOW_TYPE[case]], prefix, list(START_INPUT[case]), payload_codec="avro",
+        fixture_workflow(WORKFLOW_TYPE[case], fixture_version), prefix, list(START_INPUT[case]), payload_codec="avro",
     )
     try:
         return commands_to_server_commands(outcome.commands, QUEUE, payload_codec="avro")
@@ -346,7 +375,10 @@ def offline(args: argparse.Namespace) -> dict[str, Any]:
     events = history_events(export)
     boundaries = json.loads(args.boundaries)
     try:
-        decisions = {str(boundary): replayed_commands(args.case, events, int(boundary)) for boundary in boundaries}
+        decisions = {
+            str(boundary): replayed_commands(args.case, events, int(boundary), args.fixture_version)
+            for boundary in boundaries
+        }
     except NonDeterministicReplayError as error:
         return {"failure": classify_mismatch(error, events)}
     return {"decisions": decisions}
@@ -407,7 +439,8 @@ async def run_worker(args: argparse.Namespace) -> None:
         loop.add_signal_handler(number, stop.set)
     async with Client(args.endpoint, token=token, namespace="default") as client:
         worker = Worker(
-            client, task_queue=QUEUE, workflows=WORKFLOWS, activities=ACTIVITIES, worker_id=args.worker_id,
+            client, task_queue=QUEUE, worker_id=args.worker_id, activities=ACTIVITIES,
+            workflows=[fixture_workflow(name, args.fixture_version) for name in CLASS_BY_TYPE],
             poll_timeout=2.0, shutdown_timeout=5.0,
         )
         running = asyncio.create_task(worker.run())
@@ -466,6 +499,7 @@ async def client_command(args: argparse.Namespace) -> Any:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixture-version", type=int, choices=(1, 2), default=1)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("worker", "start", "signal", "update", "export"):
         sub = commands.add_parser(name)

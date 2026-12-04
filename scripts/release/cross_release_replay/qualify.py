@@ -32,6 +32,7 @@ import sys
 import tempfile
 import venv
 import zipfile
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -47,9 +48,6 @@ SDK = "python"
 REGISTRY = "pypi"
 BACKEND = "sqlite"
 PYPI_JSON = "https://pypi.org/pypi/durable-workflow/json"
-NATIVE_VERSION = "3.35.0"
-NATIVE_INDEX = "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
-NATIVE_IMAGE = "ghcr.io/durable-workflow/server@" + NATIVE_INDEX
 REORDER = "reorder-after-restart"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 REVISION = re.compile(r"[a-f0-9]{40}")
@@ -65,6 +63,23 @@ HOST_PATH = re.compile(
     r"(?:/home/|/tmp/|/root/|/Users/|/private/var/|/var/folders/|/opt/hostedtoolcache/|site-packages"
     r"|[A-Za-z]:\\\\(?:Users|Windows))"
 )
+
+
+@dataclass(frozen=True)
+class Fixture:
+    version: int
+    native_version: str
+    image_index: str
+
+    def native(self) -> dict[str, str]:
+        return {"version": self.native_version, "image_index": self.image_index}
+
+
+FIXTURES = {
+    1: Fixture(1, "3.35.0", "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"),
+    2: Fixture(2, "3.35.1", "sha256:3803f4807b3028b7d935a9155c0b1b516ada210affc09a416b2bb7f82df036b4"),
+}
+CURRENT_FIXTURE = FIXTURES[2]
 
 
 def digest(path: Path) -> str:
@@ -224,7 +239,7 @@ def retained_set(corpus: Path, version: str) -> Path:
     return corpus / "sets" / SDK / PACKAGE_KEY / version / BACKEND
 
 
-def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dict[str, Any]]:
+def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dict[str, Any], Fixture]:
     directory = retained_set(corpus, predecessor["version"])
     path = directory / MANIFEST
     if not path.is_file():
@@ -234,12 +249,13 @@ def check_retained(corpus: Path, predecessor: dict[str, str]) -> tuple[Path, dic
         raise RuntimeError("retained predecessor set names a different SDK package")
     if manifest.get("artifact") != predecessor:
         raise RuntimeError("retained predecessor identity differs from the PyPI registry release")
-    runtime = manifest.get("runtime") or {}
-    if (runtime.get("kind"), runtime.get("backend"), runtime.get("version"), runtime.get("image_index")) != (
-        "native", BACKEND, NATIVE_VERSION, NATIVE_INDEX,
-    ):
+    version = manifest.get("fixture_version", 1)
+    if type(version) is not int or version not in FIXTURES:
+        raise RuntimeError("retained predecessor set used an unsupported fixture version")
+    fixture = FIXTURES[version]
+    if manifest.get("runtime") != {"kind": "native", "backend": BACKEND, **fixture.native()}:
         raise RuntimeError("retained predecessor set used a different Native runtime pin")
-    return directory, manifest
+    return directory, manifest, fixture
 
 
 def payload_texts(value: Any) -> Any:
@@ -267,7 +283,7 @@ def assert_no_host_paths(path: Path) -> None:
 
 def retain_capture(
     capture: Path, output: Path, contract: dict[str, Any], package: dict[str, str], revision: str,
-    predecessor: dict[str, str] | None,
+    predecessor: dict[str, str] | None, fixture: Fixture,
 ) -> Path:
     """Write one immutable set in the contract layout."""
     directory = output / "sets" / SDK / PACKAGE_KEY / package["version"] / BACKEND
@@ -292,7 +308,8 @@ def retain_capture(
         "artifact": package,
         "source_revision": revision,
         "predecessor": predecessor,
-        "runtime": {"kind": "native", "backend": BACKEND, "version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
+        **({"fixture_version": fixture.version} if fixture.version != 1 else {}),
+        "runtime": {"kind": "native", "backend": BACKEND, **fixture.native()},
         "cases": cases,
         "controls": {REORDER: {
             "sha256": digest(directory / control),
@@ -348,20 +365,23 @@ def resolve_candidate(
 
 def resolve_predecessor(
     args: argparse.Namespace, corpus: Path, prior: dict[str, Any],
-) -> tuple[Path | None, str]:
-    """The retained predecessor set (None when bootstrapping) and its source revision."""
+) -> tuple[Path | None, str, Fixture]:
+    """The retained predecessor set, its source revision and the fixture that produced it."""
     predecessor = prior["artifact"]
     if args.predecessor_revision is None:
-        retained, manifest = check_retained(corpus, predecessor)
-        return retained, str(manifest["source_revision"])
+        retained, manifest, fixture = check_retained(corpus, predecessor)
+        return retained, str(manifest["source_revision"]), fixture
     if retained_set(corpus, predecessor["version"]).exists():
         raise RuntimeError("bootstrap is only for a package without a retained predecessor set")
-    return None, str(args.predecessor_revision)
+    return None, str(args.predecessor_revision), CURRENT_FIXTURE
 
 
-def replay_pair(older: Path, newer: Path, corpus: Path, retained: Path | None, capture: Path, container: str) -> None:
+def replay_pair(older: Path, newer: Path, corpus: Path, retained: Path | None, capture: Path, container: str,
+                fixture: Fixture) -> None:
+    image = "ghcr.io/durable-workflow/server@" + fixture.image_index
+    subprocess.run(["docker", "pull", image], check=True, timeout=300)
     command = [
-        sys.executable, "-I", str(HERE / "run.py"), "--image", NATIVE_IMAGE,
+        sys.executable, "-I", str(HERE / "run.py"), "--image", image, "--fixture-version", str(fixture.version),
         "--first", str(older), "--second", str(newer), "--contract", str(corpus / MANIFEST),
         "--out", str(capture),
     ]
@@ -370,6 +390,26 @@ def replay_pair(older: Path, newer: Path, corpus: Path, retained: Path | None, c
     if container:
         command += ["--container", container]
     subprocess.run(command, check=True, timeout=2400)
+
+
+def replay_fixtures(older: Path, newer: Path, corpus: Path, retained: Path | None, stage: Path, container: str,
+                    previous: Fixture, candidate: Fixture) -> list[dict[str, Any]]:
+    """Check the original fixture as well when a release advances the fixture version."""
+    if previous.version > candidate.version:
+        raise RuntimeError("cannot qualify a candidate with an older fixture version than its predecessor")
+    if previous.version == candidate.version:
+        comparisons = [(candidate, retained, stage / "capture")]
+    else:
+        if retained is None:
+            raise RuntimeError("a fixture transition requires the original retained predecessor set")
+        comparisons = [(previous, retained, stage / "original-capture"), (candidate, None, stage / "capture")]
+
+    evidence = []
+    for fixture, reference, capture in comparisons:
+        replay_pair(older, newer, corpus, reference, capture, container, fixture)
+        evidence.append({"fixture_version": fixture.version, "native": fixture.native(),
+                         "used_retained_predecessor": reference is not None})
+    return evidence
 
 
 def main() -> None:
@@ -385,19 +425,20 @@ def main() -> None:
         candidate, candidate_wheel = resolve_candidate(args, releases, stage)
         prior = registry_predecessor(candidate["version"], releases)
         predecessor = prior["artifact"]
-        retained, predecessor_revision = resolve_predecessor(args, corpus, prior)
+        retained, predecessor_revision, previous_fixture = resolve_predecessor(args, corpus, prior)
         predecessor_wheel = download(prior["url"], stage, predecessor["version"], predecessor["artifact_sha256"])
         older = install(predecessor_wheel, stage / "predecessor")
         newer = install(candidate_wheel, stage / "candidate")
-        replay_pair(older, newer, corpus, retained, stage / "capture", args.container)
+        comparisons = replay_fixtures(older, newer, corpus, retained, stage, args.container,
+                                      previous_fixture, CURRENT_FIXTURE)
         output.mkdir(parents=True)
         sets = []
         if retained is None:
             sets.append(retain_capture(
-                stage / "capture" / "first", output, contract, predecessor, predecessor_revision, None,
+                stage / "capture" / "first", output, contract, predecessor, predecessor_revision, None, CURRENT_FIXTURE,
             ))
         sets.append(retain_capture(
-            stage / "capture" / "second", output, contract, candidate, args.revision, predecessor,
+            stage / "capture" / "second", output, contract, candidate, args.revision, predecessor, CURRENT_FIXTURE,
         ))
         evidence = {
             "schema": "sdk-python.cross-release-replay-evidence/v1",
@@ -407,7 +448,8 @@ def main() -> None:
             "predecessor_revision": predecessor_revision,
             "corpus_commit": commit,
             "retained_predecessor_manifest_sha256": digest(retained / MANIFEST) if retained else None,
-            "native": {"version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
+            "native": CURRENT_FIXTURE.native(),
+            "comparisons": comparisons,
             "python": ".".join(map(str, sys.version_info[:3])),
             "directions": ["predecessor histories on candidate", "candidate histories on predecessor"],
             "paths": ["offline replay", "restarted worker at the persisted checkpoint"],

@@ -123,13 +123,17 @@ def native(image: str, name: str) -> Iterator[dict[str, str]]:
 class Sdk:
     """One exact SDK install, driven through its fixture process."""
 
-    def __init__(self, python: Path, label: str) -> None:
+    def __init__(self, python: Path, label: str, fixture_version: int) -> None:
+        if type(fixture_version) is not int or fixture_version not in (1, 2):
+            raise GateFailure("unsupported fixture version")
         self.python = python
         self.label = label
+        self.fixture_version = fixture_version
         self.version = self.call(None, "version")["sdk_version"]
 
     def argv(self, *args: str) -> list[str]:
-        return [str(self.python), "-I", str(FIXTURE), *args]
+        version = "1" if self.fixture_version == 1 else "2"
+        return [str(self.python), "-I", str(FIXTURE), "--fixture-version", version, *args]
 
     def call(self, server: dict[str, str] | None, command: str, *args: str) -> Any:
         connection = ["--endpoint", server["endpoint"], "--token-file", server["token_file"]] if server else []
@@ -235,13 +239,19 @@ def prepare(sdk: Sdk, server: dict[str, str], case: str) -> tuple[dict[str, str]
         key, command, name, arguments = FAMILY_TRIGGER[case]
         wait_export(sdk, server, run, lambda events: any(is_wait(event, key) for event in events), key)
         sdk.call(server, command, run["workflow_id"], run["run_id"], name, json.dumps(arguments))
-        if command == "update":
-            # The update settles on its own task; a signal drives the next
-            # workflow task, whose condition reads the committed update.
+        if command == "update" and sdk.fixture_version == 1:
+            # Reproduce the original workload on the original Native release.
             sdk.call(server, "signal", run["workflow_id"], run["run_id"], "drive")
     prefix = wait_export(
         sdk, server, run, lambda events: any(is_wait(event, "resume") for event in events), "the checkpoint",
     )
+    if case == "update-wait" and sdk.fixture_version == 2:
+        events = events_of(prefix)
+        completed = [e["sequence"] for e in events if event_type(e) == "UpdateCompleted"]
+        satisfied = [e["sequence"] for e in events if event_type(e) == "ConditionWaitSatisfied"]
+        if (len(completed) != 1 or len(satisfied) != 1 or completed[0] >= satisfied[0]
+                or any(event_type(e) == "SignalReceived" for e in events)):
+            raise GateFailure("the committed update must satisfy the first condition before any signal")
     return run, prefix
 
 
@@ -633,12 +643,14 @@ def resume_direction(
 def run_pair(args: argparse.Namespace) -> None:
     policy = json.loads(args.contract.read_text())
     families: list[str] = policy["families"]
-    sdks = [Sdk(args.first, "first"), Sdk(args.second, "second")]
+    sdks = [Sdk(args.first, "first", args.fixture_version), Sdk(args.second, "second", args.fixture_version)]
     retained = None
     if args.retained:
         retained = json.loads((args.retained / "manifest.json").read_text())
         if retained["artifact"]["version"] != sdks[0].version:
             raise GateFailure("retained set does not describe the installed predecessor")
+        if retained.get("fixture_version", 1) != args.fixture_version:
+            raise GateFailure("retained set requires its original fixture version")
         assert_retained_replay(sdks[1], args.retained, retained, families)
     args.out.mkdir(parents=True, exist_ok=False)
     # Both producers' complete records must equal the retained predecessor
@@ -673,8 +685,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--first", type=Path, required=True, help="older release interpreter")
     parser.add_argument("--second", type=Path, required=True, help="newer release interpreter")
+    parser.add_argument("--fixture-version", type=int, choices=(1, 2), default=1)
     parser.add_argument("--retained", type=Path, help="retained set of the older release")
-    parser.add_argument("--container", default=f"sdkpy-release-replay-{uuid4().hex[:12]}")
+    parser.add_argument("--container", default=f"sdk-python-release-replay-{uuid4().hex[:12]}")
     run_pair(parser.parse_args())
 
 
