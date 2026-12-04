@@ -77,8 +77,9 @@ class Fixture:
 
 FIXTURES = {
     1: Fixture(1, "3.35.0", "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"),
+    2: Fixture(2, "3.35.1", "sha256:3803f4807b3028b7d935a9155c0b1b516ada210affc09a416b2bb7f82df036b4"),
 }
-CURRENT_FIXTURE = FIXTURES[1]
+CURRENT_FIXTURE = FIXTURES[2]
 
 
 def digest(path: Path) -> str:
