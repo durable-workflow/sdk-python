@@ -35,6 +35,7 @@ import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any, cast
@@ -644,6 +645,7 @@ class NamespaceDescription:
     updated_at: str | None = None
     deleted: dict[str, int] | None = None
     external_payload_storage: ExternalPayloadStoragePolicy | None = None
+    default_activity_start_to_close_timeout_seconds: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NamespaceDescription:
@@ -667,7 +669,14 @@ class NamespaceDescription:
             updated_at=data.get("updated_at"),
             deleted=deleted,
             external_payload_storage=external_payload_storage,
+            default_activity_start_to_close_timeout_seconds=data.get(
+                "default_activity_start_to_close_timeout_seconds"
+            ),
         )
+
+
+class _NamespaceActivityDeadline(Enum):
+    OMITTED = "omitted"
 
 
 @dataclass
@@ -3841,18 +3850,19 @@ class Client:
         *,
         description: str | None = None,
         retention_days: int = 30,
+        default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
-        """Create a workflow namespace and return the server representation."""
-        data = await self._request(
-            "POST",
-            "/namespaces",
-            json={
-                "name": name,
-                "description": description,
-                "retention_days": retention_days,
-            },
-            context=name,
-        )
+        """Create a namespace with an optional Native remote activity deadline.
+
+        Pass a positive number of seconds for the default attempt deadline or
+        ``None`` to use the Server default of 3,600 seconds (Native 3.35.0+).
+        """
+        body: dict[str, Any] = {"name": name, "description": description, "retention_days": retention_days}
+        if default_activity_start_to_close_timeout_seconds is not _NamespaceActivityDeadline.OMITTED:
+            body["default_activity_start_to_close_timeout_seconds"] = default_activity_start_to_close_timeout_seconds
+        data = await self._request("POST", "/namespaces", json=body, context=name)
         if not isinstance(data, dict):
             raise ServerError(
                 200,
@@ -3869,13 +3879,22 @@ class Client:
         *,
         description: str | None = None,
         retention_days: int | None = None,
+        default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
-        """Update namespace metadata. Only provided fields are sent."""
+        """Update namespace metadata. Only provided fields are sent.
+
+        Pass a positive number of seconds for the default remote activity
+        attempt deadline or ``None`` to restore 3,600 seconds (Native 3.35.0+).
+        """
         body: dict[str, Any] = {}
         if description is not None:
             body["description"] = description
         if retention_days is not None:
             body["retention_days"] = retention_days
+        if default_activity_start_to_close_timeout_seconds is not _NamespaceActivityDeadline.OMITTED:
+            body["default_activity_start_to_close_timeout_seconds"] = default_activity_start_to_close_timeout_seconds
 
         data = await self._request("PUT", f"/namespaces/{_path_segment(name)}", json=body, context=name)
         if not isinstance(data, dict):
