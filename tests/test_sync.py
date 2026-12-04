@@ -471,6 +471,22 @@ class TestSyncClientList:
 
 
 class TestSyncClientNamespaces:
+    def test_create_and_reset_remote_activity_deadline(self) -> None:
+        name = "billing"
+        field = "default_activity_start_to_close_timeout_seconds"
+        responses = [_mock_response(200, {"name": name, field: timeout}) for timeout in (120, 3600)]
+
+        with Client("http://localhost:8080") as client, patch.object(
+            client._async._http, "request", new_callable=AsyncMock, side_effect=responses
+        ) as mock:
+            created = client.create_namespace(name, default_activity_start_to_close_timeout_seconds=120)
+            assert mock.call_args.kwargs["json"][field] == 120
+            reset = client.update_namespace(name, default_activity_start_to_close_timeout_seconds=None)
+            assert mock.call_args.kwargs["json"] == {field: None}
+
+        assert created.default_activity_start_to_close_timeout_seconds == 120
+        assert reset.default_activity_start_to_close_timeout_seconds == 3600
+
     def test_delete_namespace(self) -> None:
         client = Client("http://localhost:8080")
         resp = _mock_response(

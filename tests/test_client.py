@@ -1550,6 +1550,7 @@ class TestNamespaces:
         assert result.description == fixture["semantic_body"]["description"]
         assert result.retention_days == fixture["semantic_body"]["retention_days"]
         assert result.status == fixture["semantic_body"]["status"]
+        assert result.default_activity_start_to_close_timeout_seconds is None
 
     @pytest.mark.asyncio
     async def test_create_namespace_matches_polyglot_fixture(self, client: Client) -> None:
@@ -1578,6 +1579,28 @@ class TestNamespaces:
         assert mock.call_args.kwargs["json"] == fixture["request"]["body"]
         assert result.description == fixture["semantic_body"]["description"]
         assert result.retention_days == fixture["semantic_body"]["retention_days"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout", [120, None])
+    async def test_create_and_update_namespace_send_remote_activity_deadline(
+        self, client: Client, timeout: int | None
+    ) -> None:
+        name = "billing"
+        field = "default_activity_start_to_close_timeout_seconds"
+        effective_timeout = 3600 if timeout is None else timeout
+        response = _mock_response(200, {"name": name, field: effective_timeout})
+
+        with patch.object(client._http, "request", new_callable=AsyncMock, return_value=response) as mock:
+            created = await client.create_namespace(name, default_activity_start_to_close_timeout_seconds=timeout)
+            assert mock.call_args.args[:2] == ("POST", "/api/namespaces")
+            assert mock.call_args.kwargs["json"][field] == timeout
+
+            updated = await client.update_namespace(name, default_activity_start_to_close_timeout_seconds=timeout)
+            assert mock.call_args.args[:2] == ("PUT", f"/api/namespaces/{name}")
+            assert mock.call_args.kwargs["json"] == {field: timeout}
+
+        assert created.default_activity_start_to_close_timeout_seconds == effective_timeout
+        assert updated.default_activity_start_to_close_timeout_seconds == effective_timeout
 
     @pytest.mark.asyncio
     async def test_delete_namespace_matches_polyglot_fixture(self, client: Client) -> None:

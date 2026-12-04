@@ -34,6 +34,7 @@ from .client import (
     WorkflowList,
     WorkflowRun,
     WorkflowRunList,
+    _NamespaceActivityDeadline,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .metrics import MetricsRecorder
@@ -486,12 +487,16 @@ class Client:
         *,
         description: str | None = None,
         retention_days: int = 30,
+        default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         result: NamespaceDescription = self._runner.run(
             self._async.create_namespace(
                 name,
                 description=description,
                 retention_days=retention_days,
+                default_activity_start_to_close_timeout_seconds=default_activity_start_to_close_timeout_seconds,
             )
         )
         return result
@@ -502,12 +507,16 @@ class Client:
         *,
         description: str | None = None,
         retention_days: int | None = None,
+        default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         result: NamespaceDescription = self._runner.run(
             self._async.update_namespace(
                 name,
                 description=description,
                 retention_days=retention_days,
+                default_activity_start_to_close_timeout_seconds=default_activity_start_to_close_timeout_seconds,
             )
         )
         return result
