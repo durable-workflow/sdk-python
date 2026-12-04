@@ -71,6 +71,7 @@ from .cancellation import (
 from .client import WorkflowStreamAppendItem
 from .errors import (
     ActivityFailed,
+    AvroNotInstalledError,
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
     ChildWorkflowTerminated,
@@ -6363,6 +6364,31 @@ def _replay_state(
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
 
+    def _decode_recorded_result(event: Mapping[str, Any], boundary: BoundaryKind) -> Any:
+        """Decode a recorded activity, child or side-effect result, or fault the workflow task.
+
+        A recorded result this worker cannot decode, including an external
+        object whose bytes no longer match the recorded reference, is a
+        worker or storage incompatibility: the workflow task faults with
+        ``payload_type_mismatch`` at the row's history sequence before any
+        workflow code runs, and the run waits for a compatible worker or the
+        restored object (durable-workflow/.github#534).
+        """
+        payload = event.get("payload") or {}
+        try:
+            return _decode_history_result(
+                payload,
+                payload_codec,
+                external_storage=external_storage,
+                external_storage_cache=external_storage_cache,
+                protection=payload_protection.bind(boundary) if payload_protection else None,
+            )
+        except AvroNotInstalledError:
+            raise
+        except Exception as error:
+            sequence = _workflow_sequence(payload) if isinstance(payload, Mapping) else None
+            raise PayloadTypeMismatch(sequence or 0, _history_row_sequence(event), error) from error
+
     def _bind_result(
         command: Any, value: Any, workflow_sequence: int, *, history_index: int | None = None,
     ) -> Any:
@@ -6930,17 +6956,7 @@ def _replay_state(
         elif etype == "ActivityCompleted":
             if payload_protection is not None and payload.get("execution_mode") == "local":
                 raise PayloadProtectionError("payload_envelope_unsupported")
-            _append_resolved_result(
-                _decode_history_result(
-                    payload,
-                    payload_codec,
-                    external_storage=external_storage,
-                    external_storage_cache=external_storage_cache,
-                    protection=payload_protection.bind("activity_result") if payload_protection else None,
-                ),
-                "activity",
-                ev,
-            )
+            _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
             _append_resolved_result(_activity_failed_from_payload(payload), "activity", ev)
         elif etype in ("ActivityScheduled", "ActivityStarted"):
@@ -7038,17 +7054,7 @@ def _replay_state(
         elif etype in ("SideEffectRecorded", "ChildRunCompleted"):
             shape = "side effect" if etype == "SideEffectRecorded" else "child workflow"
             result_boundary: BoundaryKind = "side_effect_result" if etype == "SideEffectRecorded" else "workflow_result"
-            _append_resolved_result(
-                _decode_history_result(
-                    payload,
-                    payload_codec,
-                    external_storage=external_storage,
-                    external_storage_cache=external_storage_cache,
-                    protection=payload_protection.bind(result_boundary) if payload_protection else None,
-                ),
-                shape,
-                ev,
-            )
+            _append_resolved_result(_decode_recorded_result(ev, result_boundary), shape, ev)
         elif etype in ("ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated"):
             _append_resolved_result(
                 _child_workflow_failed_from_payload(payload, etype),

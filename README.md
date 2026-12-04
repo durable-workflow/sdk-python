@@ -81,6 +81,10 @@ client = Client(
 Keep the client token in application processes and the worker token in worker
 processes when deploying them separately.
 
+Workflow starts omit unset run and execution timeouts. Set
+`run_timeout_seconds` or `execution_timeout_seconds` when you need a deadline.
+See [workflow deadlines](docs/sdk-reference.md#workflow-deadlines).
+
 ## Capabilities
 
 - Workflows, activities, child workflows, timers, and continue-as-new

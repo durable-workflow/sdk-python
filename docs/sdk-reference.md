@@ -131,6 +131,19 @@ For a fuller deployable example, see
 [`examples/order_processing`](https://github.com/durable-workflow/sdk-python/tree/main/examples/order_processing), which runs a
 multi-activity order workflow against a local server with Docker Compose.
 
+### Workflow deadlines
+
+`execution_timeout_seconds` bounds the full execution, including runs created
+by continue-as-new. `run_timeout_seconds` bounds one run. On both the async and
+sync clients, `start_workflow()`, `signal_with_start()` and
+`prepare_signal_with_start()` omit each timeout when its value is `None`. A
+workflow can wait indefinitely when neither the caller nor the Server sets a
+deadline. A Server with namespace timeout limits can apply them to omitted
+values and cap explicit ones. To keep the former one-hour execution and
+ten-minute run limits, pass `execution_timeout_seconds=3600` and
+`run_timeout_seconds=600` explicitly. Sending a command prepared before the
+upgrade keeps its saved options.
+
 ## Inspect a run's activities (unreleased)
 
 Read a run's activities alongside its description, without parsing raw history:
@@ -1727,6 +1740,33 @@ accepts the value resumes the original run. If a result is legitimately
 optional, declare `T | None`. If its shape varies, declare `Any` and inspect
 the value in workflow code. The `TypedValueError` that names the field path is
 the fault's `__cause__` in worker logs.
+
+A recorded activity, child-workflow or side-effect result that does not decode
+at all faults the workflow task the same way, before any workflow code runs.
+This includes an external payload whose stored bytes no longer match the size
+or SHA-256 of its recorded reference, whether the SDK or the Server detects it.
+The workflow task is still claimed; only replay refuses the object. Restore
+the object, or run a worker that can decode the result, and the same run
+resumes.
+
+Each `payload_type_mismatch` failure also carries `failure.codec_error`, a
+fixed code for the failed decode step, available as
+`PayloadTypeMismatch.codec_error`:
+
+| Code | Cause |
+| --- | --- |
+| `value_kind_mismatch` | The value decoded but does not bind to the declared type or handler. |
+| `external_payload_sha256_mismatch`, `external_payload_size_mismatch` | The SDK found that the external object differs from its recorded reference. |
+| `external_payload_integrity_mismatch` | The Server refused the external object without naming the failed check. |
+| `external_payload_unsupported` | The worker cannot read this kind of external reference. |
+| `invalid_payload_framing`, `unsupported_payload_codec`, `unsupported_payload_schema`, `payload_envelope_unsupported` | The recorded envelope or Avro frame does not decode. |
+| `payload_protection_required`, `payload_authentication_failed`, `payload_key_unavailable`, `payload_plaintext_invalid` | Payload protection refused the recorded value. |
+| `payload_decode_failed` | Any other decode failure. |
+
+The failure message and code never contain the value or the storage location.
+After a fault, Servers with workflow-task backoff report the pending retry in
+run describe. `WorkflowRun.workflow_task_retry` exposes its `available_at`
+and `consecutive_fault_count`.
 
 ## Authentication
 

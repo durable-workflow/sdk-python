@@ -141,6 +141,32 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
             envelope == _tagged_value(fixture["value"]),
             "runtime external payload fixture value does not match its wire bytes",
         )
+        refusal = envelope.get(serializer._REFUSED_EXTERNAL_PAYLOAD)
+        if refusal is not None:
+            # A workflow claim's reference whose object failed verification
+            # (.github#534): replay refuses it with the fixed codec code.
+            _require(
+                fixture["failure_policy"] == {"operation": "decode_reject", "error": refusal},
+                "refused runtime reference fixture must declare its fixed codec error",
+            )
+            try:
+                serializer.decode_envelope(envelope)
+            except Exception as caught:
+                _require(
+                    type(caught).__name__ == "ExternalPayloadIntegrityError",
+                    "refused runtime reference did not raise the integrity failure",
+                )
+                _require(
+                    getattr(caught, "codec_error", None) == refusal,
+                    "refused runtime reference did not expose its fixed codec error",
+                )
+                _require(
+                    envelope["external_payload"]["sha256"] not in str(caught)
+                    and envelope["external_payload"]["reference_id"] not in str(caught),
+                    "refused runtime reference failure names the reference",
+                )
+                return
+            raise AssertionError("refused runtime external payload reference reached the Avro decoder")
         _require(
             fixture["failure_policy"]
             == {

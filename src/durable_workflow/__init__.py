@@ -69,6 +69,7 @@ from .client import (
     WorkflowStreamDescription,
     WorkflowStreamItem,
     WorkflowStreamPage,
+    WorkflowTaskRetry,
 )
 from .errors import (
     ActivityAlreadyStarted,
@@ -371,6 +372,7 @@ __all__ = [
     "WorkflowEntryArgumentsMismatchError",
     "WorkflowRun",
     "WorkflowRunList",
+    "WorkflowTaskRetry",
     "WorkflowActivity",
     "WorkflowActivityAttempt",
     "WorkflowActivityList",

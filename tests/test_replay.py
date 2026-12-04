@@ -14,6 +14,7 @@ from durable_workflow.errors import (
     ChildWorkflowTerminated,
     NexusOperationFailed,
     NonDeterministicReplayError,
+    PayloadTypeMismatch,
 )
 from durable_workflow.nexus import NexusOperationResult
 from durable_workflow.workflow import (
@@ -573,12 +574,16 @@ class TestOneActivity:
         if result_kind == "none":
             payload["result"] = None
 
-        with pytest.raises(ValueError, match="unsupported_payload_codec"):
+        # An unsupported recorded codec faults the workflow task (.github#534).
+        with pytest.raises(PayloadTypeMismatch) as raised:
             replay(
                 OneActivity,
                 [{"event_type": "ActivityCompleted", "payload": payload}],
                 ["world"],
             )
+        assert raised.value.codec_error == "unsupported_payload_codec"
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert "unsupported_payload_codec" in str(raised.value.__cause__)
 
     def test_failed_activity_is_thrown_into_workflow_for_compensation(self) -> None:
         history = [

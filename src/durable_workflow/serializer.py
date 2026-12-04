@@ -33,6 +33,7 @@ from ._payload_protection import BoundPayloadProtection
 from .errors import ExternalPayloadUnsupported, PayloadProtectionError
 from .external_storage import (
     ExternalPayloadCache,
+    ExternalPayloadIntegrityError,
     ExternalPayloadReference,
     ExternalStorageDriver,
     fetch_external_payload,
@@ -41,6 +42,14 @@ from .external_storage import (
 
 AVRO_CODEC = "avro"
 SUPPORTED_CODECS = (AVRO_CODEC,)
+#: Marks a runtime external payload reference in a workflow claim whose object
+#: failed verification. Set only by the client, never sent to the Server.
+_REFUSED_EXTERNAL_PAYLOAD = "durable_workflow_refused_external_payload"
+_EXTERNAL_PAYLOAD_REFUSALS = frozenset({
+    "external_payload_sha256_mismatch",
+    "external_payload_size_mismatch",
+    "external_payload_integrity_mismatch",
+})
 DEFAULT_PAYLOAD_SIZE_BYTES = 2_097_152
 DEFAULT_WARNING_THRESHOLD_PERCENT = 80
 
@@ -503,10 +512,26 @@ def decode_envelope(
             raise PayloadProtectionError("payload_envelope_unsupported") from None
         return decode(blob, codec=reference.codec, protection=protection)
     if isinstance(value, dict) and "external_payload" in value:
+        refusal = value.get(_REFUSED_EXTERNAL_PAYLOAD)
+        if refusal in _EXTERNAL_PAYLOAD_REFUSALS:
+            raise ExternalPayloadIntegrityError(
+                "external payload bytes do not match their reference", codec_error=refusal,
+            )
         raise ExternalPayloadUnsupported(
             "runtime external payload references must be resolved by Client before payload decode"
         )
     return decode(value, codec=codec, protection=protection)
+
+
+def refused_external_payload(envelope: dict[str, Any], codec_error: str) -> dict[str, Any]:
+    """A runtime reference whose object failed verification, kept for replay to refuse.
+
+    :func:`decode_envelope` raises :class:`ExternalPayloadIntegrityError` with
+    *codec_error* for it, so replay faults the workflow task at the event that
+    recorded the reference instead of the whole claim failing.
+    """
+    code = codec_error if codec_error in _EXTERNAL_PAYLOAD_REFUSALS else "external_payload_integrity_mismatch"
+    return {**envelope, _REFUSED_EXTERNAL_PAYLOAD: code}
 
 
 def decode_envelopes(
@@ -519,7 +544,7 @@ def decode_envelopes(
 ) -> list[Any]:
     """Decode several raw blobs or ``{codec, blob}`` envelopes in order."""
     if protection is not None or external_storage is not None or any(
-        isinstance(value, dict) and "external_storage" in value for value in values
+        isinstance(value, dict) and ("external_storage" in value or "external_payload" in value) for value in values
     ):
         return [
             decode_envelope(

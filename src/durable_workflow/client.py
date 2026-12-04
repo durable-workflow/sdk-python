@@ -154,6 +154,8 @@ _MESSAGE_STREAMS_MINIMUM_WORKER_PROTOCOL = (1, 15)
 CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA = "durable-workflow.v2.control-plane-request.contract"
 CONTROL_PLANE_REQUEST_CONTRACT_VERSION = 1
 log = logging.getLogger("durable_workflow.client")
+#: A ``failure.codec_error`` code: lower-case ASCII words joined by underscores.
+_CODEC_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 _QUERY_TASKS_DISCOVERY_PATH = "worker_protocol.server_capabilities.query_tasks"
 _COOPERATIVE_CANCELLATION_DISCOVERY_PATH = "worker_protocol.server_capabilities.cooperative_cancellation"
@@ -720,6 +722,33 @@ class StorageTestResult:
         )
 
 
+@dataclass(frozen=True)
+class WorkflowTaskRetry:
+    """The pending retry of a run's faulted workflow task, from run describe.
+
+    After an ordinary workflow-task fault the Server schedules the next
+    attempt no earlier than ``available_at``. ``consecutive_fault_count``
+    counts the faults since the run's last successful workflow task. Servers
+    without fault backoff omit the field.
+    """
+
+    task_id: str
+    available_at: str | None
+    consecutive_fault_count: int
+
+    @classmethod
+    def from_dict(cls, data: object) -> WorkflowTaskRetry | None:
+        if not isinstance(data, Mapping):
+            return None
+        task_id = data.get("task_id")
+        available_at = data.get("available_at")
+        faults = data.get("consecutive_fault_count")
+        if (not isinstance(task_id, str) or not task_id or type(faults) is not int or faults < 1
+                or (available_at is not None and not isinstance(available_at, str))):
+            return None
+        return cls(task_id=task_id, available_at=available_at, consecutive_fault_count=faults)
+
+
 @dataclass
 class WorkflowRun:
     """Current server view of one durable run in a workflow execution chain."""
@@ -752,6 +781,8 @@ class WorkflowRun:
     run_timeout_seconds: int | None = None
     execution_deadline_at: str | None = None
     run_deadline_at: str | None = None
+    #: The pending retry of a faulted workflow task, when the Server reports one.
+    workflow_task_retry: WorkflowTaskRetry | None = None
 
     @classmethod
     def from_dict(
@@ -788,6 +819,7 @@ class WorkflowRun:
             run_timeout_seconds=data.get("run_timeout_seconds"),
             execution_deadline_at=data.get("execution_deadline_at"),
             run_deadline_at=data.get("run_deadline_at"),
+            workflow_task_retry=WorkflowTaskRetry.from_dict(data.get("workflow_task_retry")),
         )
 
 
@@ -3039,8 +3071,12 @@ class Client:
                 })
                 owner = request_json.get("lease_owner")
         observer = self._workflow_payload_observers.get(owner) if isinstance(owner, str) else None
+        # Only a workflow claim's recorded payloads are refused in place.
+        refuse = lease is not None
         if lease is None or observer is None:
-            return await self._resolve_runtime_payloads(value, worker=worker, transport=transport)
+            return await self._resolve_runtime_payloads(
+                value, worker=worker, transport=transport, refuse_in_place=refuse,
+            )
         if (not isinstance(lease.get("task_id"), str) or not lease["task_id"]
                 or lease.get("lease_owner", owner) != owner
                 or type(lease.get("workflow_task_attempt", 1)) is not int
@@ -3061,7 +3097,9 @@ class Client:
         # The poll body is now available, but application code cannot run until
         # its referenced bytes arrive and the same claim is confirmed again.
         await confirm()
-        resolution = asyncio.create_task(self._resolve_runtime_payloads(value, worker=worker, transport=transport))
+        resolution = asyncio.create_task(self._resolve_runtime_payloads(
+            value, worker=worker, transport=transport, refuse_in_place=True,
+        ))
         observation = asyncio.create_task(observe())
         try:
             done, _ = await asyncio.wait({resolution, observation}, return_when=asyncio.FIRST_COMPLETED)
@@ -3089,8 +3127,19 @@ class Client:
         worker: bool,
         transport: _RuntimeExternalPayloadTransport,
         resolved: dict[tuple[str, str, int, str], str] | None = None,
+        refuse_in_place: bool = False,
     ) -> Any:
         if isinstance(value, dict):
+            if "external_payload" in value and refuse_in_place:
+                try:
+                    return await self._resolve_runtime_payloads(
+                        value, worker=worker, transport=transport, resolved=resolved,
+                    )
+                except ExternalPayloadIntegrityMismatch as error:
+                    # A workflow claim's recorded object no longer matches its
+                    # reference. Keep the claim and let replay fault the workflow
+                    # task at this event (.github#534) instead of failing the poll.
+                    return serializer.refused_external_payload(value, error.codec_error)
             if "external_payload" in value:
                 if set(value) != {"codec", "external_payload"}:
                     raise ExternalPayloadUnsupported(
@@ -3128,6 +3177,7 @@ class Client:
                     worker=worker,
                     transport=transport,
                     resolved=resolved,
+                    refuse_in_place=refuse_in_place,
                 )
                 for key, item in value.items()
             }
@@ -3138,6 +3188,7 @@ class Client:
                     worker=worker,
                     transport=transport,
                     resolved=resolved,
+                    refuse_in_place=refuse_in_place,
                 )
                 for item in value
             ]
@@ -3220,12 +3271,12 @@ class Client:
         if len(data) != reference.size_bytes:
             raise ExternalPayloadIntegrityMismatch(
                 "runtime external payload size does not match its reference",
-                reference_id=reference.reference_id,
+                reference_id=reference.reference_id, codec_error="external_payload_size_mismatch",
             )
         if hashlib.sha256(data).hexdigest() != reference.sha256:
             raise ExternalPayloadIntegrityMismatch(
                 "runtime external payload hash does not match its reference",
-                reference_id=reference.reference_id,
+                reference_id=reference.reference_id, codec_error="external_payload_sha256_mismatch",
             )
         self.external_storage_cache.put(reference, data)
         return data
@@ -4333,8 +4384,8 @@ class Client:
         task_queue: str,
         workflow_id: str,
         input: list[Any] | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         duplicate_policy: str | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
@@ -4366,7 +4417,9 @@ class Client:
         ``run`` method; the SDK encodes the list with the default payload
         codec (Avro). ``execution_timeout_seconds`` covers the entire workflow
         execution across all runs (including continue-as-new), while
-        ``run_timeout_seconds`` applies to this single run only.
+        ``run_timeout_seconds`` applies to this single run only. Both default
+        to ``None`` and are omitted from the request. A Server with configured
+        namespace time limits can still set the effective deadlines.
 
         ``memo`` and ``search_attributes`` attach operator-facing metadata to
         the instance; see the main docs site for the key/value rules.
@@ -4396,9 +4449,11 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             ),
-            "execution_timeout_seconds": execution_timeout_seconds,
-            "run_timeout_seconds": run_timeout_seconds,
         }
+        if execution_timeout_seconds is not None:
+            body["execution_timeout_seconds"] = execution_timeout_seconds
+        if run_timeout_seconds is not None:
+            body["run_timeout_seconds"] = run_timeout_seconds
         if duplicate_policy is not None:
             body["duplicate_policy"] = duplicate_policy
         if memo is not None:
@@ -5525,8 +5580,8 @@ class Client:
         request_id: str | None = None,
         duplicate_policy: str | None = None,
         closed_run_policy: str | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
         business_key: str | None = None,
@@ -5560,6 +5615,10 @@ class Client:
         ``workflow_type`` must be the instance's type and ``task_queue`` the
         open run's queue. ``signal_args`` are the signal's arguments, encoded
         like :meth:`signal_workflow`'s ``args``.
+
+        Execution and run timeouts default to ``None`` and are omitted from
+        the request. A Server with configured namespace time limits can still
+        set the effective deadlines on a new run.
 
         ``request_id`` is the signal's command key (1-255 opaque,
         case-sensitive characters). When omitted the client generates
@@ -5620,12 +5679,12 @@ class Client:
         workflow_type: str,
         task_queue: str,
         key: str,
+        execution_timeout_seconds: int | None,
+        run_timeout_seconds: int | None,
         input: list[Any] | None = None,
         signal_args: list[Any] | None = None,
         duplicate_policy: str | None = None,
         closed_run_policy: str | None = None,
-        execution_timeout_seconds: int = 3600,
-        run_timeout_seconds: int = 600,
         memo: dict[str, Any] | None = None,
         search_attributes: dict[str, Any] | None = None,
         business_key: str | None = None,
@@ -5644,8 +5703,6 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             ),
-            "execution_timeout_seconds": execution_timeout_seconds,
-            "run_timeout_seconds": run_timeout_seconds,
             "request_id": key,
         }
         if signal_args or self._payload_protection is not None:
@@ -5656,6 +5713,8 @@ class Client:
                 signal_name=signal_name,
             )
         optional: dict[str, Any] = {
+            "execution_timeout_seconds": execution_timeout_seconds,
+            "run_timeout_seconds": run_timeout_seconds,
             "duplicate_policy": duplicate_policy,
             "closed_run_policy": closed_run_policy,
             "memo": memo,
@@ -5683,6 +5742,8 @@ class Client:
         workflow_type: str,
         task_queue: str,
         request_id: str | None = None,
+        execution_timeout_seconds: int | None = None,
+        run_timeout_seconds: int | None = None,
         **options: Any,
     ) -> PreparedPayloadCommand:
         """Seal both arguments to an atomic start and signal for later admission.
@@ -5690,6 +5751,7 @@ class Client:
         Takes the options from :meth:`signal_with_start`. Save the returned
         record and send it with :meth:`send_prepared_command` so retries use
         the original request key, both inputs, and the same start options.
+        The prepared request includes timeouts only when you supply values.
         """
         if self._payload_protection is None:
             raise PayloadProtectionError("payload_protection_required")
@@ -5701,7 +5763,9 @@ class Client:
             if self.namespace != namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
             body = self._atomic_signal_body(
-                workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key, **options,
+                workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key,
+                execution_timeout_seconds=execution_timeout_seconds, run_timeout_seconds=run_timeout_seconds,
+                **options,
             )
             body = await self._prepare_protected_payloads(
                 body, (("input",), ("signal_input",)), expected_namespace=namespace,
@@ -7051,6 +7115,7 @@ class Client:
         stack_trace: str | None = None,
         failure_reason: str | None = None,
         failure_sequence: int | None = None,
+        failure_codec_error: str | None = None,
     ) -> Any:
         """Report a workflow task failure without closing the run.
 
@@ -7058,6 +7123,8 @@ class Client:
         distinct from workflow failures (``FailWorkflow`` commands).
         The runtime may block incompatible replay until compatible code and
         a supported repair are available instead of automatically retrying it.
+        ``failure_codec_error`` is a fixed lower-case code that names a payload
+        decode failure, such as ``value_kind_mismatch``.
         """
         continuation_protocol = None
         if failure_reason == _continue_as_new.PROMOTED_BUILD_UNAVAILABLE:
@@ -7074,6 +7141,10 @@ class Client:
             if type(failure_sequence) is not int or not 0 < failure_sequence <= 2**63 - 1:
                 raise ValueError("failure_sequence must be a history sequence from 1 to 2**63 - 1")
             failure["sequence"] = failure_sequence
+        if failure_codec_error is not None:
+            if type(failure_codec_error) is not str or _CODEC_ERROR_CODE.fullmatch(failure_codec_error) is None:
+                raise ValueError("failure_codec_error must be a lower-case code of at most 64 characters")
+            failure["codec_error"] = failure_codec_error
         if stack_trace is not None:
             failure["stack_trace"] = stack_trace
         body: dict[str, Any] = {

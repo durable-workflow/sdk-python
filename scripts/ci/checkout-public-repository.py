@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 PUBLIC_REPOSITORIES = {
+    ".github": "https://github.com/durable-workflow/.github.git",
     "cli": "https://github.com/durable-workflow/cli.git",
     "server": "https://github.com/durable-workflow/server.git",
     "workflow": "https://github.com/durable-workflow/workflow.git",
