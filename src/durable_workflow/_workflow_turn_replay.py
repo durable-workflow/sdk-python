@@ -18,6 +18,9 @@ _EXPLICIT_APPLICATIONS = frozenset({"SignalApplied", "UpdateApplied"})
 _DEFERRED_OBSERVATIONS = frozenset({
     "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
 })
+_CONDITION_EVALUATION_SOURCES = frozenset({
+    "SignalApplied", "UpdateApplied", "UpdateCompleted", "MessageCursorAdvanced",
+})
 
 
 class UnsupportedStagedWorkflowPatch(DurableWorkflowError):
@@ -67,7 +70,7 @@ class WorkflowTurnReplay:
         self._declared = frozenset(ids)
         self._states = self._claim_states(claim) if claim is not None else {}
         self._events = deepcopy(history.events)
-        self._condition_update = self._condition_update_boundary(claim)
+        self._condition_evaluation = self._condition_evaluation_boundary(claim)
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
         self._used: set[int] = set()
@@ -186,26 +189,32 @@ class WorkflowTurnReplay:
             and self._input_sequence(event) not in self._inputs
         )
 
-    def _condition_update_boundary(self, claim: Mapping[str, Any] | None) -> tuple[str, int] | None:
-        if claim is None or claim.get("resume_source_kind") != "condition_input":
+    def _condition_evaluation_boundary(self, claim: Mapping[str, Any] | None) -> str | None:
+        if claim is None or claim.get("resume_source_kind") != "condition_input" or len(self._history.turns) < 2:
             return None
         wait_id = claim.get("open_wait_id")
         source_id = claim.get("resume_source_id")
         if not isinstance(wait_id, str) or not wait_id or not isinstance(source_id, str) or not source_id:
             return None
-        for event in self._events[:self._history.current_turn.history_start_sequence]:
-            if event.get("id") == source_id and event.get("event_type") == "UpdateApplied":
-                return wait_id, event["sequence"]
-        return None
+        previous = self._history.turns[-2]
+        source = next((event for event in self._events[
+            previous.history_start_sequence - 1:previous.history_end_sequence
+        ] if event.get("id") == source_id), None)
+        if source is None or source.get("event_type") not in _CONDITION_EVALUATION_SOURCES:
+            return None
+        applications = [
+            item.history_sequence for item in self._history.applications
+            if item.turn_sequence == previous.turn_sequence and item.history_sequence <= source["sequence"]
+            and self._events[item.history_sequence - 1]["event_type"] in _EXPLICIT_APPLICATIONS
+        ]
+        if source["event_type"] in _EXPLICIT_APPLICATIONS and source["sequence"] not in applications:
+            return None
+        return wait_id if applications else None
 
-    def enter_condition_update_turn(self, wait_id: str) -> None:
-        # Native can schedule a separate evaluation after committing an update.
-        # Its open turn adds no input application of its own. Replay the
-        # committed update before entering that turn at the named wait.
-        if self._condition_update is None:
-            return
-        expected_wait, applied_update = self._condition_update
-        if wait_id == expected_wait and applied_update in self._used and self._used == self._inputs.keys():
+    def enter_condition_evaluation_turn(self, wait_id: str) -> None:
+        # A separate evaluation replays the previous turn's committed input
+        # before entering the new turn at the condition named by the claim.
+        if wait_id == self._condition_evaluation and self._used == self._inputs.keys():
             self._ordinal = self._history.current_turn.turn_sequence
 
     def apply(self, event: Mapping[str, Any], *, required: bool = False) -> None:
