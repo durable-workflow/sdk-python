@@ -1,0 +1,109 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "staged-patch-retains-closed-turn-tail-decision",
+  "protocol_version": "1.24",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.staged.turn-tail",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "recorded_at": "2026-12-05T00:00:01Z",
+      "payload": {}
+    },
+    {
+      "event_type": "SideEffectRecorded",
+      "sequence": 2,
+      "recorded_at": "2026-12-05T00:00:02Z",
+      "payload": {
+        "sequence": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoQcmVjb3JkZWQ="
+        }
+      }
+    },
+    {
+      "event_type": "TimerScheduled",
+      "sequence": 3,
+      "recorded_at": "2026-12-05T00:00:03Z",
+      "payload": {
+        "sequence": 2,
+        "delay_seconds": 1
+      }
+    },
+    {
+      "event_type": "TimerFired",
+      "sequence": 4,
+      "recorded_at": "2026-12-05T00:00:04Z",
+      "payload": {
+        "sequence": 2,
+        "delay_seconds": 1
+      }
+    }
+  ],
+  "tracked_claim": {
+    "claim": {
+      "task_id": "synthetic-workflow-task",
+      "workflow_task_attempt": 1,
+      "last_history_sequence": 4,
+      "workflow_task_turn": {
+        "turn_sequence": 2,
+        "history_start_sequence": 4,
+        "history_end_sequence": null
+      },
+      "workflow_task_turns": [
+        {
+          "turn_sequence": 1,
+          "history_start_sequence": 1,
+          "history_end_sequence": 3
+        },
+        {
+          "turn_sequence": 2,
+          "history_start_sequence": 4,
+          "history_end_sequence": null
+        }
+      ],
+      "workflow_task_turn_inputs": [],
+      "workflow_task_pending_input": {
+        "history_sequence": 4,
+        "turn_sequence": 2
+      },
+      "staged_workflow_patch_state": {
+        "states": {
+          "earlier": "active",
+          "fresh": "inactive"
+        },
+        "turn_sequence": 2
+      }
+    },
+    "supported_patch_ids": [
+      "earlier",
+      "fresh"
+    ]
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "record_version_marker",
+        "change_id": "fresh",
+        "version": -1
+      },
+      {
+        "type": "complete_workflow",
+        "result": [
+          false,
+          false,
+          false
+        ]
+      }
+    ]
+  }
+}
