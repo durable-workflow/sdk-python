@@ -45,9 +45,12 @@ the run. Once history records the application, it is a
 `NonDeterministicReplayError` with `reason: recorded_command_detail_mismatch`,
 and the Server holds the run for repair. A missing handler faults the task
 only when a `SignalApplied` or a `ConditionWaitSatisfied` names the signal.
-Otherwise the signal is skipped. On a run without a contract, that includes a
-handled signal that woke a condition wait without satisfying it, so keep a
-signal handler registered while runs that used it are open. See
+Otherwise the signal is skipped. Starting with Native Server 3.38.1, a
+handled signal leaves a `SignalApplied` event when its task completes
+successfully and the worker declared the handler at registration, including
+when the condition stays false. Histories from older versions can have only a
+cursor advance for these signals on runs started without a signal contract.
+Keep a signal handler registered while runs that used it are open. See
 [Workflow signals, queries, and updates](../sdk-reference.md#workflow-signals-queries-and-updates).
 Update-handler exceptions fail the update, validator exceptions reject it,
 and query-handler exceptions fail the query. They do not silently succeed.
