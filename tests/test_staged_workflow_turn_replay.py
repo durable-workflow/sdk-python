@@ -6,10 +6,16 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow._workflow_task_history import read_tracked_history
+from durable_workflow._workflow_task_history import read_observation_history, read_tracked_history
 from durable_workflow._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay
 from durable_workflow.errors import NonDeterministicReplayError
-from durable_workflow.workflow import CompleteWorkflow, RecordVersionMarker, WorkflowContext, replay
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    RecordVersionMarker,
+    WorkflowContext,
+    _prepare_query_state,
+    replay,
+)
 
 
 @workflow.defn(name="tests.staged.turn-tail")
@@ -29,6 +35,21 @@ class DecisionWorkflow:
         first = yield ctx.patched("rate")
         again = yield ctx.patched("rate")
         return [first, again]
+
+
+@workflow.defn(name="tests.staged.observation")
+class ObservationWorkflow:
+    def __init__(self) -> None:
+        self.status = "waiting"
+
+    @workflow.query("status")
+    def current_status(self) -> str:
+        return self.status
+
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, None]:
+        decision = yield ctx.patched("rate")
+        yield ctx.start_timer(1)
+        self.status = "active" if decision else "legacy"
 
 
 def event(position: int, kind: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -123,6 +144,17 @@ async def test_recorded_inactive_decision_beats_the_current_active_state() -> No
     assert outcome.commands == [CompleteWorkflow(result=[False, False])]
 
 
+def test_declared_staged_patch_follows_legacy_history_without_recording_a_new_decision() -> None:
+    started = event(1, "WorkflowStarted")
+    fresh = replay(DecisionWorkflow, [started], [], staged_patch_ids=frozenset({"rate"}))
+    assert fresh.commands == [CompleteWorkflow(result=[False, False])]
+
+    recorded = marker(2, 1, 1)
+    del recorded["payload"]["staged_workflow_patch"]
+    retained = replay(DecisionWorkflow, [started, recorded], [], staged_patch_ids=frozenset({"rate"}))
+    assert retained.commands == [CompleteWorkflow(result=[True, True])]
+
+
 @pytest.mark.asyncio
 async def test_unknown_recorded_staged_marker_signals_worker_incompatibility() -> None:
     events = [event(1, "WorkflowStarted"), marker(2, 1, 1)]
@@ -155,3 +187,21 @@ async def test_replay_compares_events_to_the_validated_snapshot() -> None:
     events[1]["payload"]["version"] = 1
     with pytest.raises(NonDeterministicReplayError, match="differ from the validated workflow claim snapshot"):
         replay(DecisionWorkflow, events, [], tracked_turns=cursor)
+
+
+@pytest.mark.parametrize(("applied", "expected"), [(False, "waiting"), (True, "active")])
+def test_query_observes_a_timer_outcome_only_after_its_committed_application(applied: bool, expected: str) -> None:
+    events = [
+        event(1, "WorkflowStarted"),
+        marker(2, 1, 1),
+        event(3, "TimerScheduled", {"sequence": 2, "delay_seconds": 1}),
+        event(4, "TimerFired", {"sequence": 2, "delay_seconds": 1}),
+    ]
+    snapshot = claim_with_turns(events, closed_cut=3, states={})
+    if applied:
+        snapshot["workflow_task_turn_inputs"] = [{"history_sequence": 4, "turn_sequence": 2}]
+    else:
+        snapshot["workflow_task_turns"].pop()
+    history = read_observation_history(snapshot, task_id="query", attempt=1, events=events)
+    turns = WorkflowTurnReplay(history, None, ("rate",))
+    assert _prepare_query_state(ObservationWorkflow, events, [], "status", tracked_turns=turns)() == expected

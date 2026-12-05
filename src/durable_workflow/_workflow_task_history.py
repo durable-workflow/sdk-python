@@ -7,6 +7,16 @@ from dataclasses import dataclass
 from typing import Any
 
 TURN_PROTOCOL = "1.24"
+TURN_CAPABILITIES = ("workflow_task_turns", "staged_workflow_patches")
+
+
+def supports_staged_turns(capabilities: Any) -> bool:
+    return isinstance(capabilities, Mapping) and all(
+        isinstance(entry := capabilities.get(name), Mapping)
+        and entry.get("supported") is True
+        and entry.get("minimum_protocol_version") == TURN_PROTOCOL
+        for name in TURN_CAPABILITIES
+    )
 
 _PENDING_INPUT_TYPES = frozenset({
     "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
@@ -85,7 +95,7 @@ def _rows(page: Mapping[str, Any], field: str) -> list[dict[str, Any]]:
 
 def _check_snapshot(
     events: Sequence[dict[str, Any]], turns: Sequence[WorkflowTaskTurn], applications: Sequence[WorkflowTaskInput],
-    *, head: int, current: WorkflowTaskTurn,
+    *, head: int, current: WorkflowTaskTurn, read_only: bool = False,
 ) -> None:
     if len(events) != head or any(
         not isinstance(event, dict) or type(event.get("sequence")) is not int or event["sequence"] != index
@@ -93,7 +103,7 @@ def _check_snapshot(
         for index, event in enumerate(events, start=1)
     ):
         raise ValueError("Tracked workflow history is not a complete ordered event stream through the snapshot head")
-    if not turns or turns[-1] != current or current.history_end_sequence is not None:
+    if not turns or turns[-1] != current or (not read_only and current.history_end_sequence is not None):
         raise ValueError("Tracked workflow history does not end at the claim's open turn")
     previous_end = 0
     for index, turn in enumerate(turns, start=1):
@@ -113,6 +123,20 @@ def _check_snapshot(
         if not previous_event < application.history_sequence <= (head if end is None else end):
             raise ValueError("Tracked workflow history input is out of order or beyond its applying turn")
         previous_event = application.history_sequence
+
+
+def read_observation_history(
+    claim: Mapping[str, Any], *, task_id: str, attempt: int, events: list[dict[str, Any]],
+) -> TrackedWorkflowTaskHistory:
+    """Validate an inline query or update-validation snapshot at its committed cutoff."""
+    head = _sequence(claim.get("last_history_sequence"), "last_history_sequence", 1)
+    turns = tuple(_turn(record) for record in _rows(claim, "workflow_task_turns"))
+    applications = tuple(_application(record) for record in _rows(claim, "workflow_task_turn_inputs"))
+    if not turns or claim.get("workflow_task_pending_input") is not None:
+        raise ValueError("Tracked workflow observation requires committed applications and a turn projection")
+    current = turns[-1]
+    _check_snapshot(events, turns, applications, head=head, current=current, read_only=True)
+    return TrackedWorkflowTaskHistory(task_id, attempt, head, current, tuple(events), turns, applications, None)
 
 
 def _pending_input(

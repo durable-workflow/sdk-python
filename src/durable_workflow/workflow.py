@@ -4185,6 +4185,7 @@ def replay(
     replay_clock_entry: Mapping[str, Any] | None = None,
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -4237,6 +4238,7 @@ def replay(
         replay_clock_entry=replay_clock_entry,
         condition_resolution_task=condition_resolution_task,
         tracked_turns=tracked_turns,
+        staged_patch_ids=staged_patch_ids,
     ).outcome
 
 
@@ -4265,6 +4267,8 @@ def _prepare_query_state(
     parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
     replay_clock_attested: bool = True,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     try:
@@ -4286,6 +4290,8 @@ def _prepare_query_state(
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
             replay_clock_attested=replay_clock_attested,
+            tracked_turns=tracked_turns,
+            staged_patch_ids=staged_patch_ids,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -4384,6 +4390,8 @@ def apply_update(
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
 
@@ -4411,6 +4419,8 @@ def apply_update(
             local_activity_cancellation_policies=local_activity_cancellation_policies,
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
+            tracked_turns=tracked_turns,
+            staged_patch_ids=staged_patch_ids,
         )
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
@@ -4510,6 +4520,8 @@ class _UpdateValidationReplayOptions:
     parallel_group_policies: tuple[str, ...] = ()
     replay_clock_entry: Mapping[str, Any] | None = None
     replay_clock_attested: bool = True
+    tracked_turns: WorkflowTurnReplay | None = None
+    staged_patch_ids: frozenset[str] = frozenset()
 
 
 def validate_update(
@@ -4586,6 +4598,8 @@ def _prepare_update_validation(
             parallel_group_policies=replay_options.parallel_group_policies,
             replay_clock_entry=replay_options.replay_clock_entry,
             replay_clock_attested=replay_options.replay_clock_attested,
+            tracked_turns=replay_options.tracked_turns,
+            staged_patch_ids=replay_options.staged_patch_ids,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -5930,6 +5944,7 @@ def _replay_state(
     replay_clock_attested: bool = True,
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -6345,9 +6360,12 @@ def _replay_state(
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
         cancellation_scope_opening: CancellationScopeOpening | None = None,
     ) -> _ReplayState:
-        if tracked_turns is not None and (commands or prepared_local_activity or prepared_local_activity_group
-                                           or cancellation_scope_opening or cancellation_intent or scope_intent):
-            tracked_turns.require_live_turn()
+        if tracked_turns is not None:
+            if reconstruction_only:
+                tracked_turns.require_committed_inputs()
+            elif (commands or prepared_local_activity or prepared_local_activity_group
+                    or cancellation_scope_opening or cancellation_intent or scope_intent):
+                tracked_turns.require_live_turn()
         if prepared_local_activity is not None:
             prepared_local_activity = _snapshot_local_call(prepared_local_activity)
         if prepared_local_activity_group is not None:
@@ -6918,6 +6936,8 @@ def _replay_state(
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
         etype = _history_event_type(ev)
+        if tracked_turns is not None and tracked_turns.defers_observation(ev):
+            continue
         raw_payload = ev.get("payload") or {}
         payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
         sequence = _workflow_sequence(payload)
@@ -7368,6 +7388,8 @@ def _replay_state(
         completion = recorded.completion
         if completion is None or "result" not in completion:
             return
+        if tracked_turns is not None and recorded.completion_history_sequence is not None:
+            tracked_turns.apply(events[recorded.completion_history_sequence - 1])
         try:
             expected = serializer.decode_envelope(
                 completion["result"],
@@ -7781,6 +7803,12 @@ def _replay_state(
                 _set_replaying(False)
                 pending.append(replace(command, version=version))
                 authored_sequence += 1
+        elif (
+            tracked_turns is None and command.result_kind in ("patched", "deprecate_patch")
+            and change_id in staged_patch_ids
+            and (step is None or step.shape != "version marker" or step.details.get("change_id") != change_id)
+        ):
+            version = -1
         elif step is not None and step.shape == "version marker":
             _assert_step_matches(command, step)
             if (

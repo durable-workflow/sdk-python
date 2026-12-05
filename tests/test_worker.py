@@ -391,6 +391,35 @@ class TestWorkflowTaskCompletionErrorClassification:
 
 class TestWorkerRegistration:
     @pytest.mark.asyncio
+    async def test_staged_registration_requires_the_exact_server_acknowledgement(self, mock_client: AsyncMock) -> None:
+        descriptors = {
+            name: {"supported": True, "minimum_protocol_version": "1.24"}
+            for name in ("workflow_task_turns", "staged_workflow_patches")
+        }
+        mock_client.namespace = "default"
+        mock_client.get_cluster_info.return_value = compatible_cluster_info(
+            worker_protocol={"version": "1.24", "server_capabilities": descriptors},
+        )
+        mock_client.register_worker.return_value = {
+            "registered": True, "worker_id": "w-test", "task_queue": "q1", "runtime": "python",
+            "namespace": "default", "registration_token": "a" * 32, "protocol_version": "1.20",
+            "server_capabilities": descriptors,
+        }
+        worker = Worker(mock_client, task_queue="q1", worker_id="w-test",
+                        workflows=[TestWorkflow], supported_patch_ids=["rate"])
+        await worker._register()
+        assert worker._workflow_protocol_options() == {}
+        assert mock_client.register_worker.await_count == 2
+        assert "supported_patch_ids" not in mock_client.register_worker.call_args.kwargs
+
+        mock_client.register_worker.return_value["protocol_version"] = "1.24"
+        await worker._register()
+        assert worker._workflow_protocol_options() == {"worker_protocol_version": "1.24"}
+        sent = mock_client.register_worker.call_args.kwargs
+        assert sent["supported_patch_ids"] == ["rate"]
+        assert all(sent["capability_manifest"][name] == descriptor for name, descriptor in descriptors.items())
+
+    @pytest.mark.asyncio
     async def test_register(self, mock_client: AsyncMock) -> None:
         worker = Worker(
             mock_client,

@@ -15,6 +15,9 @@ _APPLICATION_EVENTS = frozenset({
     "SignalApplied", "ConditionWaitSatisfied", "ConditionWaitTimedOut", "UpdateApplied", "UpdateCompleted",
 })
 _EXPLICIT_APPLICATIONS = frozenset({"SignalApplied", "UpdateApplied"})
+_DEFERRED_OBSERVATIONS = frozenset({
+    "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
+})
 
 
 class UnsupportedStagedWorkflowPatch(DurableWorkflowError):
@@ -36,6 +39,15 @@ def _valid_patch_id(value: Any) -> TypeGuard[str]:
     return True
 
 
+def validated_patch_ids(staged_patch_ids: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(staged_patch_ids, str):
+        raise ValueError("Staged patch IDs must be a collection of change IDs")
+    ids = tuple(staged_patch_ids)
+    if any(not _valid_patch_id(change_id) for change_id in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Staged patch IDs must be unique nonempty change IDs without surrounding whitespace")
+    return ids
+
+
 def _fault(detail: str) -> NonDeterministicReplayError:
     return NonDeterministicReplayError(0, "original logical workflow turn", [], detail=detail)
 
@@ -46,40 +58,15 @@ class WorkflowTurnReplay:
     def __init__(
         self,
         history: TrackedWorkflowTaskHistory,
-        claim: Mapping[str, Any],
+        claim: Mapping[str, Any] | None,
         staged_patch_ids: Iterable[str],
     ) -> None:
-        task_id, attempt, head = _page_identity(claim)
-        if (
-            task_id != history.task_id
-            or attempt != history.workflow_task_attempt
-            or head > history.last_history_sequence
-            or _turn(claim.get("workflow_task_turn")) != history.current_turn
-        ):
-            raise _fault("Tracked history does not belong to the workflow claim.")
-        if isinstance(staged_patch_ids, str):
-            raise ValueError("Staged patch IDs must be a collection of change IDs")
-        ids = tuple(staged_patch_ids)
-        if any(not _valid_patch_id(change_id) for change_id in ids) or len(set(ids)) != len(ids):
-            raise ValueError("Staged patch IDs must be unique nonempty change IDs without surrounding whitespace")
-        patch_state = claim.get("staged_workflow_patch_state")
-        if (
-            not isinstance(patch_state, Mapping)
-            or type(patch_state.get("turn_sequence")) is not int
-            or patch_state["turn_sequence"] != history.current_turn.turn_sequence
-            or not isinstance(patch_state.get("states"), Mapping)
-        ):
-            raise _fault("The frozen staged patch state does not identify the current workflow turn.")
-        for change_id, state in patch_state["states"].items():
-            if not _valid_patch_id(change_id) or state not in ("unready", "inactive", "active"):
-                raise _fault("The workflow claim contains an invalid staged patch decision.")
-            if state != "unready" and change_id not in ids:
-                raise _fault("The workflow claim reports readiness for an undeclared staged patch.")
-
         self._history = history
-        self._events = deepcopy(history.events)
+        self._read_only = claim is None
+        ids = validated_patch_ids(staged_patch_ids)
         self._declared = frozenset(ids)
-        self._states = dict(patch_state["states"])
+        self._states = self._claim_states(claim) if claim is not None else {}
+        self._events = deepcopy(history.events)
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
         self._used: set[int] = set()
@@ -99,6 +86,31 @@ class WorkflowTurnReplay:
             self._inputs[item.history_sequence] = item.turn_sequence
         self._markers: dict[int, int] = {}
         self._validate_history()
+
+    def _claim_states(self, claim: Mapping[str, Any]) -> dict[str, str]:
+        history = self._history
+        task_id, attempt, head = _page_identity(claim)
+        if (
+            task_id != history.task_id
+            or attempt != history.workflow_task_attempt
+            or head > history.last_history_sequence
+            or _turn(claim.get("workflow_task_turn")) != history.current_turn
+        ):
+            raise _fault("Tracked history does not belong to the workflow claim.")
+        patch_state = claim.get("staged_workflow_patch_state")
+        if (
+            not isinstance(patch_state, Mapping)
+            or type(patch_state.get("turn_sequence")) is not int
+            or patch_state["turn_sequence"] != history.current_turn.turn_sequence
+            or not isinstance(patch_state.get("states"), Mapping)
+        ):
+            raise _fault("The frozen staged patch state does not identify the current workflow turn.")
+        for change_id, state in patch_state["states"].items():
+            if not _valid_patch_id(change_id) or state not in ("unready", "inactive", "active"):
+                raise _fault("The workflow claim contains an invalid staged patch decision.")
+            if state != "unready" and change_id not in self._declared:
+                raise _fault("The workflow claim reports readiness for an undeclared staged patch.")
+        return dict(patch_state["states"])
 
     @property
     def current(self) -> WorkflowTaskTurn:
@@ -155,16 +167,26 @@ class WorkflowTurnReplay:
 
     def new_decision(self, change_id: str) -> tuple[int, bool]:
         state = self._states.get(change_id, "unready")
-        if self.current.history_end_sequence is not None or state == "unready":
+        if self._read_only or self.current.history_end_sequence is not None or state == "unready":
             return -1, False
         return (1 if state == "active" else -1), True
 
-    def apply(self, event: Mapping[str, Any], *, required: bool = False) -> None:
+    def _input_sequence(self, event: Mapping[str, Any]) -> int:
         sequence = event["sequence"]
         if event.get("event_type") == "SignalReceived" and sequence not in self._inputs:
             signal = _signal_id(event)
             if signal is not None:
                 sequence = self._signals.get(signal, sequence)
+        return int(sequence)
+
+    def defers_observation(self, event: Mapping[str, Any]) -> bool:
+        return (
+            self._read_only and event.get("event_type") in _DEFERRED_OBSERVATIONS
+            and self._input_sequence(event) not in self._inputs
+        )
+
+    def apply(self, event: Mapping[str, Any], *, required: bool = False) -> None:
+        sequence = self._input_sequence(event)
         ordinal = self._inputs.get(sequence)
         if ordinal is None:
             if required:
@@ -180,3 +202,7 @@ class WorkflowTurnReplay:
     def require_live_turn(self) -> None:
         if self.current != self._history.current_turn or self._used != self._inputs.keys():
             raise _fault("Replay did not reach the open workflow turn through its recorded input applications.")
+
+    def require_committed_inputs(self) -> None:
+        if self._used != self._inputs.keys():
+            raise _fault("Replay did not consume the committed input applications in its observation.")
