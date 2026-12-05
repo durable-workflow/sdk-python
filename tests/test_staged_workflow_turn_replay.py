@@ -52,6 +52,23 @@ class ObservationWorkflow:
         self.status = "active" if decision else "legacy"
 
 
+@workflow.defn(name="tests.staged.condition-update")
+class ConditionUpdateWorkflow:
+    def __init__(self) -> None:
+        self.note = ""
+
+    @workflow.update("note")
+    def set_note(self, note: str) -> str:
+        self.note = note
+        return note
+
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, list[bool | str]]:
+        enabled = yield ctx.patched("release-check")
+        yield ctx.side_effect(lambda: pytest.fail("a recorded side effect must not execute on replay"))
+        yield ctx.wait_condition(lambda: self.note == "confirmed", key="release-check-finish", timeout=300)
+        return [enabled, self.note]
+
+
 def event(position: int, kind: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "event_type": kind,

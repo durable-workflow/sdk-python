@@ -1,0 +1,193 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "staged-update-follow-up-condition-evaluation",
+  "protocol_version": "1.24",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.staged.condition-update",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "StartAccepted",
+      "sequence": 1,
+      "recorded_at": "2026-12-05T00:00:01Z",
+      "payload": {}
+    },
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 2,
+      "recorded_at": "2026-12-05T00:00:02Z",
+      "payload": {}
+    },
+    {
+      "event_type": "VersionMarkerRecorded",
+      "sequence": 3,
+      "recorded_at": "2026-12-05T00:00:03Z",
+      "payload": {
+        "change_id": "release-check",
+        "version": -1,
+        "min_supported": -1,
+        "max_supported": 1,
+        "sequence": 1,
+        "staged_workflow_patch": true
+      }
+    },
+    {
+      "event_type": "SideEffectRecorded",
+      "sequence": 4,
+      "recorded_at": "2026-12-05T00:00:04Z",
+      "payload": {
+        "sequence": 2,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoQcmVjb3JkZWQ="
+        }
+      }
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "sequence": 5,
+      "recorded_at": "2026-12-05T00:00:05Z",
+      "payload": {
+        "condition_wait_id": "note-wait",
+        "condition_wait_occurrence_id": "python:condition-wait:0",
+        "condition_key": "release-check-finish",
+        "sequence": 3,
+        "timeout_seconds": 300
+      }
+    },
+    {
+      "event_type": "TimerScheduled",
+      "sequence": 6,
+      "recorded_at": "2026-12-05T00:00:06Z",
+      "payload": {
+        "condition_wait_id": "note-wait",
+        "condition_wait_occurrence_id": "python:condition-wait:0",
+        "condition_key": "release-check-finish",
+        "sequence": 3,
+        "timer_id": "note-timer",
+        "delay_seconds": 300,
+        "fire_at": "2026-12-05T00:05:05Z",
+        "timer_kind": "condition_timeout"
+      }
+    },
+    {
+      "event_type": "UpdateAccepted",
+      "sequence": 7,
+      "recorded_at": "2026-12-05T00:00:07Z",
+      "payload": {
+        "workflow_command_id": "note-command",
+        "update_id": "note-update",
+        "update_name": "note",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCChJjb25maXJtZWQA"
+        }
+      }
+    },
+    {
+      "event_type": "UpdateApplied",
+      "sequence": 8,
+      "recorded_at": "2026-12-05T00:00:08Z",
+      "payload": {
+        "workflow_command_id": "note-command",
+        "update_id": "note-update",
+        "update_name": "note",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCChJjb25maXJtZWQA"
+        },
+        "sequence": 4
+      },
+      "id": "note-application"
+    },
+    {
+      "event_type": "UpdateCompleted",
+      "sequence": 9,
+      "recorded_at": "2026-12-05T00:00:09Z",
+      "payload": {
+        "workflow_command_id": "note-command",
+        "update_id": "note-update",
+        "update_name": "note",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoSY29uZmlybWVk"
+        },
+        "sequence": 4
+      }
+    },
+    {
+      "event_type": "MessageCursorAdvanced",
+      "sequence": 10,
+      "recorded_at": "2026-12-05T00:00:10Z",
+      "payload": {
+        "stream_key": "instance:condition-run",
+        "previous_position": 0,
+        "new_position": 1
+      }
+    }
+  ],
+  "tracked_claim": {
+    "claim": {
+      "task_id": "condition-evaluation",
+      "workflow_task_attempt": 1,
+      "last_history_sequence": 10,
+      "resume_source_kind": "condition_input",
+      "resume_source_id": "note-application",
+      "open_wait_id": "note-wait",
+      "workflow_task_turn": {
+        "turn_sequence": 3,
+        "history_start_sequence": 10,
+        "history_end_sequence": null
+      },
+      "workflow_task_turns": [
+        {
+          "turn_sequence": 1,
+          "history_start_sequence": 2,
+          "history_end_sequence": 6
+        },
+        {
+          "turn_sequence": 2,
+          "history_start_sequence": 7,
+          "history_end_sequence": 10
+        },
+        {
+          "turn_sequence": 3,
+          "history_start_sequence": 10,
+          "history_end_sequence": null
+        }
+      ],
+      "workflow_task_turn_inputs": [
+        {
+          "history_sequence": 8,
+          "turn_sequence": 2
+        }
+      ],
+      "staged_workflow_patch_state": {
+        "states": {
+          "release-check": "active"
+        },
+        "turn_sequence": 3
+      }
+    },
+    "supported_patch_ids": [
+      "release-check"
+    ]
+  },
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": [
+          false,
+          "confirmed"
+        ]
+      }
+    ]
+  }
+}
