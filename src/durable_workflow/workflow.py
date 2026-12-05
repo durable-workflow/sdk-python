@@ -9847,6 +9847,9 @@ def _replay_state(
                                     return _state([
                                         _fail_workflow_from_exception(exc, prefix="wait_condition predicate raised"),
                                     ])
+                                if (ordered_wait.settled is None and tracked_turns is not None
+                                        and wait_yield_count + 1 == len(wait_opened)):
+                                    tracked_turns.enter_condition_evaluation_turn(opened_id)
                                 if resolution_value is None:
                                     return _state(pending)
                                 if ordered_wait.settled is None:
@@ -9878,7 +9881,7 @@ def _replay_state(
                             if resolution is not None:
                                 _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
                             elif tracked_turns is not None and wait_yield_count + 1 == len(wait_opened):
-                                tracked_turns.enter_condition_update_turn(opened_id)
+                                tracked_turns.enter_condition_evaluation_turn(opened_id)
                     next_wait_index = wait_yield_count + 1
                     has_reopened_same_wait = (
                         opened is not None

@@ -1014,7 +1014,14 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         assert start_input is not None
         claim = {**tracked["claim"], "history_events": history}
         cursor = asyncio.run(claim_replay(claim, tuple(tracked["supported_patch_ids"])))
-        outcome = replay(WORKFLOW_TYPES[workflow_type], history, start_input, tracked_turns=cursor)
+        pending_condition_input = None
+        if "condition_wait_pending_input_sequence" in claim:
+            pending_condition_input = (claim["condition_wait_pending_input_sequence"],)
+        outcome = replay(
+            WORKFLOW_TYPES[workflow_type], history, start_input, tracked_turns=cursor,
+            allow_ordered_condition_inputs=pending_condition_input is not None,
+            pending_condition_input=pending_condition_input,
+        )
         commands = _command_documents(outcome.commands)
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands

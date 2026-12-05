@@ -209,16 +209,16 @@ async def test_condition_evaluation_enters_its_open_turn_after_replaying_the_upd
         workflow_task_turn_inputs=[{"history_sequence": 2, "turn_sequence": 1}],
     )
     cursor = await claim_replay(claim, ("rate",))
-    cursor.enter_condition_update_turn("original-wait")
+    cursor.enter_condition_evaluation_turn("original-wait")
     with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
         cursor.require_live_turn()
 
     cursor.apply(applied, required=True)
-    cursor.enter_condition_update_turn("another-wait")
+    cursor.enter_condition_evaluation_turn("another-wait")
     with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
         cursor.require_live_turn()
 
-    cursor.enter_condition_update_turn("original-wait")
+    cursor.enter_condition_evaluation_turn("original-wait")
     cursor.require_live_turn()
     assert cursor.new_decision("rate") == (1, True)
 
