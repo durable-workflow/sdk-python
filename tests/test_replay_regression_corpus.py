@@ -98,6 +98,7 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
+from tests.test_staged_workflow_turn_replay import TurnTailWorkflow, claim_replay
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
 from tests.test_update_signal_condition_replay import (
@@ -527,6 +528,7 @@ WORKFLOWS = [
     PatchInsertionWorkflow,
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
+    TurnTailWorkflow,
     PendingOperation,
     RecoveredWorkflow,
     FailoverCompletionWorkflow,
@@ -1005,6 +1007,16 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     assert isinstance(history, list)
     if "history" in fixture:
         assert history
+
+    tracked = fixture.get("tracked_claim")
+    if isinstance(tracked, dict):
+        assert start_input is not None
+        claim = {**tracked["claim"], "history_events": history}
+        cursor = asyncio.run(claim_replay(claim, tuple(tracked["supported_patch_ids"])))
+        outcome = replay(WORKFLOW_TYPES[workflow_type], history, start_input, tracked_turns=cursor)
+        commands = _command_documents(outcome.commands)
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
 
     if workflow.get("worker_default_parallel_failure_order") is True:
         async def run_first_task() -> list[dict[str, Any]]:

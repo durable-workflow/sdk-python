@@ -1090,6 +1090,38 @@ After retiring the legacy branch, use `yield ctx.deprecate_patch("require-review
 at the same code boundary. It retains the marker without returning a branch
 decision. Keep it while retained histories still need that boundary.
 
+### Stage a patch on a Native task queue
+
+Declare the changes the worker can replay when registering it:
+
+```python
+worker = Worker(
+    client,
+    task_queue="orders",
+    workflows=[OrderWorkflow],
+    supported_patch_ids=["require-review"],
+)
+```
+
+Upgrade the Native nodes and schema before enabling logical-turn enrollment.
+Stage the change for the workflow's namespace and task queue. Deploy workers
+that declare the change, then use the Server's readiness result to confirm
+that every live workflow poller on the queue supports it. Activate the
+change only once that queue is ready.
+
+While the change is unready, new decisions take the legacy branch without a
+staged marker. A ready, inactive change records version `-1`. Activation
+changes fresh decisions to version `1`. Recorded decisions and unmarked
+closed logical turns keep their original branch. Runs started in the legacy
+history format keep that format.
+
+Keep both branches and the worker's declaration while any retained history
+can require either decision. Once those histories are outside the supported
+replay boundary, replace the branch with `deprecate_patch()` at the same code
+location and keep its declaration for as long as the marker can be replayed.
+See the [staged workflow patch contract](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/staged-workflow-patches.md)
+for Native readiness, activation, and rollback behavior.
+
 Earlier Python SDKs could record repeated markers for one change ID. Replay
 accepts consistent duplicates and retains their stored positions, including
 committed cancellation boundaries. Conflicting decisions remain a typed replay

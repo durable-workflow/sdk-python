@@ -60,6 +60,7 @@ from ._payload_protection import (
     PayloadProtection,
 )
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
+from ._workflow_turn_replay import WorkflowTurnReplay
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -4183,6 +4184,8 @@ def replay(
     pending_condition_input: tuple[int | None] | None = None,
     replay_clock_entry: Mapping[str, Any] | None = None,
     condition_resolution_task: Mapping[str, Any] | None = None,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -4203,6 +4206,9 @@ def replay(
     candidate becomes ``replay_now()`` after the bound wait is satisfied. The
     outcome then names that wait in ``condition_wait_resolution_clock_wait_id``
     for the completion. Offline replay reads the recorded clock instead.
+
+    ``tracked_turns`` binds the replay to the validated claim that supplied the
+    history, its durable input applications, and its frozen patch decisions.
     """
     return _replay_state(
         workflow_cls,
@@ -4231,6 +4237,8 @@ def replay(
         pending_condition_input=pending_condition_input,
         replay_clock_entry=replay_clock_entry,
         condition_resolution_task=condition_resolution_task,
+        tracked_turns=tracked_turns,
+        staged_patch_ids=staged_patch_ids,
     ).outcome
 
 
@@ -4259,6 +4267,8 @@ def _prepare_query_state(
     parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
     replay_clock_attested: bool = True,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     try:
@@ -4280,6 +4290,8 @@ def _prepare_query_state(
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
             replay_clock_attested=replay_clock_attested,
+            tracked_turns=tracked_turns,
+            staged_patch_ids=staged_patch_ids,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -4378,6 +4390,8 @@ def apply_update(
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
     replay_clock_entry: Mapping[str, Any] | None = None,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
 
@@ -4405,6 +4419,8 @@ def apply_update(
             local_activity_cancellation_policies=local_activity_cancellation_policies,
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
+            tracked_turns=tracked_turns,
+            staged_patch_ids=staged_patch_ids,
         )
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
@@ -4504,6 +4520,8 @@ class _UpdateValidationReplayOptions:
     parallel_group_policies: tuple[str, ...] = ()
     replay_clock_entry: Mapping[str, Any] | None = None
     replay_clock_attested: bool = True
+    tracked_turns: WorkflowTurnReplay | None = None
+    staged_patch_ids: frozenset[str] = frozenset()
 
 
 def validate_update(
@@ -4580,6 +4598,8 @@ def _prepare_update_validation(
             parallel_group_policies=replay_options.parallel_group_policies,
             replay_clock_entry=replay_options.replay_clock_entry,
             replay_clock_attested=replay_options.replay_clock_attested,
+            tracked_turns=replay_options.tracked_turns,
+            staged_patch_ids=replay_options.staged_patch_ids,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -5923,6 +5943,8 @@ def _replay_state(
     replay_clock_entry: Mapping[str, Any] | None = None,
     replay_clock_attested: bool = True,
     condition_resolution_task: Mapping[str, Any] | None = None,
+    tracked_turns: WorkflowTurnReplay | None = None,
+    staged_patch_ids: frozenset[str] = frozenset(),
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -5945,6 +5967,8 @@ def _replay_state(
     # Retained metadata still requires a qualified consumer when its event is
     # excluded from semantic outcomes, including run-close settlements.
     retained_events = list(history_events)
+    if tracked_turns is not None:
+        tracked_turns.check_events(retained_events)
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
     can_author_target = (
         allow_continue_as_new_target_build or recorded_continuation is not None or reconstruction_only
@@ -6336,6 +6360,12 @@ def _replay_state(
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
         cancellation_scope_opening: CancellationScopeOpening | None = None,
     ) -> _ReplayState:
+        if tracked_turns is not None:
+            if reconstruction_only:
+                tracked_turns.require_committed_inputs()
+            elif (commands or prepared_local_activity or prepared_local_activity_group
+                    or cancellation_scope_opening or cancellation_intent or scope_intent):
+                tracked_turns.require_live_turn()
         if prepared_local_activity is not None:
             prepared_local_activity = _snapshot_local_call(prepared_local_activity)
         if prepared_local_activity_group is not None:
@@ -6906,6 +6936,8 @@ def _replay_state(
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
         etype = _history_event_type(ev)
+        if tracked_turns is not None and tracked_turns.defers_observation(ev):
+            continue
         raw_payload = ev.get("payload") or {}
         payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
         sequence = _workflow_sequence(payload)
@@ -7262,6 +7294,8 @@ def _replay_state(
     update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
 
     def _apply_receiver(receiver: _PendingReceiver) -> None:
+        if tracked_turns is not None:
+            tracked_turns.apply(events[receiver.history_index], required=True)
         ctx._business_clock.unavailable()
         if receiver.kind == "signal":
             if receiver.name == MESSAGE_STREAM_SIGNAL:
@@ -7354,6 +7388,8 @@ def _replay_state(
         completion = recorded.completion
         if completion is None or "result" not in completion:
             return
+        if tracked_turns is not None and recorded.completion_history_sequence is not None:
+            tracked_turns.apply(events[recorded.completion_history_sequence - 1])
         try:
             expected = serializer.decode_envelope(
                 completion["result"],
@@ -7599,6 +7635,7 @@ def _replay_state(
         # Read-only reconstruction and discarded-generator disposal stay quiet.
         _set_replaying(
             has_terminal_history
+            or (tracked_turns is not None and tracked_turns.current.history_end_sequence is not None)
             or result_cursor < len(recorded_steps)
             or wait_yield_count < len(recorded_wait_steps)
             or pending_step_cursor < len(recorded_pending_steps)
@@ -7753,8 +7790,32 @@ def _replay_state(
         step = _next_unconsumed_recorded_step()
         if decision is not None:
             version = decision
+        elif (
+            tracked_turns is not None and command.result_kind in ("patched", "deprecate_patch")
+            and tracked_turns.staged(change_id) and (
+                step is None or step.shape != "version marker" or step.details.get("change_id") != change_id
+                or step.history_index is None
+                or not tracked_turns.recorded_marker_in_current_turn(events[step.history_index])
+            )
+        ):
+            version, record = tracked_turns.new_decision(change_id)
+            if record:
+                _set_replaying(False)
+                pending.append(replace(command, version=version))
+                authored_sequence += 1
+        elif (
+            tracked_turns is None and command.result_kind in ("patched", "deprecate_patch")
+            and change_id in staged_patch_ids
+            and (step is None or step.shape != "version marker" or step.details.get("change_id") != change_id)
+        ):
+            version = -1
         elif step is not None and step.shape == "version marker":
             _assert_step_matches(command, step)
+            if (
+                tracked_turns is not None and step.history_index is not None
+                and not tracked_turns.recorded_marker_in_current_turn(events[step.history_index])
+            ):
+                raise _version_error("The version marker belongs to a different logical workflow turn.", step)
             version = _recorded_version(step)
             result_cursor += 1
             authored_sequence = max(authored_sequence, step.workflow_sequence + 1)
@@ -8792,11 +8853,15 @@ def _replay_state(
         reopened.timeout_seconds = min(authored, max(0, remaining))
         return reopened
 
-    def _advance_cancellation_clock(indexes: Iterable[int | None]) -> None:
-        if ctx._cancellation_context is None and not consumed_scope_deliveries:
+    def _observe_replay_outcomes(indexes: Iterable[int | None], *, tracked_input_required: bool = False) -> None:
+        observes_cancellation = ctx._cancellation_context is not None or bool(consumed_scope_deliveries)
+        if tracked_turns is None and not observes_cancellation:
             return
         for index in sorted({index for index in indexes if index is not None}):
-            ctx._observe_cancellation_replay_time(events[index])
+            if tracked_turns is not None:
+                tracked_turns.apply(events[index], required=tracked_input_required)
+            if observes_cancellation:
+                ctx._observe_cancellation_replay_time(events[index])
 
     def _consume_scope_delivery(command: Any, delivery: ScopeBoundary) -> _ReplayState | None:
         ctx._business_clock.unavailable()
@@ -8999,7 +9064,7 @@ def _replay_state(
                 if selection_resolutions.get(sequence) is failure
             )
             indexes = [index for index in indexes if index <= failure_index]
-        _advance_cancellation_clock(indexes)
+        _observe_replay_outcomes(indexes)
 
     replay_token = _ACTIVE_WORKFLOW_REPLAY.set(ctx)
     matching_yield = False
@@ -9291,7 +9356,7 @@ def _replay_state(
                         ["SelectionResolved"],
                         detail="the committed winner has no terminal member history",
                     )
-                _advance_cancellation_clock([marker_index])
+                _observe_replay_outcomes([marker_index])
                 for sequence in range(
                     winner.base_sequence,
                     winner.base_sequence + winner.size,
@@ -9353,7 +9418,7 @@ def _replay_state(
                     if failed is not None:
                         failed_step = next(step for step, value in zip(consumed_steps, vals, strict=True)
                                            if value is failed)
-                        _advance_cancellation_clock([failed_step.history_index])
+                        _observe_replay_outcomes([failed_step.history_index])
                         leaf = cmd[failed_step.workflow_sequence - cmd[0]._parallel_group_path[0][
                             "parallel_group_base_sequence"]]
                         if isinstance(leaf, ScheduleActivity):
@@ -9390,7 +9455,7 @@ def _replay_state(
                             continue
                         except StopIteration as stop:
                             return _terminal_state(stop.value, include_pending=record_decision)
-                    _advance_cancellation_clock(step.history_index for step in consumed_steps)
+                    _observe_replay_outcomes(step.history_index for step in consumed_steps)
                     # A member result that cannot bind faults the task.
                     if settling:
                         typed_values = [
@@ -9443,7 +9508,7 @@ def _replay_state(
                             index for index in consumed_indexes
                             if index is not None and failure_index is not None and index <= failure_index
                         ]
-                    _advance_cancellation_clock(consumed_indexes)
+                    _observe_replay_outcomes(consumed_indexes)
                     if failed is None:
                         # A member result that cannot bind faults the task.
                         vals = [
@@ -9499,7 +9564,7 @@ def _replay_state(
             if isinstance(cmd, DurableOperationHandle):
                 _assert_authored_selection_handle(cmd)
                 if _selection_cancellation_for_handle(cmd) is not None:
-                    _advance_cancellation_clock([
+                    _observe_replay_outcomes([
                         cancelled_selection_indexes[(cmd.selection_group_id, cmd.base_sequence)],
                     ])
                     try:
@@ -9787,7 +9852,7 @@ def _replay_state(
                                 if ordered_wait.settled is None:
                                     pending.append(_ResolveConditionWait(opened_id, resolution_value, receipt))
                                 else:
-                                    _advance_cancellation_clock([condition_wait_terminal_indexes.get(opened_id)])
+                                    _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
                                 _release_ordered_condition_receivers(opened_id)
                                 terminal_condition_reopen_cmd = None
                                 # The worker writes an ordered resolution at
@@ -9811,7 +9876,7 @@ def _replay_state(
                             resolution = wait_resolutions.get(opened_id)
                             _apply_condition_wait_receivers(opened_id)
                             if resolution is not None:
-                                _advance_cancellation_clock([condition_wait_terminal_indexes.get(opened_id)])
+                                _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
                     next_wait_index = wait_yield_count + 1
                     has_reopened_same_wait = (
                         opened is not None
@@ -9936,7 +10001,9 @@ def _replay_state(
                     if isinstance(cmd, ScheduleActivity | StartTimer | StartChildWorkflow):
                         ctx._business_clock.observe(step.history_index, step.shape, step.workflow_sequence)
                     if not isinstance(cmd, RecordLocalActivity) or prepare_local_activities:
-                        _advance_cancellation_clock([recorded_steps[result_cursor].history_index])
+                        _observe_replay_outcomes(
+                            [step.history_index], tracked_input_required=isinstance(cmd, ScheduleActivity | StartTimer),
+                        )
                     result_cursor += 1
                     if not isinstance(val, ActivityFailed | ChildWorkflowFailed):
                         # A result that cannot bind faults the task.
