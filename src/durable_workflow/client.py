@@ -82,6 +82,7 @@ from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
+from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .errors import (
     REQUEST_ID_AMBIGUOUS,
     REQUEST_ID_CONFLICT,
@@ -7489,6 +7490,7 @@ class Client:
         page_token: str | None = None,
         lease_owner: str,
         workflow_task_attempt: int,
+        worker_protocol_version: str | None = None,
     ) -> Any:
         """Page through extra history events while the worker is executing a long task.
 
@@ -7508,7 +7510,38 @@ class Client:
             "workflow_task_attempt": workflow_task_attempt,
         }
         return await self._request(
-            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, json=body
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, json=body,
+            worker_protocol_version=worker_protocol_version,
+        )
+
+    async def tracked_workflow_task_history(
+        self,
+        claim: Mapping[str, Any],
+        *,
+        cached_prefix: Sequence[dict[str, Any]] = (),
+        refresh_page_token: str | None = None,
+    ) -> TrackedWorkflowTaskHistory:
+        """Read the complete event and turn streams for a negotiated protocol 1.24 claim.
+
+        Supply the retained prefix for a sticky suffix. A refresh token starts
+        a fresh snapshot for the same attempt and returns the full event stream.
+        """
+        claim = dict(claim)
+        owner = claim.get("lease_owner")
+        if not isinstance(owner, str) or not owner:
+            raise ValueError("Tracked workflow history requires the claim's lease owner")
+
+        async def fetch_page(token: str) -> Any:
+            return await self.workflow_task_history(
+                task_id=claim["task_id"],
+                next_history_page_token=token,
+                lease_owner=owner,
+                workflow_task_attempt=claim["workflow_task_attempt"],
+                worker_protocol_version=TURN_PROTOCOL,
+            )
+
+        return await read_tracked_history(
+            claim, fetch_page, cached_prefix=cached_prefix, refresh_page_token=refresh_page_token,
         )
 
     async def _query_delivery_authority(self, task: dict[str, Any], request: Any) -> QueryTaskAuthority:
