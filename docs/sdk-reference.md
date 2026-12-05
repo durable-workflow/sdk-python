@@ -1188,6 +1188,14 @@ and staged decisions, and the committed input applications. The Python
 `Replayer` requires turn-aware replay support before it can execute revision 3
 history.
 
+Low-level worker integrations with a negotiated protocol 1.24 claim can call
+`client.tracked_workflow_task_history(claim)` to read its complete event stream,
+logical turns, committed input applications, and pending input. The reader
+checks each continuation's task ID, attempt, and history head before associating
+inputs with their turns. Pass `cached_prefix=` with the matching retained events
+for a sticky suffix. Pass the Server's `refresh_page_token=` to read a fresh
+snapshot for the same attempt after a retained checkpoint.
+
 Checksum and signature verification use the published
 `json-recursive-ksort-v1` byte representation, including recursive key order,
 Unicode escapes and finite floating-point notation. A producer that loses a
