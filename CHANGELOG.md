@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.40.0]
+
+### Added
+
+- Python workers can declare staged workflow patches with
+  `Worker(..., supported_patch_ids=[...])`. On a Native Server that
+  negotiates protocol 1.24, workers preserve earlier patch decisions when
+  replay reaches a new logical turn. Fresh decisions use the state frozen
+  for their claim. Query and update replay use the same turn history.
+  [Staged rollout guide](docs/sdk-reference.md#stage-a-patch-on-a-native-task-queue)
+- `Client.export_history()` accepts `schema_version=3` for tracked histories.
+  The history verifier checks the logical turns and input applications against
+  the exported history and its integrity record.
+
 ## [2.39.0]
 
 ### Changed
