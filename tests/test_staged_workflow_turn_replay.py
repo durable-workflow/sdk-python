@@ -180,6 +180,33 @@ async def test_timer_outcome_cannot_advance_without_its_turn_application() -> No
 
 
 @pytest.mark.asyncio
+async def test_condition_evaluation_enters_its_open_turn_after_replaying_the_update() -> None:
+    applied = event(2, "UpdateApplied")
+    applied["id"] = "update-application"
+    events = [event(1, "WorkflowStarted"), applied, event(3, "MessageCursorAdvanced")]
+    claim = claim_with_turns(events, closed_cut=3, states={"rate": "active"})
+    claim.update(
+        resume_source_kind="condition_input",
+        resume_source_id="update-application",
+        open_wait_id="original-wait",
+        workflow_task_turn_inputs=[{"history_sequence": 2, "turn_sequence": 1}],
+    )
+    cursor = await claim_replay(claim, ("rate",))
+    cursor.enter_condition_update_turn("original-wait")
+    with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
+        cursor.require_live_turn()
+
+    cursor.apply(applied, required=True)
+    cursor.enter_condition_update_turn("another-wait")
+    with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
+        cursor.require_live_turn()
+
+    cursor.enter_condition_update_turn("original-wait")
+    cursor.require_live_turn()
+    assert cursor.new_decision("rate") == (1, True)
+
+
+@pytest.mark.asyncio
 async def test_replay_compares_events_to_the_validated_snapshot() -> None:
     events = [event(1, "WorkflowStarted"), marker(2, 1, -1)]
     claim = claim_with_turns(events, states={"rate": "active"})

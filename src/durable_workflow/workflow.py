@@ -9877,6 +9877,8 @@ def _replay_state(
                             _apply_condition_wait_receivers(opened_id)
                             if resolution is not None:
                                 _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
+                            elif tracked_turns is not None and wait_yield_count + 1 == len(wait_opened):
+                                tracked_turns.enter_condition_update_turn(opened_id)
                     next_wait_index = wait_yield_count + 1
                     has_reopened_same_wait = (
                         opened is not None
