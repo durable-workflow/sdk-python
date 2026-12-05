@@ -98,7 +98,7 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import TurnTailWorkflow, claim_replay
+from tests.test_staged_workflow_turn_replay import ConditionUpdateWorkflow, TurnTailWorkflow, claim_replay
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
 from tests.test_update_signal_condition_replay import (
@@ -529,6 +529,7 @@ WORKFLOWS = [
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
     TurnTailWorkflow,
+    ConditionUpdateWorkflow,
     PendingOperation,
     RecoveredWorkflow,
     FailoverCompletionWorkflow,

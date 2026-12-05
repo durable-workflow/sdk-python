@@ -67,6 +67,7 @@ class WorkflowTurnReplay:
         self._declared = frozenset(ids)
         self._states = self._claim_states(claim) if claim is not None else {}
         self._events = deepcopy(history.events)
+        self._condition_update = self._condition_update_boundary(claim)
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
         self._used: set[int] = set()
@@ -184,6 +185,28 @@ class WorkflowTurnReplay:
             self._read_only and event.get("event_type") in _DEFERRED_OBSERVATIONS
             and self._input_sequence(event) not in self._inputs
         )
+
+    def _condition_update_boundary(self, claim: Mapping[str, Any] | None) -> tuple[str, int] | None:
+        if claim is None or claim.get("resume_source_kind") != "condition_input":
+            return None
+        wait_id = claim.get("open_wait_id")
+        source_id = claim.get("resume_source_id")
+        if not isinstance(wait_id, str) or not wait_id or not isinstance(source_id, str) or not source_id:
+            return None
+        for event in self._events[:self._history.current_turn.history_start_sequence]:
+            if event.get("id") == source_id and event.get("event_type") == "UpdateApplied":
+                return wait_id, event["sequence"]
+        return None
+
+    def enter_condition_update_turn(self, wait_id: str) -> None:
+        # Native can schedule a separate evaluation after committing an update.
+        # Its open turn adds no input application of its own. Replay the
+        # committed update before entering that turn at the named wait.
+        if self._condition_update is None:
+            return
+        expected_wait, applied_update = self._condition_update
+        if wait_id == expected_wait and applied_update in self._used and self._used == self._inputs.keys():
+            self._ordinal = self._history.current_turn.turn_sequence
 
     def apply(self, event: Mapping[str, Any], *, required: bool = False) -> None:
         sequence = self._input_sequence(event)
