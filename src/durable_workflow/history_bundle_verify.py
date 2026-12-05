@@ -36,14 +36,14 @@ from pathlib import Path
 from typing import Any
 
 from . import _avro
+from ._history_export import BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
 
 REPORT_SCHEMA = "durable-workflow.v2.history-bundle-verification"
 REPORT_SCHEMA_VERSION = 1
 
-BUNDLE_SCHEMA = "durable-workflow.v2.history-export"
 # Retained for callers that construct the supported legacy format.
 BUNDLE_SCHEMA_VERSION = 1
-SUPPORTED_BUNDLE_SCHEMA_VERSIONS = frozenset({1, 2})
+SUPPORTED_BUNDLE_SCHEMA_VERSIONS = frozenset({1, 2, TRACKED_BUNDLE_SCHEMA_VERSION})
 
 STATUS_OK = "ok"
 STATUS_WARNING = "warning"
@@ -102,6 +102,8 @@ def verify_bundle(bundle: Any, signing_key: str | None = None) -> dict[str, Any]
     _check_workflow(bundle, findings)
     _check_retained_details(bundle, findings)
     _check_history_events(bundle, findings)
+    if _int_or_none(bundle.get("schema_version")) == TRACKED_BUNDLE_SCHEMA_VERSION:
+        _check_turn_projection(bundle, findings)
     _check_commands(bundle, findings)
     _check_payload_manifest(bundle, findings)
     _check_redaction(bundle, findings)
@@ -152,7 +154,7 @@ def _check_envelope(bundle: Mapping[str, Any], findings: list[dict[str, Any]]) -
                 "bundle.schema_version_unsupported",
                 SEVERITY_ERROR,
                 f"Bundle schema_version [{bundle['schema_version']!s}] is unsupported; "
-                "expected integer 1 or 2.",
+                "expected integer 1, 2, or 3.",
                 {"observed": bundle["schema_version"]},
             )
         )
@@ -238,7 +240,7 @@ def _check_workflow(bundle: Mapping[str, Any], findings: list[dict[str, Any]]) -
             )
         )
 
-    if type(bundle.get("schema_version")) is int and bundle["schema_version"] == 2:
+    if _int_or_none(bundle.get("schema_version")) in (2, TRACKED_BUNDLE_SCHEMA_VERSION):
         _check_v2_memo(bundle, workflow, findings)
 
     declared = _int_or_none(workflow.get("last_history_sequence"))
@@ -442,6 +444,112 @@ def _check_history_events(bundle: Mapping[str, Any], findings: list[dict[str, An
                     )
                 )
             seen_ids.add(event_id)
+
+
+def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, Any]]) -> None:
+    turns = bundle.get("workflow_task_turns")
+    inputs = bundle.get("workflow_task_turn_inputs")
+    if not isinstance(turns, list) or not isinstance(inputs, list):
+        path = "workflow_task_turns" if not isinstance(turns, list) else "workflow_task_turn_inputs"
+        findings.append(_finding(
+            "bundle.turn_projection_invalid", SEVERITY_ERROR,
+            "A tracked history export requires ordered turn and input lists.", path=path,
+        ))
+        return
+
+    workflow = bundle.get("workflow")
+    head = _int_or_none(workflow.get("last_history_sequence")) if isinstance(workflow, Mapping) else None
+    if head is None or head < 0:
+        findings.append(_finding(
+            "bundle.turn_projection_invalid", SEVERITY_ERROR,
+            "A tracked history export requires a nonnegative history head.", path="workflow.last_history_sequence",
+        ))
+        return
+
+    ends: list[int | None] = []
+    previous_end = 0
+    for index, turn in enumerate(turns):
+        end = _int_or_none(turn.get("history_end_sequence")) if isinstance(turn, Mapping) else None
+        start = _int_or_none(turn.get("history_start_sequence")) if isinstance(turn, Mapping) else None
+        if (
+            not isinstance(turn, Mapping) or _int_or_none(turn.get("turn_sequence")) != index + 1
+            or start is None or not previous_end <= start <= head
+            or "history_end_sequence" not in turn
+            or (end is None and (turn["history_end_sequence"] is not None or index != len(turns) - 1))
+            or (end is not None and not start <= end <= head)
+        ):
+            findings.append(_finding(
+                "bundle.turn_projection_invalid", SEVERITY_ERROR,
+                "The turn does not follow the recorded history order.", path=f"workflow_task_turns.{index}",
+            ))
+            return
+        ends.append(end)
+        if end is not None:
+            previous_end = end
+
+    open_turn = bundle.get("workflow_task_open_turn")
+    if ends and ends[-1] is None:
+        valid_open_turn = _valid_open_turn(open_turn, len(ends))
+    else:
+        valid_open_turn = "workflow_task_open_turn" not in bundle
+    if not valid_open_turn:
+        findings.append(_finding(
+            "bundle.open_turn_invalid", SEVERITY_ERROR,
+            "The open turn record must match the final open turn.", path="workflow_task_open_turn",
+        ))
+        return
+
+    events = bundle.get("history_events")
+    complete = bundle.get("history_complete") is True
+    sequences = {
+        _int_or_none(event.get("sequence"))
+        for event in events
+        if isinstance(event, Mapping)
+    } if complete and isinstance(events, list) else set()
+    previous_input = 0
+    for index, application in enumerate(inputs):
+        history = _int_or_none(application.get("history_sequence")) if isinstance(application, Mapping) else None
+        ordinal = _int_or_none(application.get("turn_sequence")) if isinstance(application, Mapping) else None
+        if ordinal is None or not 1 <= ordinal <= len(ends):
+            limit = 0
+        else:
+            end = ends[ordinal - 1]
+            limit = head if end is None else end
+        if history is None or not previous_input < history <= limit or (complete and history not in sequences):
+            findings.append(_finding(
+                "bundle.turn_application_invalid", SEVERITY_ERROR,
+                "The input must reference its applying turn and an earlier or current history event.",
+                path=f"workflow_task_turn_inputs.{index}",
+            ))
+            return
+        previous_input = history
+
+    projection: list[Any] = [turns, inputs]
+    if isinstance(open_turn, dict):
+        projection.append(_canonical_open_turn(open_turn))
+    try:
+        canonical = _canonical_json_value(_canonicalize_value(projection))
+    except (TypeError, ValueError):
+        return  # The integrity check reports invalid canonical JSON.
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    dedupe_key = _string_or_none(bundle.get("dedupe_key"))
+    if dedupe_key is None or not dedupe_key.endswith(f":turns:{digest}"):
+        findings.append(_finding(
+            "bundle.turn_dedupe_key_mismatch", SEVERITY_ERROR,
+            "The dedupe key must bind the recorded turns and input applications.", path="dedupe_key",
+        ))
+
+
+def _valid_open_turn(open_turn: Any, ordinal: int) -> bool:
+    if not isinstance(open_turn, Mapping) or _int_or_none(open_turn.get("turn_sequence")) != ordinal:
+        return False
+    states = open_turn.get("staged_patch_states")
+    return bool(_string_or_none(open_turn.get("workflow_task_id"))) and isinstance(states, dict) and all(
+        isinstance(change_id, str) and bool(change_id)
+        and change_id == change_id.strip(" \t\n\r\v\0")
+        and state in ("unready", "inactive", "active")
+        for change_id, state in states.items()
+    )
 
 
 def _check_commands(bundle: Mapping[str, Any], findings: list[dict[str, Any]]) -> None:
@@ -793,8 +901,22 @@ def _check_integrity(
 
 def _canonicalize(bundle: Mapping[str, Any]) -> str:
     cloned = {k: v for k, v in bundle.items() if k != "integrity"}
+    open_turn = cloned.get("workflow_task_open_turn")
+    if _int_or_none(cloned.get("schema_version")) == TRACKED_BUNDLE_SCHEMA_VERSION and isinstance(open_turn, dict):
+        cloned["workflow_task_open_turn"] = _canonical_open_turn(open_turn)
     canonical = _canonicalize_value(cloned)
     return _canonical_json_value(canonical)
+
+
+def _canonical_open_turn(open_turn: dict[str, Any]) -> dict[str, Any]:
+    states = open_turn.get("staged_patch_states")
+    if isinstance(states, dict) and all(isinstance(key, str) for key in states):
+        indexes = [str(index) for index in range(len(states))]
+        # Both producers hash the map as an associative PHP array, whose
+        # empty or consecutively indexed form is encoded as a JSON list.
+        if list(states) == indexes or sorted(states) == indexes:
+            return {**open_turn, "staged_patch_states": [states[key] for key in indexes]}
+    return open_turn
 
 
 def _canonical_json_value(value: Any) -> str:

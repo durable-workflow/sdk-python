@@ -63,6 +63,7 @@ from ._failure_reporting import (
     encoded_json,
     prepare_failure_request,
 )
+from ._history_export import TRACKED_BUNDLE_SCHEMA_VERSION
 from ._metric_routes import route_for_metrics as _route_for_metrics
 from ._payload_protection import (
     PROTECTED_WORKFLOW_PAYLOADS,
@@ -1719,11 +1720,13 @@ class WorkflowHandle:
             options["next_page_token"] = next_page_token
         return await self._client.get_history(self.workflow_id, self.run_id, **options)
 
-    async def export_history(self) -> Any:
+    async def export_history(self, *, schema_version: int | None = None) -> Any:
         """Export this run's history as a replay bundle. See :meth:`Client.export_history`."""
         if self.run_id is None:
             raise ValueError("run_id is required to export workflow history from a handle")
-        return await self._client.export_history(self.workflow_id, self.run_id)
+        if schema_version is None:
+            return await self._client.export_history(self.workflow_id, self.run_id)
+        return await self._client.export_history(self.workflow_id, self.run_id, schema_version=schema_version)
 
     async def iter_history(
         self, *, page_size: int | None = None, next_page_token: str | None = None,
@@ -4722,12 +4725,18 @@ class Client:
             if not more:
                 return
 
-    async def export_history(self, workflow_id: str, run_id: str) -> Any:
-        """Export one workflow run history as a replay bundle."""
-        return await self._request(
-            "GET", f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export",
-            context=workflow_id,
-        )
+    async def export_history(self, workflow_id: str, run_id: str, *, schema_version: int | None = None) -> Any:
+        """Export one run's history. Request revision 3 to include recorded task turns."""
+        path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export"
+        if schema_version is None:
+            return await self._request("GET", path, context=workflow_id)
+        if type(schema_version) is not int or schema_version not in (2, TRACKED_BUNDLE_SCHEMA_VERSION):
+            raise ValueError("History export schema_version must be 2 or 3")
+        bundle = await self._request("GET", f"{path}?schema_version={schema_version}", context=workflow_id)
+        version = bundle.get("schema_version") if isinstance(bundle, dict) else None
+        if type(version) is not int or version != schema_version:
+            raise DurableWorkflowError(f"Server did not return history export schema version {schema_version}")
+        return bundle
 
     async def list_workflow_runs(self, workflow_id: str) -> WorkflowRunList:
         """List all durable runs in one workflow execution chain, oldest first."""

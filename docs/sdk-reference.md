@@ -1173,13 +1173,20 @@ Schema-2 history-bundle verification requires Python SDK 2.10.0 or later.
 Earlier packages refuse these exports; upgrade the SDK while preserving the
 original bundle's version, checksum and bytes.
 
-The verifier supports history-export structural versions 1 and 2.
+The verifier supports history-export structural versions 1, 2, and 3.
 Schema 2 retains the lossless Avro memo map in `workflow.memo_payload` and its
 JSON-safe display projection in `workflow.memo`. Both are checked, except for
 fields explicitly listed in the export's redaction paths. Unknown or malformed
 versions, invalid memo payloads, projection mismatches, bad checksums and
 invalid supplied signatures refuse verification. Version-1 exports retain
 their existing format; they do not require schema-2 memo fields.
+
+Request revision 3 with `export_history(workflow_id, run_id, schema_version=3)`
+or `handle.export_history(schema_version=3)` on a Server that supports tracked
+runs. The verifier checks the logical turn boundaries, the open turn's writer
+and staged decisions, and the committed input applications. The Python
+`Replayer` requires turn-aware replay support before it can execute revision 3
+history.
 
 Checksum and signature verification use the published
 `json-recursive-ksort-v1` byte representation, including recursive key order,

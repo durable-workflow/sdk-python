@@ -875,6 +875,17 @@ class TestSyncHandleUpdate:
 
 
 class TestSyncWorkflowHandleControlPlane:
+    def test_client_and_handle_request_the_tracked_revision(self) -> None:
+        response = _mock_response(200, {"schema_version": 3, "workflow_task_turns": []})
+        with Client("http://localhost:8080") as client:
+            async_handle = WorkflowHandle(client._async, workflow_id="wf-1", run_id="r1")
+            handle = SyncWorkflowHandle(async_handle, client._runner)
+            with patch.object(client._async._http, "request", new_callable=AsyncMock, return_value=response) as request:
+                assert handle.export_history(schema_version=3) == response.json()
+                assert client.export_history("wf-1", "r1", schema_version=3) == response.json()
+            path = "/api/workflows/wf-1/runs/r1/history/export?schema_version=3"
+            assert [call.args[:2] for call in request.call_args_list] == [("GET", path), ("GET", path)]
+
     def test_run_visibility_and_maintenance_delegate_to_async_handle(self) -> None:
         async_handle = WorkflowHandle(AsyncMock(), workflow_id="wf-1", run_id="r1", workflow_type="greeter")
         async_handle.get_history = AsyncMock(return_value={"events": []})  # type: ignore[method-assign]
