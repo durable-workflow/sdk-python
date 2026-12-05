@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       server_commit:
-        description: Exact public Server candidate SHA, or empty for its default branch
+        description: Exact public PHP Server source SHA, or empty for the pinned integration source
         type: string
         default: ""
       cooperative_qualification:
@@ -397,10 +397,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
         with:
           python-version: "3.12"
-      - name: Check out public Server integration source
+      - name: Check out exact PHP Server integration source
         env:
-          SERVER_COMMIT: ${{ inputs.server_commit }}
-        run: python sdk-python/scripts/ci/checkout-public-repository.py server server --commit "$SERVER_COMMIT"
+          SERVER_COMMIT: ${{ inputs.server_commit || '3eca7d80ea3126feb20265cf0bf03b6bcb0e4558' }}
+        run: |
+          python sdk-python/scripts/ci/checkout-public-repository.py server server --commit "$SERVER_COMMIT"
+          for file in artisan composer.json composer.lock Dockerfile; do
+            if [[ ! -f "server/$file" ]]; then
+              printf 'PHP Server integration source is missing %s. Select an exact historical PHP Server SHA.\n' "$file" >&2
+              exit 1
+            fi
+          done
       - name: Require exact cooperative candidate identities
         env:
           COOPERATIVE_REQUESTED: ${{ inputs.cooperative_qualification }}
