@@ -1,0 +1,36 @@
+{
+  "bundles": {
+    "embedded-closed": {
+      "pull_request": "https://github.com/durable-workflow/workflow/pull/1416",
+      "source_revision": "ebce46ebd4f5bf956225fd4443d8d467c514ed3b",
+      "scenario": "Embedded test workflow applies two timer outcomes and completes.",
+      "sha256": "4d2f84f30d9f143996fa3b092cf2cae1a3df02ea5d64c518f6172e8cfea9f984",
+      "events": 9,
+      "turns": 3,
+      "inputs": 2,
+      "patch_states": null
+    },
+    "native-open-empty": {
+      "pull_request": "https://github.com/durable-workflow/server/pull/1554",
+      "source_revision": "1e2d2ba413a815685064cfd1af00490323c14abf",
+      "scenario": "Clean Native deregistration leaves the logical turn open before any patch was staged.",
+      "sha256": "0bcda9479077bdb0a7ff0626e7e09a2aba602f25d3607c868f11b6a293ff8684",
+      "events": 3,
+      "turns": 1,
+      "inputs": 0,
+      "patch_states": {}
+    },
+    "native-open-staged": {
+      "pull_request": "https://github.com/durable-workflow/server/pull/1554",
+      "source_revision": "1e2d2ba413a815685064cfd1af00490323c14abf",
+      "scenario": "Clean Native deregistration preserves the open turn and its activated patch decision.",
+      "sha256": "5ff83ca90da24de0ebc3781432d2a71695af4ac5ad0732a2ce1dd199df26943b",
+      "events": 3,
+      "turns": 1,
+      "inputs": 0,
+      "patch_states": {
+        "rate": "active"
+      }
+    }
+  }
+}

@@ -1099,8 +1099,10 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         message_stream_cursors = outcome.message_stream_cursors
         message_stream_waits = outcome.message_stream_waits
     elif query is None:
+        export = fixture.get("history_export")
+        replay_history = {**export, "history_events": history} if isinstance(export, dict) else history
         outcome = Replayer(workflows=registered_workflows).replay(
-            history,
+            replay_history,
             start_input,
             workflow_type=workflow_type,
             workflow_id=workflow.get("workflow_id"),

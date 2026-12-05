@@ -75,7 +75,7 @@ def test_both_actual_cli_entry_points_accept_unmodified_exports(tmp_path: Path) 
     assert json.loads(simulation.read_text())["promotion_decision"] == "review_before_promote"
 
 
-@pytest.mark.parametrize("version", [True, False, 1.0, 2.0, "1", "2", 0, 3, -1, None, [], {}])
+@pytest.mark.parametrize("version", [True, False, 1.0, 2.0, 3.0, "1", "2", "3", 0, 4, -1, None, [], {}])
 def test_malformed_or_unknown_schema_versions_fail_closed(version: Any) -> None:
     bundle = _bundle()
     bundle["schema_version"] = version

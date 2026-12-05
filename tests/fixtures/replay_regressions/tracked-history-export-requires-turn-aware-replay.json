@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "tracked-history-export-requires-turn-aware-replay",
+  "protocol_version": "1.24",
+  "bindings": ["python"],
+  "workflow": {
+    "type": "golden.single-activity",
+    "input": ["Ada"],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "recorded_at": "2026-12-05T07:00:00Z",
+      "payload": {"workflow_type": "golden.single-activity"},
+      "sequence": 1
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 3,
+    "workflow_task_turns": [
+      {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": null}
+    ],
+    "workflow_task_turn_inputs": [],
+    "workflow_task_open_turn": {
+      "turn_sequence": 1,
+      "workflow_task_id": "tracked-replay-workflow-task",
+      "staged_patch_states": {"rate": "active"}
+    }
+  },
+  "expected": {
+    "error": "Tracked history exports require a turn-aware replayer"
+  }
+}
