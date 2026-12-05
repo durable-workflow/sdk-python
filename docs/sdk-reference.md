@@ -825,20 +825,21 @@ workflow task replays it. When the worker replays it:
   repair.
 
 Every workflow task replays each received signal through its handler. The
-worker treats a signal as applied when history records its application by a
-completed workflow task. Any one of these rows is that record:
+first two rows below identify a handler application. The cursor row records
+consumption.
 
-- `SignalApplied` naming the signal. The Server writes it when the run's
-  contract declares the signal: the contract captured at start, or, for a
-  continue-as-new run or a run with ordered condition waits, the contract its
-  first accepted task bound.
+- `SignalApplied` naming the signal. A named signal wait or the run's contract
+  can establish the application. The Server can capture the contract at start
+  or bind it on the first accepted task for continue-as-new runs and runs with
+  ordered condition waits. The version note below describes how Native Server
+  3.38.1 also uses worker registration to establish the application.
 - `ConditionWaitSatisfied` naming the signal (`workflow_signal_id`). The Server
   writes it when the signal satisfies a condition wait. For a wait under the
   default resolution clock, that means the worker confirmed the satisfaction.
   This is written whether or not the run has a contract.
 - `MessageCursorAdvanced` that moves the run's instance message cursor to the
   signal's message position. The Server writes it whenever a task consumes the
-  signal, including for a signal that no handler takes. It records consumption.
+  signal, including for a signal that no handler takes.
 
 A faulted task writes none of these rows. When the worker applies a signal:
 
