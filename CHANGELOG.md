@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.41.0]
+
+### Added
+
+- Offline replay reads the portable history export and exposes ordered activity
+  failure causes through `ActivityFailed.causes`. Existing failures without
+  a cause chain expose an empty tuple.
+
+### Fixed
+
+- Offline replay rejects explicitly unsupported history export revisions before
+  executing workflow code. Legacy exports without a revision keep their
+  existing behavior.
+
+### Documentation
+
+- The SDK guides and package description focus on self-hosted Durable Workflow
+  Server.
+
 ## [2.40.0]
 
 ### Added
