@@ -392,7 +392,7 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
   z-index: 20;
   min-width: 160px;
   top: 44px;
-  left: -16px;
+  inset-inline-end: 0;
   list-style: none;
   margin: 0;
   padding: 8px;
