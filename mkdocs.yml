@@ -1,5 +1,5 @@
 site_name: Durable Workflow Python SDK
-site_description: Build durable Python workflows with the async-first SDK for self-hosted Server or Durable Workflow Cloud.
+site_description: Build durable Python workflows with the async-first SDK for self-hosted Server.
 site_url: https://python.durable-workflow.com/
 repo_url: https://github.com/durable-workflow/sdk-python
 repo_name: durable-workflow/sdk-python
