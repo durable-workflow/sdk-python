@@ -36,7 +36,12 @@ from pathlib import Path
 from typing import Any
 
 from . import _avro
-from ._history_export import BUNDLE_SCHEMA, SUPPORTED_BUNDLE_SCHEMA_VERSIONS, TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import (
+    BUNDLE_SCHEMA,
+    PORTABLE_BUNDLE_SCHEMA,
+    SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
+    TRACKED_BUNDLE_SCHEMA_VERSION,
+)
 
 REPORT_SCHEMA = "durable-workflow.v2.history-bundle-verification"
 REPORT_SCHEMA_VERSION = 1
@@ -76,6 +81,55 @@ def verify_bundle_json(payload: str, signing_key: str | None = None) -> dict[str
         )
 
     return verify_bundle(bundle, signing_key)
+
+
+def _verified_portable_replay_body(bundle: Mapping[str, Any], signing_key: str | None) -> dict[str, Any]:
+    if set(bundle) != {"schema", "schema_version", "replay_body", "integrity"}:
+        raise ValueError("Portable history export requires exactly schema, schema_version, replay_body and integrity")
+    if (
+        bundle["schema"] != PORTABLE_BUNDLE_SCHEMA
+        or type(bundle["schema_version"]) is not int or bundle["schema_version"] != 1
+    ):
+        raise ValueError("Unsupported portable history export version")
+
+    integrity = bundle["integrity"]
+    if not isinstance(integrity, dict):
+        raise ValueError("Portable history export requires integrity metadata")
+    checksum = integrity.get("checksum")
+    if not isinstance(checksum, str) or re.fullmatch(r"[a-f0-9]{64}", checksum) is None:
+        raise ValueError("Portable history export requires a lowercase SHA-256 checksum")
+    signature = integrity.get("signature")
+    if signature is not None and (not isinstance(signature, str) or re.fullmatch(r"[a-f0-9]{64}", signature) is None):
+        raise ValueError("Portable history export has invalid signature metadata")
+    if any(integrity.get(key) is not None and not _string_or_none(integrity[key])
+           for key in ("signature_algorithm", "key_id")):
+        raise ValueError("Portable history export has invalid signature metadata")
+    findings: list[dict[str, Any]] = []
+    report = _check_integrity(bundle, signing_key, findings)
+    if report["checksum_matches"] is not True or (
+        report["signature_present"] and report["signature_verified"] is not True
+    ) or any(finding["severity"] == SEVERITY_ERROR for finding in findings):
+        raise ValueError("Portable history export integrity verification failed")
+
+    body = bundle["replay_body"]
+    if not isinstance(body, dict) or {"schema", "schema_version", "integrity"}.intersection(body):
+        raise ValueError("Portable history export has an invalid replay body")
+    workflow = body.get("workflow")
+    if not isinstance(workflow, dict) or any(
+        not _string_or_none(workflow.get(field)) for field in ("workflow_type", "instance_id", "run_id")
+    ):
+        raise ValueError("Portable history export is missing its workflow identity")
+    redaction = body.get("redaction")
+    redacted = redaction is not None and (
+        not isinstance(redaction, dict) or redaction.get("applied") or redaction.get("paths")
+    )
+    if body.get("history_complete") is not True or workflow.get("details_state") == "pruned" or redacted:
+        raise ValueError("Portable history replay requires complete, unredacted history")
+    payloads = body.get("payloads")
+    arguments = payloads.get("arguments") if isinstance(payloads, dict) else None
+    if not isinstance(arguments, dict) or arguments.get("available") is not True or arguments.get("data") is None:
+        raise ValueError("Portable history replay requires recorded workflow arguments")
+    return body
 
 
 def verify_bundle(bundle: Any, signing_key: str | None = None) -> dict[str, Any]:

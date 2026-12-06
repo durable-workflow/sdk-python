@@ -18,6 +18,7 @@ https://github.com/temporalio/sdk-python/issues/1292.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
 from .cancellation import CancellationContext, ScopedCancellationContext
@@ -1160,6 +1161,14 @@ class ChildWorkflowTerminated(ChildWorkflowFailed):
         )
 
 
+@dataclass(frozen=True)
+class ActivityFailureCause:
+    """One portable, application-authored cause of a remote activity failure."""
+
+    failure_type: str
+    message: str
+
+
 class ActivityFailed(DurableWorkflowError):
     """An activity finished in the ``failed`` state.
 
@@ -1167,6 +1176,8 @@ class ActivityFailed(DurableWorkflowError):
     retry policy or reported a non-retryable failure. The attributes mirror
     the stable failure fields recorded in workflow history so saga workflows
     can branch or compensate without parsing raw history events.
+    ``causes`` contains portable causes in immediate-first order and is empty
+    for failures recorded without a cause chain.
     """
 
     def __init__(
@@ -1186,6 +1197,7 @@ class ActivityFailed(DurableWorkflowError):
         exception_payload: dict[str, Any] | None = None,
         activity: dict[str, Any] | None = None,
         failure_reason: str | None = None,
+        causes: tuple[ActivityFailureCause, ...] = (),
     ) -> None:
         super().__init__(message)
         self.failure_reason = failure_reason
@@ -1201,6 +1213,7 @@ class ActivityFailed(DurableWorkflowError):
         self.code = code
         self.exception_payload = exception_payload
         self.activity = activity
+        self.causes = causes
 
     def lease_loss_reason(self) -> str | None:
         """Why this attempt failed because its worker lost the claim, if it did.
