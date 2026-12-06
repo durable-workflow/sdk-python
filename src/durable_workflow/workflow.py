@@ -49,7 +49,7 @@ from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
 from ._cooperative_cancellation import CancellationDelivery, read_cancellation_history
 from ._failure_reporting import exception_message
-from ._history_export import BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import BUNDLE_SCHEMA, SUPPORTED_BUNDLE_SCHEMA_VERSIONS, TRACKED_BUNDLE_SCHEMA_VERSION
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
 from ._payload_protection import (
@@ -4016,8 +4016,12 @@ def _workflow_id_from_history(events: Iterable[dict[str, Any]]) -> str | None:
 def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_events: Any = history
     if isinstance(history, Mapping):
-        if history.get("schema") == BUNDLE_SCHEMA and history.get("schema_version") == TRACKED_BUNDLE_SCHEMA_VERSION:
-            raise ValueError("Tracked history exports require a turn-aware replayer")
+        if history.get("schema") == BUNDLE_SCHEMA and "schema_version" in history:
+            version = history["schema_version"]
+            if type(version) is not int or version not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS:
+                raise ValueError("Unsupported history export version")
+            if version == TRACKED_BUNDLE_SCHEMA_VERSION:
+                raise ValueError("Tracked history exports require a turn-aware replayer")
         if "events" in history:
             raw_events = history["events"]
         elif "history_events" in history:

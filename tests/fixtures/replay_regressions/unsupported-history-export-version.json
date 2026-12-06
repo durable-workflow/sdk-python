@@ -1,0 +1,27 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "unsupported-history-export-version",
+  "protocol_version": "1.24",
+  "bindings": ["python"],
+  "workflow": {
+    "type": "golden.single-activity",
+    "input": ["Ada"],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "recorded_at": "2026-12-06T14:00:00Z",
+      "payload": {"workflow_type": "golden.single-activity"},
+      "sequence": 1
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 4
+  },
+  "expected": {
+    "error": "Unsupported history export version"
+  }
+}

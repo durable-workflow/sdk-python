@@ -36,14 +36,13 @@ from pathlib import Path
 from typing import Any
 
 from . import _avro
-from ._history_export import BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import BUNDLE_SCHEMA, SUPPORTED_BUNDLE_SCHEMA_VERSIONS, TRACKED_BUNDLE_SCHEMA_VERSION
 
 REPORT_SCHEMA = "durable-workflow.v2.history-bundle-verification"
 REPORT_SCHEMA_VERSION = 1
 
 # Retained for callers that construct the supported legacy format.
 BUNDLE_SCHEMA_VERSION = 1
-SUPPORTED_BUNDLE_SCHEMA_VERSIONS = frozenset({1, 2, TRACKED_BUNDLE_SCHEMA_VERSION})
 
 STATUS_OK = "ok"
 STATUS_WARNING = "warning"

@@ -414,6 +414,23 @@ class TestPublicReplayer:
         assert isinstance(cmd, ScheduleActivity)
         assert cmd.arguments == ["world"]
 
+    @pytest.mark.parametrize("metadata", [{}, {"schema_version": 1}, {"schema_version": 2}])
+    def test_replays_untracked_exports(self, metadata: dict[str, int]) -> None:
+        history = {"schema": "durable-workflow.v2.history-export", "history_events": [], **metadata}
+
+        outcome = Replayer(workflows=[OneActivity]).replay(history, ["Ada"])
+
+        command = outcome.commands[0]
+        assert isinstance(command, ScheduleActivity)
+        assert command.arguments == ["Ada"]
+
+    @pytest.mark.parametrize("version", [None, True, 2.0, "2"])
+    def test_rejects_unsupported_export_version(self, version: object) -> None:
+        history = {"schema": "durable-workflow.v2.history-export", "schema_version": version, "history_events": []}
+
+        with pytest.raises(ValueError, match="Unsupported history export version"):
+            Replayer(workflows=[OneActivity]).replay(history, ["Ada"])
+
     def test_infers_workflow_type_and_input_from_workflow_started_event(self) -> None:
         history = {
             "events": [
