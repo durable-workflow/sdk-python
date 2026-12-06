@@ -392,7 +392,7 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
   z-index: 20;
   min-width: 160px;
   top: 44px;
-  inset-inline-end: 0;
+  inset-inline-start: -16px;
   list-style: none;
   margin: 0;
   padding: 8px;
@@ -915,6 +915,10 @@ body:has(.dw-landing) .md-content__inner {
 }
 
 @media (max-width: 760px) {
+  .dw-sdk-switcher ul {
+    inset-inline-start: auto;
+    inset-inline-end: 0;
+  }
   .dw-global-bar {
     padding: 12px 20px 0;
     gap: 4px 12px;
