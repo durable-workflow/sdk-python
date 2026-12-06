@@ -476,8 +476,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Use the Server setup from the [quickstart](index.md#first-workflow), or replace
-the URL and credentials with those of a provisioned Cloud namespace. The worker
+Use the Server setup from the [quickstart](index.md#first-workflow). The worker
 records the local result with its workflow task. Once Server accepts that
 record, replay reads the result instead of running the handler again. If the
 worker loses its lease or crashes before the record is committed, the handler

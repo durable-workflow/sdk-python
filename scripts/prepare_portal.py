@@ -68,7 +68,9 @@ def published_identity(root: Path, sdk: Path, tag: str, environment: dict[str, s
 
 def published_landing(root: Path, sdk: Path, project: dict[str, Any], tag: str) -> str:
     landing = (root / "docs/index.md").read_text()
-    if CODE_BLOCKS.findall(landing) != CODE_BLOCKS.findall((sdk / "docs/index.md").read_text()):
+    published = (sdk / "docs/index.md").read_text()
+    published = re.sub(r'<section\b[^>]*\bid="managed-cloud"[^>]*>.*?</section>', "", published, flags=re.DOTALL)
+    if CODE_BLOCKS.findall(landing) != CODE_BLOCKS.findall(published):
         raise ValueError("Landing examples differ from the selected published SDK documentation")
     floors = re.findall(r"<span>Python (\d+\.\d+)\+</span>", landing)
     if len(floors) != 1 or project.get("requires-python") != f">={floors[0]}":
@@ -122,9 +124,18 @@ def stage_published_docs(
         shutil.copyfile(source, target)
     for directory in PRESENTATION_DIRECTORIES:
         shutil.copytree(root / "docs" / directory, stage / directory, dirs_exist_ok=True)
+    (stage / "javascripts/status.mjs").unlink(missing_ok=True)
     landing = published_landing(root, sdk, project, tag)
     (stage / "index.md").write_text(landing)
     reference_revision, reference = published_reference(root, sdk, reference_commit)
+    reference = reference.replace(
+        b"Python SDK for [Cloud](https://cloud.durable-workflow.com/) and\n",
+        b"Python SDK for\n",
+    ).replace(
+        b"Use the Server setup from the [quickstart](index.md#first-workflow), or replace\n"
+        b"the URL and credentials with those of a provisioned Cloud namespace. The worker\n",
+        b"Use the Server setup from the [quickstart](index.md#first-workflow). The worker\n",
+    )
     (stage / "sdk-reference.md").write_bytes(reference)
     config["docs_dir"] = str(stage)
     config["nav"] = yaml.safe_load((sdk / "mkdocs.yml").read_text())["nav"]

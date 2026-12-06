@@ -40,7 +40,10 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict
         "pyproject.toml": '[project]\nversion = "2.14.1"\nrequires-python = ">=3.10"\n',
         ".gitignore": ".docs-sdk/\n.docs-stage-*/\n.docs-*.json\n.docs-build.yml\n",
         "src/durable_workflow/__init__.py": 'PUBLIC = "published"\n',
-        "docs/index.md": '# Published\n```python\nprint("complete example")\n```\n',
+        "docs/index.md": '# Published\n```python\nprint("complete example")\n```\n'
+        '<section id="managed-cloud" markdown="1">\n```sh\nrun_old_cloud_example\n```\n</section>\n',
+        "docs/javascripts/status.mjs": "retired status script",
+
         "docs/reference/metrics.md": "Published metric contract\n",
         "docs/sdk-reference.md": '# Reference\nPublished explanation\n```python\nprint("published API")\n```\n',
         "docs/assets/logo.svg": "published-logo",
@@ -96,6 +99,8 @@ def test_stable_build_combines_current_presentation_and_published_content(source
     assert (stage / "sdk-reference.md").read_text() == (root / ".docs-sdk/docs/sdk-reference.md").read_text()
     assert (stage / "stylesheets/layout.css").read_text() == "redesigned-style"
     assert (stage / "index.md").read_text().startswith("# Redesigned")
+    assert "run_old_cloud_example" not in (stage / "index.md").read_text()
+    assert not (stage / "javascripts/status.mjs").exists()
     assert config["nav"] == [{"Published metrics": "reference/metrics.md"}]
     assert config["plugins"][1]["mkdocstrings"]["handlers"]["python"]["paths"] == [str(root / ".docs-sdk/src")]
     assert audit["docs_source_revision"] != audit["sdk_source_revision"]
