@@ -414,9 +414,9 @@ class TestPublicReplayer:
         assert isinstance(cmd, ScheduleActivity)
         assert cmd.arguments == ["world"]
 
-    @pytest.mark.parametrize("version", [1, 2])
-    def test_replays_untracked_versioned_exports(self, version: int) -> None:
-        history = {"schema": "durable-workflow.v2.history-export", "schema_version": version, "history_events": []}
+    @pytest.mark.parametrize("metadata", [{}, {"schema_version": 1}, {"schema_version": 2}])
+    def test_replays_untracked_exports(self, metadata: dict[str, int]) -> None:
+        history = {"schema": "durable-workflow.v2.history-export", "history_events": [], **metadata}
 
         outcome = Replayer(workflows=[OneActivity]).replay(history, ["Ada"])
 

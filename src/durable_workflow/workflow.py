@@ -4016,8 +4016,8 @@ def _workflow_id_from_history(events: Iterable[dict[str, Any]]) -> str | None:
 def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_events: Any = history
     if isinstance(history, Mapping):
-        if history.get("schema") == BUNDLE_SCHEMA:
-            version = history.get("schema_version")
+        if history.get("schema") == BUNDLE_SCHEMA and "schema_version" in history:
+            version = history["schema_version"]
             if type(version) is not int or version not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS:
                 raise ValueError("Unsupported history export version")
             if version == TRACKED_BUNDLE_SCHEMA_VERSION:
