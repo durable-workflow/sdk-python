@@ -1,5 +1,3 @@
-import { watchPublicStatus } from "./status.mjs";
-
 /* Native disclosure semantics retain links and keyboard navigation without JS. */
 (() => {
   const close = (switcher, restoreFocus) => {
@@ -36,37 +34,4 @@ import { watchPublicStatus } from "./status.mjs";
     });
   });
 
-  const pill = document.querySelector("[data-public-status]");
-  if (!pill) return;
-  const labels = {
-    operational: "All systems operational",
-    degraded: "Degraded performance",
-    incident: "Service incident",
-    maintenance: "Maintenance",
-    stale: "Status stale",
-    unverified: "Status unverified",
-    unavailable: "Status unavailable",
-    unknown: "Status unknown",
-  };
-  const renderStatus = (state) => {
-    const safeState = Object.hasOwn(labels, state) ? state : "unknown";
-    if (pill.dataset.publicStatus === safeState) return;
-    pill.dataset.publicStatus = safeState;
-    pill.querySelector("[data-status-label]").textContent = labels[safeState];
-  };
-  let stopStatus;
-  const startStatus = () => {
-    stopStatus?.();
-    renderStatus("unknown");
-    stopStatus = watchPublicStatus(renderStatus);
-  };
-  startStatus();
-  window.addEventListener("pagehide", () => {
-    stopStatus?.();
-    stopStatus = undefined;
-    renderStatus("unknown");
-  });
-  window.addEventListener("pageshow", (event) => {
-    if (event.persisted) startStatus();
-  });
 })();

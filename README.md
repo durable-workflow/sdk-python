@@ -6,8 +6,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/durable-workflow.svg)](https://pypi.org/project/durable-workflow/)
 [![License](https://img.shields.io/github/license/durable-workflow/sdk-python.svg)](LICENSE)
 
-Build durable Python workflows and activities against [Durable Workflow
-Cloud](https://cloud.durable-workflow.com/) or a
+Build durable Python workflows and activities against a
 [self-hosted Server](https://github.com/durable-workflow/server). The SDK uses
 the same language-neutral runtime protocol as the first-party PHP and Rust
 SDKs.
@@ -106,14 +105,6 @@ for the complete cross-SDK contract.
 - [Checkpointed batch source example](examples/CHECKPOINTED_BATCH.md) (SDK 2.18.0 accessor; synthetic provider)
 - [Separate workflow and activity worker processes](docs/guides/separate-workers.md)
 - [Symmetric SDK playground](https://github.com/durable-workflow/sample-app#symmetric-sdk-playground)
-
-## Runtime choices
-
-Use [Durable Workflow Cloud](https://cloud.durable-workflow.com/early-access)
-for a managed namespace, or run the published
-[`durableworkflow/server`](https://hub.docker.com/r/durableworkflow/server)
-image yourself. Workflow and activity type names, task queues, and payloads are
-portable between both runtime choices.
 
 ## Compatibility
 

@@ -1,7 +1,7 @@
 # Python SDK reference
 
 This extended guide covers the complete public surface of the Durable Workflow
-Python SDK for [Cloud](https://cloud.durable-workflow.com/) and
+Python SDK for
 [self-hosted Server](https://github.com/durable-workflow/server). Start with
 the [SDK portal](index.md) for the shortest runnable path.
 

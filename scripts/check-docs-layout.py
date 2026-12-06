@@ -130,13 +130,9 @@ def assert_landing_contract(page: Page) -> None:
     assert "pip install durable-workflow" in contract["install"]
     assert "durableworkflow/server:2" in contract["localJourney"]
     assert contract["primaryServer"] == 1
-    assert contract["cloud"] == 1
+    assert contract["cloud"] == 0
     assert contract["roles"] == ["activity", "client", "worker", "workflow"]
-    assert contract["credentials"] == [
-        "control-plane-api-key",
-        "runtime-client-token",
-        "runtime-worker-token",
-    ]
+    assert contract["credentials"] == []
     assert contract["favicon"].endswith("assets/favicon.svg")
     assert contract["ogTitle"] and contract["ogTitle"] == contract["twitterTitle"]
     assert contract["ogDescription"] and contract["ogDescription"] == contract["twitterDescription"]
@@ -145,10 +141,6 @@ def assert_landing_contract(page: Page) -> None:
 def open_page(browser: Browser, base_url: str, path: str, viewport: dict[str, int]) -> tuple[Page, list[str]]:
     page = browser.new_page(
         viewport=viewport, color_scheme="dark", permissions=["clipboard-read", "clipboard-write"],
-    )
-    page.route(
-        "https://status.durable-workflow.com/api/current.json",
-        lambda route: route.fulfill(status=200, content_type="application/json", body="{}"),
     )
     errors = runtime_errors(page)
     response = page.goto(f"{base_url}{path}", wait_until="networkidle")
@@ -218,18 +210,11 @@ def exercise_identity(page: Page, theme: str) -> None:
     trigger.press("Escape")
     assert not switcher.evaluate("element => element.open")
     assert trigger.evaluate(FOCUSED)
-    assert page.locator("[data-status-label]").text_content() == "Status unknown"
+    assert page.locator("[data-status-label]").count() == 0
     assert page.locator(".dw-global-actions .dw-button").is_visible()
 
 
 def exercise_copy_and_steps(page: Page) -> None:
-    spacing = page.locator(".dw-cloud-promotion__eyebrow").evaluate(
-        """element => {
-          const style = getComputedStyle(element);
-          return parseFloat(style.letterSpacing) / parseFloat(style.fontSize);
-        }""",
-    )
-    assert abs(spacing - 0.08) < 0.001, "Eyebrow tracking differs from the canonical design"
     targets = page.locator("button[data-clipboard-target]").evaluate_all(
         "buttons => buttons.map(button => button.dataset.clipboardTarget)",
     )

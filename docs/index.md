@@ -21,7 +21,6 @@ namespace.
 
 <div class="dw-hero__actions">
   <a class="dw-button dw-button--primary" data-docs-destination="local-self-hosted" data-access="no-account-required" href="#first-workflow">Run with Server <span aria-hidden="true">→</span></a>
-  <a class="dw-button dw-button--secondary" data-docs-destination="managed-cloud" data-access="limited" href="#managed-cloud">Connect to Cloud</a>
   <a class="dw-text-link" data-docs-destination="api-reference" href="reference/client/">API reference</a>
 </div>
 
@@ -227,53 +226,7 @@ endpoint, credentials, and operating boundary change.
     <p>Run the published Server image locally, then execute the complete Python journey below.</p>
     <a class="dw-text-link" data-docs-destination="self-hosted-quickstart" href="#first-workflow">Start locally <span aria-hidden="true">→</span></a>
   </article>
-  <article class="dw-runtime-card dw-runtime-card--secondary dw-cloud-promotion" data-runtime="cloud" data-access="limited" data-promotion-source="sdk-python-reference">
-    <span class="dw-cloud-promotion__eyebrow dw-tag">Managed runtime · limited access</span>
-    <h3>Durable Workflow Cloud</h3>
-    <p>Connect the same program to a provisioned namespace with separate client and worker credentials.</p>
-    <p class="dw-runtime-card__actions">
-      <a class="dw-text-link" data-docs-destination="cloud-quickstart" href="#managed-cloud">Connect a namespace</a>
-      <a class="dw-cloud-promotion__action" data-docs-destination="cloud-access" data-promotion-action="early-access" href="https://cloud.durable-workflow.com/early-access#source=sdk-python-reference">Request early access →</a>
-    </p>
-  </article>
 </div>
-
-</section>
-
-<section class="dw-section dw-cloud-path" id="managed-cloud" data-docs-journey="managed-cloud" data-runtime-url-contract="provisioned-namespace-root" aria-labelledby="connect-a-managed-cloud-namespace" markdown="1">
-
-## Connect a managed Cloud namespace
-
-Cloud provisioning returns a namespace-scoped runtime URL and namespace value.
-Pass that complete runtime URL unchanged; do not invent or append an `/api`
-suffix because the SDK adds its own routes.
-
-### Use each credential for one job
-
-<ul class="dw-credential-grid">
-  <li data-credential-role="control-plane-api-key"><strong>Control-plane API key</strong><span>Creates and administers Cloud resources and runtime credentials. It is not passed to the Python SDK runtime client.</span></li>
-  <li data-credential-role="runtime-client-token"><strong>Runtime client token</strong><span>Starts and controls workflows in one namespace. Pass it through <code>DURABLE_WORKFLOW_CLIENT_TOKEN</code>, which maps to <code>control_token=</code>.</span></li>
-  <li data-credential-role="runtime-worker-token"><strong>Runtime worker token</strong><span>Registers, polls, heartbeats, and completes work in that namespace. Pass it through <code>DURABLE_WORKFLOW_WORKER_TOKEN</code>, which maps to <code>worker_token=</code>.</span></li>
-</ul>
-
-Replace the placeholders with values returned for your namespace, then run the
-same `greeter.py`. Keep client and worker tokens in their respective processes
-when you split the example for production.
-
-<div id="managed-runtime-code" markdown="1">
-
-```bash
-export DURABLE_WORKFLOW_RUNTIME_URL='<provisioned-runtime-url>'
-export DURABLE_WORKFLOW_RUNTIME_NAMESPACE='<provisioned-runtime-namespace>'
-export DURABLE_WORKFLOW_CLIENT_TOKEN='<runtime-client-token>'
-export DURABLE_WORKFLOW_WORKER_TOKEN='<runtime-worker-token>'
-unset DURABLE_WORKFLOW_TOKEN
-python greeter.py
-```
-
-</div>
-
-<p class="dw-inline-actions"><a class="dw-button dw-button--secondary" data-docs-destination="cloud-guide" href="https://durable-workflow.com/docs/2.0/polyglot/cloud-control-plane/">Cloud runtime guide</a><a class="dw-text-link" data-docs-destination="python-playground" href="https://github.com/durable-workflow/sample-app#symmetric-sdk-playground">Run the Python playground →</a></p>
 
 </section>
 
