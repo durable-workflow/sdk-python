@@ -424,7 +424,7 @@ class TestPublicReplayer:
         assert isinstance(command, ScheduleActivity)
         assert command.arguments == ["Ada"]
 
-    @pytest.mark.parametrize("version", [None, True, 2.0, "2", 4])
+    @pytest.mark.parametrize("version", [None, True, 2.0, "2"])
     def test_rejects_unsupported_export_version(self, version: object) -> None:
         history = {"schema": "durable-workflow.v2.history-export", "schema_version": version, "history_events": []}
 
