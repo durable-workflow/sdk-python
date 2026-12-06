@@ -79,10 +79,9 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-Pass the server or managed-runtime base URL to `Client`; the SDK appends its
-own `/api` routes. For example, use `http://server:8080`, not
-`http://server:8080/api`. Managed-runtime paths such as
-`https://cloud.example/api/runtime/v1/namespaces/acme` are valid as written.
+Pass the Server base URL to `Client`. The SDK appends its `/api` routes.
+For a local Server, use `http://server:8080`. If you publish Server behind a
+reverse proxy with a path prefix, keep that prefix in the base URL.
 
 `Worker.run_until` is a bounded helper for examples and single-workflow scripts.
 Its timeout includes registration and waits through matching typed backend-lock
@@ -476,8 +475,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Use the Server setup from the [quickstart](index.md#first-workflow), or replace
-the URL and credentials with those of a provisioned Cloud namespace. The worker
+Use the Server setup from the [quickstart](index.md#first-workflow). The worker
 records the local result with its workflow task. Once Server accepts that
 record, replay reads the result instead of running the handler again. If the
 worker loses its lease or crashes before the record is committed, the handler
@@ -1306,8 +1304,8 @@ Only verified bytes are cached. The byte limit still applies when a history has
 fewer references than the entry limit, and a fresh worker starts with an empty
 cache.
 
-Managed Cloud applications do not configure a bucket, container, provider SDK,
-provider credential, or provider URI parser. The ordinary client configuration
+When the runtime provides external payload storage, it owns the provider
+configuration and credentials. The ordinary client configuration
 is sufficient for client operations and workers:
 
 ```python
@@ -1324,9 +1322,8 @@ The local filesystem, S3, GCS, and Azure Blob drivers remain available only as
 explicit self-hosted integrations for runtimes that advertise acceptance of
 direct provider references. Selecting one requires passing an
 `external_storage` instance yourself; namespace discovery never constructs a
-provider driver from the runtime's backing-storage identity. Those adapters
-are not the managed Cloud contract and the SDK does not install their provider
-libraries.
+provider driver from the runtime's backing-storage identity. Install the provider
+library separately when using a direct adapter.
 
 ## Features
 

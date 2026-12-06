@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "durable-workflow"
 version = "2.40.0"
-description = "Python client and worker SDK for Durable Workflow Cloud and self-hosted Server"
+description = "Python client and worker SDK for Durable Workflow Server"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

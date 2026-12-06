@@ -56,6 +56,11 @@ html_forbidden = re.compile(
     re.IGNORECASE,
 )
 
+retired_service = re.compile(
+    r"(?:cloud|status)\.durable-workflow\.com|durable\s+workflow\s+cloud|managed\s+cloud|cloud\.example",
+    re.IGNORECASE,
+)
+
 for html_file in html_files:
     html = html_file.read_text(encoding="utf-8")
     if len(re.findall(r'src="[^"]*javascripts/analytics\.js"', html)) != 1:
@@ -67,6 +72,8 @@ for html_file in html_files:
         raise SystemExit(f"{html_file} must use module semantics for analytics")
     if "stylesheets/analytics.css" in html:
         raise SystemExit(f"{html_file} still loads retired analytics UI styles")
+    if retired_service.search(html):
+        raise SystemExit(f"{html_file} references the retired hosted service")
     if html_forbidden.search(html):
         raise SystemExit(f"{html_file} contains retired Google analytics or consent state")
 

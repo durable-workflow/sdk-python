@@ -68,7 +68,9 @@ def published_identity(root: Path, sdk: Path, tag: str, environment: dict[str, s
 
 def published_landing(root: Path, sdk: Path, project: dict[str, Any], tag: str) -> str:
     landing = (root / "docs/index.md").read_text()
-    if CODE_BLOCKS.findall(landing) != CODE_BLOCKS.findall((sdk / "docs/index.md").read_text()):
+    published = (sdk / "docs/index.md").read_text()
+    published = re.sub(r'<section\b[^>]*\bid="managed-cloud"[^>]*>.*?</section>', "", published, flags=re.DOTALL)
+    if CODE_BLOCKS.findall(landing) != CODE_BLOCKS.findall(published):
         raise ValueError("Landing examples differ from the selected published SDK documentation")
     floors = re.findall(r"<span>Python (\d+\.\d+)\+</span>", landing)
     if len(floors) != 1 or project.get("requires-python") != f">={floors[0]}":
@@ -108,6 +110,48 @@ def published_reference(root: Path, sdk: Path, selected: str = "") -> tuple[str,
     return revision, reference
 
 
+def strip_retired_service(name: str, text: str) -> str:
+    replacements = {
+        "sdk-reference.md": (
+            ("Python SDK for [Cloud](https://cloud.durable-workflow.com/) and\n", "Python SDK for\n"),
+            (
+                "Use the Server setup from the [quickstart](index.md#first-workflow), or replace\n"
+                "the URL and credentials with those of a provisioned Cloud namespace. The worker",
+                "Use the Server setup from the [quickstart](index.md#first-workflow). The worker",
+            ),
+            (
+                "Pass the server or managed-runtime base URL to `Client`; the SDK appends its\n"
+                "own `/api` routes. For example, use `http://server:8080`, not\n"
+                "`http://server:8080/api`. Managed-runtime paths such as\n"
+                "`https://cloud.example/api/runtime/v1/namespaces/acme` are valid as written.",
+                "Pass the Server base URL to `Client`. The SDK appends its `/api` routes.\n"
+                "For a local Server, use `http://server:8080`. If you publish Server behind a\n"
+                "reverse proxy with a path prefix, keep that prefix in the base URL.",
+            ),
+            (
+                "Managed Cloud applications do not configure a bucket, container, provider SDK,\n"
+                "provider credential, or provider URI parser. The ordinary client configuration",
+                "When the runtime provides external payload storage, it owns the provider\n"
+                "configuration and credentials. The ordinary client configuration",
+            ),
+            (
+                "provider driver from the runtime's backing-storage identity. Those adapters\n"
+                "are not the managed Cloud contract and the SDK does not install their provider\n"
+                "libraries.",
+                "provider driver from the runtime's backing-storage identity. Install the provider\n"
+                "library separately when using a direct adapter.",
+            ),
+        ),
+        "guides/separate-workers.md": (
+            (" For Cloud,\nuse the complete provisioned namespace runtime URL and credentials.", ""),
+        ),
+        "reference/external_storage.md": (("remain inside Server or\nmanaged Cloud.", "remain inside Server."),),
+    }
+    for old, new in replacements[name]:
+        text = text.replace(old, new)
+    return text
+
+
 def stage_published_docs(
     root: Path, sdk: Path, config: dict[str, Any], project: dict[str, Any], tag: str,
     reference_commit: str = "",
@@ -122,9 +166,15 @@ def stage_published_docs(
         shutil.copyfile(source, target)
     for directory in PRESENTATION_DIRECTORIES:
         shutil.copytree(root / "docs" / directory, stage / directory, dirs_exist_ok=True)
+    (stage / "javascripts/status.mjs").unlink(missing_ok=True)
     landing = published_landing(root, sdk, project, tag)
     (stage / "index.md").write_text(landing)
     reference_revision, reference = published_reference(root, sdk, reference_commit)
+    reference = strip_retired_service("sdk-reference.md", reference.decode()).encode()
+    for guide in ("guides/separate-workers.md", "reference/external_storage.md"):
+        page = stage / guide
+        if page.is_file():
+            page.write_text(strip_retired_service(guide, page.read_text()))
     (stage / "sdk-reference.md").write_bytes(reference)
     config["docs_dir"] = str(stage)
     config["nav"] = yaml.safe_load((sdk / "mkdocs.yml").read_text())["nav"]

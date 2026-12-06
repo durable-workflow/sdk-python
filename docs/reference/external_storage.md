@@ -7,8 +7,7 @@ when cluster discovery advertises it. Payloads above the discovered inline
 threshold are uploaded with the same runtime URL, namespace, and role
 credential already used by the client or worker. Workflow requests and worker
 completions carry a provider-neutral opaque reference; the backing bucket,
-container, filesystem path, and provider credentials remain inside Server or
-managed Cloud.
+container, filesystem path, and provider credentials remain inside Server.
 
 The same mediation applies to payload envelopes nested in workflow and
 activity polls and completions, signals, queries, updates, schedules, streams,

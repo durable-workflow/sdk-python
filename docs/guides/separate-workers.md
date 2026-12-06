@@ -26,8 +26,7 @@ export WORKFLOW_TOKEN=your-local-development-token
 
 Start Server using its [self-hosted installation guide](https://github.com/durable-workflow/server#run-server)
 and wait for `/api/ready` to report ready. The Python processes reach Server
-over HTTP. Set `SERVER_URL` to the Server origin, excluding `/api`. For Cloud,
-use the complete provisioned namespace runtime URL and credentials.
+over HTTP. Set `SERVER_URL` to the Server origin, excluding `/api`.
 
 The local example uses one development token. In a deployed application, set
 `WORKFLOW_TOKEN` separately for each process: a worker credential for worker

@@ -1,6 +1,6 @@
 ---
 title: Durable Workflow Python SDK
-description: Install the first-party Python SDK and run a durable workflow on self-hosted Server or a managed Cloud runtime.
+description: Install the first-party Python SDK and run a durable workflow on self-hosted Server.
 hide:
   - toc
 ---
@@ -16,8 +16,7 @@ hide:
 # Durable workflows in Python.
 
 Define workflows and activities, run an async worker, and start durable work
-from Python. Begin with self-hosted Server or connect an existing managed Cloud
-namespace.
+from Python with self-hosted Server.
 
 <div class="dw-hero__actions">
   <a class="dw-button dw-button--primary" data-docs-destination="local-self-hosted" data-access="no-account-required" href="#first-workflow">Run with Server <span aria-hidden="true">→</span></a>
@@ -212,12 +211,9 @@ Hello, world!
 
 </section>
 
-<section class="dw-section dw-runtime" id="runtime-choices" aria-labelledby="choose-who-runs-the-runtime" markdown="1">
+<section class="dw-section dw-runtime" id="runtime-choices" aria-labelledby="run-durable-workflow-server" markdown="1">
 
-## Choose who runs the runtime
-
-The workflow types, activity types, and task queue stay the same. Only the
-endpoint, credentials, and operating boundary change.
+## Run Durable Workflow Server
 
 <div class="dw-runtime-grid">
   <article class="dw-runtime-card dw-runtime-card--primary" data-runtime="self-hosted" data-access="no-account-required">
