@@ -5904,7 +5904,7 @@ def _activity_failure_causes(exception: Any) -> tuple[ActivityFailureCause, ...]
     return tuple(causes)
 
 
-def _activity_failed_from_payload(payload: Mapping[str, Any], event_type: str) -> ActivityFailed:
+def _activity_failed_from_payload(payload: Mapping[str, Any], *, event_type: str = "ActivityFailed") -> ActivityFailed:
     exception_payload = payload.get("exception")
     exception = dict(exception_payload) if isinstance(exception_payload, Mapping) else None
     exposed_exception = _neutral_exception_payload(exception_payload)
@@ -7112,7 +7112,7 @@ def _replay_state(
                 raise PayloadProtectionError("payload_envelope_unsupported")
             _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
-            _append_resolved_result(_activity_failed_from_payload(payload, etype), "activity", ev)
+            _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
         elif etype in ("ActivityScheduled", "ActivityStarted"):
             _append_pending_step(
                 "activity",
