@@ -1,0 +1,149 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "portable-activity-causes",
+  "protocol_version": "1.24",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "portable-activity-causes",
+    "input": [
+      "Ada"
+    ],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "payload": {
+        "workflow_type": "portable-activity-causes"
+      },
+      "event_type": "WorkflowStarted"
+    },
+    {
+      "sequence": 2,
+      "payload": {
+        "sequence": 1,
+        "activity_type": "settle"
+      },
+      "event_type": "ActivityScheduled"
+    },
+    {
+      "sequence": 3,
+      "payload": {
+        "sequence": 1,
+        "activity_type": "settle",
+        "non_retryable": false,
+        "exception": {
+          "type": "ledger.limit_exceeded",
+          "message": "The ledger limit was exceeded",
+          "details": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwQO"
+          },
+          "causes": [
+            {
+              "type": "ledger.storage_busy",
+              "message": "Storage busy at \"café/账本\"."
+            },
+            {
+              "type": "ledger.connection_reset",
+              "message": "Connection reset at worker\\pool.\nRetry later."
+            }
+          ]
+        }
+      },
+      "event_type": "ActivityRetryScheduled"
+    },
+    {
+      "sequence": 4,
+      "payload": {
+        "sequence": 1,
+        "activity_type": "settle",
+        "non_retryable": true,
+        "exception": {
+          "type": "ledger.limit_exceeded",
+          "message": "The ledger limit was exceeded",
+          "details": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwQO"
+          },
+          "causes": [
+            {
+              "type": "ledger.storage_busy",
+              "message": "Storage busy at \"café/账本\"."
+            },
+            {
+              "type": "ledger.connection_reset",
+              "message": "Connection reset at worker\\pool.\nRetry later."
+            }
+          ]
+        }
+      },
+      "event_type": "ActivityFailed"
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.portable.history-export",
+    "schema_version": 1,
+    "replay_body": {
+      "workflow": {
+        "workflow_type": "portable-activity-causes",
+        "instance_id": "invoice",
+        "run_id": "invoice-run",
+        "last_history_sequence": 4
+      },
+      "history_complete": true,
+      "payloads": {
+        "codec": "avro",
+        "arguments": {
+          "available": true,
+          "data": "wwHioz3/VYAiNwwCCgZBZGEA"
+        }
+      },
+      "workflow_task_turns": [
+        {
+          "turn_sequence": 1,
+          "history_start_sequence": 1,
+          "history_end_sequence": 2
+        },
+        {
+          "turn_sequence": 2,
+          "history_start_sequence": 4,
+          "history_end_sequence": 4
+        }
+      ],
+      "workflow_task_turn_inputs": [
+        {
+          "history_sequence": 4,
+          "turn_sequence": 2
+        }
+      ]
+    },
+    "integrity": {
+      "canonicalization": "json-recursive-ksort-v1",
+      "checksum_algorithm": "sha256",
+      "checksum": "3a873b5c80d7b1b86f55df9c53614fddaef53a337514e399ff6c1c92cac20f27"
+    }
+  },
+  "expected": {
+    "type": "complete_workflow",
+    "result": {
+      "name": "Ada",
+      "type": "ledger.limit_exceeded",
+      "non_retryable": true,
+      "details": 7,
+      "causes": [
+        [
+          "ledger.storage_busy",
+          "Storage busy at \"café/账本\"."
+        ],
+        [
+          "ledger.connection_reset",
+          "Connection reset at worker\\pool.\nRetry later."
+        ]
+      ]
+    }
+  }
+}

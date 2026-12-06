@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from durable_workflow import CancellationContext, Replayer, Worker, activity, serializer, workflow
+from durable_workflow._history_export import PORTABLE_BUNDLE_SCHEMA
 from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution, WorkflowStreamAppendItem
 from durable_workflow.errors import (
     DurableWorkflowError,
@@ -88,6 +89,7 @@ from tests.test_redrive_successor_evidence import (
     RedriveSuccessorMarkersWorkflow,
     RedriveSuccessorTimerWorkflow,
 )
+from tests.test_replay import PortableActivityCauses
 from tests.test_replay_clock import (
     PersistedClockWorkflow,
     RedriveChangedStageWorkflow,
@@ -574,6 +576,7 @@ WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWo
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
+WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
 # Immutable evidence whose recorded expectation was the sdk-python#338 defect:
@@ -1120,10 +1123,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         message_stream_waits = outcome.message_stream_waits
     elif query is None:
         export = fixture.get("history_export")
-        replay_history = {**export, "history_events": history} if isinstance(export, dict) else history
+        if isinstance(export, dict) and export.get("schema") == PORTABLE_BUNDLE_SCHEMA:
+            replay_history = {**export, "replay_body": {**export["replay_body"], "history_events": history}}
+            replay_input = None
+        else:
+            replay_history = {**export, "history_events": history} if isinstance(export, dict) else history
+            replay_input = start_input
         outcome = Replayer(workflows=registered_workflows).replay(
             replay_history,
-            start_input,
+            replay_input,
             workflow_type=workflow_type,
             workflow_id=workflow.get("workflow_id"),
             run_id=workflow.get("run_id", ""),

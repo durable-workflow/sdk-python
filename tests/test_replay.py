@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 
-from durable_workflow import Replayer, ReplayOutcome, serializer, workflow
+from durable_workflow import ActivityFailureCause, Replayer, ReplayOutcome, serializer, workflow
 from durable_workflow.errors import (
     ActivityFailed,
     ChildWorkflowCancelled,
@@ -16,6 +18,7 @@ from durable_workflow.errors import (
     NonDeterministicReplayError,
     PayloadTypeMismatch,
 )
+from durable_workflow.history_bundle_verify import _canonicalize
 from durable_workflow.nexus import NexusOperationResult
 from durable_workflow.workflow import (
     ActivityRetryPolicy,
@@ -60,6 +63,85 @@ class OneActivity:
     def run(self, ctx: WorkflowContext, name: str):  # type: ignore[no-untyped-def]
         result = yield ctx.schedule_activity("greet", [name])
         return {"greeting": result}
+
+
+@workflow.defn(name="portable-activity-causes")
+class PortableActivityCauses:
+    constructions = 0
+
+    def __init__(self) -> None:
+        type(self).constructions += 1
+
+    def run(self, ctx: WorkflowContext, name: str):  # type: ignore[no-untyped-def]
+        try:
+            yield ctx.schedule_activity("settle", [name])
+        except ActivityFailed as exc:
+            assert all(isinstance(cause, ActivityFailureCause) for cause in exc.causes)
+            return {
+                "name": name,
+                "type": exc.exception_type,
+                "non_retryable": exc.non_retryable,
+                "details": exc.exception_payload["details"] if exc.exception_payload else None,
+                "causes": [[cause.failure_type, cause.message] for cause in exc.causes],
+            }
+        return None
+
+
+_PORTABLE_CAUSES = [
+    {"type": "ledger.storage_busy", "message": 'Storage busy at "café/账本".'},
+    {"type": "ledger.connection_reset", "message": "Connection reset at worker\\pool.\nRetry later."},
+]
+
+
+def _portable_cause_bundle(*, tracked: bool = False) -> dict[str, Any]:
+    details = {"codec": "avro", "blob": "wwHioz3/VYAiNwQO"}
+    failure = {
+        "sequence": 1, "activity_type": "settle", "non_retryable": True,
+        "exception": {
+            "type": "ledger.limit_exceeded", "message": "The ledger limit was exceeded",
+            "details": details, "causes": [dict(cause) for cause in _PORTABLE_CAUSES],
+        },
+    }
+    body = {
+        "workflow": {
+            "workflow_type": "portable-activity-causes", "instance_id": "invoice", "run_id": "invoice-run",
+            "last_history_sequence": 4,
+        },
+        "history_complete": True,
+        "payloads": {
+            "codec": "avro", "arguments": {"available": True, "data": serializer.encode(["Ada"], codec="avro")},
+        },
+        "history_events": [
+            {"type": "WorkflowStarted", "sequence": 1, "payload": {"workflow_type": "portable-activity-causes"}},
+            {"type": "ActivityScheduled", "sequence": 2, "payload": {"sequence": 1, "activity_type": "settle"}},
+            {"type": "ActivityRetryScheduled", "sequence": 3, "payload": {**failure, "non_retryable": False}},
+            {"type": "ActivityFailed", "sequence": 4, "payload": failure},
+        ],
+    }
+    if tracked:
+        body.update({
+            "workflow_task_turns": [
+                {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2},
+                {"turn_sequence": 2, "history_start_sequence": 4, "history_end_sequence": 4},
+            ],
+            "workflow_task_turn_inputs": [{"history_sequence": 4, "turn_sequence": 2}],
+        })
+    return {"schema": "durable-workflow.portable.history-export", "schema_version": 1, "replay_body": body}
+
+
+def _seal_portable_cause_bundle(bundle: dict[str, Any], key: str | None = None) -> dict[str, Any]:
+    canonical = _canonicalize(bundle).encode("utf-8")
+    integrity = {
+        "canonicalization": "json-recursive-ksort-v1",
+        "checksum_algorithm": "sha256",
+        "checksum": hashlib.sha256(canonical).hexdigest(),
+    }
+    if key is not None:
+        integrity.update({
+            "signature_algorithm": "hmac-sha256",
+            "signature": hmac.new(key.encode("utf-8"), canonical, hashlib.sha256).hexdigest(),
+        })
+    return {**bundle, "integrity": integrity}
 
 
 @workflow.defn(name="one-local-activity")
@@ -449,6 +531,83 @@ class TestPublicReplayer:
         cmd = outcome.commands[0]
         assert isinstance(cmd, ScheduleActivity)
         assert cmd.arguments == ["Ada"]
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_replays_portable_activity_causes(self, tracked: bool) -> None:
+        bundle = _seal_portable_cause_bundle(_portable_cause_bundle(tracked=tracked))
+
+        outcome = Replayer(workflows=[PortableActivityCauses]).replay(bundle)
+
+        assert len(outcome.commands) == 1
+        complete = outcome.commands[0]
+        assert isinstance(complete, CompleteWorkflow)
+        assert complete.result == {
+            "name": "Ada", "type": "ledger.limit_exceeded", "non_retryable": True,
+            "details": {"codec": "avro", "blob": "wwHioz3/VYAiNwQO"},
+            "causes": [[cause["type"], cause["message"]] for cause in _PORTABLE_CAUSES],
+        }
+
+    def test_replays_an_activity_failure_recorded_without_causes(self) -> None:
+        events = _portable_cause_bundle()["replay_body"]["history_events"]
+        for event in events[2:]:
+            event["payload"]["exception"].pop("causes", None)
+        outcome = Replayer(workflows=[PortableActivityCauses]).replay(events, ["Ada"])
+
+        complete = outcome.commands[0]
+        assert isinstance(complete, CompleteWorkflow)
+        assert complete.result["causes"] == []
+
+    def test_portable_replay_checks_signature_before_workflow_construction(self) -> None:
+        PortableActivityCauses.constructions = 0
+        bundle = _seal_portable_cause_bundle(_portable_cause_bundle(), "test-signing-key")
+        replayer = Replayer(workflows=[PortableActivityCauses])
+
+        for key in (None, "wrong-key"):
+            with pytest.raises(ValueError, match="integrity verification failed"):
+                replayer.replay(bundle, signing_key=key)
+        assert PortableActivityCauses.constructions == 0
+        assert isinstance(replayer.replay(bundle, signing_key="test-signing-key").commands[0], CompleteWorkflow)
+        assert PortableActivityCauses.constructions == 1
+
+    def test_portable_replay_checks_checksum_before_workflow_construction(self) -> None:
+        PortableActivityCauses.constructions = 0
+        bundle = _seal_portable_cause_bundle(_portable_cause_bundle())
+        bundle["replay_body"]["history_events"][-1]["payload"]["exception"]["causes"][0]["message"] = "changed"
+
+        with pytest.raises(ValueError, match="integrity verification failed"):
+            Replayer(workflows=[PortableActivityCauses]).replay(bundle)
+        assert PortableActivityCauses.constructions == 0
+
+    @pytest.mark.parametrize("fields", [
+        {"schema": "durable-workflow.v2.history-export"},
+        {"schema_version": 2},
+        {"history_events": []},
+    ])
+    def test_portable_replay_checks_envelope_shape_before_workflow_construction(self, fields: dict[str, Any]) -> None:
+        PortableActivityCauses.constructions = 0
+        bundle = _seal_portable_cause_bundle({**_portable_cause_bundle(), **fields})
+
+        with pytest.raises(ValueError, match="[Pp]ortable history export"):
+            Replayer(workflows=[PortableActivityCauses]).replay(bundle)
+        assert PortableActivityCauses.constructions == 0
+
+    @pytest.mark.parametrize("invalid", [
+        None, [], [{"type": "ledger", "message": "reason", "class": "private"}],
+        [{"type": "é" * 65, "message": "reason"}],
+        [{"type": "ledger", "message": "é" * 1025}],
+        [{"type": "ledger", "message": "\n" * 2048}] * 8,
+        [{"type": "ledger", "message": "reason"}] * 9,
+    ])
+    @pytest.mark.parametrize("index", [2, 3])
+    def test_portable_replay_validates_all_cause_lists(self, invalid: Any, index: int) -> None:
+        PortableActivityCauses.constructions = 0
+        bundle = _portable_cause_bundle()
+        event = bundle["replay_body"]["history_events"][index]
+        event["payload"]["exception"] = {**event["payload"]["exception"], "causes": invalid}
+
+        with pytest.raises(ValueError, match="[Rr]ecorded activity cause"):
+            Replayer(workflows=[PortableActivityCauses]).replay(_seal_portable_cause_bundle(bundle))
+        assert PortableActivityCauses.constructions == 0
 
     @pytest.mark.parametrize("codec", ["json", "workflow-serializer-y"])
     @pytest.mark.parametrize("input_kind", ["absent", "decoded"])

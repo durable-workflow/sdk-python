@@ -22,6 +22,7 @@ import base64
 import contextlib
 import hashlib
 import inspect
+import json
 import logging
 import math
 import random
@@ -49,7 +50,12 @@ from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
 from ._cooperative_cancellation import CancellationDelivery, read_cancellation_history
 from ._failure_reporting import exception_message
-from ._history_export import BUNDLE_SCHEMA, SUPPORTED_BUNDLE_SCHEMA_VERSIONS, TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import (
+    BUNDLE_SCHEMA,
+    PORTABLE_BUNDLE_SCHEMA,
+    SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
+    TRACKED_BUNDLE_SCHEMA_VERSION,
+)
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
 from ._payload_protection import (
@@ -60,7 +66,8 @@ from ._payload_protection import (
     PayloadProtection,
 )
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
-from ._workflow_turn_replay import WorkflowTurnReplay
+from ._workflow_task_history import read_observation_history
+from ._workflow_turn_replay import WorkflowTurnReplay, validated_patch_ids
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -73,6 +80,7 @@ from .cancellation import (
 from .client import WorkflowStreamAppendItem
 from .errors import (
     ActivityFailed,
+    ActivityFailureCause,
     AvroNotInstalledError,
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
@@ -101,6 +109,7 @@ from .errors import (
     validate_signal_name,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
+from .history_bundle_verify import _verified_portable_replay_body
 from .nexus import NexusOperationResult, stable_nexus_idempotency_key
 from .worker_session import WorkerSessionOptions
 
@@ -3554,6 +3563,10 @@ class Replayer:
     If the history includes a ``WorkflowStarted`` event, the replayer can infer
     the workflow type and start input from that event.
 
+    Portable history exports use their recorded input and are verified before
+    replay. Supply ``signing_key`` for a signed export and ``staged_patch_ids``
+    for the staged decisions the selected workflow supports.
+
     To open protected history, supply the process-local ``payload_protection``
     and the workflow's authoritative ``namespace``. Replay reads recorded
     envelopes with their original keys and does not encrypt payloads.
@@ -3599,23 +3612,55 @@ class Replayer:
         record_parallel_failure_order: bool = False,
         parallel_group_policies: tuple[str, ...] = (),
         replay_clock_entry: Mapping[str, Any] | None = None,
+        signing_key: str | None = None,
+        staged_patch_ids: Iterable[str] = (),
     ) -> ReplayOutcome:
         """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads."""
-        events = _history_events_from_export(history)
+        tracked_turns: WorkflowTurnReplay | None = None
+        patch_ids: tuple[str, ...] = ()
+        portable_arguments = None
+        if isinstance(history, Mapping) and (
+            history.get("schema") == PORTABLE_BUNDLE_SCHEMA or "replay_body" in history
+        ):
+            body = _verified_portable_replay_body(history, signing_key)
+            metadata, payloads = body["workflow"], body["payloads"]
+            if start_input is not None or any(
+                supplied is not None and supplied != recorded
+                for supplied, recorded in (
+                    (workflow_type, metadata["workflow_type"]), (workflow_id, metadata["instance_id"]),
+                    (run_id or None, metadata["run_id"]), (payload_codec, payloads.get("codec")),
+                )
+            ):
+                raise ValueError("Portable history replay uses the recorded identity, input and payload codec")
+            workflow_type, workflow_id, run_id = metadata["workflow_type"], metadata["instance_id"], metadata["run_id"]
+            if payloads.get("codec") != serializer.AVRO_CODEC:
+                raise ValueError("Portable history replay requires Avro workflow arguments")
+            payload_codec = serializer.AVRO_CODEC
+            patch_ids = validated_patch_ids(staged_patch_ids)
+            events, tracked_turns = _portable_replay_events(body, patch_ids)
+            portable_arguments = payloads["arguments"]["data"]
+        else:
+            events = _history_events_from_export(history)
         selected_workflow_type = workflow_type or _workflow_type_from_history(events)
         workflow_cls = self._workflow_cls(selected_workflow_type)
-        replay_input = (
-            list(start_input)
-            if start_input is not None
-            else _start_input_from_history(
-                events,
-                payload_codec=payload_codec,
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
-                protection=self._payload_protection.bind("workflow_input") if self._payload_protection else None,
-            )
-        )
-        return replay(
+        if start_input is not None:
+            replay_input = list(start_input)
+        else:
+            protection = self._payload_protection.bind("workflow_input") if self._payload_protection else None
+            if portable_arguments is not None:
+                decoded = serializer.decode_envelope(
+                    portable_arguments, codec=payload_codec, external_storage=external_storage,
+                    external_storage_cache=external_storage_cache, protection=protection,
+                )
+                if not isinstance(decoded, list):
+                    raise ValueError("Portable history export workflow arguments must be a list")
+                replay_input = decoded
+            else:
+                replay_input = _start_input_from_history(
+                    events, payload_codec=payload_codec, external_storage=external_storage,
+                    external_storage_cache=external_storage_cache, protection=protection,
+                )
+        outcome = replay(
             workflow_cls,
             events,
             replay_input,
@@ -3629,7 +3674,16 @@ class Replayer:
             record_parallel_failure_order=record_parallel_failure_order,
             parallel_group_policies=parallel_group_policies,
             replay_clock_entry=replay_clock_entry,
+            tracked_turns=tracked_turns,
+            staged_patch_ids=frozenset(patch_ids),
         )
+        if tracked_turns is not None:
+            try:
+                tracked_turns.require_committed_inputs()
+            except NonDeterministicReplayError:
+                outcome.close()
+                raise
+        return outcome
 
     def _workflow_cls(self, workflow_type: str | None) -> type:
         if workflow_type is not None:
@@ -4037,6 +4091,37 @@ def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str,
             raise ValueError("history events must be dictionaries")
         events.append(dict(event))
     return events
+
+
+def _portable_replay_events(
+    body: dict[str, Any], patch_ids: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], WorkflowTurnReplay | None]:
+    raw = body.get("history_events")
+    head = body["workflow"].get("last_history_sequence")
+    if not isinstance(raw, list) or not raw or type(head) is not int or len(raw) != head:
+        raise ValueError("Portable history replay requires a complete ordered event stream")
+    events = []
+    for sequence, event in enumerate(raw, start=1):
+        if not isinstance(event, dict) or type(event.get("sequence")) is not int or event["sequence"] != sequence:
+            raise ValueError("Portable history replay requires a complete ordered event stream")
+        kind = _history_event_type(event)
+        if (
+            not kind or any(key in event and event[key] != kind for key in ("type", "event_type"))
+            or not isinstance(event.get("payload"), dict)
+        ):
+            raise ValueError("Portable history export has an invalid event")
+        events.append({**event, "event_type": kind})
+
+    if "workflow_task_open_turn" in body:
+        raise ValueError("Portable history replay requires a committed turn projection")
+    if "workflow_task_turns" not in body and "workflow_task_turn_inputs" not in body:
+        return events, None
+    snapshot = read_observation_history(
+        {**body, "last_history_sequence": head}, task_id="portable-history-replay", attempt=1, events=events,
+    )
+    if snapshot.current_turn.history_end_sequence is None:
+        raise ValueError("Portable history replay requires a committed turn projection")
+    return events, WorkflowTurnReplay(snapshot, None, patch_ids)
 
 
 def _workflow_type_from_history(events: Iterable[dict[str, Any]]) -> str | None:
@@ -5795,7 +5880,31 @@ def _neutral_exception_payload(payload: Any) -> dict[str, Any] | None:
     return neutral or None
 
 
-def _activity_failed_from_payload(payload: Mapping[str, Any]) -> ActivityFailed:
+def _activity_failure_causes(exception: Any) -> tuple[ActivityFailureCause, ...]:
+    if not isinstance(exception, Mapping) or "causes" not in exception:
+        return ()
+    raw = exception["causes"]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+        raise ValueError("Recorded activity causes must contain one to eight entries")
+    causes: list[ActivityFailureCause] = []
+    try:
+        for cause in raw:
+            if not isinstance(cause, dict) or set(cause) != {"type", "message"}:
+                raise ValueError("A recorded activity cause must contain type and message")
+            failure_type, message = cause["type"], cause["message"]
+            if not isinstance(failure_type, str) or not 1 <= len(failure_type.encode("utf-8")) <= 128:
+                raise ValueError("A recorded activity cause type must contain 1 to 128 UTF-8 bytes")
+            if not isinstance(message, str) or not 1 <= len(message.encode("utf-8")) <= 2_048:
+                raise ValueError("A recorded activity cause message must contain 1 to 2,048 UTF-8 bytes")
+            causes.append(ActivityFailureCause(failure_type, message))
+    except UnicodeError as error:
+        raise ValueError("Recorded activity causes must contain valid UTF-8 strings") from error
+    if len(json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 16_384:
+        raise ValueError("Recorded activity causes exceed 16,384 encoded bytes")
+    return tuple(causes)
+
+
+def _activity_failed_from_payload(payload: Mapping[str, Any], *, event_type: str = "ActivityFailed") -> ActivityFailed:
     exception_payload = payload.get("exception")
     exception = dict(exception_payload) if isinstance(exception_payload, Mapping) else None
     exposed_exception = _neutral_exception_payload(exception_payload)
@@ -5833,6 +5942,7 @@ def _activity_failed_from_payload(payload: Mapping[str, Any]) -> ActivityFailed:
         exception_payload=exposed_exception,
         activity=activity,
         failure_reason=_optional_str(payload.get("failure_reason")),
+        causes=_activity_failure_causes(exception_payload) if event_type == "ActivityFailed" else (),
     )
 
 
@@ -5971,6 +6081,11 @@ def _replay_state(
     # Retained metadata still requires a qualified consumer when its event is
     # excluded from semantic outcomes, including run-close settlements.
     retained_events = list(history_events)
+    for event in retained_events:
+        if _history_event_type(event) in ("ActivityFailed", "ActivityRetryScheduled"):
+            payload = event.get("payload")
+            if isinstance(payload, Mapping):
+                _activity_failure_causes(payload.get("exception"))
     if tracked_turns is not None:
         tracked_turns.check_events(retained_events)
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
@@ -6997,7 +7112,7 @@ def _replay_state(
                 raise PayloadProtectionError("payload_envelope_unsupported")
             _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
-            _append_resolved_result(_activity_failed_from_payload(payload), "activity", ev)
+            _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
         elif etype in ("ActivityScheduled", "ActivityStarted"):
             _append_pending_step(
                 "activity",
