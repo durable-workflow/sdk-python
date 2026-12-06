@@ -23,11 +23,12 @@ for required in (
     "loader.type = 'module'",
     "loader.dataset.cfBeacon = JSON.stringify({token: TOKEN})",
     "'python.durable-workflow.com'",
-    "'cloud.durable-workflow.com': new Set(['/', '/early-access', '/early-access/'])",
-    "'status.durable-workflow.com': new Set(['/'])",
 ):
     if required not in runtime:
         raise SystemExit(f"Analytics runtime is missing required configuration: {required}")
+
+if "promotion-events" in runtime or re.search(r"https://(?:cloud|status)[.]durable-workflow[.]com", runtime):
+    raise SystemExit("Analytics must omit retired service endpoints")
 
 if re.search(r"\bspa\s*:", runtime):
     raise SystemExit("Analytics runtime overrides Cloudflare's supported navigation semantics")
@@ -68,21 +69,6 @@ for html_file in html_files:
         raise SystemExit(f"{html_file} still loads retired analytics UI styles")
     if html_forbidden.search(html):
         raise SystemExit(f"{html_file} contains retired Google analytics or consent state")
-
-home = (build_directory / "index.html").read_text(encoding="utf-8")
-if home.count('data-promotion-source="sdk-python-reference"') != 1:
-    raise SystemExit("Python reference home must render one bounded Cloud promotion")
-if 'href="https://cloud.durable-workflow.com/early-access#source=sdk-python-reference"' not in home:
-    raise SystemExit("Python reference promotion must resolve to the public early-access form")
-
-for promotion_boundary in (
-    "PROMOTION_SOURCE = 'sdk-python-reference'",
-    "credentials: 'omit'",
-    "referrerPolicy: 'origin'",
-    "JSON.stringify({source: PROMOTION_SOURCE, event})",
-):
-    if promotion_boundary not in runtime:
-        raise SystemExit(f"Promotion analytics is missing its bounded contract: {promotion_boundary}")
 
 instrumentation = " with the canonical site token" if args.require_token else ""
 print(f"Validated cookie-free Cloudflare Web Analytics{instrumentation} in {len(html_files)} rendered pages.")
