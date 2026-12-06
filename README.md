@@ -64,9 +64,8 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-Pass the Server origin to `Client` without a trailing `/api`. For Cloud, pass
-the complete namespace runtime URL exactly as provisioned. Cloud client and
-worker processes use separate runtime credentials:
+Pass the Server base URL to `Client`. The SDK appends its own `/api` paths.
+Use scoped runtime credentials for the client and worker processes:
 
 ```python
 client = Client(
