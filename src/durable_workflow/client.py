@@ -2039,6 +2039,19 @@ def _validate_static_credential(option: str, value: str | None) -> None:
         raise ValueError(f"{option} must not have edge whitespace or control characters")
 
 
+# Worker lease requests that prove the lease with the owner's registration
+# token when the server advertises lease_registration_token.
+_LEASE_REQUEST_PATH = re.compile(
+    r"^/worker/(?:workflow|activity|query|update-validation)-tasks/[^/]+/"
+    r"(?:complete|fail|heartbeat|history|deliver-cancellation|cancellation-scopes/(?:open|prepare|deliver|checkpoint)"
+    r"|renew-lease|acknowledge-cancellation|continuation/(?:history|complete)|approve|reject)$"
+)
+# Worker session create/heartbeat (POST) and close (DELETE), proven with the
+# holder's registration token.
+_SESSION_POST_PATH = re.compile(r"^/worker/sessions(?:/[^/]+/heartbeat)?$")
+_SESSION_DELETE_PATH = re.compile(r"^/worker/sessions/[^/]+$")
+
+
 class Client:
     """Async HTTP client for Durable Workflow control-plane and worker APIs.
 
@@ -2144,6 +2157,40 @@ class Client:
         ) = None
         self._runtime_external_payload_transport_resolved = False
         self._workflow_payload_observers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
+        # Registration tokens, by worker id, that this client attaches to the
+        # worker's lease requests. A worker sets its entry only when the
+        # server advertises lease_registration_token.
+        self._lease_registration_tokens: dict[str, str] = {}
+
+    def _set_lease_registration_token(self, worker_id: str, token: str | None) -> None:
+        if token is None:
+            self._lease_registration_tokens.pop(worker_id, None)
+        else:
+            self._lease_registration_tokens[worker_id] = token
+
+    def _with_lease_credential(self, method: str, path: str, body: Any) -> Any:
+        """Attach the lease owner's registration token to a lease request.
+
+        The lease owner and attempt are visible to other workers, so a server
+        that advertises ``lease_registration_token`` verifies this token too.
+        """
+        if not isinstance(body, dict) or "registration_token" in body:
+            return body
+        method = method.upper()
+        if method == "POST" and path == "/worker/heartbeat":
+            owner = body.get("worker_id")
+        elif method == "POST" and _LEASE_REQUEST_PATH.match(path):
+            owner = body.get("lease_owner")
+        elif (method == "POST" and _SESSION_POST_PATH.match(path)) or (
+            method == "DELETE" and _SESSION_DELETE_PATH.match(path)
+        ):
+            owner = body.get("worker_id")
+        else:
+            return body
+        token = self._lease_registration_tokens.get(owner) if isinstance(owner, str) else None
+        if token is None:
+            return body
+        return {**body, "registration_token": token}
 
     @property
     def tls_context(self) -> ssl.SSLContext | None:
@@ -2417,6 +2464,8 @@ class Client:
         if worker and activity_authority is not None and activity_authority.governs(self, self.namespace, path):
             activity_authority.remaining()
         request_json = prepare_failure_request(path, json)
+        if worker:
+            request_json = self._with_lease_credential(method, path, request_json)
         if self._payload_protection is not None:
             if protected_payload_slots:
                 request_json = await self._prepare_protected_payloads(
