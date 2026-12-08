@@ -2384,6 +2384,13 @@ class Worker:
         if callable(setter):
             setter(self.worker_id, token)
 
+    def _clear_client_lease_token(self, token: str | None) -> None:
+        # A replacement registration of the same worker ID may share this
+        # client; forget the token only while it is still this worker's.
+        tokens = getattr(self.client, "_lease_registration_tokens", None)
+        if isinstance(tokens, dict) and token is not None and tokens.get(self.worker_id) == token:
+            self._set_client_lease_token(None)
+
     def _workflow_protocol_options(self) -> _WorkflowProtocolOptions:
         return {"worker_protocol_version": TURN_PROTOCOL} if self._staged_turns_registered else {}
 
@@ -7086,8 +7093,8 @@ class Worker:
         if self._registered:
             await self._deregister_before_deadline(deadline)
             self._registered = False
+            self._clear_client_lease_token(self._registration_token)
             self._registration_token = None
-            self._set_client_lease_token(None)
             log.info("worker %s deregistered", self.worker_id)
         self._sticky_cache.clear()
         payload_observers = getattr(self.client, "_workflow_payload_observers", None)

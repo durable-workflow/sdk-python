@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from typing import Any
 
@@ -682,9 +683,12 @@ async def test_uncommitted_local_activity_is_reexecuted_after_lease_expiry(
             assert event_types.count("ActivityCompleted") == 1
             assert event_types.count("WorkflowCompleted") == 1
     finally:
+        # This client holds neither worker's registration token, so it removes
+        # them as an operator rather than through the worker plane.
         async with Client(server_url, token=server_token, namespace="default") as cleanup_client:
-            await cleanup_client.deregister_worker_registration(first_worker_id)
-            await cleanup_client.deregister_worker_registration(replacement_worker_id)
+            for leftover in (first_worker_id, replacement_worker_id):
+                with contextlib.suppress(ServerError):
+                    await cleanup_client.deregister_worker(leftover)
 
 
 @pytest.mark.asyncio

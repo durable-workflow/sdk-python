@@ -2046,6 +2046,22 @@ _LEASE_REQUEST_PATH = re.compile(
     r"(?:complete|fail|heartbeat|history|deliver-cancellation|cancellation-scopes/(?:open|prepare|deliver|checkpoint)"
     r"|renew-lease|acknowledge-cancellation|continuation/(?:history|complete)|approve|reject)$"
 )
+def _advertised_lease_token(ack: Any, worker_id: str) -> str | None:
+    """The registration token, when the acknowledgement advertises lease tokens."""
+    if not isinstance(ack, dict) or ack.get("worker_id") != worker_id or ack.get("registered") is not True:
+        return None
+    capabilities = ack.get("server_capabilities")
+    descriptor = capabilities.get("lease_registration_token") if isinstance(capabilities, dict) else None
+    if not (
+        isinstance(descriptor, dict)
+        and descriptor.get("supported") is True
+        and descriptor.get("field") == "registration_token"
+    ):
+        return None
+    token = ack.get("registration_token")
+    return token if isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token) else None
+
+
 # Worker session create/heartbeat (POST) and close (DELETE), proven with the
 # holder's registration token.
 _SESSION_POST_PATH = re.compile(r"^/worker/sessions(?:/[^/]+/heartbeat)?$")
@@ -6864,6 +6880,10 @@ class Client:
         ack = await self._request("POST", "/worker/register", worker=True, json=body)
         if _continue_as_new.registration_supports_target(ack, worker_id, self.namespace, task_queue):
             self._continue_as_new_target_workers.add(session)
+        # Remember the registration token for this worker's later lease
+        # requests when the server verifies it, so low-level callers prove
+        # their leases the same way a Worker does.
+        self._set_lease_registration_token(worker_id, _advertised_lease_token(ack, worker_id))
         return ack
 
     async def create_worker_session(
@@ -6911,6 +6931,10 @@ class Client:
         """
         if expected_namespace is not None and self.namespace != expected_namespace:
             raise RuntimeError("worker registration namespace changed; registration removal is unconfirmed")
+        if registration_token is None:
+            # A worker that proves its leases is released only through the
+            # fenced route, which checks the token this client holds for it.
+            registration_token = self._lease_registration_tokens.get(worker_id)
         if registration_token is not None and (
             not isinstance(registration_token, str) or re.fullmatch(r"[a-f0-9]{32}", registration_token) is None
         ):
@@ -6943,6 +6967,8 @@ class Client:
                     "message": "expected a deregistration receipt for this worker registration",
                 },
             )
+        if self._lease_registration_tokens.get(worker_id) == registration_token:
+            self._set_lease_registration_token(worker_id, None)
         return cast(dict[str, Any], data)
 
     @staticmethod
