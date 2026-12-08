@@ -469,6 +469,7 @@ class TestWorkerRegistration:
                 "query_tasks",
                 MESSAGE_STREAMS_CAPABILITY,
                 "condition_wait_resolution_clock",
+                "lease_registration_token",
                 "worker_sessions",
             ],
             "capability_manifest": {
@@ -624,6 +625,7 @@ class TestWorkerRegistration:
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
             "condition_wait_resolution_clock",
+            "lease_registration_token",
             "worker_sessions",
         ]
 
@@ -715,6 +717,7 @@ class TestWorkerRegistration:
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
             "condition_wait_resolution_clock",
+            "lease_registration_token",
             "worker_sessions",
         ]
 
@@ -825,6 +828,7 @@ class TestWorkerRegistration:
             "activity_heartbeat_resume",
             MESSAGE_STREAMS_CAPABILITY,
             "condition_wait_resolution_clock",
+            "lease_registration_token",
             "worker_sessions",
         ]
 

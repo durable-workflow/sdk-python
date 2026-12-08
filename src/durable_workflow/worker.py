@@ -235,6 +235,23 @@ _WORKFLOW_COMMAND_CAPABILITIES = (
     "activity_heartbeat_resume",
 )
 
+LEASE_REGISTRATION_TOKEN_CAPABILITY = "lease_registration_token"
+
+
+def _server_supports_lease_registration_token(ack: Any) -> bool:
+    """Whether a registration acknowledgement advertises lease tokens."""
+    if not isinstance(ack, Mapping):
+        return False
+    capabilities = ack.get("server_capabilities")
+    if not isinstance(capabilities, Mapping):
+        return False
+    descriptor = capabilities.get(LEASE_REGISTRATION_TOKEN_CAPABILITY)
+    return (
+        isinstance(descriptor, Mapping)
+        and descriptor.get("supported") is True
+        and descriptor.get("field") == "registration_token"
+    )
+
 _WORKFLOW_WORK_TASK_KINDS = ("workflow", "update_validation")
 _MULTIPLEXED_WORKFLOW_POLL_ENDPOINT = "/worker/workflow-tasks/poll"
 
@@ -2205,6 +2222,9 @@ class Worker:
             capabilities.append(_condition_input_order.CAPABILITY)
         # This worker authors, confirms and replays resolution clocks (server#1424).
         capabilities.append(_condition_resolution_clock.CAPABILITY)
+        # This worker proves its lease requests with its registration token
+        # when the server advertises support.
+        capabilities.append(LEASE_REGISTRATION_TOKEN_CAPABILITY)
         capabilities.extend(
             capability for capability in self.capabilities
             if capability not in {
@@ -2330,7 +2350,8 @@ class Worker:
         self._continue_as_new_target_build_supported = _continue_as_new.registration_supports_target(
             ack, self.worker_id, getattr(self.client, "namespace", None), self.task_queue,
         )
-        if self._deregistration_fenced or staged_confirmed:
+        lease_token_supported = _server_supports_lease_registration_token(ack)
+        if self._deregistration_fenced or staged_confirmed or lease_token_supported:
             token = ack.get("registration_token") if isinstance(ack, dict) else None
             if (
                 not isinstance(token, str) or len(token) != 32
@@ -2342,6 +2363,7 @@ class Worker:
                     "registration may remain active and unfenced cleanup is unsafe"
                 )
             self._registration_token = token
+        self._set_client_lease_token(self._registration_token if lease_token_supported else None)
         self._registration_worker_id = self.worker_id
         self._registration_namespace = getattr(self.client, "namespace", None)
         self._registered = True
@@ -2356,6 +2378,18 @@ class Worker:
                 self._heartbeat_interval = float(advertised)
         self._status.registered()
         log.info("worker %s registered on %s", self.worker_id, self.task_queue)
+
+    def _set_client_lease_token(self, token: str | None) -> None:
+        setter = getattr(self.client, "_set_lease_registration_token", None)
+        if callable(setter):
+            setter(self.worker_id, token)
+
+    def _clear_client_lease_token(self, token: str | None) -> None:
+        # A replacement registration of the same worker ID may share this
+        # client; forget the token only while it is still this worker's.
+        tokens = getattr(self.client, "_lease_registration_tokens", None)
+        if isinstance(tokens, dict) and token is not None and tokens.get(self.worker_id) == token:
+            self._set_client_lease_token(None)
 
     def _workflow_protocol_options(self) -> _WorkflowProtocolOptions:
         return {"worker_protocol_version": TURN_PROTOCOL} if self._staged_turns_registered else {}
@@ -6176,6 +6210,9 @@ class Worker:
         )
         client._cluster_info = self.client._cluster_info
         client._observability_capability = self.client._observability_capability
+        # Query completions prove the lease with the worker's registration
+        # token; share the mapping so later registrations reach this thread.
+        client._lease_registration_tokens = self.client._lease_registration_tokens
         return client
 
     def _can_clone_client_for_query_tasks(self) -> bool:
@@ -7056,6 +7093,7 @@ class Worker:
         if self._registered:
             await self._deregister_before_deadline(deadline)
             self._registered = False
+            self._clear_client_lease_token(self._registration_token)
             self._registration_token = None
             log.info("worker %s deregistered", self.worker_id)
         self._sticky_cache.clear()
