@@ -71,3 +71,16 @@ def test_the_worker_sends_tokens_only_to_a_server_that_advertises_them() -> None
     assert not _server_supports_lease_registration_token(
         {"server_capabilities": {"lease_registration_token": {"supported": True, "field": "other"}}})
     assert not _server_supports_lease_registration_token(None)
+
+
+async def test_the_query_thread_client_proves_query_completions_with_the_workers_token() -> None:
+    from durable_workflow import Worker
+
+    async with Client("http://test", token="test-token") as client:
+        worker = Worker(client, task_queue="q", worker_id="worker-a")
+        async with worker._clone_client_for_query_tasks() as cloned:
+            # A token the worker learns after the clone exists still reaches it.
+            client._set_lease_registration_token("worker-a", TOKEN)
+            body = {"lease_owner": "worker-a"}
+            assert cloned._with_lease_credential("POST", "/worker/query-tasks/q-1/complete", body) == {
+                **body, "registration_token": TOKEN}
