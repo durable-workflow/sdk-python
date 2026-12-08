@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.42.0]
+
 ### Security
 
 - Workers send their registration token with lease requests, continuation
