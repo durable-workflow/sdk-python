@@ -836,9 +836,21 @@ class ScheduleActivity:
             raise ValueError("schedule_to_start_timeout must be <= schedule_to_close_timeout")
 
 
+#: The start-to-close timeout of a local activity that sets no start-to-close,
+#: schedule-to-close or heartbeat timeout. It matches Native's default for a
+#: remote activity, so every new activity has a finite deadline
+#: (durable-workflow/.github#528).
+DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT = 3600
+
+
 @dataclass
 class RecordLocalActivity:
-    """Run an activity in the workflow worker and record its terminal outcome."""
+    """Run an activity in the workflow worker and record its terminal outcome.
+
+    Without any timeout, an attempt gets
+    :data:`DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT`; an explicit timeout of
+    any kind replaces that default.
+    """
 
     activity_type: str
     arguments: list[Any]
@@ -875,6 +887,12 @@ class RecordLocalActivity:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError(f"local activity {name} must be a positive integer")
+        if (
+            self.start_to_close_timeout is None
+            and self.schedule_to_close_timeout is None
+            and self.heartbeat_timeout is None
+        ):
+            self.start_to_close_timeout = DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT
         if (
             self.start_to_close_timeout is not None
             and self.schedule_to_close_timeout is not None

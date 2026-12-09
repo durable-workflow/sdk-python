@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A local activity that sets no start-to-close, schedule-to-close or heartbeat
+  timeout now gets a start-to-close timeout of
+  `DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT` (3,600 seconds), matching
+  Native's default for a remote activity, so every new activity has a finite
+  deadline (durable-workflow/.github#528). Any explicit timeout replaces the
+  default. Replay does not compare local timeouts, so existing histories replay
+  unchanged. (#483)
+
 ## [2.42.0]
 
 ### Security
