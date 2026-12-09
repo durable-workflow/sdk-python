@@ -256,6 +256,7 @@ from .worker import Worker
 from .worker_session import WorkerSession, WorkerSessionOptions
 from .worker_status import WorkerRoleStatus, WorkerState, WorkerStatus
 from .workflow import (
+    DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT,
     ActivityRetryPolicy,
     ChildWorkflowRetryPolicy,
     ContinueAsNew,
@@ -276,6 +277,7 @@ from .workflow import (
 )
 
 __all__ = [
+    "DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT",
     "__version__",
     "ActivityAlreadyStarted",
     "ActivityCancelled",
