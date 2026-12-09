@@ -492,6 +492,12 @@ class Client:
         default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
             _NamespaceActivityDeadline.OMITTED
         ),
+        max_workflow_execution_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
+        max_workflow_run_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         result: NamespaceDescription = self._runner.run(
             self._async.create_namespace(
@@ -499,6 +505,8 @@ class Client:
                 description=description,
                 retention_days=retention_days,
                 default_activity_start_to_close_timeout_seconds=default_activity_start_to_close_timeout_seconds,
+                max_workflow_execution_timeout_seconds=max_workflow_execution_timeout_seconds,
+                max_workflow_run_timeout_seconds=max_workflow_run_timeout_seconds,
             )
         )
         return result
@@ -512,6 +520,12 @@ class Client:
         default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
             _NamespaceActivityDeadline.OMITTED
         ),
+        max_workflow_execution_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
+        max_workflow_run_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         result: NamespaceDescription = self._runner.run(
             self._async.update_namespace(
@@ -519,6 +533,8 @@ class Client:
                 description=description,
                 retention_days=retention_days,
                 default_activity_start_to_close_timeout_seconds=default_activity_start_to_close_timeout_seconds,
+                max_workflow_execution_timeout_seconds=max_workflow_execution_timeout_seconds,
+                max_workflow_run_timeout_seconds=max_workflow_run_timeout_seconds,
             )
         )
         return result

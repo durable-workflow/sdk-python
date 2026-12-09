@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `create_namespace()` and `update_namespace()` (async and sync) take
+  `max_workflow_execution_timeout_seconds` and `max_workflow_run_timeout_seconds`,
+  and `NamespaceDescription` reports them. Native Server 3.51.0 applies them to
+  new workflow starts: an omitted timeout gets the maximum and a larger one is
+  clamped. On update, an omitted maximum is unchanged, `None` clears it, and
+  1 to 3,153,600,000 seconds sets it.
+
 ## [2.43.0]
 
 ### Changed

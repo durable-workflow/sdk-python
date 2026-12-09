@@ -648,6 +648,8 @@ class NamespaceDescription:
     deleted: dict[str, int] | None = None
     external_payload_storage: ExternalPayloadStoragePolicy | None = None
     default_activity_start_to_close_timeout_seconds: int | None = None
+    max_workflow_execution_timeout_seconds: int | None = None
+    max_workflow_run_timeout_seconds: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NamespaceDescription:
@@ -674,11 +676,35 @@ class NamespaceDescription:
             default_activity_start_to_close_timeout_seconds=data.get(
                 "default_activity_start_to_close_timeout_seconds"
             ),
+            max_workflow_execution_timeout_seconds=data.get("max_workflow_execution_timeout_seconds"),
+            max_workflow_run_timeout_seconds=data.get("max_workflow_run_timeout_seconds"),
         )
 
 
 class _NamespaceActivityDeadline(Enum):
     OMITTED = "omitted"
+
+
+_MAX_WORKFLOW_TIMEOUT_SECONDS = 3_153_600_000
+
+
+def _workflow_timeout_maxima(
+    body: dict[str, Any],
+    execution: int | None | _NamespaceActivityDeadline,
+    run: int | None | _NamespaceActivityDeadline,
+) -> None:
+    """Add the namespace workflow timeout maxima that were given (Native 3.51.0+)."""
+    for field, value in (
+        ("max_workflow_execution_timeout_seconds", execution),
+        ("max_workflow_run_timeout_seconds", run),
+    ):
+        if value is _NamespaceActivityDeadline.OMITTED:
+            continue
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_WORKFLOW_TIMEOUT_SECONDS
+        ):
+            raise ValueError(f"{field} must be between 1 and {_MAX_WORKFLOW_TIMEOUT_SECONDS} seconds or None")
+        body[field] = value
 
 
 @dataclass
@@ -3922,15 +3948,24 @@ class Client:
         default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
             _NamespaceActivityDeadline.OMITTED
         ),
+        max_workflow_execution_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
+        max_workflow_run_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         """Create a namespace with an optional Native remote activity deadline.
 
         Pass a positive number of seconds for the default attempt deadline or
         ``None`` to use the Server default of 3,600 seconds (Native 3.35.0+).
+        The workflow timeout maxima (Native 3.51.0+) supply an omitted execution
+        or run timeout for new starts and clamp a larger one.
         """
         body: dict[str, Any] = {"name": name, "description": description, "retention_days": retention_days}
         if default_activity_start_to_close_timeout_seconds is not _NamespaceActivityDeadline.OMITTED:
             body["default_activity_start_to_close_timeout_seconds"] = default_activity_start_to_close_timeout_seconds
+        _workflow_timeout_maxima(body, max_workflow_execution_timeout_seconds, max_workflow_run_timeout_seconds)
         data = await self._request("POST", "/namespaces", json=body, context=name)
         if not isinstance(data, dict):
             raise ServerError(
@@ -3951,11 +3986,19 @@ class Client:
         default_activity_start_to_close_timeout_seconds: int | None | _NamespaceActivityDeadline = (
             _NamespaceActivityDeadline.OMITTED
         ),
+        max_workflow_execution_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
+        max_workflow_run_timeout_seconds: int | None | _NamespaceActivityDeadline = (
+            _NamespaceActivityDeadline.OMITTED
+        ),
     ) -> NamespaceDescription:
         """Update namespace metadata. Only provided fields are sent.
 
         Pass a positive number of seconds for the default remote activity
         attempt deadline or ``None`` to restore 3,600 seconds (Native 3.35.0+).
+        Each workflow timeout maximum (Native 3.51.0+) is set by a number of
+        seconds, cleared by ``None`` and left unchanged when omitted.
         """
         body: dict[str, Any] = {}
         if description is not None:
@@ -3964,6 +4007,7 @@ class Client:
             body["retention_days"] = retention_days
         if default_activity_start_to_close_timeout_seconds is not _NamespaceActivityDeadline.OMITTED:
             body["default_activity_start_to_close_timeout_seconds"] = default_activity_start_to_close_timeout_seconds
+        _workflow_timeout_maxima(body, max_workflow_execution_timeout_seconds, max_workflow_run_timeout_seconds)
 
         data = await self._request("PUT", f"/namespaces/{_path_segment(name)}", json=body, context=name)
         if not isinstance(data, dict):
