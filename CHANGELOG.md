@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+All notable changes to the `durable-workflow` Python SDK are documented here.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
 
 ### Changed
 
@@ -11,12 +15,6 @@
   deadline (durable-workflow/.github#528). Any explicit timeout replaces the
   default. Replay does not compare local timeouts, so existing histories replay
   unchanged. (#483)
-
-All notable changes to the `durable-workflow` Python SDK are documented here.
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-## [Unreleased]
 
 ## [2.42.0]
 
