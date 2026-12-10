@@ -238,7 +238,7 @@ Hello, world!
   <a class="dw-link-card" data-docs-destination="main-docs" href="https://durable-workflow.com/docs/2.0/introduction/"><strong>Durable Workflow 2.0 docs</strong><span>Concepts, runtime choices, operations, and platform guides.</span><span>Open the docs →</span></a>
   <a class="dw-link-card" data-docs-destination="capability-authority" href="https://durable-workflow.com/docs/2.0/capabilities/"><strong>Capability authority</strong><span>The supported SDK, runtime, protocol, and feature matrix.</span><span>Check capabilities →</span></a>
   <a class="dw-link-card" data-docs-destination="compatibility-authority" href="https://durable-workflow.com/docs/2.0/compatibility/"><strong>Version compatibility</strong><span>Compatibility contracts and machine-owned release boundaries.</span><span>Check compatibility →</span></a>
-  <a class="dw-link-card" data-docs-destination="python-playground" href="https://github.com/durable-workflow/sample-app#symmetric-sdk-playground"><strong>Sample App Python playground</strong><span>A prepared, symmetric SDK journey with worker-ready checks.</span><span>Open the playground →</span></a>
+  <a class="dw-link-card" data-docs-destination="python-django-app" href="https://github.com/durable-workflow/sample-app/tree/main/apps/python-django"><strong>Sample App Django app</strong><span>A Django project on this SDK. Run it with <code>scripts/dev python-django</code>.</span><span>Open the app →</span></a>
 </div>
 
 </section>
