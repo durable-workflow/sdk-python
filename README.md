@@ -103,7 +103,7 @@ for the complete cross-SDK contract.
 - [Runnable examples](examples/)
 - [Checkpointed batch source example](examples/CHECKPOINTED_BATCH.md) (SDK 2.18.0 accessor; synthetic provider)
 - [Separate workflow and activity worker processes](docs/guides/separate-workers.md)
-- [Symmetric SDK playground](https://github.com/durable-workflow/sample-app#symmetric-sdk-playground)
+- [Sample App Django app](https://github.com/durable-workflow/sample-app/tree/main/apps/python-django): run it from a Sample App checkout with `scripts/dev python-django`
 
 ## Compatibility
 
