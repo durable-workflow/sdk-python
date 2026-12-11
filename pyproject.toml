@@ -138,3 +138,10 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Two child-policy replay loops name their variable `field`, shadowing the
+# dataclasses import (F402 since ruff 0.17.7). Renaming them changes replay
+# implementation bytes, which the regression corpus gate treats as a replay
+# change; fold the rename into the next replay change instead.
+"src/durable_workflow/workflow.py" = ["F402"]

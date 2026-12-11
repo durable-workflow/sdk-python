@@ -183,13 +183,13 @@ def test_ci_isolates_the_stack_and_emits_diagnostics_before_teardown() -> None:
     probe_offset = integration_job.index("configure-integration-endpoint.py")
     pytest_offset = integration_job.index("pytest tests/integration/ -v")
     diagnostics_offset = integration_job.index("Emit integration diagnostics")
-    teardown_offset = integration_job.index("down -v --rmi local")
+    teardown_offset = integration_job.index("down -v")
 
     assert project_offset < compose_offset < probe_offset < pytest_offset < diagnostics_offset < teardown_offset
-    assert "up -d --build --wait --timeout 300" in integration_job
+    assert "up -d --wait --timeout 300" in integration_job
     assert integration_job.count('--project-name "$COMPOSE_PROJECT_NAME"') == 3
     assert "if: failure()" in integration_job
-    assert "for service in bootstrap server worker" in integration_job
+    assert "for service in server; do" in integration_job
     assert 'logs --no-color --tail 200 "$service"' in integration_job
     assert diagnostics_offset < teardown_offset
     assert "DURABLE_WORKFLOW_SERVER_URL: http://localhost:8080" not in integration_job
@@ -199,7 +199,7 @@ def test_ci_isolates_the_stack_and_emits_diagnostics_before_teardown() -> None:
 
 def test_compose_lets_docker_allocate_the_server_host_port() -> None:
     compose = COMPOSE_FILE.read_text(encoding="utf-8")
-    server = compose.split("  server:\n", maxsplit=1)[1].split("  worker:\n", maxsplit=1)[0]
+    server = compose.split("  server:\n", maxsplit=1)[1]
 
     assert '      - "8080"' in server
     assert "SERVER_PORT" not in server
