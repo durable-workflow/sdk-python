@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from durable_workflow import Client, Worker, workflow
-from durable_workflow.errors import InvalidArgument
 
 
 @workflow.defn(name="tests.condition-deployment-recovery")
@@ -117,11 +116,6 @@ def history_events(document: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True, raises=InvalidArgument,
-    reason="Native Server 3.51.1 refuses to repair a replay-blocked run with a pending signal or update "
-    "(durable-workflow/server#1685)",
-)
 @pytest.mark.parametrize("drift", ["key", "fingerprint"])
 @pytest.mark.parametrize("consumer", ["workflow", "update"])
 async def test_bad_deployment_then_cold_replacement_resumes_original_run(
