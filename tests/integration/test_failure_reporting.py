@@ -218,6 +218,11 @@ async def test_local_workflow_observation_matches_recorded_failure_and_cold_repl
                     (tmp_path / f"response-{index}.json").write_bytes(response.content)
 
             client._http.event_hooks["response"].append(capture)
+            if prepared:
+                info = await client.get_cluster_info()
+                if info["worker_protocol"]["server_capabilities"].get("prepared_local_activities") is not True:
+                    # Native Server documents prepared local activities as a 3.x gap and advertises false.
+                    pytest.skip("Server does not advertise prepared local activities")
             worker = Worker(
                 client, task_queue=identity, worker_id=identity, workflows=[LocalFailureObservation],
                 activities=[large_local_failure],

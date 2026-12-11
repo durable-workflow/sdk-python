@@ -64,6 +64,22 @@ async def stop_worker(worker: Worker, runner: asyncio.Task[None]) -> None:
     await asyncio.wait_for(runner, timeout=20)
 
 
+async def assert_warm_suffix_replay(handle: Any, worker: Worker, load: AsyncMock, pages: AsyncMock,
+                                    before: int, retained: tuple[list[dict[str, Any]], str | None, int]) -> None:
+    assert len(retained[0]) >= 1000
+    assert (retained[1], retained[2]) == (None, 0)
+    await handle.signal("advance", [3])
+    assert await handle.result(timeout=60) == {"total": 359400, "stage": 3}
+    last_task = load.await_args.args[0]
+    assert last_task["history_after_sequence"] == retained[0][-1]["sequence"]
+    assert len(last_task["history_events"]) < 100
+    # No retained page is fetched again and the warm task never restarts from the first page.
+    assert pages.await_count == before, [call.kwargs for call in pages.await_args_list[before:]]
+    assert worker.sticky_cache_metrics()["hit"] >= 3
+    assert worker.sticky_cache_metrics()["forced_cold_replay"] == 0
+    assert worker.sticky_cache_metrics()["entries"] == 0
+
+
 @pytest.mark.asyncio
 async def test_warm_paged_history_skips_retained_middle_pages(server_url: str, server_token: str) -> None:
     suffix = uuid.uuid4().hex[:8]
@@ -86,6 +102,11 @@ async def test_warm_paged_history_skips_retained_middle_pages(server_url: str, s
                     "workflow_id": handle.workflow_id, "run_id": handle.run_id,
                 }))
                 assert retained is not None
+                if worker._sticky_history_suffix_supported:
+                    # Server #1017: a warm worker takes only the events after its cached
+                    # sequence, so it retains no page cursor to resume from.
+                    await assert_warm_suffix_replay(handle, worker, load, pages, before, retained)
+                    return
                 assert retained[2] >= 1000
                 await handle.signal("advance", [3])
                 assert await handle.result(timeout=60) == {"total": 359400, "stage": 3}
