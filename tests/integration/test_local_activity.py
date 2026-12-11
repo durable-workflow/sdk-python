@@ -180,6 +180,11 @@ async def test_local_activity_completion_survives_cold_replay(
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True, raises=TimeoutError,
+    reason="Native Server 3.51.1 refuses runtime external payload references on record_local_activity "
+    "(durable-workflow/server#1684)",
+)
 async def test_local_activity_runtime_external_payloads_survive_cold_replay(
     server_url: str,
     server_token: str,

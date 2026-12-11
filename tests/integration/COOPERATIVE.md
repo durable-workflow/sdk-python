@@ -1,13 +1,12 @@
-# Cooperative cancellation source qualification
+# Cooperative cancellation qualification
 
 The published SDK defaults to worker protocol 1.19. These cases explicitly select
-the candidate 1.20 protocol and require compatible Server capability discovery.
+protocol 1.20 and require compatible Server capability discovery.
 
-Run the `CI` workflow on the candidate branch with `cooperative_qualification=true`
-and `server_commit` set to the exact 40-character public Server candidate SHA.
-The workflow checks out that source, builds an isolated MySQL/Redis Server stack,
-runs the integration suite, retains JUnit and removes its containers, images,
-network and payload volume. Against an already isolated candidate stack:
+Run the `CI` workflow with `cooperative_qualification=true`. The integration job
+starts the native Server image pinned in `docker-compose.test.yml`, runs the
+integration suite with these cases enabled, retains JUnit and removes its
+container, network and database volume. Against an already isolated stack:
 
 ```sh
 export DURABLE_WORKFLOW_SERVER_URL=http://127.0.0.1:8080
@@ -16,6 +15,21 @@ export DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION=1.20
 export DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION=1
 pytest tests/integration/test_cooperative_cancellation.py -v --junitxml=cooperative-results.xml
 ```
+
+These cases were written against PHP Server candidate source. Native Server
+3.51.1 advertises `cooperative_cancellation` on protocol 1.20, but most cases do
+not pass on it yet (for example, it refuses cleanup commands other than
+`schedule_activity`, `start_timer`, `record_side_effect`, `complete_workflow`
+and `fail_workflow` with `cancellation_cleanup_command_not_available`), so the
+input is a qualification probe, not a gate.
+
+The PHP Server was retired on 2026-11-13, and with it CI's `server_commit` (build
+an exact PHP Server source SHA) and `native_commit` (mount an exact
+`durable-workflow/workflow` checkout read-only over the PHP Server's vendor
+directory) inputs, the `docker-compose.native-cancellation.yml` overlay and the
+PHP scope-request fixture it mounted. Cases gated on
+`DURABLE_WORKFLOW_NATIVE_SOURCE_QUALIFICATION=1` needed that overlay and stay
+skipped.
 
 The suite covers canonical delivery and cleanup, lost replies, waiting runs,
 local callbacks, cleanup shutdown/replay and deadlines. Its remote cases use the

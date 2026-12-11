@@ -181,30 +181,27 @@ mypy src/durable_workflow/
 pytest tests/ -m "not integration"
 ```
 
-Integration tests use Docker and a historical PHP Server checkout at
-`../server`. Use the same exact PHP Server revision that CI pins for its
-integration job. [CI workflow](.github/workflows/ci.yml)
+Integration tests use Docker and the published native Server image that
+`docker-compose.test.yml` pins by digest, the same image CI's integration job
+runs. Native Server is one process on its default SQLite database, so there is
+nothing to build. [CI workflow](.github/workflows/ci.yml)
 
 ```bash
 export COMPOSE_PROJECT_NAME=sdk-python-local
-docker compose -f docker-compose.test.yml up -d --build --wait
+docker compose -f docker-compose.test.yml up -d --wait
 SERVER_PORT=$(docker compose -f docker-compose.test.yml port server 8080 | sed 's/.*://')
 DURABLE_WORKFLOW_SERVER_URL="http://127.0.0.1:$SERVER_PORT" DURABLE_WORKFLOW_AUTH_TOKEN=test-token pytest tests/integration/ -v
 docker compose -f docker-compose.test.yml down -v
 ```
 
-Candidate cooperative cancellation qualification is explicit. In a manual CI
-run, supply an exact public PHP Server source SHA as `server_commit` and set
-`cooperative_qualification` to true. CI verifies that checkout, builds the
-candidate Server, enables protocol 1.20, runs the connected cases and retains
-JUnit, raw observations, image authority and exact source provenance. An
-optional exact `native_commit` mounts that public Native checkout read-only
-into the test stack. The image's published Composer authority stays intact and
-the evidence identifies the source overlay.
-These are source qualification runs. For a local candidate, set
-`DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION=1` for pytest. These cases fail if the
-runtime does not discover the required capability. Ordinary CI uses the SDK's
-default protocol and skips the optional connected cooperative cases.
+Connected cooperative cancellation cases are opt-in. In a manual CI run, set
+`cooperative_qualification` to true to run them against the same pinned native
+image on protocol 1.20; CI retains JUnit, raw observations and the image
+authority for 90 days. Locally, set `DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION=1`
+for pytest. These cases fail if the runtime does not discover the required
+capability. Ordinary CI skips them. The PHP Server source (`server_commit`) and
+Native source overlay (`native_commit`) qualification inputs were retired with
+the PHP Server; see [tests/integration/COOPERATIVE.md](tests/integration/COOPERATIVE.md).
 
 ## License
 
