@@ -17,6 +17,8 @@ import pytest
 
 from durable_workflow import Client, Worker, workflow
 
+from .manual_worker import poll_workflow_task, run_workflow_task
+
 
 @workflow.defn(name="tests.condition-deployment-recovery")
 class ConditionRecoveryWorkflow:
@@ -56,20 +58,22 @@ async def execute_one() -> None:
             worker_id=os.environ["CONDITION_RECOVERY_WORKER"],
             max_concurrent_workflow_tasks=1,
         )
-        await worker._register()
+        # Register and poll through transient Server failures, as Worker.run() does.
+        await worker._register_through_transients()
         if os.environ.get("CONDITION_RECOVERY_REGISTER_ONLY") == "1":
             print(json.dumps({"registered": True}), flush=True)
             return
         expect_empty = os.environ.get("CONDITION_RECOVERY_EXPECT_EMPTY") == "1"
-        task = await client.poll_workflow_task(
-            worker_id=worker.worker_id, task_queue=worker.task_queue, timeout=1 if expect_empty else 20,
+        task = await poll_workflow_task(
+            client, worker_id=worker.worker_id, task_queue=worker.task_queue,
+            poll_timeout=1 if expect_empty else 5, until_task=not expect_empty,
         )
         if expect_empty:
             assert task is None
             print(json.dumps({"empty": True}), flush=True)
             return
         assert task is not None
-        commands = await worker._run_workflow_task(task)
+        task, commands = await run_workflow_task(worker, task)
         print(json.dumps({
             "task_id": task["task_id"], "run_id": task["run_id"],
             "attempt": task["workflow_task_attempt"], "commands": commands,
@@ -100,7 +104,7 @@ async def cold_worker(
         env=environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=45)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=90)
     finally:
         if process.returncode is None:
             process.kill()
