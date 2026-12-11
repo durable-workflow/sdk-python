@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.44.0]
+
 ### Added
 
 - `create_namespace()` and `update_namespace()` (async and sync) take
