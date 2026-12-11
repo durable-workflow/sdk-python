@@ -71,6 +71,7 @@ from .client import (
     WorkflowStreamPage,
     WorkflowTaskRetry,
 )
+from .env_config import EnvironmentConfig
 from .errors import (
     ActivityAlreadyStarted,
     ActivityCancelled,
@@ -305,6 +306,7 @@ __all__ = [
     "ChildWorkflowFailed",
     "ChildWorkflowTerminated",
     "Client",
+    "EnvironmentConfig",
     "ContinueAsNew",
     "ContinueAsNewTargetBuild",
     "ContinueAsNewTargetUnsupported",

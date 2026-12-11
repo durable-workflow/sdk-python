@@ -1861,6 +1861,46 @@ compatibility manifest. A client configured with only the opposite role's token
 still fails before transport for actual worker or control operations; use
 `token` when one shared credential intentionally authorizes both planes.
 
+## Environment variables (unreleased)
+
+`Client.from_env()` and `durable_workflow.sync.Client.from_env()` build a client
+from the environment variables shared by every Durable Workflow SDK:
+
+| Setting | Canonical variable | Accepted aliases, in order | Default |
+| --- | --- | --- | --- |
+| Server URL | `DURABLE_WORKFLOW_SERVER_URL` | `DURABLE_WORKFLOW_RUNTIME_URL` | none: `from_env()` raises `ValueError` |
+| Client token | `DURABLE_WORKFLOW_CLIENT_TOKEN` | `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
+| Worker token | `DURABLE_WORKFLOW_WORKER_TOKEN` | `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
+| Namespace | `DURABLE_WORKFLOW_NAMESPACE` | `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
+| Task queue | `DURABLE_WORKFLOW_TASK_QUEUE` | none | none |
+
+- Arguments passed to `from_env()` win over the environment. An explicit
+  `token=` also wins over the role-specific variables.
+- A canonical variable wins over its aliases. Aliases stay supported.
+- An empty value counts as unset, so the next name in the row is tried.
+- `DURABLE_WORKFLOW_AUTH_TOKEN` is the shared credential for both planes and
+  becomes the client's `token`. `DURABLE_WORKFLOW_CLIENT_TOKEN` becomes
+  `control_token` and `DURABLE_WORKFLOW_WORKER_TOKEN` becomes `worker_token`;
+  each overrides the shared token for its plane only.
+
+```python
+from durable_workflow import Client, EnvironmentConfig, Worker
+
+config = EnvironmentConfig.from_env()
+async with Client.from_env(timeout=30.0) as client:
+    worker = Worker(
+        client,
+        task_queue=config.task_queue or "orders",
+        workflows=[OrderWorkflow],
+    )
+```
+
+`EnvironmentConfig.from_env()` returns the resolved values without creating a
+client, and its `sources` map names the variable each value came from. Tokens
+are left out of its `repr()`. Other keyword arguments to `Client.from_env()`
+pass through to the constructor. Constructing `Client(...)` directly never
+reads these variables.
+
 ## TLS trust
 
 Starting with Python SDK 2.10.0, async and synchronous clients accept

@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new workflow starts: an omitted timeout gets the maximum and a larger one is
   clamped. On update, an omitted maximum is unchanged, `None` clears it, and
   1 to 3,153,600,000 seconds sets it.
+- `Client.from_env()` and `durable_workflow.sync.Client.from_env()` build a
+  client from the environment variables shared by every Durable Workflow SDK
+  (durable-workflow/.github#621), and `EnvironmentConfig.from_env()` returns
+  the resolved values. The canonical names are `DURABLE_WORKFLOW_SERVER_URL`,
+  `DURABLE_WORKFLOW_NAMESPACE` (default `default`),
+  `DURABLE_WORKFLOW_AUTH_TOKEN` (shared token), `DURABLE_WORKFLOW_CLIENT_TOKEN`,
+  `DURABLE_WORKFLOW_WORKER_TOKEN` and `DURABLE_WORKFLOW_TASK_QUEUE`. The aliases
+  `DURABLE_WORKFLOW_RUNTIME_URL`, `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` and
+  `DURABLE_WORKFLOW_TOKEN` are also accepted. A canonical name wins over its
+  alias, the role-specific tokens win over the shared token, an empty value
+  counts as unset, and arguments passed in code win over the environment.
+  Constructing `Client(...)` directly still reads none of these variables.
 
 ## [2.43.0]
 
