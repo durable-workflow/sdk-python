@@ -14,6 +14,8 @@ from durable_workflow.client import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST
 from durable_workflow.errors import NonRetryableError, ServerError, WorkflowCancelled, WorkflowFailed
 from durable_workflow.workflow import replay
 
+from .manual_worker import poll_workflow_task
+
 PORTABLE_CAPABILITIES = [
     name
     for name, details in PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST.items()
@@ -142,10 +144,8 @@ async def test_local_activity_completion_survives_cold_replay(
                 workflow_id=workflow_id,
                 input=["Ada"],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
             commands = await worker._run_workflow_task(task)
@@ -243,8 +243,8 @@ async def test_local_activity_runtime_external_payloads_survive_cold_replay(
                         workflow_id=workflow_id,
                         input=["Ada"],
                     )
-                    task = await client.poll_workflow_task(
-                        worker_id=worker.worker_id, task_queue=queue, timeout=10.0,
+                    task = await poll_workflow_task(
+                        client, worker_id=worker.worker_id, task_queue=queue,
                     )
                     assert task is not None
                     await worker._run_workflow_task(task)
@@ -318,8 +318,8 @@ async def test_local_activity_commits_with_remote_activity_command(
                 workflow_id=workflow_id,
                 input=["Ada"],
             )
-            first_task = await client.poll_workflow_task(
-                worker_id=worker.worker_id, task_queue=queue, timeout=10.0,
+            first_task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert first_task is not None
             first_commands = await worker._run_workflow_task(first_task)
@@ -334,8 +334,8 @@ async def test_local_activity_commits_with_remote_activity_command(
             assert activity_task is not None
             assert await worker._run_activity_task(activity_task) == "completed"
 
-            final_task = await client.poll_workflow_task(
-                worker_id=worker.worker_id, task_queue=queue, timeout=10.0,
+            final_task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert final_task is not None
             final_commands = await worker._run_workflow_task(final_task)
@@ -404,10 +404,8 @@ async def test_local_activity_completion_survives_lost_acknowledgement(
                 workflow_id=workflow_id,
                 input=["Ada"],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
 
@@ -498,10 +496,8 @@ async def test_uncommitted_local_activity_is_reexecuted_after_worker_replacement
             workflow_id=workflow_id,
             input=["Ada"],
         )
-        first_task = await first_client.poll_workflow_task(
-            worker_id=worker_id,
-            task_queue=queue,
-            timeout=10.0,
+        first_task = await poll_workflow_task(
+            first_client, worker_id=worker_id, task_queue=queue,
         )
         assert first_task is not None
 
@@ -539,10 +535,8 @@ async def test_uncommitted_local_activity_is_reexecuted_after_worker_replacement
             capability_manifest=manifest,
         )
         try:
-            replacement_task = await replacement_client.poll_workflow_task(
-                worker_id=worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            replacement_task = await poll_workflow_task(
+                replacement_client, worker_id=worker_id, task_queue=queue,
             )
             assert replacement_task is not None
             assert replacement_task["task_id"] == first_task["task_id"]
@@ -620,8 +614,8 @@ async def test_uncommitted_local_activity_is_reexecuted_after_lease_expiry(
             workflow_id=workflow_id,
             input=["Ada"],
         )
-        first_task = await first_client.poll_workflow_task(
-            worker_id=first_worker_id, task_queue=queue, timeout=10.0,
+        first_task = await poll_workflow_task(
+            first_client, worker_id=first_worker_id, task_queue=queue,
         )
         assert first_task is not None
 
@@ -653,8 +647,8 @@ async def test_uncommitted_local_activity_is_reexecuted_after_lease_expiry(
                 capabilities=PORTABLE_CAPABILITIES,
                 capability_manifest=manifest,
             )
-            replacement_task = await replacement_client.poll_workflow_task(
-                worker_id=replacement_worker_id, task_queue=queue, timeout=10.0,
+            replacement_task = await poll_workflow_task(
+                replacement_client, worker_id=replacement_worker_id, task_queue=queue,
             )
             assert replacement_task is not None
             assert replacement_task["workflow_task_attempt"] > first_task["workflow_task_attempt"]
@@ -742,10 +736,8 @@ async def test_cancelled_run_fences_in_flight_local_activity(
                 workflow_id=workflow_id,
                 input=["Ada"],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
             execution = asyncio.create_task(worker._run_workflow_task(task))
@@ -813,10 +805,8 @@ async def test_replacement_worker_replays_local_activity_before_signal(
             )
             first_run_id = handle.run_id
             assert first_run_id is not None
-            first_task = await first_client.poll_workflow_task(
-                worker_id=first_worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            first_task = await poll_workflow_task(
+                first_client, worker_id=first_worker.worker_id, task_queue=queue,
             )
             assert first_task is not None
             commands = await first_worker._run_workflow_task(first_task)
@@ -851,10 +841,8 @@ async def test_replacement_worker_replays_local_activity_before_signal(
         try:
             handle = replacement_client.get_workflow_handle(workflow_id, run_id=first_run_id)
             await handle.signal("finish")
-            replacement_task = await replacement_client.poll_workflow_task(
-                worker_id=replacement_worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            replacement_task = await poll_workflow_task(
+                replacement_client, worker_id=replacement_worker.worker_id, task_queue=queue,
             )
             assert replacement_task is not None
             commands = await replacement_worker._run_workflow_task(replacement_task)
@@ -916,10 +904,8 @@ async def test_local_activity_terminal_failure_is_recorded_and_replayed(
                 workflow_id=workflow_id,
                 input=["Permanent"],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
             commands = await worker._run_workflow_task(task)
@@ -995,10 +981,8 @@ async def test_local_activity_retries_commit_one_terminal_record_and_replay(
                 workflow_id=workflow_id,
                 input=["Ada"],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
             commands = await worker._run_workflow_task(task)
@@ -1077,10 +1061,8 @@ async def test_local_activity_timeout_is_recorded_and_replayed(
                 workflow_id=workflow_id,
                 input=["Ada", timeout_kind],
             )
-            task = await client.poll_workflow_task(
-                worker_id=worker.worker_id,
-                task_queue=queue,
-                timeout=10.0,
+            task = await poll_workflow_task(
+                client, worker_id=worker.worker_id, task_queue=queue,
             )
             assert task is not None
             commands = await worker._run_workflow_task(task)
