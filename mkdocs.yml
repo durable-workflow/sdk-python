@@ -92,6 +92,7 @@ nav:
   - API reference:
       - Client: reference/client.md
       - Auth composition: reference/auth_composition.md
+      - Environment configuration: reference/env_config.md
       - Worker: reference/worker.md
       - Workflow: reference/workflow.md
       - Activity: reference/activity.md

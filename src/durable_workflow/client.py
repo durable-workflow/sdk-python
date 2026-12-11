@@ -83,6 +83,7 @@ from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
+from .env_config import client_options_from_env
 from .errors import (
     REQUEST_ID_AMBIGUOUS,
     REQUEST_ID_CONFLICT,
@@ -2065,6 +2066,31 @@ def _validate_static_credential(option: str, value: str | None) -> None:
         raise ValueError(f"{option} must not have edge whitespace or control characters")
 
 
+def _client_options_from_env(
+    base_url: str | None,
+    *,
+    token: str | None,
+    control_token: str | None,
+    worker_token: str | None,
+    namespace: str | None,
+    environ: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Resolve `Client.from_env()` arguments and validate tokens read from the environment."""
+    resolved, sources = client_options_from_env(
+        base_url,
+        token=token,
+        control_token=control_token,
+        worker_token=worker_token,
+        namespace=namespace,
+        environ=environ,
+    )
+    for option in ("token", "control_token", "worker_token"):
+        if option in sources:
+            # Name the variable, never the value.
+            _validate_static_credential(sources[option], resolved[option])
+    return resolved
+
+
 # Worker lease requests that prove the lease with the owner's registration
 # token when the server advertises lease_registration_token.
 _LEASE_REQUEST_PATH = re.compile(
@@ -2203,6 +2229,45 @@ class Client:
         # worker's lease requests. A worker sets its entry only when the
         # server advertises lease_registration_token.
         self._lease_registration_tokens: dict[str, str] = {}
+
+    @classmethod
+    def from_env(
+        cls,
+        base_url: str | None = None,
+        *,
+        token: str | None = None,
+        control_token: str | None = None,
+        worker_token: str | None = None,
+        namespace: str | None = None,
+        environ: Mapping[str, str] | None = None,
+        **options: Any,
+    ) -> Client:
+        """Create a client from ``DURABLE_WORKFLOW_*`` environment variables.
+
+        Reads `durable_workflow.env_config`'s names: the server URL from
+        ``DURABLE_WORKFLOW_SERVER_URL`` (alias ``DURABLE_WORKFLOW_RUNTIME_URL``),
+        the namespace from ``DURABLE_WORKFLOW_NAMESPACE`` (alias
+        ``DURABLE_WORKFLOW_RUNTIME_NAMESPACE``, default ``default``), the shared
+        token from ``DURABLE_WORKFLOW_AUTH_TOKEN`` (alias
+        ``DURABLE_WORKFLOW_TOKEN``), and the role tokens from
+        ``DURABLE_WORKFLOW_CLIENT_TOKEN`` and ``DURABLE_WORKFLOW_WORKER_TOKEN``.
+        Canonical names win over aliases and empty values count as unset.
+
+        Any argument that is not ``None`` wins over the environment; an explicit
+        ``token`` also wins over the role-specific variables. Other keyword
+        arguments go to the constructor unchanged. ``environ`` defaults to
+        `os.environ`. Raises ``ValueError`` when no server URL is passed or set,
+        and names the variable when an environment token is malformed.
+        """
+        resolved = _client_options_from_env(
+            base_url,
+            token=token,
+            control_token=control_token,
+            worker_token=worker_token,
+            namespace=namespace,
+            environ=environ,
+        )
+        return cls(resolved.pop("base_url"), **resolved, **options)
 
     def _set_lease_registration_token(self, worker_id: str, token: str | None) -> None:
         if token is None:

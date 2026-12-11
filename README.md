@@ -79,6 +79,33 @@ client = Client(
 Keep the client token in application processes and the worker token in worker
 processes when deploying them separately.
 
+### Configure from the environment
+
+`Client.from_env()` (and `durable_workflow.sync.Client.from_env()`) reads the
+same environment variables as every other Durable Workflow SDK:
+
+| Setting | Variable | Also accepted, in order |
+| --- | --- | --- |
+| Server URL | `DURABLE_WORKFLOW_SERVER_URL` | `DURABLE_WORKFLOW_RUNTIME_URL` |
+| Client token | `DURABLE_WORKFLOW_CLIENT_TOKEN` | `DURABLE_WORKFLOW_AUTH_TOKEN`, `DURABLE_WORKFLOW_TOKEN` |
+| Worker token | `DURABLE_WORKFLOW_WORKER_TOKEN` | `DURABLE_WORKFLOW_AUTH_TOKEN`, `DURABLE_WORKFLOW_TOKEN` |
+| Namespace | `DURABLE_WORKFLOW_NAMESPACE` (default `default`) | `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` |
+| Task queue | `DURABLE_WORKFLOW_TASK_QUEUE` | none |
+
+`DURABLE_WORKFLOW_AUTH_TOKEN` is one token for both roles; the role-specific
+names override it. The canonical name in the second column wins over its
+aliases, an empty value counts as unset, and arguments passed to `from_env()`
+win over the environment. `EnvironmentConfig.from_env().task_queue` returns the
+task queue. Constructing `Client(...)` directly does not read the environment.
+
+```python
+from durable_workflow import Client, EnvironmentConfig, Worker
+
+config = EnvironmentConfig.from_env()
+async with Client.from_env() as client:
+    worker = Worker(client, task_queue=config.task_queue or "python-workers", workflows=[GreeterWorkflow])
+```
+
 Workflow starts omit unset run and execution timeouts. Set
 `run_timeout_seconds` or `execution_timeout_seconds` when you need a deadline.
 See [workflow deadlines](docs/sdk-reference.md#workflow-deadlines).

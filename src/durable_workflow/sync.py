@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from typing import Any, TypeVar
 
 from ._payload_protection import PayloadProtection
@@ -34,6 +34,7 @@ from .client import (
     WorkflowList,
     WorkflowRun,
     WorkflowRunList,
+    _client_options_from_env,
     _NamespaceActivityDeadline,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
@@ -347,6 +348,33 @@ class Client:
         )
         self._runner = _LoopRunner()
         self._closed = False
+
+    @classmethod
+    def from_env(
+        cls,
+        base_url: str | None = None,
+        *,
+        token: str | None = None,
+        control_token: str | None = None,
+        worker_token: str | None = None,
+        namespace: str | None = None,
+        environ: Mapping[str, str] | None = None,
+        **options: Any,
+    ) -> Client:
+        """Create a blocking client from ``DURABLE_WORKFLOW_*`` environment variables.
+
+        Resolves the same names with the same precedence as the async
+        `durable_workflow.Client.from_env()`; explicit arguments win.
+        """
+        resolved = _client_options_from_env(
+            base_url,
+            token=token,
+            control_token=control_token,
+            worker_token=worker_token,
+            namespace=namespace,
+            environ=environ,
+        )
+        return cls(resolved.pop("base_url"), **resolved, **options)
 
     def close(self) -> None:
         if self._closed:
