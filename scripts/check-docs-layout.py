@@ -204,7 +204,7 @@ def exercise_identity(page: Page, theme: str) -> None:
     assert switcher.get_by_role("link", name="Rust", exact=True).get_attribute("href") == "https://rust.durable-workflow.com/"
     footer_sdks = page.get_by_role("navigation", name="SDKs", exact=True)
     for navigation in (switcher, footer_sdks):
-        go_link = navigation.get_by_role("link", name="Go (preview)", exact=True)
+        go_link = navigation.get_by_role("link", name="Go", exact=True)
         assert go_link.is_visible()
         assert go_link.get_attribute("href") == "https://go.durable-workflow.com/"
     trigger.press("Escape")
