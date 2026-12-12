@@ -202,15 +202,15 @@ async def test_delayed_history_does_not_change_the_callback_stop_measurement(mon
 
 def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     assert re.fullmatch(r"[0-9a-f]{40}", runner.CONTRACT_COMMIT)
-    release = json.loads((ROOT / ".github" / "release-candidates" / "2.38.0.json").read_text())
-    assert runner.SDK["sha256"] == release["files"]["durable_workflow-2.38.0-py3-none-any.whl"]
+    release = json.loads((ROOT / ".github" / "release-candidates" / "2.44.0.json").read_text())
+    assert runner.SDK["sha256"] == release["files"]["durable_workflow-2.44.0-py3-none-any.whl"]
     requirements = (CELLS / "requirements.txt").read_text()
     assert f"durable-workflow=={runner.SDK['version']} \\\n    --hash=sha256:{runner.SDK['sha256']}\n" in requirements
     assert release["source_commit"] == harness.RELEASE_SOURCE
     assert re.fullmatch(r"[0-9a-f]{64}", runner.RUNTIME["sha256"])
     receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
     assert receipt_image == runner.NATIVE_IMAGE
-    assert runner.RUNTIME["version"] == "3.35.0"
+    assert runner.RUNTIME["version"] == "3.53.0"
 
 
 def test_ci_runs_the_cells_against_the_pinned_contract() -> None:

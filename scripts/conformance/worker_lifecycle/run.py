@@ -27,10 +27,10 @@ ROOT = HERE.parents[2]
 CONTRACT_REPOSITORY = "durable-workflow/.github"
 CONTRACT_COMMIT = "fe82fd46f1c8b10652d28a1e067d2f2a67995631"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
-SDK = {"name": "durable-workflow", "version": "2.38.0",
-       "sha256": "b72390a5197b3a2bbea37c4bd469cf58757b412cfca9f38c29aa4051d3edc1ca"}
-NATIVE_INDEX = "c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
-RUNTIME = {"name": "durableworkflow/server", "version": "3.35.0", "sha256": NATIVE_INDEX}
+SDK = {"name": "durable-workflow", "version": "2.44.0",
+       "sha256": "d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4"}
+NATIVE_INDEX = "99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8"
+RUNTIME = {"name": "durableworkflow/server", "version": "3.53.0", "sha256": NATIVE_INDEX}
 NATIVE_IMAGE = f"durableworkflow/server@sha256:{NATIVE_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
