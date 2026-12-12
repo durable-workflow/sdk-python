@@ -4168,8 +4168,16 @@ def _start_input_from_history(
         if not isinstance(payload, Mapping):
             break
         codec = _validated_replay_payload_codec(payload, payload_codec)
-        for key in ("input_envelope", "input", "arguments"):
-            raw = payload.get(key)
+        # Native records the start arguments on the accepted start command.
+        command = payload.get("command")
+        start_command_input = (
+            command.get("payload")
+            if isinstance(command, Mapping) and command.get("type") == "start"
+            and isinstance(command.get("payload"), Mapping) and "codec" in command["payload"]
+            else None
+        )
+        for key in ("input_envelope", "input", "arguments", "command"):
+            raw = start_command_input if key == "command" else payload.get(key)
             if raw is None:
                 continue
             if protection is not None:
