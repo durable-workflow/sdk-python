@@ -6,8 +6,8 @@ and check it with that commit's `check_receipts.py`. The tuple is fixed:
 
 | Part | Artifact |
 | --- | --- |
-| SDK | `durable-workflow==2.38.0` from PyPI, wheel `sha256:b72390a5197b3a2bbea37c4bd469cf58757b412cfca9f38c29aa4051d3edc1ca` ([`requirements.txt`](requirements.txt)) |
-| Runtime | Native 3.35.0, `durableworkflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0`, SQLite |
+| SDK | `durable-workflow==2.44.0` from PyPI, wheel `sha256:d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4` ([`requirements.txt`](requirements.txt)) |
+| Runtime | Native 3.53.0, `durableworkflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8`, SQLite |
 | Contract | `durable-workflow/.github` at `fe82fd46f1c8b10652d28a1e067d2f2a67995631` |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
 
