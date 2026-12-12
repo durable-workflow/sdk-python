@@ -307,6 +307,59 @@ layer is: a wrapper can stop retries but cannot re-enable them. An exception
 raised while handling another one, without `from`, is not a wrapper. The
 raised exception's class and the full chained traceback are still reported.
 
+### Activity failure causes
+
+Chain `FailureCause` records below an `ActivityFailure` to report why it
+happened. A receiving workflow in any SDK reads them in order:
+
+```python
+from durable_workflow import ActivityFailure, FailureCause
+
+busy = FailureCause(
+    "ledger.storage_busy", "Storage busy",
+    cause=FailureCause("ledger.connection_reset", "Connection reset"),
+)
+raise ActivityFailure("ledger.limit_exceeded", "The ledger limit was exceeded") from busy
+```
+
+```python
+try:
+    yield ctx.schedule_activity("post-ledger", [entry])
+except ActivityFailed as error:
+    for cause in error.causes:  # immediate cause first
+        print(cause.failure_type, cause.message)
+```
+
+Only each cause's type and message are sent, never the class, traceback or
+source location. Causes are descriptive: the reported type, `non_retryable`
+flag, details and retry policy alone decide retries, so listing a cause type
+in `non_retryable_error_types` has no effect.
+
+The worker sends causes only when Server advertises the v1
+`activity_failure_cause_chain` capability (Native with
+`DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`). It walks the explicit
+`raise ... from` chain below the reported failure and keeps the longest
+prefix that fits the advertised bounds:
+
+- The list ends at the first link that is not a `FailureCause`.
+- It ends at the first cause whose type or message is blank, contains U+0000,
+  is not valid UTF-8, or is longer than 128 or 2,048 UTF-8 bytes.
+- It holds at most 8 causes, and stops before the cause that would make its
+  compact JSON exceed 16,384 bytes.
+
+Strings are never trimmed or truncated, and an empty list is not sent. If
+Server refuses the list (409 `activity_failure_causes_reader_unavailable`
+while a workflow worker on the queue cannot read causes, or 422
+`invalid_activity_failure_causes`), the worker reports the same failure once
+without causes. Upgrade workflow workers first: they register
+`activity_failure_cause_chain_reader`. Then enable admission on Server, then
+deploy producers.
+
+A run that retains causes is exported only as the portable envelope. Use
+`client.export_portable_history(workflow_id, run_id)`, which verifies the
+envelope's integrity, and pass the result to `Replayer.replay()`.
+`export_history()` raises `PortableHistoryExportRequired` for such a run.
+
 When replay raises `ActivityFailed`, the top-level attributes expose the
 stable cross-language fields: `activity_type`, `failure_category`,
 `exception_type`, `message`, `non_retryable`, and `code`. The

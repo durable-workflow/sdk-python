@@ -84,7 +84,34 @@ def verify_bundle_json(payload: str, signing_key: str | None = None) -> dict[str
 
 
 def _verified_portable_replay_body(bundle: Mapping[str, Any], signing_key: str | None) -> dict[str, Any]:
-    if set(bundle) != {"schema", "schema_version", "replay_body", "integrity"}:
+    body = verified_portable_envelope_body(bundle, signing_key)
+    workflow = body.get("workflow")
+    if not isinstance(workflow, dict) or any(
+        not _string_or_none(workflow.get(field)) for field in ("workflow_type", "instance_id", "run_id")
+    ):
+        raise ValueError("Portable history export is missing its workflow identity")
+    redaction = body.get("redaction")
+    redacted = redaction is not None and (
+        not isinstance(redaction, dict) or redaction.get("applied") or redaction.get("paths")
+    )
+    if body.get("history_complete") is not True or workflow.get("details_state") == "pruned" or redacted:
+        raise ValueError("Portable history replay requires complete, unredacted history")
+    payloads = body.get("payloads")
+    arguments = payloads.get("arguments") if isinstance(payloads, dict) else None
+    if not isinstance(arguments, dict) or arguments.get("available") is not True or arguments.get("data") is None:
+        raise ValueError("Portable history replay requires recorded workflow arguments")
+    return body
+
+
+def verified_portable_envelope_body(bundle: Any, signing_key: str | None = None) -> dict[str, Any]:
+    """Verify a revision-1 portable history envelope and return its ``replay_body``.
+
+    The envelope must have exactly ``schema``, ``schema_version``,
+    ``replay_body`` and ``integrity``. The outer checksum (and signature, when
+    present or when ``signing_key`` is given) must verify. Raises
+    :class:`ValueError` otherwise.
+    """
+    if not isinstance(bundle, Mapping) or set(bundle) != {"schema", "schema_version", "replay_body", "integrity"}:
         raise ValueError("Portable history export requires exactly schema, schema_version, replay_body and integrity")
     if (
         bundle["schema"] != PORTABLE_BUNDLE_SCHEMA
@@ -112,23 +139,8 @@ def _verified_portable_replay_body(bundle: Mapping[str, Any], signing_key: str |
         raise ValueError("Portable history export integrity verification failed")
 
     body = bundle["replay_body"]
-    if not isinstance(body, dict) or {"schema", "schema_version", "integrity"}.intersection(body):
+    if not isinstance(body, dict) or not body or {"schema", "schema_version", "integrity"}.intersection(body):
         raise ValueError("Portable history export has an invalid replay body")
-    workflow = body.get("workflow")
-    if not isinstance(workflow, dict) or any(
-        not _string_or_none(workflow.get(field)) for field in ("workflow_type", "instance_id", "run_id")
-    ):
-        raise ValueError("Portable history export is missing its workflow identity")
-    redaction = body.get("redaction")
-    redacted = redaction is not None and (
-        not isinstance(redaction, dict) or redaction.get("applied") or redaction.get("paths")
-    )
-    if body.get("history_complete") is not True or workflow.get("details_state") == "pruned" or redacted:
-        raise ValueError("Portable history replay requires complete, unredacted history")
-    payloads = body.get("payloads")
-    arguments = payloads.get("arguments") if isinstance(payloads, dict) else None
-    if not isinstance(arguments, dict) or arguments.get("available") is not True or arguments.get("data") is None:
-        raise ValueError("Portable history replay requires recorded workflow arguments")
     return body
 
 

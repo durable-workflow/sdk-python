@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Portable activity failure causes on live workers (server#1477). Workflow
+  workers register `activity_failure_cause_chain_reader` and expose the
+  causes Server retains on `ActivityRetryScheduled` and `ActivityFailed` as
+  `ActivityFailed.causes`, immediate cause first, in live tasks as well as
+  offline replay. A history page refused with 409
+  `activity_failure_causes_reader_required` is fatal to that workflow task:
+  the worker abandons the task (`ActivityFailureCauseReaderRequired`).
+- `FailureCause(failure_type, message, cause=...)` is a portable,
+  application-authored cause. Chain it below an `ActivityFailure` with
+  `raise ... from`. When Server advertises the v1
+  `activity_failure_cause_chain` descriptor, remote activity failures send
+  the explicit `FailureCause` chain below the reported failure as
+  `failure.causes`. The list ends at the first link that is not a
+  `FailureCause`, at the first blank, U+0000, invalid UTF-8 or over-long
+  type or message, after `max_causes` entries, or before the entry that
+  would exceed `max_encoded_bytes`. Strings are never trimmed or
+  truncated, and an empty list is not sent. Causes never change the
+  reported type, `non_retryable` flag, details or retries. A 409
+  `activity_failure_causes_reader_unavailable` or 422
+  `invalid_activity_failure_causes` (`ActivityFailureCausesRefused`) is
+  answered by reporting the same failure once without causes.
+  `Client.fail_activity_task()` takes `causes=`.
+- `Client.export_portable_history()` and `WorkflowHandle.export_portable_history()`
+  (and their sync forms) request the revision-1
+  `durable-workflow.portable.history-export` envelope, verify its four
+  members and outer integrity (and signature with `signing_key=`), and
+  return it for `Replayer.replay()` or import. `export_history()` raises
+  `PortableHistoryExportRequired` for a run that retains causes.
+
 ## [2.44.1]
 
 ### Fixed

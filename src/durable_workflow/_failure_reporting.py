@@ -5,7 +5,9 @@ retry policy remain exact, even when that makes the complete report unfit.
 """
 from __future__ import annotations
 
+import json
 import traceback
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +17,7 @@ from ._typed_values import diagnostics_protected
 from .errors import (
     ActivityCancelled,
     ActivityFailure,
+    FailureCause,
     FailureReportTooLarge,
     NonRetryableError,
     PayloadTypeMismatch,
@@ -149,6 +152,114 @@ def classify_activity_failure(error: BaseException) -> ActivityFailureClassifica
     return ActivityFailureClassification(
         failure_type, any(layer[1] for _, layer in layers), source, details, classified=True,
     )
+
+
+# Server #1477: the portable v1 cause list on a remote activity failure report.
+CAUSE_CHAIN_CAPABILITY = "activity_failure_cause_chain"
+CAUSE_READER_CAPABILITY = "activity_failure_cause_chain_reader"
+_V1_CAUSE_BOUNDS = {"max_causes": 8, "max_encoded_bytes": 16_384, "max_type_bytes": 128, "max_message_bytes": 2_048}
+# Walk at most this many links collecting candidates; the bounds cut further.
+_CAUSE_WALK_LIMIT = 64
+# The whitespace set Server applies to the top-level message (Laravel trim).
+_BLANK_CHARACTERS = "".join([
+    "\0", "\t\n\v\f\r", " ", "\u0085", "\u00a0", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160",
+    "\u1680", "\u17b4", "\u17b5", "\u180e", *map(chr, range(0x2000, 0x2010)), "\u2028", "\u2029",
+    "\u202f", "\u205f", *map(chr, range(0x2060, 0x2066)), *map(chr, range(0x206A, 0x2070)), "\u2800",
+    "\u3000", "\u3164", "\ufeff", "\uffa0", "\U0001d159", *map(chr, range(0x1D173, 0x1D17B)), "\U000e0020",
+])
+
+
+@dataclass(frozen=True)
+class CauseChainBounds:
+    """The negotiated v1 bounds for ``failure.causes``."""
+
+    max_causes: int
+    max_encoded_bytes: int
+    max_type_bytes: int
+    max_message_bytes: int
+
+
+def cause_chain_bounds(server_capabilities: Any) -> CauseChainBounds | None:
+    """The v1 bounds a Server advertises, or ``None`` when it does not admit causes.
+
+    An absent member, another version or a malformed descriptor means the
+    producer sends no list. Advertised bounds above the v1 maxima are capped.
+    """
+    if not isinstance(server_capabilities, Mapping):
+        return None
+    descriptor = server_capabilities.get(CAUSE_CHAIN_CAPABILITY)
+    if not isinstance(descriptor, Mapping) or type(descriptor.get("version")) is not int \
+            or descriptor["version"] != 1:
+        return None
+    bounds: dict[str, int] = {}
+    for field, maximum in _V1_CAUSE_BOUNDS.items():
+        value = descriptor.get(field)
+        if type(value) is not int or value <= 0:
+            return None
+        bounds[field] = min(value, maximum)
+    return CauseChainBounds(**bounds)
+
+
+def failure_cause_candidates(source: BaseException) -> tuple[tuple[str, str], ...]:
+    """The portable causes below the reported failure, immediate cause first.
+
+    Follows the explicit ``__cause__`` chain, as classification does, and ends
+    at the first link that is not a :class:`FailureCause` or at a cycle. The
+    result is unbounded; :func:`bounded_failure_causes` applies the limits.
+    """
+    candidates: list[tuple[str, str]] = []
+    seen = {id(source)}
+    current = source.__cause__
+    while (isinstance(current, FailureCause) and id(current) not in seen
+           and len(candidates) < _CAUSE_WALK_LIMIT):
+        seen.add(id(current))
+        failure_type, message = current.failure_type, current.message
+        if not isinstance(failure_type, str) or not isinstance(message, str):
+            break
+        candidates.append((failure_type, message))
+        current = current.__cause__
+    return tuple(candidates)
+
+
+def _cause_text_fits(text: str, limit: int) -> bool:
+    if "\0" in text or not text.strip(_BLANK_CHARACTERS):
+        return False
+    try:
+        return len(text.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
+
+
+def encoded_causes_bytes(causes: Sequence[Mapping[str, str]]) -> int:
+    """Compact JSON size with literal non-ASCII and solidus, as Server measures it."""
+    return len(json.dumps(list(causes), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def bounded_failure_causes(
+    candidates: Sequence[tuple[str, str]], bounds: CauseChainBounds | None,
+) -> list[dict[str, str]] | None:
+    """The longest prefix of ``candidates`` that fits ``bounds``, or ``None``.
+
+    Stops at the first cause whose type or message is blank, contains U+0000,
+    is not valid UTF-8 or is longer than its byte limit, after ``max_causes``
+    entries, and before the first cause that would make the encoded list
+    exceed ``max_encoded_bytes``. Strings are never trimmed or truncated. An
+    empty result is ``None``: an empty list is never sent.
+    """
+    if bounds is None:
+        return None
+    causes: list[dict[str, str]] = []
+    for failure_type, message in candidates:
+        if len(causes) >= bounds.max_causes:
+            break
+        if not (_cause_text_fits(failure_type, bounds.max_type_bytes)
+                and _cause_text_fits(message, bounds.max_message_bytes)):
+            break
+        record = {"type": failure_type, "message": message}
+        if encoded_causes_bytes([*causes, record]) > bounds.max_encoded_bytes:
+            break
+        causes.append(record)
+    return causes or None
 
 
 def activity_failure_identity(error: BaseException) -> tuple[str, bool]:

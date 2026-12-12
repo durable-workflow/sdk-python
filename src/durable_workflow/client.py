@@ -63,7 +63,7 @@ from ._failure_reporting import (
     encoded_json,
     prepare_failure_request,
 )
-from ._history_export import TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import PORTABLE_BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
 from ._metric_routes import route_for_metrics as _route_for_metrics
 from ._payload_protection import (
     PROTECTED_WORKFLOW_PAYLOADS,
@@ -120,6 +120,7 @@ from .external_storage import (
     RuntimeExternalPayloadReference,
     fetch_external_payload,
 )
+from .history_bundle_verify import verified_portable_envelope_body
 from .metrics import CLIENT_REQUEST_DURATION_SECONDS, CLIENT_REQUESTS, NOOP_METRICS, MetricsRecorder
 from .nexus import NexusOperationResult, nexus_request_payload
 from .prepared_payload import (
@@ -1747,6 +1748,12 @@ class WorkflowHandle:
         if next_page_token is not None:
             options["next_page_token"] = next_page_token
         return await self._client.get_history(self.workflow_id, self.run_id, **options)
+
+    async def export_portable_history(self, *, signing_key: str | None = None) -> dict[str, Any]:
+        """Export this run as a verified portable envelope. See :meth:`Client.export_portable_history`."""
+        if self.run_id is None:
+            raise ValueError("run_id is required to export workflow history from a handle")
+        return await self._client.export_portable_history(self.workflow_id, self.run_id, signing_key=signing_key)
 
     async def export_history(self, *, schema_version: int | None = None) -> Any:
         """Export this run's history as a replay bundle. See :meth:`Client.export_history`."""
@@ -4901,7 +4908,12 @@ class Client:
                 return
 
     async def export_history(self, workflow_id: str, run_id: str, *, schema_version: int | None = None) -> Any:
-        """Export one run's history. Request revision 3 to include recorded task turns."""
+        """Export one run's history. Request revision 3 to include recorded task turns.
+
+        A run that retains activity failure causes is exported only as the
+        portable envelope; this raises :class:`PortableHistoryExportRequired`
+        for it. Use :meth:`export_portable_history` instead.
+        """
         path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export"
         if schema_version is None:
             return await self._request("GET", path, context=workflow_id)
@@ -4912,6 +4924,30 @@ class Client:
         if type(version) is not int or version != schema_version:
             raise DurableWorkflowError(f"Server did not return history export schema version {schema_version}")
         return bundle
+
+    async def export_portable_history(
+        self, workflow_id: str, run_id: str, *, signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Export one run as a verified revision-1 portable history envelope.
+
+        Requests ``durable-workflow.portable.history-export`` revision 1, which
+        carries retained activity failure causes, and verifies the envelope's
+        four members and its outer integrity checksum (and signature, when
+        present or when ``signing_key`` is given) before returning it. Pass the
+        result unchanged to :meth:`Replayer.replay` or a Server import.
+        """
+        path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export"
+        envelope = await self._request(
+            "GET", f"{path}?schema={PORTABLE_BUNDLE_SCHEMA}&schema_version=1", context=workflow_id,
+        )
+        try:
+            body = verified_portable_envelope_body(envelope, signing_key)
+        except ValueError as error:
+            raise DurableWorkflowError(f"Server returned an invalid portable history envelope: {error}") from error
+        workflow = body.get("workflow")
+        if not isinstance(workflow, dict) or workflow.get("run_id") != run_id:
+            raise DurableWorkflowError("Server returned a portable history envelope for another run")
+        return dict(envelope)
 
     async def list_workflow_runs(self, workflow_id: str) -> WorkflowRunList:
         """List all durable runs in one workflow execution chain, oldest first."""
@@ -8129,12 +8165,20 @@ class Client:
         details: Any | None = None,
         codec: str = serializer.AVRO_CODEC,
         activity_name: str | None = None,
+        causes: Sequence[Mapping[str, str]] | None = None,
     ) -> Any:
         """Report a failed activity attempt.
 
         Pass ``non_retryable=True`` to signal that this class of error will
         not be fixed by retrying — the server then surfaces the failure to
         the workflow immediately instead of scheduling another attempt.
+
+        ``causes`` is the optional v1 portable cause list, immediate cause
+        first, as ``{"type", "message"}`` records. Send it only when the
+        Server advertises ``activity_failure_cause_chain`` version 1 and the
+        list fits its bounds. A refusal raises
+        :class:`ActivityFailureCausesRefused`; nothing was recorded, so report
+        the failure again without ``causes``.
         """
         if details is not None:
             self._refuse_unprotected_payload_operation()
@@ -8149,6 +8193,10 @@ class Client:
             failure["stack_trace"] = stack_trace
         if non_retryable:
             failure["non_retryable"] = True
+        if causes is not None:
+            if not causes:
+                raise ValueError("omit causes instead of sending an empty list")
+            failure["causes"] = [{"type": cause["type"], "message": cause["message"]} for cause in causes]
         if details is not None:
             # Inspect the official inline encoding before an optional storage
             # driver uploads diagnostics that the failure budget will omit.

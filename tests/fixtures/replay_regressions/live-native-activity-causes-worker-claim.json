@@ -1,0 +1,570 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "live-native-activity-causes-worker-claim",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Worker history captured from Native built from server main 5b6d9737e with DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true (server#1477). A Python producer reported the shared two-cause vector twice: one retry, then the terminal failure. Both retaining events keep exception.causes. A live workflow claim and a cold replay expose the same ordered causes through ActivityFailed.causes.",
+  "workflow": {
+    "type": "conformance.failure.causes.workflow",
+    "workflow_id": "causes-pp1",
+    "run_id": "01M9NF0CKCKTSMW9PNCQ6YYN5N",
+    "input": [
+      {
+        "activity_queue": "causes-pp1-act"
+      }
+    ],
+    "payload_codec": "avro"
+  },
+  "live_worker_claim": true,
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "timestamp": "2026-12-12T15:47:36.173000Z",
+      "principal": {
+        "type": "auth:token",
+        "id": "legacy-token",
+        "label": "Admin"
+      },
+      "payload": {
+        "workflow_instance_id": "causes-pp1",
+        "workflow_run_id": "01M9NF0CKCKTSMW9PNCQ6YYN5N",
+        "workflow_type": "conformance.failure.causes.workflow",
+        "workflow_class": "conformance.failure.causes.workflow",
+        "workflow_command_id": "01M9NF0CKCKTSMW9PNCQ6YYN5P",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01M9NF0CKCKTSMW9PNCQ6YYN5P",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9NF0CKCKTSMW9PNCQ6YYN5N",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgIcYWN0aXZpdHlfcXVldWUKHGNhdXNlcy1wcDEtYWN0AAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:a80fcfdaed3f82d40a970e4048174c07e5d01d09493cf5e74bb2f3866f92050b",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-12T15:47:36.172000Z",
+          "applied_at": "2026-12-12T15:47:36.172000Z"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "timestamp": "2026-12-12T15:47:36.173000Z",
+      "principal": {
+        "type": "auth:token",
+        "id": "legacy-token",
+        "label": "Admin"
+      },
+      "payload": {
+        "workflow_instance_id": "causes-pp1",
+        "workflow_run_id": "01M9NF0CKCKTSMW9PNCQ6YYN5N",
+        "workflow_type": "conformance.failure.causes.workflow",
+        "workflow_class": "conformance.failure.causes.workflow",
+        "workflow_command_id": "01M9NF0CKCKTSMW9PNCQ6YYN5P",
+        "workflow_definition_fingerprint": "sha256:be3e616a1d8da98fa6b43bf02768e4e4a48259d4ce89cba95382169dd8ff3813",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:conformance.failure.causes.workflow",
+        "command": {
+          "id": "01M9NF0CKCKTSMW9PNCQ6YYN5P",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9NF0CKCKTSMW9PNCQ6YYN5N",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgIcYWN0aXZpdHlfcXVldWUKHGNhdXNlcy1wcDEtYWN0AAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:a80fcfdaed3f82d40a970e4048174c07e5d01d09493cf5e74bb2f3866f92050b",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-12T15:47:36.172000Z",
+          "applied_at": "2026-12-12T15:47:36.172000Z"
+        }
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "timestamp": "2026-12-12T15:47:36.195000Z",
+      "principal": null,
+      "payload": {
+        "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+        "activity_type": "conformance.failure.causes.activity",
+        "activity_class": "conformance.failure.causes.activity",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "idempotency_key": "01M9NF0CM30ATCASJE9TBHESRE",
+          "sequence": 1,
+          "type": "conformance.failure.causes.activity",
+          "class": "conformance.failure.causes.activity",
+          "local_activity": false,
+          "activity_type": "conformance.failure.causes.activity",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgAA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 3,
+            "backoff_seconds": [
+              0
+            ],
+            "non_retryable_error_types": [
+              "ledger.storage_busy"
+            ],
+            "start_to_close_timeout": 10,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "pending",
+          "attempt_count": 0,
+          "closed_at": null,
+          "attempt_id": null,
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "causes-pp1-act"
+        },
+        "task": {
+          "id": "01M9NF0CKDCYBSK3ZDZKC7TR8W",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "causes-pp1-wf",
+          "connection": "sqlite",
+          "available_at": "2026-12-12T15:47:36.173000Z",
+          "leased_at": "2026-12-12T15:47:36.178000Z",
+          "lease_expires_at": "2026-12-12T15:48:36.178000Z",
+          "last_dispatch_attempt_at": "2026-12-12T15:47:36.173000Z",
+          "last_dispatched_at": "2026-12-12T15:47:36.173000Z",
+          "lease_owner": "py-worker-be88e847"
+        }
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityStarted",
+      "timestamp": "2026-12-12T15:47:36.198000Z",
+      "principal": null,
+      "payload": {
+        "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+        "activity_type": "conformance.failure.causes.activity",
+        "activity_class": "conformance.failure.causes.activity",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "idempotency_key": "01M9NF0CM30ATCASJE9TBHESRE",
+          "sequence": 1,
+          "type": "conformance.failure.causes.activity",
+          "class": "conformance.failure.causes.activity",
+          "local_activity": false,
+          "activity_type": "conformance.failure.causes.activity",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgAA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 3,
+            "backoff_seconds": [
+              0
+            ],
+            "non_retryable_error_types": [
+              "ledger.storage_busy"
+            ],
+            "start_to_close_timeout": 10,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "running",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01M9NF0CM654DZD7FEH3DRATF6",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "causes-pp1-act",
+          "started_at": "2026-12-12T15:47:36.198Z"
+        },
+        "activity_attempt_id": "01M9NF0CM654DZD7FEH3DRATF6",
+        "attempt_number": 1,
+        "task": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRG",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-12T15:47:36.195Z",
+          "leased_at": "2026-12-12T15:47:36.198Z",
+          "lease_owner": "py-worker-d5fad0f5",
+          "lease_expires_at": "2026-12-12T15:52:36.198Z",
+          "attempt_count": 1,
+          "queue": "causes-pp1-act",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "ActivityRetryScheduled",
+      "timestamp": "2026-12-12T15:47:36.219000Z",
+      "principal": null,
+      "payload": {
+        "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+        "activity_type": "conformance.failure.causes.activity",
+        "activity_class": "conformance.failure.causes.activity",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "idempotency_key": "01M9NF0CM30ATCASJE9TBHESRE",
+          "sequence": 1,
+          "type": "conformance.failure.causes.activity",
+          "class": "conformance.failure.causes.activity",
+          "local_activity": false,
+          "activity_type": "conformance.failure.causes.activity",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgAA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 3,
+            "backoff_seconds": [
+              0
+            ],
+            "non_retryable_error_types": [
+              "ledger.storage_busy"
+            ],
+            "start_to_close_timeout": 10,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "pending",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01M9NF0CM654DZD7FEH3DRATF6",
+          "exception": {
+            "details_payload_codec": "avro",
+            "type": "ledger.limit_exceeded",
+            "message": "The ledger limit was exceeded",
+            "code": 0,
+            "details": "wwHioz3/VYAiNwQO"
+          },
+          "payload_codec": "avro",
+          "queue": "causes-pp1-act",
+          "started_at": "2026-12-12T15:47:36.198Z"
+        },
+        "activity_attempt_id": "01M9NF0CM654DZD7FEH3DRATF6",
+        "retry_task_id": "01M9NF0CMVGY9SDFXRAJVWCPZX",
+        "retry_of_task_id": "01M9NF0CM30ATCASJE9TBHESRG",
+        "retry_available_at": "2026-12-12T15:47:36.219Z",
+        "retry_backoff_seconds": 0,
+        "retry_after_attempt_id": "01M9NF0CM654DZD7FEH3DRATF6",
+        "retry_after_attempt": 1,
+        "max_attempts": 3,
+        "retry_policy": {
+          "snapshot_version": 1,
+          "max_attempts": 3,
+          "backoff_seconds": [
+            0
+          ],
+          "non_retryable_error_types": [
+            "ledger.storage_busy"
+          ],
+          "start_to_close_timeout": 10,
+          "schedule_to_start_timeout": null,
+          "schedule_to_close_timeout": null,
+          "heartbeat_timeout": null
+        },
+        "exception_type": "ledger.limit_exceeded",
+        "exception_class": "durable_workflow.errors.ActivityFailure",
+        "message": "The ledger limit was exceeded",
+        "code": 0,
+        "exception": {
+          "details_payload_codec": "avro",
+          "type": "ledger.limit_exceeded",
+          "message": "The ledger limit was exceeded",
+          "code": 0,
+          "details": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwQO"
+          },
+          "causes": [
+            {
+              "type": "ledger.storage_busy",
+              "message": "Storage busy at \"café/账本\"."
+            },
+            {
+              "type": "ledger.connection_reset",
+              "message": "Connection reset at worker\\pool.\nRetry later."
+            }
+          ]
+        },
+        "activity_attempt": {
+          "id": "01M9NF0CM654DZD7FEH3DRATF6",
+          "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "task_id": "01M9NF0CM30ATCASJE9TBHESRG",
+          "status": "failed",
+          "lease_owner": "py-worker-d5fad0f5",
+          "closed_at": "2026-12-12T15:47:36.219Z"
+        },
+        "task": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRG",
+          "type": "activity",
+          "status": "completed",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "causes-pp1-act",
+          "connection": "sqlite",
+          "available_at": "2026-12-12T15:47:36.195000Z",
+          "leased_at": "2026-12-12T15:47:36.198000Z",
+          "lease_owner": "py-worker-d5fad0f5"
+        }
+      },
+      "failure_type": "ledger.limit_exceeded"
+    },
+    {
+      "sequence": 6,
+      "event_type": "ActivityStarted",
+      "timestamp": "2026-12-12T15:47:36.222000Z",
+      "principal": null,
+      "payload": {
+        "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+        "activity_type": "conformance.failure.causes.activity",
+        "activity_class": "conformance.failure.causes.activity",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "idempotency_key": "01M9NF0CM30ATCASJE9TBHESRE",
+          "sequence": 1,
+          "type": "conformance.failure.causes.activity",
+          "class": "conformance.failure.causes.activity",
+          "local_activity": false,
+          "activity_type": "conformance.failure.causes.activity",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgAA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 3,
+            "backoff_seconds": [
+              0
+            ],
+            "non_retryable_error_types": [
+              "ledger.storage_busy"
+            ],
+            "start_to_close_timeout": 10,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "running",
+          "attempt_count": 2,
+          "closed_at": null,
+          "attempt_id": "01M9NF0CMYK7QDCHW0R3Z8250W",
+          "exception": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4MDm1lc3NhZ2UKOlRoZSBsZWRnZXIgbGltaXQgd2FzIGV4Y2VlZGVkKmRldGFpbHNfcGF5bG9hZF9jb2RlYwoIYXZybwhjb2RlBAAIdHlwZQoqbGVkZ2VyLmxpbWl0X2V4Y2VlZGVkDmRldGFpbHMKIHd3SGlvejMvVllBaU53UU8KY2xhc3MKTmR1cmFibGVfd29ya2Zsb3cuZXJyb3JzLkFjdGl2aXR5RmFpbHVyZQA="
+          },
+          "payload_codec": "avro",
+          "queue": "causes-pp1-act",
+          "started_at": "2026-12-12T15:47:36.222Z"
+        },
+        "activity_attempt_id": "01M9NF0CMYK7QDCHW0R3Z8250W",
+        "attempt_number": 2,
+        "task": {
+          "id": "01M9NF0CMVGY9SDFXRAJVWCPZX",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-12T15:47:36.219Z",
+          "leased_at": "2026-12-12T15:47:36.222Z",
+          "lease_owner": "py-worker-d5fad0f5",
+          "lease_expires_at": "2026-12-12T15:52:36.222Z",
+          "attempt_count": 2,
+          "queue": "causes-pp1-act",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "sequence": 7,
+      "event_type": "ActivityFailed",
+      "timestamp": "2026-12-12T15:47:36.233000Z",
+      "principal": null,
+      "payload": {
+        "activity_execution_id": "01M9NF0CM30ATCASJE9TBHESRE",
+        "activity_type": "conformance.failure.causes.activity",
+        "activity_class": "conformance.failure.causes.activity",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9NF0CM30ATCASJE9TBHESRE",
+          "idempotency_key": "01M9NF0CM30ATCASJE9TBHESRE",
+          "sequence": 1,
+          "type": "conformance.failure.causes.activity",
+          "class": "conformance.failure.causes.activity",
+          "local_activity": false,
+          "activity_type": "conformance.failure.causes.activity",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCDgAA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 3,
+            "backoff_seconds": [
+              0
+            ],
+            "non_retryable_error_types": [
+              "ledger.storage_busy"
+            ],
+            "start_to_close_timeout": 10,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "failed",
+          "attempt_count": 2,
+          "closed_at": "2026-12-12T15:47:36.233Z",
+          "attempt_id": "01M9NF0CMYK7QDCHW0R3Z8250W",
+          "exception": {
+            "non_retryable": true,
+            "type": "ledger.limit_exceeded",
+            "message": "The ledger limit was exceeded",
+            "code": 0,
+            "details": "wwHioz3/VYAiNwQO",
+            "details_payload_codec": "avro"
+          },
+          "payload_codec": "avro",
+          "queue": "causes-pp1-act",
+          "started_at": "2026-12-12T15:47:36.222Z"
+        },
+        "activity_attempt_id": "01M9NF0CMYK7QDCHW0R3Z8250W",
+        "attempt_number": 2,
+        "failure_id": "01M9NF0CN9C8QD1696XNYQKNCR",
+        "failure_category": "activity",
+        "non_retryable": true,
+        "exception_type": "ledger.limit_exceeded",
+        "exception_class": "durable_workflow.errors.ActivityFailure",
+        "message": "The ledger limit was exceeded",
+        "code": 0,
+        "exception": {
+          "type": "ledger.limit_exceeded",
+          "message": "The ledger limit was exceeded",
+          "code": 0,
+          "non_retryable": true,
+          "details": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwQO"
+          },
+          "details_payload_codec": "avro",
+          "causes": [
+            {
+              "type": "ledger.storage_busy",
+              "message": "Storage busy at \"café/账本\"."
+            },
+            {
+              "type": "ledger.connection_reset",
+              "message": "Connection reset at worker\\pool.\nRetry later."
+            }
+          ]
+        },
+        "task": {
+          "id": "01M9NF0CMVGY9SDFXRAJVWCPZX",
+          "type": "activity",
+          "status": "leased",
+          "available_at": "2026-12-12T15:47:36.219Z",
+          "leased_at": "2026-12-12T15:47:36.222Z",
+          "lease_owner": "py-worker-d5fad0f5",
+          "lease_expires_at": "2026-12-12T15:52:36.227Z",
+          "attempt_count": 2,
+          "repair_count": 0,
+          "queue": "causes-pp1-act",
+          "connection": "sqlite"
+        }
+      },
+      "failure_type": "ledger.limit_exceeded"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "exception_type": "ledger.limit_exceeded",
+          "message": "The ledger limit was exceeded",
+          "non_retryable": true,
+          "details_value": 7,
+          "causes": [
+            {
+              "type": "ledger.storage_busy",
+              "message": "Storage busy at \"café/账本\"."
+            },
+            {
+              "type": "ledger.connection_reset",
+              "message": "Connection reset at worker\\pool.\nRetry later."
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
