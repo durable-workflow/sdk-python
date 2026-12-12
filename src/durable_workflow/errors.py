@@ -384,6 +384,50 @@ class ServerError(DurableWorkflowError):
         )
 
 
+ACTIVITY_FAILURE_CAUSES_INVALID = "invalid_activity_failure_causes"
+ACTIVITY_FAILURE_CAUSES_READER_UNAVAILABLE = "activity_failure_causes_reader_unavailable"
+ACTIVITY_FAILURE_CAUSES_READER_REQUIRED = "activity_failure_causes_reader_required"
+HISTORY_EXPORT_PORTABLE_ENVELOPE_REQUIRED = "history_export_portable_envelope_required"
+
+
+class ActivityFailureCausesRefused(ServerError):
+    """The Server refused an activity failure report because of its ``causes``.
+
+    Raised for HTTP 422 ``invalid_activity_failure_causes`` (the list broke a
+    v1 rule, which is a bug in the producer) and HTTP 409
+    ``activity_failure_causes_reader_unavailable`` (a workflow worker on the
+    run's queue cannot read causes yet). In both cases the Server recorded
+    nothing, so the same failure can be reported again without ``causes``.
+    Workers do that automatically. :attr:`rule` and :attr:`path` name the
+    refused rule and its structural location for a 422 and are ``None``
+    otherwise. The Server never echoes cause text.
+    """
+
+    def __init__(self, status: int, body: object) -> None:
+        super().__init__(status, body)
+        rule = body.get("rule") if isinstance(body, dict) else None
+        path = body.get("path") if isinstance(body, dict) else None
+        self.rule: str | None = rule if isinstance(rule, str) else None
+        self.path: str | None = path if isinstance(path, str) else None
+
+
+class ActivityFailureCauseReaderRequired(ServerError):
+    """HTTP 409 ``activity_failure_causes_reader_required`` on a workflow history page.
+
+    The run retains activity failure causes and the Server does not consider
+    this worker's current registration a cause reader. The worker abandons
+    the workflow task instead of reading the page again.
+    """
+
+
+class PortableHistoryExportRequired(ServerError):
+    """HTTP 409 ``history_export_portable_envelope_required`` on a bundle export.
+
+    The run retains activity failure causes, which only the portable history
+    envelope carries. Use :meth:`~durable_workflow.Client.export_portable_history`.
+    """
+
+
 class ActivityHeartbeatUnavailable(ServerError):
     """An activity heartbeat could not reach the Server because of a transient outage.
 
@@ -1169,6 +1213,34 @@ class ActivityFailureCause:
     message: str
 
 
+class FailureCause(DurableWorkflowError):
+    """A portable, application-authored cause of an activity failure.
+
+    Chain it below an :class:`ActivityFailure` with ``raise ... from`` (or
+    ``cause=``) to report an ordered cause list with a remote activity
+    failure. A receiving workflow in any SDK reads it from
+    :attr:`ActivityFailed.causes`, immediate cause first. Only the
+    ``failure_type`` and ``message`` are sent; the class, traceback and source
+    location stay local. A cause is descriptive: it never changes the reported
+    type, ``non_retryable`` flag, details or retry decision, and it is not a
+    classified failure.
+
+    The worker sends causes only when the Server advertises the v1
+    ``activity_failure_cause_chain`` capability. The list is the explicit
+    ``__cause__`` chain below the reported failure and ends at the first link
+    that is not a ``FailureCause``. See the SDK reference for the bounds.
+    """
+
+    def __init__(self, failure_type: str, message: str, *, cause: BaseException | None = None) -> None:
+        if not isinstance(failure_type, str) or not isinstance(message, str):
+            raise TypeError("failure cause type and message must be strings")
+        super().__init__(message)
+        self.failure_type = failure_type
+        self.message = message
+        if cause is not None:
+            self.__cause__ = cause
+
+
 class ActivityFailed(DurableWorkflowError):
     """An activity finished in the ``failed`` state.
 
@@ -1774,6 +1846,12 @@ def _raise_for_status(
         raise ServerError(status, body)
 
     if status == 409:
+        if reason == ACTIVITY_FAILURE_CAUSES_READER_UNAVAILABLE:
+            raise ActivityFailureCausesRefused(status, body)
+        if reason == ACTIVITY_FAILURE_CAUSES_READER_REQUIRED:
+            raise ActivityFailureCauseReaderRequired(status, body)
+        if reason == HISTORY_EXPORT_PORTABLE_ENVELOPE_REQUIRED:
+            raise PortableHistoryExportRequired(status, body)
         if reason == "schedule_already_exists":
             raise ScheduleAlreadyExists(context)
         if reason == "activity_already_started":
@@ -1830,6 +1908,8 @@ def _raise_for_status(
         raise ServerError(status, body)
 
     if status == 422:
+        if reason == ACTIVITY_FAILURE_CAUSES_INVALID:
+            raise ActivityFailureCausesRefused(status, body)
         if reason == "update_validator_rejected":
             errors = body.get("validation_errors") if isinstance(body, dict) else None
             raise UpdateRejected(

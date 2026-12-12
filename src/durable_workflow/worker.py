@@ -84,9 +84,14 @@ from ._activity_process import (
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import (
+    CAUSE_READER_CAPABILITY,
     REQUEST_BYTES,
+    CauseChainBounds,
+    bounded_failure_causes,
+    cause_chain_bounds,
     classify_activity_failure,
     exception_message,
+    failure_cause_candidates,
     failure_stack_trace,
     normalize_local_failure,
     protected_decoder_text,
@@ -133,8 +138,11 @@ from .client import (
     _worker_poll_http_timeout,
 )
 from .errors import (
+    ACTIVITY_FAILURE_CAUSES_INVALID,
     ActivityCancelled,
     ActivityFailed,
+    ActivityFailureCauseReaderRequired,
+    ActivityFailureCausesRefused,
     ActivityWorkerLost,
     AvroNotInstalledError,
     ContinueAsNewTargetUnsupported,
@@ -366,6 +374,14 @@ def _protected_diagnostics_scope(method: Callable[..., Awaitable[_R]]) -> Callab
             return await method(self, *args, **kwargs)
 
     return wrapper
+
+
+def _cause_reader_required(task: Mapping[str, Any]) -> LocalActivityExecutionAborted:
+    """Fatal to the task: Server refused a history page that retains causes (server#1477)."""
+    log.error("workflow task %s: Server refused its history because the run retains activity failure causes "
+              "and this worker's registration is not a cause reader; abandoning the task",
+              task.get("task_id"))
+    return LocalActivityExecutionAborted("history requires the activity failure cause reader")
 
 
 class _RemoteActivityApplicationFailure(Exception):
@@ -1911,6 +1927,7 @@ class Worker:
         self._deregistration_fenced = False
         self._continue_as_new_target_build_supported = False
         self._sticky_history_suffix_supported = False
+        self._failure_cause_bounds: CauseChainBounds | None = None
         self._registration_token: str | None = None
         self._registration_worker_id: str | None = None
         self._registration_namespace: object = None
@@ -2225,6 +2242,10 @@ class Worker:
         # This worker proves its lease requests with its registration token
         # when the server advertises support.
         capabilities.append(LEASE_REGISTRATION_TOKEN_CAPABILITY)
+        if self.workflows:
+            # Workflow replay keeps exception.causes on retained activity
+            # failures and exposes them as ActivityFailed.causes (server#1477).
+            capabilities.append(CAUSE_READER_CAPABILITY)
         capabilities.extend(
             capability for capability in self.capabilities
             if capability not in {
@@ -2351,6 +2372,11 @@ class Worker:
             ack, self.worker_id, getattr(self.client, "namespace", None), self.task_queue,
         )
         lease_token_supported = _server_supports_lease_registration_token(ack)
+        # Producers send failure.causes only under the advertised v1 descriptor.
+        ack_capabilities = ack.get("server_capabilities") if isinstance(ack, Mapping) else None
+        self._failure_cause_bounds = cause_chain_bounds(
+            ack_capabilities if isinstance(ack_capabilities, Mapping) else server_capabilities,
+        )
         if self._deregistration_fenced or staged_confirmed or lease_token_supported:
             token = ack.get("registration_token") if isinstance(ack, dict) else None
             if (
@@ -2575,9 +2601,12 @@ class Worker:
                 else:
                     prefix = cached[0]
                     self._sticky_cache.record_replay(hit=True)
-            snapshot = await self.client.tracked_workflow_task_history(
-                task, cached_prefix=prefix, refresh_page_token=first_page_token,
-            )
+            try:
+                snapshot = await self.client.tracked_workflow_task_history(
+                    task, cached_prefix=prefix, refresh_page_token=first_page_token,
+                )
+            except ActivityFailureCauseReaderRequired as error:
+                raise _cause_reader_required(task) from error
             task["_tracked_turn_history"] = snapshot
             return list(snapshot.events)
         if first_page_token is not None:
@@ -2682,10 +2711,13 @@ class Worker:
             if not isinstance(token, str) or not token or token in seen:
                 raise LocalActivityExecutionAborted("workflow history paging did not advance its opaque token")
             seen.add(token)
-            page = await self.client.workflow_task_history(
-                task_id=task["task_id"], next_history_page_token=token,
-                lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-            )
+            try:
+                page = await self.client.workflow_task_history(
+                    task_id=task["task_id"], next_history_page_token=token,
+                    lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
+                )
+            except ActivityFailureCauseReaderRequired as error:
+                raise _cause_reader_required(task) from error
             if not isinstance(page, Mapping) or not isinstance(page.get("history_events"), list):
                 raise LocalActivityExecutionAborted("workflow history page was not acknowledged")
             if any(not isinstance(event, dict) for event in page["history_events"]):
@@ -4717,6 +4749,7 @@ class Worker:
                 )
                 if details is not None:
                     reported["details"] = details
+                reported["causes"] = bounded_failure_causes(failure.causes, self._failure_cause_bounds)
             await self._report_activity_task_failure(
                 task_id, attempt_id, "remote activity failure",
                 message="activity cancelled" if failure.cancelled else failure.message,
@@ -4819,6 +4852,7 @@ class Worker:
             failure_type=classification.failure_type,
             failure_class=_exception_class_name(error), failure_code=_exception_code(error),
             stack_trace=failure_stack_trace(error),
+            causes=bounded_failure_causes(failure_cause_candidates(classification.source), self._failure_cause_bounds),
             **failure,
         )
         return "failed_non_retryable" if non_retryable else "failed"
@@ -5015,12 +5049,30 @@ class Worker:
                     "; resending once re-encoded" if changed else "")
         return changed
 
-    async def _report_activity_task_failure(self, task_id: str, attempt_id: str,
-                                            context: str, **failure: Any) -> None:
+    async def _report_activity_task_failure(self, task_id: str, attempt_id: str, context: str, *,
+                                            causes: list[dict[str, str]] | None = None, **failure: Any) -> None:
+        def publish(listed: list[dict[str, str]] | None) -> Callable[[], Awaitable[Any]]:
+            report: dict[str, Any] = {**failure, "causes": listed} if listed else failure
+            return lambda: self.client.fail_activity_task(
+                task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id, **report,
+            )
+
         try:
-            await self._deliver_activity_outcome(task_id, attempt_id, "failed", lambda: self.client.fail_activity_task(
-                task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id, **failure,
-            ))
+            try:
+                await self._deliver_activity_outcome(task_id, attempt_id, "failed", publish(causes))
+            except ActivityFailureCausesRefused as refusal:
+                if not causes:
+                    raise
+                # Server recorded nothing. Retry classification never depends
+                # on causes, so the same failure is reported once without them.
+                if refusal.reason() == ACTIVITY_FAILURE_CAUSES_INVALID:
+                    log.error("activity task %s: Server refused the failure causes (rule %s at %s), a bug in "
+                              "this worker's encoding; reporting the failure without causes",
+                              task_id, refusal.rule, refusal.path)
+                else:
+                    log.warning("activity task %s: no cause reader is registered for the workflow; "
+                                "reporting the failure without causes", task_id)
+                await self._deliver_activity_outcome(task_id, attempt_id, "failed", publish(None))
         except Exception as error:
             if _run_closed_refusal(error):
                 log.info("%s for activity task %s not recorded: its workflow run closed", context, task_id)

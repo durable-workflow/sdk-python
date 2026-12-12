@@ -26,7 +26,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import serializer
-from ._failure_reporting import classify_activity_failure, exception_message, protected_decoder_text
+from ._failure_reporting import (
+    classify_activity_failure,
+    exception_message,
+    failure_cause_candidates,
+    protected_decoder_text,
+)
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .errors import ActivityCancelled
@@ -106,6 +111,8 @@ class CallbackFailure:
     cancelled: bool = False
     details: Any = None
     details_unencodable: bool = False
+    # Unbounded portable causes below the reported failure; the parent bounds them.
+    causes: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,6 +215,7 @@ def _callback(directory: str, channel: socket.socket) -> None:
                     non_retryable=classification.non_retryable,
                     cancelled=isinstance(error, ActivityCancelled),
                     details=details, details_unencodable=details_unencodable,
+                    causes=failure_cause_candidates(classification.source),
                 )))
     finally:
         channel.close()

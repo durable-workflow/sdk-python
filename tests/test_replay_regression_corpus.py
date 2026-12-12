@@ -13,7 +13,16 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from durable_workflow import CancellationContext, Replayer, Worker, activity, serializer, workflow
+from durable_workflow import (
+    ActivityFailed,
+    ActivityRetryPolicy,
+    CancellationContext,
+    Replayer,
+    Worker,
+    activity,
+    serializer,
+    workflow,
+)
 from durable_workflow._history_export import PORTABLE_BUNDLE_SCHEMA
 from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution, WorkflowStreamAppendItem
 from durable_workflow.errors import (
@@ -581,6 +590,65 @@ WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
+@workflow.defn(name="conformance.failure.causes.workflow")
+class ObserveFailureCauses:
+    """The cross-SDK cause adapter's workflow (scripts/conformance/activity_failure_causes)."""
+
+    def run(self, ctx: WorkflowContext, request: dict[str, str]):  # type: ignore[no-untyped-def]
+        try:
+            yield ctx.schedule_activity(
+                "conformance.failure.causes.activity", [{}], queue=request["activity_queue"],
+                retry_policy=ActivityRetryPolicy(
+                    max_attempts=3, backoff_seconds=[0], non_retryable_error_types=["ledger.storage_busy"],
+                ),
+                start_to_close_timeout=10,
+            )
+        except ActivityFailed as failure:
+            payload = failure.exception_payload or {}
+            details = serializer.decode_envelope(payload.get("details"), codec=payload.get("details_payload_codec"))
+            return {
+                "exception_type": failure.exception_type, "message": str(failure),
+                "non_retryable": failure.non_retryable, "details_value": details,
+                "causes": [{"type": cause.failure_type, "message": cause.message} for cause in failure.causes],
+            }
+        raise AssertionError("the conformance activity unexpectedly succeeded")
+
+
+WORKFLOW_TYPES["conformance.failure.causes.workflow"] = ObserveFailureCauses
+
+
+def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:
+    """Replay a captured worker history on a live claim and cold; both must decide the same."""
+    workflow_doc = fixture["workflow"]
+    workflow_cls = WORKFLOW_TYPES[workflow_doc["type"]]
+    history = fixture["history"]
+
+    async def claim() -> list[dict[str, Any]]:
+        client = AsyncMock(spec=Client)
+        worker = Worker(client, task_queue="regression-corpus", workflows=[workflow_cls])
+        commands = await worker._run_workflow_task({
+            "task_id": "workflow-task", "workflow_type": workflow_doc["type"], "workflow_task_attempt": 1,
+            "workflow_id": workflow_doc["workflow_id"], "run_id": workflow_doc["run_id"],
+            "history_events": deepcopy(history), "payload_codec": workflow_doc["payload_codec"],
+            "arguments": serializer.envelope(workflow_doc["input"], codec=workflow_doc["payload_codec"]),
+        })
+        assert commands is not None
+        decoded = _decode_envelopes(commands)
+        assert isinstance(decoded, list)
+        return decoded
+
+    commands = asyncio.run(claim())
+    cold = Replayer(workflows=[workflow_cls]).replay(
+        deepcopy(history), workflow_doc["input"], workflow_type=workflow_doc["type"],
+        workflow_id=workflow_doc["workflow_id"], run_id=workflow_doc["run_id"],
+        payload_codec=workflow_doc["payload_codec"],
+    )
+    cold_documents = _command_documents(cold.commands)
+    assert [command["result"] for command in cold_documents] == [command["result"] for command in commands]
+    _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+    return commands
+
+
 # Immutable evidence whose recorded expectation was the sdk-python#338 defect:
 # replay sent an already-scheduled group again, which Server refuses. The files
 # stay unchanged. Each one's history replays under the named fixture instead,
@@ -1013,6 +1081,9 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     assert isinstance(history, list)
     if "history" in fixture:
         assert history
+
+    if fixture.get("live_worker_claim") is True:
+        return _execute_live_worker_claim(fixture)
 
     tracked = fixture.get("tracked_claim")
     if isinstance(tracked, dict):
