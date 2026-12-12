@@ -67,6 +67,7 @@ from tests.test_golden_history_replay import (
     GoldenTimeoutWaitWorkflow,
     GoldenVersionMarkerWorkflow,
 )
+from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
 from tests.test_ordered_condition_input import Approval as OrderedConditionApproval
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
 from tests.test_parallel_group_boundaries import GroupAfterSelectionWithCancellation
@@ -471,6 +472,7 @@ class BlankFailureWorkflow:
 
 WORKFLOWS = [
     ReorderedWorkflow,
+    NativeExportTwoArguments,
     CoalescingRefresh,
     ScheduleOriginWindowWorkflow,
     ExternalSignalSenderWorkflow,
