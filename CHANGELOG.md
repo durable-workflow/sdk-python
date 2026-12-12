@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.45.0]
+
+Portable activity failure causes (server#1477). Sending them needs Native
+Server 3.54.0 or later with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` on. Roll out
+in this order: upgrade every workflow worker of the queue to a reader such as
+this release, then turn the setting on, then release activity workers that
+send causes. Against a Server that does not advertise the descriptor,
+activity workers send no causes.
+
 ### Added
 
 - Portable activity failure causes on live workers (server#1477). Workflow
