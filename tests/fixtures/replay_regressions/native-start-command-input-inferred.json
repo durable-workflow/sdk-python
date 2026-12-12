@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "native-start-command-input-inferred",
+  "protocol_version": "1.20",
+  "bindings": ["python"],
+  "description": "Native records the start arguments on the WorkflowStarted event's accepted start command (command.payload), not as input. Replay without an explicit start input infers it from there (sdk-python#446).",
+  "workflow": {"type": "golden.single-activity", "input": null, "payload_codec": "avro"},
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {
+        "workflow_type": "golden.single-activity",
+        "outcome": "started_new",
+        "command": {
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "payload_codec": "avro",
+          "payload": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCCgZBZGEA"},
+          "status": "accepted",
+          "outcome": "started_new"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "golden.single-activity",
+        "workflow_class": "golden.single-activity",
+        "command": {
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "payload_codec": "avro",
+          "payload": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCCgZBZGEA"},
+          "status": "accepted",
+          "outcome": "started_new"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {"type": "schedule_activity", "activity_type": "golden.greet", "arguments": ["Ada"]}
+    ]
+  }
+}
