@@ -4162,7 +4162,8 @@ def _start_input_from_history(
     protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     for event in events:
-        if event.get("event_type") != "WorkflowStarted":
+        # The /history event list keys the type as event_type; a schema-2 export keys it as type.
+        if _history_event_type(event) != "WorkflowStarted":
             continue
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):

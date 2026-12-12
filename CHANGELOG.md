@@ -11,11 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `Replayer.replay()` infers the start input from a Native
-  `WorkflowStarted` event. Native records the start arguments on the
-  accepted start command (`payload.command.payload`), so replaying a Native
-  run's history without `start_input=` failed with
-  `WorkflowEntryArgumentsMismatchError` for any workflow that takes arguments
-  (sdk-python#446).
+  `WorkflowStarted` event, both in the `get_history()` event list and in a
+  schema-2 `export_history()` export. Native records the start arguments on
+  the accepted start command (`payload.command.payload`), and an export names
+  each event's type in `type` rather than `event_type`. Replaying either one
+  without `start_input=` failed with `WorkflowEntryArgumentsMismatchError` for
+  any workflow that takes arguments (sdk-python#446).
 
 ## [2.44.0]
 

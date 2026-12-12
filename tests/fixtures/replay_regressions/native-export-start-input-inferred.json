@@ -1,0 +1,318 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "native-export-start-input-inferred",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "A Native 3.53.0 schema-2 history export names each event's type in `type`, not `event_type`. Replay without an explicit start input infers the two start arguments from the export's WorkflowStarted start command (sdk-python#446). The history is the unmodified history_events list of tests/fixtures/history_bundles/native_export/two-arguments-completed.json.",
+  "workflow": {
+    "type": "native-export.two-arguments",
+    "input": null,
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01M9MW5QZYDMMME9TG33S3YPET",
+      "sequence": 1,
+      "type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+      "recorded_at": "2026-12-12T10:18:28.734000Z",
+      "payload": {
+        "workflow_instance_id": "native-export-two-arguments",
+        "workflow_run_id": "01M9MW5QZVYQSXTFETBYZ30VGA",
+        "workflow_type": "native-export.two-arguments",
+        "workflow_class": "native-export.two-arguments",
+        "workflow_command_id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9MW5QZVYQSXTFETBYZ30VGA",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgZBZGEEBgA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:01c158269fe75f695088220191097acfefc02cfe101757a7066ddd63372e093f",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-12T10:18:28.731000Z",
+          "applied_at": "2026-12-12T10:18:28.731000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9MW5R01FXZBNF14KV86A4A2",
+      "sequence": 2,
+      "type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+      "recorded_at": "2026-12-12T10:18:28.737000Z",
+      "payload": {
+        "workflow_instance_id": "native-export-two-arguments",
+        "workflow_run_id": "01M9MW5QZVYQSXTFETBYZ30VGA",
+        "workflow_type": "native-export.two-arguments",
+        "workflow_class": "native-export.two-arguments",
+        "workflow_command_id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+        "command": {
+          "id": "01M9MW5QZVYQSXTFETBYZ30VGB",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9MW5QZVYQSXTFETBYZ30VGA",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgZBZGEEBgA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:01c158269fe75f695088220191097acfefc02cfe101757a7066ddd63372e093f",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-12T10:18:28.731000Z",
+          "applied_at": "2026-12-12T10:18:28.731000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9MW5R3YHGHCSNMXY54ER53S",
+      "sequence": 3,
+      "type": "ActivityScheduled",
+      "workflow_task_id": "01M9MW5R02EBZ4HKNB18W4DB45",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-12T10:18:28.861000Z",
+      "payload": {
+        "activity_execution_id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+        "activity_type": "native-export.greet",
+        "activity_class": "native-export.greet",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "idempotency_key": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "sequence": 1,
+          "type": "native-export.greet",
+          "class": "native-export.greet",
+          "local_activity": false,
+          "activity_type": "native-export.greet",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgZBZGEEBgA="
+          },
+          "queue": "native-export",
+          "status": "pending",
+          "attempt_count": 0,
+          "closed_at": null,
+          "attempt_id": null,
+          "exception": null,
+          "payload_codec": "avro",
+          "namespace_start_to_close_timeout_seconds": 3600
+        },
+        "task": {
+          "id": "01M9MW5R02EBZ4HKNB18W4DB45",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "native-export",
+          "connection": "sqlite",
+          "available_at": "2026-12-12T10:18:28.738000Z",
+          "leased_at": "2026-12-12T10:18:28.822000Z",
+          "lease_expires_at": "2026-12-12T10:18:38.822000Z",
+          "last_dispatch_attempt_at": "2026-12-12T10:18:28.738000Z",
+          "last_dispatched_at": "2026-12-12T10:18:28.738000Z",
+          "lease_owner": "py-worker-24d5373e"
+        }
+      }
+    },
+    {
+      "id": "01M9MW5R4G38P6T5QAD0024583",
+      "sequence": 4,
+      "type": "ActivityStarted",
+      "workflow_task_id": "01M9MW5R3YHGHCSNMXY54ER53T",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-12T10:18:28.878000Z",
+      "payload": {
+        "activity_execution_id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+        "activity_type": "native-export.greet",
+        "activity_class": "native-export.greet",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "idempotency_key": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "sequence": 1,
+          "type": "native-export.greet",
+          "class": "native-export.greet",
+          "local_activity": false,
+          "activity_type": "native-export.greet",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgZBZGEEBgA="
+          },
+          "started_at": "2026-12-12T10:18:28.878Z",
+          "status": "running",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01M9MW5R4EAZWQ2Y3ZVG5TZ6JP",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "native-export"
+        },
+        "activity_attempt_id": "01M9MW5R4EAZWQ2Y3ZVG5TZ6JP",
+        "attempt_number": 1,
+        "task": {
+          "id": "01M9MW5R3YHGHCSNMXY54ER53T",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-12T10:18:28.862Z",
+          "leased_at": "2026-12-12T10:18:28.878Z",
+          "lease_owner": "py-worker-24d5373e",
+          "lease_expires_at": "2026-12-12T10:23:28.878Z",
+          "attempt_count": 1,
+          "queue": "native-export",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01M9MW5R5J8G4Y282FRRMP7EKA",
+      "sequence": 5,
+      "type": "ActivityCompleted",
+      "workflow_task_id": "01M9MW5R3YHGHCSNMXY54ER53T",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-12T10:18:28.914000Z",
+      "payload": {
+        "activity_execution_id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+        "activity_type": "native-export.greet",
+        "activity_class": "native-export.greet",
+        "sequence": 1,
+        "activity": {
+          "id": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "idempotency_key": "01M9MW5R3WFVYVJ5DC54CNVKVY",
+          "sequence": 1,
+          "type": "native-export.greet",
+          "class": "native-export.greet",
+          "local_activity": false,
+          "activity_type": "native-export.greet",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgZBZGEEBgA="
+          },
+          "started_at": "2026-12-12T10:18:28.878Z",
+          "status": "completed",
+          "attempt_count": 1,
+          "closed_at": "2026-12-12T10:18:28.914Z",
+          "attempt_id": "01M9MW5R4EAZWQ2Y3ZVG5TZ6JP",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "native-export"
+        },
+        "activity_attempt_id": "01M9MW5R4EAZWQ2Y3ZVG5TZ6JP",
+        "attempt_number": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoaaGVsbG8sIEFkYSB4Mw=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01M9MW5R3YHGHCSNMXY54ER53T",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-12T10:18:28.862Z",
+          "leased_at": "2026-12-12T10:18:28.878Z",
+          "lease_owner": "py-worker-24d5373e",
+          "lease_expires_at": "2026-12-12T10:23:28.903Z",
+          "attempt_count": 1,
+          "queue": "native-export",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01M9MW5R6JHB6KJQ7X6R881XFF",
+      "sequence": 6,
+      "type": "WorkflowCompleted",
+      "workflow_task_id": "01M9MW5R5MVC2RQE2WWJP3N16K",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-12T10:18:28.946000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoaaGVsbG8sIEFkYSB4Mw=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01M9MW5R5MVC2RQE2WWJP3N16K",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "native-export",
+          "connection": "sqlite",
+          "available_at": "2026-12-12T10:18:28.916000Z",
+          "leased_at": "2026-12-12T10:18:28.927000Z",
+          "lease_expires_at": "2026-12-12T10:18:38.927000Z",
+          "last_dispatch_attempt_at": "2026-12-12T10:18:28.916000Z",
+          "last_dispatched_at": "2026-12-12T10:18:28.916000Z",
+          "lease_owner": "py-worker-24d5373e"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": "hello, Ada x3"
+      }
+    ]
+  }
+}
