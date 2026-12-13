@@ -1707,25 +1707,26 @@ is a workflow compatibility change.
 
 Binary Avro stays the default. With `Client(..., avro_json=True)` the client
 may send a payload as Avro JSON, `{"codec": "avro-json", "value": ...}`, which
-Native Server 3.53.0 and later can admit route by route (server#1598). A
-`Worker` uses its client's setting.
+Native Server admits route by route from 3.53.0 on (server#1598). A `Worker`
+uses its client's setting.
 
 ```python
 client = Client("http://server:8080", token="operator-token", avro_json=True)
 ```
 
 The client sends Avro JSON only where the Server switch for that route is on,
-which `GET /api/cluster/info` advertises under `capabilities`:
+which `GET /api/cluster/info` advertises under `capabilities`. The last
+column is the first Native release with that switch:
 
-| Route and member | Discovery member |
-| --- | --- |
-| `signal_workflow` without `run_id`: `input` | `avro_json_signal_input_v1` |
-| `signal_workflow` with `run_id`: `input` | `avro_json_selected_run_signal_input_v1` |
-| `signal_with_start`: `signal_input` only | `avro_json_signal_with_start_input_v1` |
-| `update_workflow`: `input` | `avro_json_update_input_v1` |
-| `append_message_stream`: `input` | `avro_json_message_stream_input_v1` |
-| Activity complete, fail and heartbeat: `result`, `failure.details`, a binary heartbeat `details` envelope | `avro_json_activity_worker_input_v1` |
-| Workflow-task completion commands, query-task `result_envelope` | `avro_json_workflow_worker_input_v1` |
+| Route and member | Discovery member | Native Server |
+| --- | --- | --- |
+| `signal_workflow` without `run_id`: `input` | `avro_json_signal_input_v1` | 3.53.0 |
+| `signal_workflow` with `run_id`: `input` | `avro_json_selected_run_signal_input_v1` | 3.54.0 |
+| `signal_with_start`: `signal_input` only | `avro_json_signal_with_start_input_v1` | 3.54.0 |
+| `update_workflow`: `input` | `avro_json_update_input_v1` | 3.56.0 |
+| `append_message_stream`: `input` | `avro_json_message_stream_input_v1` | 3.56.0 |
+| Activity complete, fail and heartbeat: `result`, `failure.details`, a binary heartbeat `details` envelope | `avro_json_activity_worker_input_v1` | 3.55.0 |
+| Workflow-task completion commands, query-task `result_envelope` | `avro_json_workflow_worker_input_v1` | 3.55.0 |
 
 Everything else stays binary Avro: start input (including the start `input`
 of `signal_with_start`), query arguments, schedules, run-scoped stream items,
@@ -1745,7 +1746,8 @@ other refusal is raised as before.
 
 A workflow worker also asks for Avro JSON workflow-task responses when the
 Server advertises `worker_protocol.server_capabilities.avro_json_workflow_task_responses_v1`
-(the Server's `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`). It registers
+(the Server's `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`, Native 3.55.0
+and later). It registers
 `avro_json_workflow_task_responses_v1` and sends its `registration_token` on
 polls, history pages and completions. The client turns every Avro JSON payload
 in an answer back into canonical binary before any SDK code reads it, so
