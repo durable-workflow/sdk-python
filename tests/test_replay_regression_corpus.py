@@ -29,6 +29,7 @@ from durable_workflow.errors import (
     DurableWorkflowError,
     NonDeterministicReplayError,
     PayloadTypeMismatch,
+    UnsupportedSdkBehaviorFlag,
     WorkflowCancelled,
     WorkflowPayloadDecodeError,
 )
@@ -592,6 +593,22 @@ WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 WORKFLOW_TYPES["tests.nexus.durable-wait"] = DurableNexusCaller
 WORKFLOW_TYPES["tests.nexus.gate.fallback"] = FallbackCaller
+
+
+BEHAVIOR_FLAG_TIMER_RUNS: list[None] = []
+
+
+@workflow.defn(name="tests.behavior-flags.timer")
+class BehaviorFlagTimer:
+    """The two-turn workflow the SDK behaviour flag fixtures were recorded with (sdk-python#516)."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        BEHAVIOR_FLAG_TIMER_RUNS.append(None)
+        yield ctx.start_timer(1)
+        return "done"
+
+
+WORKFLOW_TYPES["tests.behavior-flags.timer"] = BehaviorFlagTimer
 
 
 @workflow.defn(name="conformance.failure.causes.workflow")
@@ -1373,6 +1390,16 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         if expected_replay_error.get("type") == "LocalActivityExecutionAborted":
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
+            return
+        if expected_replay_error.get("type") == "UnsupportedSdkBehaviorFlag":
+            # Refused before any workflow code runs (sdk-python#516).
+            runs = len(BEHAVIOR_FLAG_TIMER_RUNS)
+            with pytest.raises(UnsupportedSdkBehaviorFlag, match=message) as unsupported:
+                _execute_fixture(fixture)
+            assert len(BEHAVIOR_FLAG_TIMER_RUNS) == runs
+            assert unsupported.value.reason == "unsupported_sdk_behavior_flag"
+            assert unsupported.value.flag_id == expected_replay_error["flag_id"]
+            assert unsupported.value.turn_sequence == expected_replay_error["turn_sequence"]
             return
         if expected_replay_error.get("type") == "PayloadTypeMismatch":
             with pytest.raises(PayloadTypeMismatch, match=message) as mismatch:

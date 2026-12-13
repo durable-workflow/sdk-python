@@ -7469,6 +7469,33 @@ class Client:
             and (kind != "workflow" or receipt.get("run_id") == run_id)
         )
 
+    async def _release_unsupported_sdk_behavior_flag(
+        self, *, task_id: str, lease_owner: str, attempt: int, registration_token: str,
+        flag_id: str, turn_sequence: int, run_id: str | None,
+    ) -> bool:
+        """Release a workflow claim whose effective SDK behaviour flag is unknown.
+
+        Worker protocol 1.24 (sdk-python#516). The report carries no
+        ``failure``, so the Server consumes no application retry and keeps
+        the turn for a worker that knows the flag.
+        """
+        receipt = await self._request(
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/fail", worker=True,
+            worker_protocol_version=TURN_PROTOCOL,
+            json={
+                "lease_owner": lease_owner,
+                "workflow_task_attempt": attempt,
+                "registration_token": registration_token,
+                "sdk_behavior_flag_incompatibility": {"flag_id": flag_id, "turn_sequence": turn_sequence},
+            },
+        )
+        return (
+            isinstance(receipt, dict) and receipt.get("task_id") == task_id
+            and receipt.get("run_id") == run_id and receipt.get("workflow_task_attempt") == attempt
+            and receipt.get("outcome") == "released" and receipt.get("recorded") is True
+            and receipt.get("reason") == "unsupported_sdk_behavior_flag"
+        )
+
     async def deliver_workflow_cancellation(
         self,
         *,

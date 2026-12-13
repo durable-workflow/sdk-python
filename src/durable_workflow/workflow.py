@@ -37,7 +37,14 @@ from datetime import datetime, timezone
 from pathlib import PureWindowsPath
 from typing import Any, TypeVar, cast
 
-from . import _condition_input_order, _condition_resolution_clock, _timeout_cleanup, replay_clock, serializer
+from . import (
+    _behavior_flags,
+    _condition_input_order,
+    _condition_resolution_clock,
+    _timeout_cleanup,
+    replay_clock,
+    serializer,
+)
 from ._cancellation_scope import CancellationScopeHistory, scope_identity
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
@@ -2599,6 +2606,10 @@ def _schedule_origin(events: Iterable[Mapping[str, Any]]) -> ScheduleOrigin | No
     return None
 
 
+def _no_behavior_flag(flag_id: str) -> bool:
+    return False
+
+
 class WorkflowContext:
     """Replay-safe helper surface passed to workflow ``run`` methods."""
 
@@ -2646,6 +2657,8 @@ class WorkflowContext:
         self._uuid7_counter = 0
         self._nexus_call_counter = 0
         self._condition_wait_counter = 0
+        # Set by replay over recorded logical turns (sdk-python#516).
+        self._behavior_flag: Callable[[str], bool] = _no_behavior_flag
         self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
@@ -6140,6 +6153,13 @@ def _replay_state(
                 _activity_failure_causes(payload.get("exception"))
     if tracked_turns is not None:
         tracked_turns.check_events(retained_events)
+    elif any(_history_event_type(event) == _behavior_flags.ACTIVATION_EVENT for event in retained_events):
+        # An activation is bound to its logical turn; without the recorded
+        # turns no reader can tell which turns it governs (sdk-python#516).
+        raise NonDeterministicReplayError(
+            0, "recorded workflow turns", [_behavior_flags.ACTIVATION_EVENT],
+            detail="SDK behavior flag history requires recorded workflow turns",
+        )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
     can_author_target = (
         allow_continue_as_new_target_build or recorded_continuation is not None or reconstruction_only
@@ -6464,6 +6484,8 @@ def _replay_state(
     )
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
     ctx._schedule_origin = _schedule_origin(events)
+    if tracked_turns is not None:
+        ctx._behavior_flag = tracked_turns.behavior_flag
     ctx._business_clock = replay_clock.BusinessReplayClock(
         events, workflow_id or "", run_id, sequence_claim=_workflow_sequence,
         entry=replay_clock.entry_instant(replay_clock_entry, run_id),

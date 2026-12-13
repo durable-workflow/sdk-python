@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Workers read recorded SDK behaviour flags (worker protocol 1.24,
+  sdk-python#516), as the Go SDK does. A worker that negotiates logical turns
+  offers the `sdk_behavior_flags_reader` capability when Native advertises
+  it, and registration fails with
+  `sdk_behavior_flags_reader_registration_mismatch` if Native does not
+  acknowledge it. The worker validates each `SdkBehaviorFlagsActivated`
+  record against its logical turn and the claim's
+  `effective_sdk_behavior_flags`. This SDK knows no flags yet. A claim with an
+  effective unknown flag is released (`unsupported_sdk_behavior_flag`) before
+  workflow code runs, queries and update validations are refused with that
+  reason, and `Replayer` raises the new `UnsupportedSdkBehaviorFlag`. Native
+  authoring stays off in release builds until server#1784.
+
 ### Fixed
 
 - A Nexus call (`call_nexus_service`, `start_nexus_operation`) no longer loops
