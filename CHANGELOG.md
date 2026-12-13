@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.47.1]
+
+With `Client(..., avro_json=True)`, a replayed run sees dictionaries in the
+same key order as the first execution again. Users who have not opted in are
+unaffected.
+
 ### Fixed
 
 - With `Client(..., avro_json=True)`, a cold replay could read a dictionary
