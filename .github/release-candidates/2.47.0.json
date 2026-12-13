@@ -1,0 +1,14 @@
+{
+  "schema": "sdk-python.reviewed-release/v1",
+  "version": "2.47.0",
+  "source_commit": "051281248f08d00cce9db83d86b6fab486750105",
+  "source_tree": "167d43601a174a66c1f9be16c286c1bc3f3d4839",
+  "run_id": 49144505253,
+  "run_attempt": 1,
+  "artifact_id": 16688778248,
+  "artifact_sha256": "220ac5ddea97d080b21709bc034c75e96c8135fb89fac8beaa5a49941ecb9c27",
+  "files": {
+    "durable_workflow-2.47.0-py3-none-any.whl": "c57ec311a05c00026037c1b8a5e43c1e8265ef27e800a5145b6b610800ab48bb",
+    "durable_workflow-2.47.0.tar.gz": "c505bac9e3a146796396ee6da40d17aeb040f735c7fcd69e532e49cec89e8cfa"
+  }
+}
