@@ -117,7 +117,7 @@ See [workflow deadlines](docs/sdk-reference.md#workflow-deadlines).
 - Activity retries, timeouts, cancellation, and heartbeats
 - Deterministic parallel work, side effects, version markers, and sagas
 - Replay verification and an in-process workflow test environment
-- Avro payloads, external payload storage, metrics, and interceptors
+- Avro payloads, optional Avro JSON payloads, external payload storage, metrics, and interceptors
 
 See the [capability matrix](https://durable-workflow.com/docs/2.0/capabilities/)
 for the complete cross-SDK contract.

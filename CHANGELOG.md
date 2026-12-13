@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional Avro JSON payloads (server#1598). `Client(..., avro_json=True)`,
+  default `False`, also accepted by the blocking client and
+  `Client.from_env`. The client sends a payload as
+  `{"codec": "avro-json", "value": ...}` only on routes whose Server switch
+  `GET /api/cluster/info` advertises: keyed signals (current and selected
+  run), the `signal_input` of signal-with-start, keyed updates, message-stream
+  appends, activity results, failure details and heartbeat envelopes,
+  workflow-task completion commands and query-task `result_envelope`. Start
+  input, query arguments, schedules, protected payloads and external
+  references stay binary. A `422 unsupported_payload_codec` from an instance
+  with the switch off is resent once as binary under the same key or lease,
+  and the route stays binary until discovery refreshes. A `Worker` on such a
+  client registers `avro_json_workflow_task_responses_v1` when the Server
+  advertises it and sends its registration token on polls, history pages and
+  completions. Every Avro JSON payload in an answer is converted to canonical
+  binary before SDK code reads it, so history and replay stay binary. Strict
+  JSON-only mode is not exposed: SDK workers use the negotiated mode with
+  binary fallback. Activity arguments stay binary until the SDK implements
+  provisional activity delivery.
+
 ## [2.46.0]
 
 A Nexus call no longer loops on a Server that does not run service

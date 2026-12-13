@@ -43,7 +43,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 
 import httpx
 
-from . import _continue_as_new, serializer
+from . import _avro_json_transport, _continue_as_new, serializer
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._cancellation_scope import CancellationScopeOpenReceipt, scope_identity
@@ -2055,6 +2055,14 @@ class ScheduleHandle:
         )
 
 
+def _binary_answer(answer: Any) -> Any:
+    """Normalize every Avro JSON payload in a Server answer to canonical binary."""
+    try:
+        return _avro_json_transport.normalize(answer)
+    except _avro_json_transport.AvroJsonResponseError as error:
+        raise ServerError(200, {"reason": "invalid_avro_json_payload", "message": str(error)}) from error
+
+
 def _request_body_bytes(request: httpx.Request) -> int | None:
     """The encoded body length of a sent request, when it was buffered."""
     try:
@@ -2146,6 +2154,28 @@ class Client:
     ``payload_protection`` binds supported application payloads to this client's
     namespace and logical payload boundary. Metadata such as identifiers, memo,
     and search attributes follows the existing wire protocol.
+
+    ``avro_json`` opts in to Avro JSON payloads (server#1598); it defaults to
+    ``False``, which keeps every payload binary Avro. When enabled, the client
+    sends a payload as ``{"codec": "avro-json", "value": ...}`` only in the
+    members a route admits and only while ``GET /api/cluster/info`` advertises
+    that route's switch: keyed signals (current or selected run), the
+    ``signal_input`` of signal-with-start, keyed updates, message-stream
+    appends, activity results, failure details and heartbeat envelopes, and
+    workflow-task, continuation and query-task completions. Everything else
+    stays binary: start input (including signal-with-start's ``input``),
+    query arguments, schedules, protected payloads, external references and
+    any payload that is not one plain inline Value. If the answering Server
+    refuses the codec with ``422 unsupported_payload_codec`` (a rolling
+    deploy or rollback), the client resends the same request once as binary
+    under the same key or lease, and treats that route as unavailable until
+    `get_cluster_info()` refreshes discovery. A
+    :class:`~durable_workflow.Worker` that uses this client also asks for Avro
+    JSON workflow-task responses when the Server advertises
+    ``avro_json_workflow_task_responses_v1``. Every Avro JSON payload in an
+    answer is converted to canonical binary before the SDK reads it, so
+    history and replay stay binary. Strict JSON-only mode is not exposed: SDK
+    workers use the negotiated mode with binary fallback.
     """
 
     def __init__(
@@ -2170,8 +2200,11 @@ class Client:
         payload_protection: PayloadProtection | None = None,
         telemetry: ExecutionTelemetry | None = None,
         max_response_body_bytes: int = DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        avro_json: bool = False,
     ) -> None:
         _validate_static_credential("token", token)
+        if type(avro_json) is not bool:
+            raise TypeError("avro_json must be a bool")
         _validate_static_credential("control_token", control_token)
         _validate_static_credential("worker_token", worker_token)
         if tls_context is not None:
@@ -2236,6 +2269,13 @@ class Client:
         # worker's lease requests. A worker sets its entry only when the
         # server advertises lease_registration_token.
         self._lease_registration_tokens: dict[str, str] = {}
+        self.avro_json = avro_json
+        # Ingress members a server refused (422 unsupported_payload_codec);
+        # binary until the next discovery refresh.
+        self._avro_json_unavailable: set[str] = set()
+        # Registration tokens, by worker id, of registrations the server
+        # confirmed for Avro JSON workflow-task responses.
+        self._avro_json_response_tokens: dict[str, str] = {}
 
     @classmethod
     def from_env(
@@ -2580,6 +2620,9 @@ class Client:
         request_json = prepare_failure_request(path, json)
         if worker:
             request_json = self._with_lease_credential(method, path, request_json)
+            request_json = _avro_json_transport.with_registration_token(
+                method, path, request_json, self._avro_json_response_tokens,
+            )
         if self._payload_protection is not None:
             if protected_payload_slots:
                 request_json = await self._prepare_protected_payloads(
@@ -2614,6 +2657,9 @@ class Client:
         # Discovery/external payload references may change the known limit or
         # final envelope. Measure again after those transformations.
         request_json = bound_failure_request(path, request_json, self._failure_report_limit())
+        # Avro JSON is chosen last, from the final binary envelopes, so a
+        # binary resend after a codec refusal is exactly the binary request.
+        wire_json, avro_json_member = await self._avro_json_request(method, path, request_json, discovery=discovery)
         start = time.perf_counter()
         route = _route_for_metrics(path)
         discovery_uses_worker_token = discovery and bool(self.worker_token)
@@ -2643,7 +2689,7 @@ class Client:
                 method,
                 f"/api{path}",
                 headers=headers,
-                json=request_json,
+                json=wire_json,
                 timeout=request_timeout,
             )
             try:
@@ -2666,10 +2712,25 @@ class Client:
                 raise
             return resp
 
+        async def _send() -> httpx.Response:
+            nonlocal wire_json, avro_json_member
+            try:
+                return await self.retry_policy.execute(_do_request) if retry else await _do_request()
+            except httpx.HTTPStatusError as error:
+                if avro_json_member is None or not _avro_json_transport.unsupported_payload_codec(error.response):
+                    raise
+                # The answering instance has this switch off (a rolling deploy
+                # or rollback). The refusal wrote nothing, so resend the same
+                # request once as binary, under the same key or lease.
+                log.info("%s refused Avro JSON payloads (%s); resending as binary", path, avro_json_member)
+                self._avro_json_unavailable.add(avro_json_member)
+                wire_json, avro_json_member = request_json, None
+            return await self.retry_policy.execute(_do_request) if retry else await _do_request()
+
         async def _answer() -> httpx.Response:
             nonlocal status_code, outcome
             try:
-                return await self.retry_policy.execute(_do_request) if retry else await _do_request()
+                return await _send()
             except httpx.HTTPStatusError as exc:
                 status_code = str(exc.response.status_code)
                 outcome = "http_error"
@@ -2706,7 +2767,7 @@ class Client:
             if resp.status_code == 204 or not resp.content:
                 outcome = "ok"
                 return None
-            result = resp.json()
+            result = resp.json() if discovery else _binary_answer(resp.json())
             if capabilities_digest is not None:
                 try:
                     self._capabilities_digest.restore(result, capabilities_digest)
@@ -2733,7 +2794,7 @@ class Client:
                         if resp.status_code == 204 or not resp.content:
                             outcome = "ok"
                             return None
-                        result = resp.json()
+                        result = _binary_answer(resp.json())
                         self._capabilities_digest.restore(result, capabilities_digest)
             if (worker and activity_authority is not None
                     and activity_authority.governs(self, self.namespace, path)
@@ -2798,6 +2859,34 @@ class Client:
             }
             self.metrics.increment(CLIENT_REQUESTS, tags=tags)
             self.metrics.record(CLIENT_REQUEST_DURATION_SECONDS, time.perf_counter() - start, tags=tags)
+
+    async def _avro_json_request(
+        self, method: str, path: str, body: Any, *, discovery: bool,
+    ) -> tuple[Any, str | None]:
+        """The request body to send and its Avro JSON member, or binary and ``None``."""
+        if not self.avro_json or discovery or self._payload_protection is not None:
+            return body, None
+        selected = _avro_json_transport.route(method, path, body)
+        if selected is None or not selected.slots or selected.member in self._avro_json_unavailable:
+            return body, None
+        info = self._cluster_info
+        if info is None:
+            try:
+                info = await self._runtime_discovery(
+                    operation="Avro JSON payloads", required_path=f"capabilities.{selected.member}",
+                )
+            except Exception:  # noqa: BLE001 - binary needs no discovery
+                return body, None
+        if not _avro_json_transport.ingress_advertised(info, selected.member):
+            return body, None
+        limit = _avro_json_transport.payload_limit(info)
+        converted, count = _avro_json_transport.convert(body, selected, limit)
+        if count == 0:
+            return body, None
+        budget = self._failure_report_limit() if path.endswith("/fail") else limit
+        if not _avro_json_transport.fits(body, converted, budget):
+            return body, None
+        return converted, selected.member
 
     async def _resolve_activity_claim_payloads(self, value: Any, *, worker: bool) -> Any:
         transport = await self._runtime_external_payload_transport()
@@ -3606,6 +3695,7 @@ class Client:
                 {"reason": "invalid_cluster_info", "message": f"expected JSON object, got {type(result).__name__}"},
             )
         self._cluster_info = result
+        self._avro_json_unavailable.clear()
         self._observability_capability = observability_supported(result)
         return result
 
@@ -3837,6 +3927,8 @@ class Client:
         scoped.external_storage = None
         scoped.external_storage_threshold_bytes = None
         scoped.external_storage_cache = ExternalPayloadCache()
+        scoped._avro_json_unavailable = set()
+        scoped._avro_json_response_tokens = {}
         return scoped
 
     async def execute_nexus_operation(
@@ -6971,6 +7063,12 @@ class Client:
         Called by :class:`~durable_workflow.Worker` at startup. Most
         applications should not call this directly — create a
         :class:`~durable_workflow.Worker` instead.
+
+        With ``avro_json=True``, a registration that lists workflow types also
+        lists ``avro_json_workflow_task_responses_v1`` when discovery advertises
+        it. Once the acknowledgement confirms it, this client sends the
+        registration's token on the polls, history pages and completions whose
+        answers may carry Avro JSON.
         """
         if capability_manifest is None:
             raise ValueError("capability_manifest is required for worker registration")
@@ -7004,6 +7102,9 @@ class Client:
             body["workflow_command_contracts"] = workflow_command_contracts
         if capabilities is not None:
             body["capabilities"] = [capability for capability in capabilities if capability]
+        avro_json_responses = await self._avro_json_responses_requested(supported_workflow_types)
+        if avro_json_responses and _avro_json_transport.WORKFLOW_TASK_RESPONSES not in body.get("capabilities", []):
+            body["capabilities"] = [*body.get("capabilities", []), _avro_json_transport.WORKFLOW_TASK_RESPONSES]
         if build_id is not None:
             body["build_id"] = build_id
         if max_concurrent_workflow_tasks is not None:
@@ -7029,7 +7130,27 @@ class Client:
         # requests when the server verifies it, so low-level callers prove
         # their leases the same way a Worker does.
         self._set_lease_registration_token(worker_id, _advertised_lease_token(ack, worker_id))
+        avro_json_token = _avro_json_transport.registration_token(ack, worker_id) if avro_json_responses else None
+        if avro_json_token is None:
+            self._avro_json_response_tokens.pop(worker_id, None)
+        else:
+            self._avro_json_response_tokens[worker_id] = avro_json_token
         return ack
+
+    async def _avro_json_responses_requested(self, supported_workflow_types: list[str] | None) -> bool:
+        """Whether a registration should ask for Avro JSON workflow-task responses."""
+        if not self.avro_json or not supported_workflow_types or self._payload_protection is not None:
+            return False
+        info = self._cluster_info
+        if info is None:
+            try:
+                info = await self._runtime_discovery(
+                    operation="Avro JSON workflow-task responses",
+                    required_path=f"worker_protocol.server_capabilities.{_avro_json_transport.WORKFLOW_TASK_RESPONSES}",
+                )
+            except Exception:  # noqa: BLE001 - binary needs no discovery
+                return False
+        return _avro_json_transport.discovery_responses_advertised(info)
 
     async def create_worker_session(
         self, worker_id: str, options: WorkerSessionOptions
@@ -7114,6 +7235,8 @@ class Client:
             )
         if self._lease_registration_tokens.get(worker_id) == registration_token:
             self._set_lease_registration_token(worker_id, None)
+        if self._avro_json_response_tokens.get(worker_id) == registration_token:
+            self._avro_json_response_tokens.pop(worker_id, None)
         return cast(dict[str, Any], data)
 
     @staticmethod
