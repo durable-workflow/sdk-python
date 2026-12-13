@@ -621,6 +621,42 @@ class NexusOperationFailed(DurableWorkflowError):
         self.body = body
 
 
+class ServiceOperationsUnavailable(DurableWorkflowError):
+    """The connected Server cannot run a Nexus call from workflow code.
+
+    Raised at the ``yield`` of
+    :meth:`~durable_workflow.workflow.WorkflowContext.call_nexus_service` or
+    ``start_nexus_operation`` when the Server does not list
+    ``start_service_operation`` in its worker
+    ``supported_workflow_task_commands``. Nothing is sent and nothing is
+    recorded. Uncaught, it fails the workflow run with this type and the same
+    ``service_operations_unavailable`` message the PHP SDK uses. Native Server
+    releases through 3.55.0 do not run authored Nexus calls (server#1746).
+
+    The refusal is not in history. If workflow code catches it and continues,
+    that run replays differently once the Server runs the command.
+    """
+
+    reason = "service_operations_unavailable"
+    non_retryable = True
+
+    def __init__(
+        self,
+        message: str = (
+            "service_operations_unavailable: the connected runtime did not advertise "
+            "start_service_operation support."
+        ),
+        *,
+        endpoint_name: str | None = None,
+        service_name: str | None = None,
+        operation_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.endpoint_name = endpoint_name
+        self.service_name = service_name
+        self.operation_name = operation_name
+
+
 class WorkflowFailed(DurableWorkflowError):
     """A workflow finished in the ``failed`` state.
 

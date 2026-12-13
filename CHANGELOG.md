@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A Nexus call (`call_nexus_service`, `start_nexus_operation`) no longer loops
+  against a Server that does not run it (sdk-python#517). The worker reads
+  `start_service_operation` from the worker `supported_workflow_task_commands`,
+  as the PHP SDK does. When it is missing, an unrecorded call raises the new
+  `ServiceOperationsUnavailable` at its yield and sends nothing. Uncaught, it
+  fails the run once, non-retryable, with the PHP SDK's
+  `service_operations_unavailable` message. Before, Native refused each
+  completion with 422 `unsupported_workflow_command` and the task was retried
+  forever (server#1746). Recorded calls replay as before.
+
 ## [2.45.0]
 
 Portable activity failure causes (server#1477). Sending them needs Native

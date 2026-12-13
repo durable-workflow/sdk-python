@@ -77,6 +77,8 @@ from tests.test_golden_history_replay import (
     GoldenVersionMarkerWorkflow,
 )
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
+from tests.test_nexus_capability_gate import FallbackCaller
+from tests.test_nexus_durable_wait import DurableNexusCaller
 from tests.test_ordered_condition_input import Approval as OrderedConditionApproval
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
 from tests.test_parallel_group_boundaries import GroupAfterSelectionWithCancellation
@@ -588,6 +590,8 @@ WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
+WORKFLOW_TYPES["tests.nexus.durable-wait"] = DurableNexusCaller
+WORKFLOW_TYPES["tests.nexus.gate.fallback"] = FallbackCaller
 
 
 @workflow.defn(name="conformance.failure.causes.workflow")
@@ -1211,6 +1215,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
             parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
+            service_operations_supported=workflow.get("service_operations_supported") is not False,
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors

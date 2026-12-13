@@ -83,6 +83,16 @@ then replay returns `NexusOperationResult` or raises `NexusOperationFailed`
 at the yield point. Use `ctx.start_nexus_operation(...)` to return after
 acceptance. Older recorded Nexus side-effect results still replay.
 
+A Nexus call needs a Server that lists `start_service_operation` in its worker
+`supported_workflow_task_commands`. Native Server releases through 3.55.0 do
+not. Against such a Server, a call with nothing recorded raises
+`ServiceOperationsUnavailable` at the yield, and nothing is sent. Uncaught, it
+fails the run once with that type and the message
+`service_operations_unavailable: the connected runtime did not advertise
+start_service_operation support.` The refusal is not recorded in history, so a
+run that catches it and continues replays differently once the Server runs
+the command.
+
 Use `ctx.signal_external_workflow(workflow_id, signal_name, args)` to signal
 another workflow durably. The yield resumes with an `ExternalSignalResult`
 whose `outcome` is `delivered`, `target_not_found`, `target_closed` or

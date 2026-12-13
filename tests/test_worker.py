@@ -1571,6 +1571,7 @@ class TestWorkflowTaskExecution:
             mock_client, task_queue="q1", worker_id="local-worker",
             workflows=[LocalThenNexusWorkflow], activities=[local_echo],
         )
+        worker._service_operations_supported = True  # a Server that runs authored Nexus calls
         commands = await worker._run_workflow_task({
             "task_id": "local-task", "workflow_type": "local-then-nexus-wf",
             "workflow_task_attempt": 1, "history_events": [],
@@ -2010,6 +2011,7 @@ class TestWorkflowTaskExecution:
         self, mock_client: AsyncMock, target: str | None,
     ) -> None:
         worker = Worker(mock_client, task_queue="q1", workflows=[NexusWorkerWorkflow], activities=[])
+        worker._service_operations_supported = True  # a Server that runs authored Nexus calls
         task = {
             "task_id": "t-nexus",
             "workflow_id": "wf-caller",

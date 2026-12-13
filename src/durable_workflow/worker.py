@@ -1693,6 +1693,22 @@ def _server_supports_signal_external_workflow(info: dict[str, Any]) -> bool:
     )
 
 
+def _server_supports_service_operations(info: dict[str, Any]) -> bool:
+    """Whether the Server runs authored Nexus calls (sdk-python#517).
+
+    Like the PHP SDK, read only the worker-protocol command list. Cluster-info
+    ``capabilities.nexus`` covers more than the workflow command.
+    """
+    worker_protocol = info.get("worker_protocol")
+    if not isinstance(worker_protocol, dict):
+        return False
+    capabilities = worker_protocol.get("server_capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    supported_commands = capabilities.get("supported_workflow_task_commands")
+    return isinstance(supported_commands, list) and "start_service_operation" in supported_commands
+
+
 def _server_supports_update_validation_tasks(info: dict[str, Any]) -> bool:
     worker_protocol = info.get("worker_protocol")
     if not isinstance(worker_protocol, dict):
@@ -1937,6 +1953,7 @@ class Worker:
         self._query_tasks_supported = False
         self._workflow_memo_updates_supported = False
         self._signal_external_workflow_supported = False
+        self._service_operations_supported = False
         self._ordered_condition_inputs_supported = False
         self._update_validation_tasks_supported = False
         self._query_thread_stop = threading.Event()
@@ -2182,6 +2199,7 @@ class Worker:
                                "Server query_task_authority=true before registration")
         self._workflow_memo_updates_supported = _server_supports_workflow_memo_updates(info)
         self._signal_external_workflow_supported = _server_supports_signal_external_workflow(info)
+        self._service_operations_supported = _server_supports_service_operations(info)
         self._ordered_condition_inputs_supported = (
             isinstance(server_capabilities, Mapping) and _condition_input_order.marked(server_capabilities)
         )
@@ -2837,6 +2855,7 @@ class Worker:
                     condition_resolution_task=task,
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
+                    service_operations_supported=self._service_operations_supported,
                 )
                 if outcome.condition_wait_resolution_clock_wait_id is not None:
                     # Later passes on this claim keep the decision after it commits work.
@@ -3847,6 +3866,7 @@ class Worker:
                     replay_clock_entry=task.get("replay_clock"),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
+                    service_operations_supported=self._service_operations_supported,
                 )
             except UnsupportedStagedWorkflowPatch as error:
                 await self._release_workflow_patch("workflow", task, task_id, attempt, error)
@@ -5342,6 +5362,7 @@ class Worker:
                 replay_clock_attested="replay_clock" in task,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
+                service_operations_supported=self._service_operations_supported,
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -6093,6 +6114,7 @@ class Worker:
                         replay_clock_attested="replay_clock" in task,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
+                        service_operations_supported=self._service_operations_supported,
                     ),
                 )
                 result = invoke()
