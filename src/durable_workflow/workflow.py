@@ -3633,8 +3633,14 @@ class Replayer:
         replay_clock_entry: Mapping[str, Any] | None = None,
         signing_key: str | None = None,
         staged_patch_ids: Iterable[str] = (),
+        service_operations_supported: bool = True,
     ) -> ReplayOutcome:
-        """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads."""
+        """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads.
+
+        Pass ``service_operations_supported=False`` for a run recorded against a
+        Server without ``start_service_operation``, so a refused Nexus call
+        raises at its yield as it did live (sdk-python#517).
+        """
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
         portable_arguments = None
@@ -3695,6 +3701,7 @@ class Replayer:
             replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
+            service_operations_supported=service_operations_supported,
         )
         if tracked_turns is not None:
             try:
