@@ -631,7 +631,7 @@ class ServiceOperationsUnavailable(DurableWorkflowError):
     ``supported_workflow_task_commands``. Nothing is sent and nothing is
     recorded. Uncaught, it fails the workflow run with this type and the same
     ``service_operations_unavailable`` message the PHP SDK uses. Native Server
-    releases through 3.55.0 do not run authored Nexus calls (server#1746).
+    releases through 3.56.0 do not run authored Nexus calls (server#1746).
 
     The refusal is not in history. If workflow code catches it and continues,
     that run replays differently once the Server runs the command.

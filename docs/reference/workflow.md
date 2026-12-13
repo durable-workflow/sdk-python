@@ -84,7 +84,7 @@ at the yield point. Use `ctx.start_nexus_operation(...)` to return after
 acceptance. Older recorded Nexus side-effect results still replay.
 
 A Nexus call needs a Server that lists `start_service_operation` in its worker
-`supported_workflow_task_commands`. Native Server releases through 3.55.0 do
+`supported_workflow_task_commands`. Native Server releases through 3.56.0 do
 not. Against such a Server, a call with nothing recorded raises
 `ServiceOperationsUnavailable` at the yield, and nothing is sent. Uncaught, it
 fails the run once with that type and the message
