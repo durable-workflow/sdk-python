@@ -1703,7 +1703,7 @@ activities, for example `OrderInput(order_id=UUID(data["order_id"]), ...)`.
 Adapter output is part of the durable history contract, so changing that shape
 is a workflow compatibility change.
 
-## Avro JSON payloads (unreleased)
+## Avro JSON payloads
 
 Binary Avro stays the default. With `Client(..., avro_json=True)` the client
 may send a payload as Avro JSON, `{"codec": "avro-json", "value": ...}`, which
@@ -1726,7 +1726,7 @@ column is the first Native release with that switch:
 | `update_workflow`: `input` | `avro_json_update_input_v1` | 3.56.0 |
 | `append_message_stream`: `input` | `avro_json_message_stream_input_v1` | 3.56.0 |
 | Activity complete, fail and heartbeat: `result`, `failure.details`, a binary heartbeat `details` envelope | `avro_json_activity_worker_input_v1` | 3.55.0 |
-| Workflow-task completion commands, query-task `result_envelope` | `avro_json_workflow_worker_input_v1` | 3.55.0 |
+| Workflow-task completion commands (except side-effect and local activity results), query-task `result_envelope` | `avro_json_workflow_worker_input_v1` | 3.55.0 |
 
 Everything else stays binary Avro: start input (including the start `input`
 of `signal_with_start`), query arguments, schedules, run-scoped stream items,
@@ -1737,6 +1737,13 @@ JSON). Plain JSON heartbeat details stay plain JSON. Signals and updates
 always carry a `request_id`, and stream appends a `message_id`, so a retry in
 either encoding returns the original receipt.
 
+Side-effect results and local activity results also stay binary. Workflow
+code reads these values in process on the first execution and from history
+on replay. The Server stores Avro JSON as canonical binary, with map keys in
+UTF-8 order, while Python dicts keep insertion order, so a converted
+dictionary could replay in a different key order than the first run saw.
+Binary keeps the SDK's own bytes.
+
 Discovery describes the instance that answered. If another instance refuses
 the codec during a rolling deploy or rollback (`422 unsupported_payload_codec`),
 the client resends the same request once as binary, under the same key or
@@ -1744,20 +1751,20 @@ lease. The refusal wrote nothing, so the resend is the first write. That
 route then stays binary until `get_cluster_info()` refreshes discovery. Every
 other refusal is raised as before.
 
-A workflow worker also asks for Avro JSON workflow-task responses when the
-Server advertises `worker_protocol.server_capabilities.avro_json_workflow_task_responses_v1`
-(the Server's `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`, Native 3.55.0
-and later). It registers
-`avro_json_workflow_task_responses_v1` and sends its `registration_token` on
-polls, history pages and completions. The client turns every Avro JSON payload
-in an answer back into canonical binary before any SDK code reads it, so
-workflow code, replay, history checks and payload decoders see binary Avro
-only. The Server can still answer any response in binary, which the worker
-always accepts. Activity arguments stay binary: Python does not implement
-provisional activity delivery, which `avro_json_activity_arguments_v1` needs.
+Workers read workflow tasks and history as binary. They do not register
+`avro_json_workflow_task_responses_v1`, even when the Server advertises it
+(`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`). The Server writes the maps
+of those responses in UTF-8 key order, while Python dicts keep insertion
+order, so a run read through them could replay in a different order than it
+ran, and a run moving between such a worker and a binary worker would see
+two orders. Python will opt in again once the Server keeps the stored map
+order (server#1794). If an Avro JSON payload reaches the client in an answer
+anyway, it is converted to canonical binary before any SDK code reads it.
+Activity arguments stay binary: Python does not implement provisional
+activity delivery, which `avro_json_activity_arguments_v1` needs.
 
 Strict JSON-only mode is not exposed. The SDK always ships a binary codec, so
-SDK workers use the negotiated mode with binary fallback. See
+SDK workers send Avro JSON where it is negotiated and fall back to binary. See
 [Avro JSON workers](https://durable-workflow.com/docs/2.0/polyglot/avro-json-workers/)
 for the Server switches, strict workers and rollback order.
 

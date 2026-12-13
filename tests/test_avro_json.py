@@ -175,7 +175,6 @@ class FakeServer:
         self.requests: list[tuple[str, str, Any]] = []
         self.refuse: Callable[[str, Any], httpx.Response | None] = lambda path, body: None
         self.answers: dict[str, Any] = {}
-        self.registration: dict[str, Any] = {}
 
     def cluster_info(self) -> dict[str, Any]:
         info = compatible_cluster_info()
@@ -205,7 +204,6 @@ class FakeServer:
                 "task_queue": body["task_queue"], "runtime": "python",
                 "capabilities": body.get("capabilities", []), "registration_token": TOKEN,
                 "server_capabilities": self.cluster_info()["worker_protocol"]["server_capabilities"],
-                **self.registration,
             })
         if path in self.answers:
             return httpx.Response(200, json=self.answers[path])
@@ -573,96 +571,124 @@ async def _registered_worker(server: FakeServer, **options: Any) -> tuple[Client
     return client, worker
 
 
-async def test_a_worker_asks_for_avro_json_responses_and_proves_its_registration() -> None:
+async def test_a_worker_reads_binary_and_still_normalizes_avro_json_answers() -> None:
     server = FakeServer()
     person = {"tags": ["b", "a"], "name": "Ada"}
+    # A worker never asks for Avro JSON answers, but one that arrives anyway
+    # is converted to canonical binary before the SDK reads it.
     server.answers["/worker/workflow-tasks/poll"] = _poll_answer(person)
     client, worker = await _registered_worker(server, avro_json=True)
     async with client:
-        (registration,) = server.bodies("/worker/register")
-        assert _avro_json_transport.WORKFLOW_TASK_RESPONSES in registration["capabilities"]
-        assert client._avro_json_response_tokens == {"worker": TOKEN}
         answer = await client.poll_workflow_task_response(worker_id="worker", task_queue="queue", timeout=1)
         task = answer["task"]
-        # The worker reads canonical binary, never the Avro JSON on the wire.
         assert task["arguments"] == {"codec": "avro", "blob": _avro.encode([dict(sorted(person.items()))])}
         assert task["history_events"][0]["payload"]["arguments"] == task["arguments"]
         await worker._run_workflow_task(task)
-        await client.workflow_task_history(task_id="wt-1", next_history_page_token="p2", lease_owner="worker",
-                                           workflow_task_attempt=1)
-        await client.poll_query_task(worker_id="worker", task_queue="queue", timeout=1)
+    (registration,) = server.bodies("/worker/register")
+    assert _avro_json_transport.WORKFLOW_TASK_RESPONSES not in registration.get("capabilities", [])
     (poll,) = server.bodies("/worker/workflow-tasks/poll")
-    assert poll["registration_token"] == TOKEN
-    # The SDK never asks for compressed history, so no history_events_compressed
-    # page can carry Avro JSON events past the normalizer.
-    assert "accept_history_encoding" not in poll
-    assert server.bodies("/worker/workflow-tasks/wt-1/history")[0]["registration_token"] == TOKEN
-    assert server.bodies("/worker/query-tasks/poll")[0]["registration_token"] == TOKEN
+    assert "registration_token" not in poll and "accept_history_encoding" not in poll
     (completion,) = server.bodies("/worker/workflow-tasks/wt-1/complete")
-    assert completion["registration_token"] == TOKEN
     (command,) = completion["commands"]
     assert command["type"] == "complete_workflow" and is_json(command["result"])
     assert decoded(command["result"]) == {"greeting": "hello Ada", "tags": ["b", "a"]}
 
 
-@pytest.mark.parametrize("case", ["not_opted_in", "not_advertised", "not_confirmed", "no_workflows"])
-async def test_avro_json_responses_need_the_opt_in_the_descriptor_and_the_acknowledgement(case: str) -> None:
-    server = FakeServer(responses=case != "not_advertised")
-    if case == "not_confirmed":
-        server.registration = {"server_capabilities": {"query_tasks": True}}
-    options = {} if case == "not_opted_in" else {"avro_json": True}
-    client = client_for(server, **options)
+@pytest.mark.parametrize("opted_in", [True, False])
+@pytest.mark.parametrize("advertised", [True, False])
+async def test_a_worker_never_registers_for_avro_json_workflow_task_responses(
+    opted_in: bool, advertised: bool,
+) -> None:
+    # The server writes W2 maps in UTF-8 key order and Python dicts keep
+    # insertion order, so a run could replay in a different order than it ran
+    # (server#1794). The registration decision is pinned until the server
+    # keeps the stored map order.
+    server = FakeServer(responses=advertised)
+    client, worker = await _registered_worker(server, avro_json=opted_in)
     async with client:
-        workflows = [] if case == "no_workflows" else [Greeter]
-        activities = [lambda: None] if case == "no_workflows" else []
-        worker = Worker(client, task_queue="queue", worker_id="worker", workflows=workflows,
-                        activities=activities)
-        await worker._register()
         await client.poll_workflow_task_response(worker_id="worker", task_queue="queue", timeout=1)
+        async with worker._clone_client_for_query_tasks() as cloned:
+            assert cloned.avro_json is opted_in
     (registration,) = server.bodies("/worker/register")
-    listed = _avro_json_transport.WORKFLOW_TASK_RESPONSES in registration.get("capabilities", [])
-    assert listed is (case == "not_confirmed")
-    assert client._avro_json_response_tokens == {}
+    assert _avro_json_transport.WORKFLOW_TASK_RESPONSES not in registration.get("capabilities", [])
     assert "registration_token" not in server.bodies("/worker/workflow-tasks/poll")[0]
 
 
-async def test_deregistration_forgets_the_token_and_the_query_thread_shares_it() -> None:
-    server = FakeServer()
-    server.answers["/worker/registrations/worker/deregister"] = {
-        "worker_id": "worker", "outcome": "deregistered", "recovered_workflow_task_count": 0,
-        "registration_token": TOKEN,
-    }
-    client, worker = await _registered_worker(server, avro_json=True)
-    async with client:
-        async with worker._clone_client_for_query_tasks() as cloned:
-            assert cloned.avro_json is True
-            assert cloned._avro_json_response_tokens is client._avro_json_response_tokens
-        await client.deregister_worker_registration("worker", registration_token=TOKEN)
-        assert client._avro_json_response_tokens == {}
+# Values workflow code reads in process ----------------------------------------
+
+UNSORTED = {"b": 1, "a": 2}
 
 
-def test_tokens_go_only_to_the_requests_the_contract_lists() -> None:
-    tokens = {"worker": TOKEN}
-    listed = [
-        ("/worker/workflow-tasks/poll", {"worker_id": "worker"}),
-        ("/worker/query-tasks/poll", {"worker_id": "worker"}),
-        ("/worker/update-validation-tasks/poll", {"worker_id": "worker"}),
-        ("/worker/workflow-tasks/t/history", {"lease_owner": "worker"}),
-        ("/worker/workflow-tasks/t/complete", {"lease_owner": "worker"}),
-        ("/worker/activity-tasks/t/complete", {"lease_owner": "worker"}),
-        ("/worker/activity-tasks/t/continuation/complete", {"lease_owner": "worker"}),
-        ("/worker/activity-tasks/t/continuation/history", {"lease_owner": "worker"}),
+def test_in_process_results_stay_out_of_the_route_table() -> None:
+    envelope = serializer.envelope(UNSORTED)
+    commands = [
+        {"type": "record_side_effect", "result": envelope},
+        {"type": "record_local_activity", "activity_type": "a", "arguments": envelope, "result": envelope},
+        {"type": "schedule_activity", "activity_type": "a", "arguments": envelope},
     ]
-    for path, body in listed:
-        assert _avro_json_transport.with_registration_token("POST", path, body, tokens) == {
-            **body, "registration_token": TOKEN}, path
-    for path, body in [
-        ("/worker/activity-tasks/poll", {"worker_id": "worker"}),
-        ("/worker/workflow-tasks/t/fail", {"lease_owner": "worker"}),
-        ("/worker/query-tasks/q/complete", {"lease_owner": "worker"}),
-        ("/worker/workflow-tasks/poll", {"worker_id": "other"}),
-    ]:
-        assert _avro_json_transport.with_registration_token("POST", path, body, tokens) == body, path
-    explicit = {"worker_id": "worker", "registration_token": "f" * 32}
-    assert _avro_json_transport.with_registration_token(
-        "POST", "/worker/workflow-tasks/poll", explicit, tokens) == explicit
+    completion = _avro_json_transport.route("POST", "/worker/workflow-tasks/t/complete", {"commands": commands})
+    assert completion is not None
+    assert completion.slots == (("commands", 1, "arguments"), ("commands", 2, "arguments"))
+    continuation = _avro_json_transport.route(
+        "POST", "/worker/activity-tasks/t/continuation/complete",
+        {"result": envelope, "continuation": {"commands": commands}},
+    )
+    assert continuation is not None
+    assert ("result",) not in continuation.slots
+    assert continuation.slots == (("continuation", "commands", 1, "arguments"),
+                                  ("continuation", "commands", 2, "arguments"))
+    converted, count = _avro_json_transport.convert({"commands": commands}, completion, 1 << 20)
+    assert count == 2
+    assert converted["commands"][0]["result"] == envelope
+    assert converted["commands"][1]["result"] == envelope
+
+
+def _unsorted() -> dict[str, int]:
+    return dict(UNSORTED)
+
+
+@workflow.defn(name="avro-json-in-process")
+class InProcess:
+    def run(self, ctx: WorkflowContext) -> Any:
+        effect = yield ctx.side_effect(_unsorted)
+        local = yield ctx.local_activity("avro-json-local", [])
+        return {"effect": list(effect), "local": list(local)}
+
+
+async def test_side_effect_and_local_activity_results_are_sent_as_the_sdks_own_binary() -> None:
+    from durable_workflow import activity
+
+    @activity.defn(name="avro-json-local")
+    def local() -> dict[str, int]:
+        return dict(UNSORTED)
+
+    server = FakeServer()
+    server.answers["/worker/workflow-tasks/wt-1/heartbeat"] = {
+        "task_id": "wt-1", "lease_owner": "worker", "workflow_task_attempt": 1, "renewed": True,
+    }
+    task = {
+        "task_id": "wt-1", "workflow_id": "wf", "run_id": "run-1", "workflow_type": "avro-json-in-process",
+        "workflow_task_attempt": 1, "lease_owner": "worker", "payload_codec": "avro",
+        "arguments": serializer.envelope([]),
+        "history_events": [
+            {"event_type": "WorkflowStarted", "sequence": 1, "payload": {"arguments": serializer.envelope([])}},
+        ],
+    }
+    client = client_for(server, avro_json=True)
+    async with client:
+        worker = Worker(client, task_queue="queue", worker_id="worker", workflows=[InProcess], activities=[local])
+        await worker._register()
+        await worker._run_workflow_task(task)
+    (completion,) = server.bodies("/worker/workflow-tasks/wt-1/complete")
+    commands = {command["type"]: command for command in completion["commands"]}
+    # The workflow saw {"b": 1, "a": 2} in insertion order; history keeps those bytes.
+    effect = commands["record_side_effect"]["result"]
+    assert _avro.decode(effect if isinstance(effect, str) else effect["blob"]) == UNSORTED
+    assert (effect if isinstance(effect, str) else effect["blob"]) == serializer.encode(UNSORTED)
+    assert list(_avro.decode(effect if isinstance(effect, str) else effect["blob"])) == ["b", "a"]
+    assert commands["record_local_activity"]["result"] == serializer.envelope(UNSORTED)
+    assert list(decoded(commands["record_local_activity"]["result"])) == ["b", "a"]
+    # Values no workflow code read in process are still converted.
+    assert is_json(commands["record_local_activity"]["arguments"])
+    assert is_json(commands["complete_workflow"]["result"])
+    assert decoded(commands["complete_workflow"]["result"]) == {"effect": ["b", "a"], "local": ["b", "a"]}

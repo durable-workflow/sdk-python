@@ -6,6 +6,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With `Client(..., avro_json=True)`, a cold replay could read a dictionary
+  in a different key order than the first execution did, and workflow code
+  that iterates it could take a different path (server#1598). Avro JSON
+  maps are written in UTF-8 key order, while Python dicts keep insertion
+  order, and Native stores and serves them in that canonical order. Two
+  paths did this:
+  - Local activity results were sent as Avro JSON, although workflow code
+    reads them in process on the first execution. They are now sent as
+    binary, which Native stores as the SDK's own bytes. Side-effect results
+    and activity continuation results stay binary for the same reason, as in
+    the PHP SDK (sdk-php#688).
+  - Workflow workers asked for Avro JSON workflow-task responses
+    (`avro_json_workflow_task_responses_v1`), whose history maps the Server
+    writes in UTF-8 key order. That reordered in-process values on replay,
+    and a run moving between such a worker and a binary worker (a rollback
+    or a mixed fleet) saw different orders. Workers no longer list the flag
+    and read workflow tasks and history as binary. Python will opt in again
+    once the Server keeps the stored map order (server#1794). Any Avro JSON
+    that reaches the client in an answer is still normalized to binary.
+
+  Every other Avro JSON route is unchanged.
+
 ## [2.47.0]
 
 Optional Avro JSON payloads (server#1598). Binary Avro stays the default.

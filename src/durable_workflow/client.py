@@ -2164,18 +2164,22 @@ class Client:
     appends, activity results, failure details and heartbeat envelopes, and
     workflow-task, continuation and query-task completions. Everything else
     stays binary: start input (including signal-with-start's ``input``),
-    query arguments, schedules, protected payloads, external references and
-    any payload that is not one plain inline Value. If the answering Server
+    query arguments, schedules, protected payloads, external references,
+    side-effect and local activity results (workflow code has already read
+    them in process, and a canonical copy could replay in a different map
+    key order) and any payload that is not one plain inline Value. If the
+    answering Server
     refuses the codec with ``422 unsupported_payload_codec`` (a rolling
     deploy or rollback), the client resends the same request once as binary
     under the same key or lease, and treats that route as unavailable until
     `get_cluster_info()` refreshes discovery. A
-    :class:`~durable_workflow.Worker` that uses this client also asks for Avro
-    JSON workflow-task responses when the Server advertises
-    ``avro_json_workflow_task_responses_v1``. Every Avro JSON payload in an
-    answer is converted to canonical binary before the SDK reads it, so
-    history and replay stay binary. Strict JSON-only mode is not exposed: SDK
-    workers use the negotiated mode with binary fallback.
+    :class:`~durable_workflow.Worker` reads workflow tasks and history as
+    binary: it does not ask for Avro JSON workflow-task responses
+    (``avro_json_workflow_task_responses_v1``), because the Server writes
+    their maps in UTF-8 key order while Python dicts keep insertion order. Any
+    Avro JSON payload that reaches the client in an answer is still converted
+    to canonical binary before the SDK reads it. Strict JSON-only mode is not
+    exposed.
     """
 
     def __init__(
@@ -2273,9 +2277,6 @@ class Client:
         # Ingress members a server refused (422 unsupported_payload_codec);
         # binary until the next discovery refresh.
         self._avro_json_unavailable: set[str] = set()
-        # Registration tokens, by worker id, of registrations the server
-        # confirmed for Avro JSON workflow-task responses.
-        self._avro_json_response_tokens: dict[str, str] = {}
 
     @classmethod
     def from_env(
@@ -2620,9 +2621,6 @@ class Client:
         request_json = prepare_failure_request(path, json)
         if worker:
             request_json = self._with_lease_credential(method, path, request_json)
-            request_json = _avro_json_transport.with_registration_token(
-                method, path, request_json, self._avro_json_response_tokens,
-            )
         if self._payload_protection is not None:
             if protected_payload_slots:
                 request_json = await self._prepare_protected_payloads(
@@ -3928,7 +3926,6 @@ class Client:
         scoped.external_storage_threshold_bytes = None
         scoped.external_storage_cache = ExternalPayloadCache()
         scoped._avro_json_unavailable = set()
-        scoped._avro_json_response_tokens = {}
         return scoped
 
     async def execute_nexus_operation(
@@ -7063,12 +7060,6 @@ class Client:
         Called by :class:`~durable_workflow.Worker` at startup. Most
         applications should not call this directly — create a
         :class:`~durable_workflow.Worker` instead.
-
-        With ``avro_json=True``, a registration that lists workflow types also
-        lists ``avro_json_workflow_task_responses_v1`` when discovery advertises
-        it. Once the acknowledgement confirms it, this client sends the
-        registration's token on the polls, history pages and completions whose
-        answers may carry Avro JSON.
         """
         if capability_manifest is None:
             raise ValueError("capability_manifest is required for worker registration")
@@ -7102,9 +7093,6 @@ class Client:
             body["workflow_command_contracts"] = workflow_command_contracts
         if capabilities is not None:
             body["capabilities"] = [capability for capability in capabilities if capability]
-        avro_json_responses = await self._avro_json_responses_requested(supported_workflow_types)
-        if avro_json_responses and _avro_json_transport.WORKFLOW_TASK_RESPONSES not in body.get("capabilities", []):
-            body["capabilities"] = [*body.get("capabilities", []), _avro_json_transport.WORKFLOW_TASK_RESPONSES]
         if build_id is not None:
             body["build_id"] = build_id
         if max_concurrent_workflow_tasks is not None:
@@ -7130,27 +7118,7 @@ class Client:
         # requests when the server verifies it, so low-level callers prove
         # their leases the same way a Worker does.
         self._set_lease_registration_token(worker_id, _advertised_lease_token(ack, worker_id))
-        avro_json_token = _avro_json_transport.registration_token(ack, worker_id) if avro_json_responses else None
-        if avro_json_token is None:
-            self._avro_json_response_tokens.pop(worker_id, None)
-        else:
-            self._avro_json_response_tokens[worker_id] = avro_json_token
         return ack
-
-    async def _avro_json_responses_requested(self, supported_workflow_types: list[str] | None) -> bool:
-        """Whether a registration should ask for Avro JSON workflow-task responses."""
-        if not self.avro_json or not supported_workflow_types or self._payload_protection is not None:
-            return False
-        info = self._cluster_info
-        if info is None:
-            try:
-                info = await self._runtime_discovery(
-                    operation="Avro JSON workflow-task responses",
-                    required_path=f"worker_protocol.server_capabilities.{_avro_json_transport.WORKFLOW_TASK_RESPONSES}",
-                )
-            except Exception:  # noqa: BLE001 - binary needs no discovery
-                return False
-        return _avro_json_transport.discovery_responses_advertised(info)
 
     async def create_worker_session(
         self, worker_id: str, options: WorkerSessionOptions
@@ -7235,8 +7203,6 @@ class Client:
             )
         if self._lease_registration_tokens.get(worker_id) == registration_token:
             self._set_lease_registration_token(worker_id, None)
-        if self._avro_json_response_tokens.get(worker_id) == registration_token:
-            self._avro_json_response_tokens.pop(worker_id, None)
         return cast(dict[str, Any], data)
 
     @staticmethod
