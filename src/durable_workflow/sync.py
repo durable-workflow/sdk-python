@@ -314,6 +314,7 @@ class Client:
 
     ``tls_context`` forwards the same verified trust configuration accepted by
     the async client. Treat the supplied context as read-only during use.
+    ``avro_json`` forwards the async client's Avro JSON opt-in.
     """
 
     def __init__(
@@ -333,6 +334,7 @@ class Client:
         external_storage_cache: ExternalPayloadCache | None = None,
         payload_protection: PayloadProtection | None = None,
         max_response_body_bytes: int = DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        avro_json: bool = False,
     ) -> None:
         self._async = AsyncClient(
             base_url,
@@ -349,6 +351,7 @@ class Client:
             external_storage_cache=external_storage_cache,
             payload_protection=payload_protection,
             max_response_body_bytes=max_response_body_bytes,
+            avro_json=avro_json,
         )
         self._runner = _LoopRunner()
         self._closed = False

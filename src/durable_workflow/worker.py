@@ -6342,12 +6342,14 @@ class Worker:
             external_storage_cache=self.external_storage_cache,
             payload_protection=self.client._payload_protection,
             telemetry=self.client.telemetry,
+            avro_json=self.client.avro_json,
         )
         client._cluster_info = self.client._cluster_info
         client._observability_capability = self.client._observability_capability
         # Query completions prove the lease with the worker's registration
         # token; share the mapping so later registrations reach this thread.
         client._lease_registration_tokens = self.client._lease_registration_tokens
+        client._avro_json_response_tokens = self.client._avro_json_response_tokens
         return client
 
     def _can_clone_client_for_query_tasks(self) -> bool:

@@ -1703,6 +1703,62 @@ activities, for example `OrderInput(order_id=UUID(data["order_id"]), ...)`.
 Adapter output is part of the durable history contract, so changing that shape
 is a workflow compatibility change.
 
+## Avro JSON payloads (unreleased)
+
+Binary Avro stays the default. With `Client(..., avro_json=True)` the client
+may send a payload as Avro JSON, `{"codec": "avro-json", "value": ...}`, which
+Native Server 3.53.0 and later can admit route by route (server#1598). A
+`Worker` uses its client's setting.
+
+```python
+client = Client("http://server:8080", token="operator-token", avro_json=True)
+```
+
+The client sends Avro JSON only where the Server switch for that route is on,
+which `GET /api/cluster/info` advertises under `capabilities`:
+
+| Route and member | Discovery member |
+| --- | --- |
+| `signal_workflow` without `run_id`: `input` | `avro_json_signal_input_v1` |
+| `signal_workflow` with `run_id`: `input` | `avro_json_selected_run_signal_input_v1` |
+| `signal_with_start`: `signal_input` only | `avro_json_signal_with_start_input_v1` |
+| `update_workflow`: `input` | `avro_json_update_input_v1` |
+| `append_message_stream`: `input` | `avro_json_message_stream_input_v1` |
+| Activity complete, fail and heartbeat: `result`, `failure.details`, a binary heartbeat `details` envelope | `avro_json_activity_worker_input_v1` |
+| Workflow-task completion commands, query-task `result_envelope` | `avro_json_workflow_worker_input_v1` |
+
+Everything else stays binary Avro: start input (including the start `input`
+of `signal_with_start`), query arguments, schedules, run-scoped stream items,
+payloads protected with `payload_protection`, external storage references,
+bare blob strings, and any payload that is not one plain Value within the
+Server's bounds (64 levels, 16,384 values, and the payload byte limit as Avro
+JSON). Plain JSON heartbeat details stay plain JSON. Signals and updates
+always carry a `request_id`, and stream appends a `message_id`, so a retry in
+either encoding returns the original receipt.
+
+Discovery describes the instance that answered. If another instance refuses
+the codec during a rolling deploy or rollback (`422 unsupported_payload_codec`),
+the client resends the same request once as binary, under the same key or
+lease. The refusal wrote nothing, so the resend is the first write. That
+route then stays binary until `get_cluster_info()` refreshes discovery. Every
+other refusal is raised as before.
+
+A workflow worker also asks for Avro JSON workflow-task responses when the
+Server advertises `worker_protocol.server_capabilities.avro_json_workflow_task_responses_v1`
+(the Server's `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`). It registers
+`avro_json_workflow_task_responses_v1` and sends its `registration_token` on
+polls, history pages and completions. The client turns every Avro JSON payload
+in an answer back into canonical binary before any SDK code reads it, so
+workflow code, replay, history checks and payload decoders see binary Avro
+only. The Server can still answer any response in binary, which the worker
+always accepts. Activity arguments stay binary: Python does not implement
+provisional activity delivery, which `avro_json_activity_arguments_v1` needs.
+
+Strict JSON-only mode is not exposed. The SDK always ships a binary codec, so
+SDK workers use the negotiated mode with binary fallback. See
+[Avro JSON workers](https://durable-workflow.com/docs/2.0/polyglot/avro-json-workers/)
+for the Server switches, strict workers and rollback order.
+
 ## Whole run histories and workflow lists
 
 `Client.get_history(...)` and `Client.list_workflows(...)` each return one
