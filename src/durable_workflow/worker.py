@@ -56,6 +56,7 @@ from typing import (
 import httpx
 
 from . import (
+    _behavior_flags,
     _condition_input_order,
     _condition_resolution_clock,
     _continue_as_new,
@@ -163,6 +164,7 @@ from .errors import (
     SignalHandlerUnavailable,
     TypedValueError,
     Unauthorized,
+    UnsupportedSdkBehaviorFlag,
     UpdateHandlerUnavailable,
     UpdateRejected,
     UpdateValidationFailed,
@@ -1841,6 +1843,7 @@ class Worker:
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
         self._staged_turns_registered = False
+        self._flag_reader_registered = False
         self._requested_parallel_group_policies = _parallel_group_policy.canonical_policies(parallel_group_policies)
         self._parallel_group_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
         self.record_parallel_failure_order = _record_parallel_failure_order(record_parallel_failure_order)
@@ -2089,6 +2092,7 @@ class Worker:
 
     async def _register(self) -> None:
         self._staged_turns_registered = False
+        self._flag_reader_registered = False
         try:
             info = await self.client.get_cluster_info()
         except Exception as e:
@@ -2098,6 +2102,10 @@ class Worker:
         protocol = info.get("worker_protocol")
         server_capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
         offer_staged = self._supported_patch_ids is not None and supports_staged_turns(server_capabilities)
+        # sdk-python#516: read recorded SDK behaviour flags wherever this worker
+        # replays logical turns. Without turns it stays a non-reader, and the
+        # Server keeps flagged runs away from it.
+        offer_flag_reader = offer_staged and _behavior_flags.supports_reader(server_capabilities)
         self._parallel_group_policies = ()
         negotiated_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
         group_capability = _parallel_group_policy.CAPABILITY
@@ -2357,6 +2365,9 @@ class Worker:
                         name: {"supported": True, "minimum_protocol_version": TURN_PROTOCOL}
                         for name in TURN_CAPABILITIES
                     },
+                    **({_behavior_flags.CAPABILITY: {
+                        "supported": True, "minimum_protocol_version": _behavior_flags.PROTOCOL,
+                    }} if offer_flag_reader else {}),
                 },
             })
             namespace = ack.get("namespace") if isinstance(ack, Mapping) else None
@@ -2373,6 +2384,11 @@ class Worker:
             if not staged_confirmed:
                 log.warning("Server declined staged workflow patches; registering with the baseline worker protocol")
                 ack = await self.client.register_worker(**registration)
+            elif offer_flag_reader and not _behavior_flags.supports_reader(ack.get("server_capabilities")):
+                raise RuntimeError(
+                    "sdk_behavior_flags_reader_registration_mismatch: Server did not acknowledge the "
+                    "SDK behavior flag reader this worker offered"
+                )
         else:
             ack = await self.client.register_worker(**registration)
             staged_confirmed = False
@@ -2412,6 +2428,7 @@ class Worker:
         self._registration_namespace = getattr(self.client, "namespace", None)
         self._registered = True
         self._staged_turns_registered = staged_confirmed
+        self._flag_reader_registered = staged_confirmed and offer_flag_reader
         # Adapt to the server-advertised cadence when present so a cluster
         # can pin the worker fleet's heartbeat beat without each worker
         # passing the cadence explicitly. Falls back to the constructor
@@ -2474,6 +2491,37 @@ class Worker:
             return False
         if not acknowledged:
             log.warning("staged patch release for %s lacks a matching acknowledgement", task_id)
+        return acknowledged
+
+    async def _release_behavior_flag(
+        self, task: dict[str, Any], task_id: str, attempt: int, error: UnsupportedSdkBehaviorFlag,
+    ) -> bool:
+        """Release a claim whose effective flag this SDK does not know (sdk-python#516).
+
+        Nothing ran. The Server keeps the turn and its retry budget, and a
+        worker that knows the flag resumes it. An unconfirmed release is left
+        to the lease; it never becomes an ordinary task failure.
+        """
+        snapshot = task.get("_tracked_turn_history")
+        if (
+            not self._flag_reader_registered or task.get("lease_owner") != self.worker_id
+            or self._registration_token is None or not isinstance(snapshot, TrackedWorkflowTaskHistory)
+        ):
+            log.warning("SDK behavior flag release for %s lacks this worker's reader claim fence", task_id)
+            return False
+        turn = snapshot.current_turn.turn_sequence
+        log.info("releasing workflow task %s at logical turn %d: %s", task_id, turn, error)
+        try:
+            acknowledged = await self.client._release_unsupported_sdk_behavior_flag(
+                task_id=task_id, lease_owner=self.worker_id, attempt=attempt,
+                registration_token=self._registration_token, flag_id=error.flag_id, turn_sequence=turn,
+                run_id=task.get("run_id"),
+            )
+        except Exception as transport_error:
+            log.warning("SDK behavior flag release for %s failed: %s", task_id, _poll_error_summary(transport_error))
+            return False
+        if not acknowledged:
+            log.warning("SDK behavior flag release for %s lacks a matching acknowledgement", task_id)
         return acknowledged
 
     @_protected_diagnostics_scope
@@ -3871,6 +3919,9 @@ class Worker:
             except UnsupportedStagedWorkflowPatch as error:
                 await self._release_workflow_patch("workflow", task, task_id, attempt, error)
                 return None
+            except UnsupportedSdkBehaviorFlag as error:
+                await self._release_behavior_flag(task, task_id, attempt, error)
+                return None
             except (
                 NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
                 SignalHandlerFailed,
@@ -3970,6 +4021,9 @@ class Worker:
             return None
         except UnsupportedStagedWorkflowPatch as error:
             await self._release_workflow_patch("workflow", task, task_id, attempt, error)
+            return None
+        except UnsupportedSdkBehaviorFlag as error:
+            await self._release_behavior_flag(task, task_id, attempt, error)
             return None
         except ContinueAsNewTargetUnsupported as error:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
@@ -5379,6 +5433,10 @@ class Worker:
                 observe=False, confirm_after=False,
             )
             return "released" if released else "expired"
+        except UnsupportedSdkBehaviorFlag as error:
+            # Refused before any workflow code; the run's lease is untouched.
+            await fail_query_task(str(error), reason=error.reason, failure_type=type(error).__name__)
+            return "failed"
         except _ProtectedCommandArgumentsError:
             await fail_query_task(
                 "Protected query argument validation failed.",
@@ -6130,6 +6188,9 @@ class Worker:
         except UnsupportedStagedWorkflowPatch as error:
             released = await self._release_workflow_patch("update_validation", task, task_id, attempt, error)
             return "released" if released else "expired"
+        except UnsupportedSdkBehaviorFlag as error:
+            # Refused before any validator runs, so the update is not admitted.
+            return await reject(error.reason, error)
         except UpdateValidationFailed as error:
             return await reject("update_validation_worker_failed", error)
         except PayloadProtectionError as error:

@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any, TypeGuard
 
+from . import _behavior_flags
 from ._workflow_task_history import TrackedWorkflowTaskHistory, WorkflowTaskTurn, _page_identity, _signal_id, _turn
 from .errors import DurableWorkflowError, NonDeterministicReplayError
 
@@ -90,6 +91,35 @@ class WorkflowTurnReplay:
             self._inputs[item.history_sequence] = item.turn_sequence
         self._markers: dict[int, int] = {}
         self._validate_history()
+        self._flags = self._validate_behavior_flags(claim)
+
+    def _validate_behavior_flags(self, claim: Mapping[str, Any] | None) -> tuple[_behavior_flags.Activation, ...]:
+        # sdk-python#516: bind each activation to its emitting turn, check the
+        # claim's effective set, and refuse an unknown flag before any
+        # workflow code runs.
+        history = self._history
+        try:
+            found = _behavior_flags.activations(self._events, history.turns)
+            for turn in history.turns:
+                _behavior_flags.effective(found, turn)
+            in_force = {activation.flag_id for activation in _behavior_flags.effective(found, history.current_turn)}
+            claimed = (
+                _behavior_flags.claimed_flags(claim.get(_behavior_flags.EFFECTIVE_MEMBER))
+                if claim is not None else None
+            )
+        except ValueError as error:
+            raise _fault(str(error)) from error
+        if claim is not None and (claimed or frozenset()) != in_force:
+            raise _fault("Effective SDK behavior flags do not match the claim's logical turn.")
+        _behavior_flags.first_unsupported(found, history.current_turn, live=claim is not None)
+        return found
+
+    def behavior_flag(self, flag_id: str) -> bool:
+        """Whether ``flag_id`` is in force for the turn replay has reached."""
+        current = self.current
+        return any(
+            activation.flag_id == flag_id and activation.effective_at(current) for activation in self._flags
+        )
 
     def _claim_states(self, claim: Mapping[str, Any]) -> dict[str, str]:
         history = self._history

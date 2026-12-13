@@ -1175,6 +1175,33 @@ location and keep its declaration for as long as the marker can be replayed.
 See the [staged workflow patch contract](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/staged-workflow-patches.md)
 for Native readiness, activation, and rollback behavior.
 
+### SDK behaviour flags
+
+An SDK behaviour flag names one SDK runtime behaviour, such as an ordering
+rule. Native records the flag's activation in the history of the logical turn
+that proposed it. The flag then applies to every later turn of that run, and
+never to the turn that proposed it or the turns before. A worker that
+negotiates logical turns (`supported_patch_ids`, even an empty list) also
+reads recorded flags, against Native 3.46.0 or later. It reads them in the
+same way as the Go, PHP and Rust SDKs.
+
+This SDK defines no flags yet, and Native does not author them in release
+builds yet (server#1784). When a history records a flag this SDK does not
+know:
+
+- a worker hands the workflow task back before any workflow code runs, so a
+  worker that knows the flag takes the same turn. The run does not fail and
+  no retry is used;
+- a query or update validation for that run is refused with reason
+  `unsupported_sdk_behavior_flag`;
+- `Replayer` raises `UnsupportedSdkBehaviorFlag` before any workflow code
+  runs. The error names the flag (`flag_id`) and the first turn it applies to
+  (`turn_sequence`). A history that ends at the turn that proposed the flag
+  still replays.
+
+A worker without logical turns does not read flags, and Native keeps flagged
+runs away from it.
+
 Earlier Python SDKs could record repeated markers for one change ID. Replay
 accepts consistent duplicates and retains their stored positions, including
 committed cancellation boundaries. Conflicting decisions remain a typed replay
