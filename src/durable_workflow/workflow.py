@@ -96,6 +96,7 @@ from .errors import (
     QueryFailed,
     ReplayClockUnavailable,
     SagaCompensationFailed,
+    ServiceOperationsUnavailable,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
     TypedValueError,
@@ -4302,6 +4303,7 @@ def replay(
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    service_operations_supported: bool = True,
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -4325,6 +4327,13 @@ def replay(
 
     ``tracked_turns`` binds the replay to the validated claim that supplied the
     history, its durable input applications, and its frozen patch decisions.
+
+    ``service_operations_supported`` is false when the connected Server does
+    not list ``start_service_operation`` in ``supported_workflow_task_commands``.
+    A Nexus call with no recorded history then raises
+    :class:`~durable_workflow.errors.ServiceOperationsUnavailable` at its yield
+    instead of authoring a command the Server would refuse (sdk-python#517).
+    Offline replay keeps the default.
     """
     return _replay_state(
         workflow_cls,
@@ -4355,6 +4364,7 @@ def replay(
         condition_resolution_task=condition_resolution_task,
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
+        service_operations_supported=service_operations_supported,
     ).outcome
 
 
@@ -4385,6 +4395,7 @@ def _prepare_query_state(
     replay_clock_attested: bool = True,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    service_operations_supported: bool = True,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     try:
@@ -4408,6 +4419,7 @@ def _prepare_query_state(
             replay_clock_attested=replay_clock_attested,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
+            service_operations_supported=service_operations_supported,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -4508,6 +4520,7 @@ def apply_update(
     replay_clock_entry: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    service_operations_supported: bool = True,
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
 
@@ -4537,6 +4550,7 @@ def apply_update(
             replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
+            service_operations_supported=service_operations_supported,
         )
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
@@ -4638,6 +4652,7 @@ class _UpdateValidationReplayOptions:
     replay_clock_attested: bool = True
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
+    service_operations_supported: bool = True
 
 
 def validate_update(
@@ -4716,6 +4731,7 @@ def _prepare_update_validation(
             replay_clock_attested=replay_options.replay_clock_attested,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
+            service_operations_supported=replay_options.service_operations_supported,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -4910,6 +4926,7 @@ def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = No
         exception_type=exception_type,
         exception_class=exception_class,
         exception=exception,
+        non_retryable=isinstance(exc, ServiceOperationsUnavailable),
         failed_step_sequence=failed_step_sequence,
         failed_activity_execution_id=failed_activity_execution_id,
     )
@@ -6086,6 +6103,7 @@ def _replay_state(
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    service_operations_supported: bool = True,
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -6830,6 +6848,12 @@ def _replay_state(
         if not candidates:
             return None
         return candidates[0]
+
+    def _service_call_unrecorded() -> bool:
+        # A recorded call (or a legacy side-effect result) replays as before;
+        # only a call with nothing recorded at its position can be refused.
+        step = _next_unconsumed_recorded_step()
+        return step is None or step.shape not in {"service operation", "side effect"}
 
     def _assert_pending_step_matches(command: Any, offset: int = 0) -> None:
         candidates = _unconsumed_recorded_steps()
@@ -9262,6 +9286,7 @@ def _replay_state(
                 raise LocalActivityExecutionAborted(
                     "prepared local groups require an implemented atomic group consumer",
                 )
+            authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if (cancellation.delivery is not None and not cancellation_consumed
                 and cancellation.delivery.sequence == current_call_sequence
@@ -9792,6 +9817,20 @@ def _replay_state(
             if isinstance(cmd, ContinueAsNew):
                 return _terminal_state(cmd, include_pending=True)
             if isinstance(cmd, NexusServiceCall):
+                if not service_operations_supported and _service_call_unrecorded():
+                    # sdk-python#517: the Server would refuse the command on every
+                    # attempt. Nothing is authored, so the call keeps no sequence.
+                    authored_sequence = authored_sequence_before_call
+                    _set_replaying(False)
+                    try:
+                        _refresh_replay_logging()
+                        advanced_cmd = _resume_business(gen.throw, ServiceOperationsUnavailable(
+                            endpoint_name=cmd.endpoint_name, service_name=cmd.service_name,
+                            operation_name=cmd.operation_name,
+                        ))
+                        continue
+                    except StopIteration as stop:
+                        return _terminal_state(stop.value, include_pending=True)
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     recorded_value = resolved_results[result_cursor]
