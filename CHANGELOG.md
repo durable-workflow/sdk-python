@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.47.0]
+
+Optional Avro JSON payloads (server#1598). Binary Avro stays the default.
+Opt in with `Client(..., avro_json=True)`. The client uses Avro JSON only on
+routes whose Native switch discovery advertises, and falls back to binary on
+its own. History, exports and replay stay binary.
+
 ### Added
 
 - Optional Avro JSON payloads (server#1598). `Client(..., avro_json=True)`,
