@@ -1,6 +1,6 @@
 """A Nexus call ends once on a Server that does not run it (sdk-python#517).
 
-Native Server releases through 3.55.0 do not list ``start_service_operation``
+Native Server releases through 3.56.0 do not list ``start_service_operation``
 in ``supported_workflow_task_commands`` and refused each completion that
 carried it, so the task was retried forever (server#1746). These scenarios
 need such a Server and skip on one that runs the command.
