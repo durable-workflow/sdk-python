@@ -2,10 +2,13 @@
 
 A client constructed with ``avro_json=True`` sends an inline binary payload as
 Avro JSON only on a route whose server switch is advertised, and only in the
-members that route admits. Every other payload stays binary. Workers do not
-ask for Avro JSON workflow-task responses, and any Avro JSON that reaches the
-client in an answer is normalized back to canonical binary before other SDK
-code reads it, so replay, history and the payload decoders see binary only.
+members that route admits. Every other payload stays binary. A worker asks
+for Avro JSON workflow-task responses only under the version 2 descriptor
+(``avro_json_workflow_task_responses_v2``), whose maps arrive in stored order.
+Every Avro JSON payload in an answer is normalized back to binary, with each
+map's entries in the order its members arrived, before other SDK code reads
+it. That reproduces the stored bytes, so replay, history and the payload
+decoders see binary only, and the same bytes a binary worker reads.
 
 The route table follows the server contract ``avro-json-ingress.md``. Each
 route converts only its listed members, under its own discovery member:
@@ -47,11 +50,13 @@ UPDATE_INPUT = "avro_json_update_input_v1"
 MESSAGE_STREAM_INPUT = "avro_json_message_stream_input_v1"
 ACTIVITY_WORKER_INPUT = "avro_json_activity_worker_input_v1"
 WORKFLOW_WORKER_INPUT = "avro_json_workflow_worker_input_v1"
-# The W2 response profile. This SDK does not list it at registration: the
-# server writes its maps in UTF-8 key order, while Python dicts keep insertion
-# order, so a run moving between a W2 worker and a binary worker, or a value
-# workflow code read in process, could replay in a different order.
-WORKFLOW_TASK_RESPONSES = "avro_json_workflow_task_responses_v1"
+# The W2 response profile, version 2 only (server#1794). Version 2 promises
+# maps in stored order, and a server that advertises it keeps the writer's
+# map order on Avro JSON input too. A server that advertises only
+# ``avro_json_workflow_task_responses_v1`` is Native 3.56.0 or older, whose
+# Avro JSON input is stored in UTF-8 key order, so this SDK never lists v1.
+WORKFLOW_TASK_RESPONSES = "avro_json_workflow_task_responses_v2"
+WORKFLOW_TASK_RESPONSES_VERSION = 2
 
 # The server's default DW_MAX_PAYLOAD_BYTES, used until discovery names one.
 DEFAULT_PAYLOAD_LIMIT = 2 * 1024 * 1024
@@ -59,10 +64,11 @@ DEFAULT_PAYLOAD_LIMIT = 2 * 1024 * 1024
 # Payload members of each workflow command type (workflow-worker admission v1).
 # Workflow command members sent as Avro JSON. A value the workflow code has
 # already read in process stays binary: a side-effect result, a local
-# activity's result and an activity continuation's own result. Native stores
-# Avro JSON as canonical binary, with maps in UTF-8 key order, so a cold
-# replay would read such a value in a different key order than the first
-# execution did. Binary keeps the SDK's own bytes.
+# activity's result and an activity continuation's own result. Native up to
+# 3.56.0 stored Avro JSON input with maps in UTF-8 key order, and the ingress
+# descriptors do not say whether the answering server sorts, so a cold replay
+# could read such a value in a different key order than the first execution
+# did. Binary keeps the SDK's own bytes on every server.
 COMMAND_PAYLOAD_MEMBERS: Mapping[str, tuple[str, ...]] = {
     "complete_workflow": ("result",),
     "schedule_activity": ("arguments",),
@@ -91,6 +97,17 @@ _WORKFLOW_COMMANDS = re.compile(
 )
 _CONTINUATION = re.compile(rf"^/worker/activity-tasks/{_SEGMENT}/continuation/complete$")
 _QUERY_COMPLETE = re.compile(rf"^/worker/query-tasks/{_SEGMENT}/complete$")
+
+# Requests that carry the Avro JSON registration's token (W2 contract): the
+# polls, and the requests whose answer can carry a workflow task or history.
+_RESPONSE_POLLS = frozenset(
+    f"/worker/{kind}-tasks/poll" for kind in ("workflow", "query", "update-validation")
+)
+_RESPONSE_LEASE_REQUESTS = re.compile(
+    rf"^/worker/(?:workflow-tasks/{_SEGMENT}/(?:history|complete)"
+    rf"|activity-tasks/{_SEGMENT}/(?:complete|continuation/(?:complete|history)))$"
+)
+_TOKEN = re.compile(r"[a-f0-9]{32}")
 
 
 @dataclass(frozen=True)
@@ -151,13 +168,13 @@ def _command_slots(commands: Any, prefix: Slot) -> tuple[Slot, ...]:
     return tuple(slots)
 
 
-def advertised(descriptor: Any) -> bool:
-    """Whether a discovery member is ``{"supported": true, "version": 1}``."""
+def advertised(descriptor: Any, version: int = 1) -> bool:
+    """Whether a discovery member is ``{"supported": true, "version": <version>}``."""
     return (
         isinstance(descriptor, Mapping)
         and descriptor.get("supported") is True
         and type(descriptor.get("version")) is int
-        and descriptor["version"] == 1
+        and descriptor["version"] == version
     )
 
 
@@ -165,6 +182,18 @@ def ingress_advertised(info: Any, member: str) -> bool:
     """Whether ``GET /api/cluster/info`` advertises an ingress member."""
     capabilities = info.get("capabilities") if isinstance(info, Mapping) else None
     return isinstance(capabilities, Mapping) and advertised(capabilities.get(member))
+
+
+def responses_advertised(server_capabilities: Any) -> bool:
+    """Whether worker ``server_capabilities`` advertise version 2 Avro JSON responses."""
+    return isinstance(server_capabilities, Mapping) and advertised(
+        server_capabilities.get(WORKFLOW_TASK_RESPONSES), WORKFLOW_TASK_RESPONSES_VERSION,
+    )
+
+
+def discovery_responses_advertised(info: Any) -> bool:
+    protocol = info.get("worker_protocol") if isinstance(info, Mapping) else None
+    return responses_advertised(protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None)
 
 
 def payload_limit(info: Any) -> int:
@@ -284,11 +313,12 @@ class AvroJsonResponseError(ValueError):
 
 
 def normalize(value: Any) -> Any:
-    """Replace each Avro JSON envelope in an answer with canonical binary.
+    """Replace each Avro JSON envelope in an answer with binary.
 
-    The server writes map entries in UTF-8 key order, as this does, so the
-    result is the same frame the server stores. Binary envelopes and every
-    other member are returned unchanged.
+    Each map's entries are written in the order its JSON members arrived
+    (``json`` keeps member order). The server projects maps in stored order,
+    so the result is the frame the server stores, byte for byte. Binary
+    envelopes and every other member are returned unchanged.
     """
     if isinstance(value, dict):
         if value.get("codec") == _avro_json.CODEC:
@@ -317,3 +347,37 @@ def normalize(value: Any) -> Any:
                 changed_list[index] = normalized
         return value if changed_list is None else changed_list
     return value
+
+
+def with_registration_token(method: str, path: str, body: Any, tokens: Mapping[str, str]) -> Any:
+    """Attach the Avro JSON registration's token where the W2 contract lists it.
+
+    The registration is named by the request's ``worker_id``, else its
+    ``lease_owner``. A request that already carries a token keeps it.
+    """
+    if not tokens or method.upper() != "POST" or not isinstance(body, dict) or "registration_token" in body:
+        return body
+    if path not in _RESPONSE_POLLS and not _RESPONSE_LEASE_REQUESTS.match(path):
+        return body
+    owner = body.get("worker_id")
+    if not isinstance(owner, str):
+        owner = body.get("lease_owner")
+    token = tokens.get(owner) if isinstance(owner, str) else None
+    return body if token is None else {**body, "registration_token": token}
+
+
+def registration_token(ack: Any, worker_id: str) -> str | None:
+    """The token of a registration the server confirmed for v2 Avro JSON responses.
+
+    The acknowledgement must advertise the version 2 descriptor and, when it
+    echoes the flags, list ``avro_json_workflow_task_responses_v2``.
+    """
+    if not isinstance(ack, Mapping) or ack.get("worker_id") != worker_id or ack.get("registered") is not True:
+        return None
+    if not responses_advertised(ack.get("server_capabilities")):
+        return None
+    flags = ack.get("capabilities")
+    if isinstance(flags, list) and WORKFLOW_TASK_RESPONSES not in flags:
+        return None
+    token = ack.get("registration_token")
+    return token if isinstance(token, str) and _TOKEN.fullmatch(token) else None

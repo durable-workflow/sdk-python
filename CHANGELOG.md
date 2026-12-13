@@ -6,6 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+With `Client(..., avro_json=True)`, workers read workflow tasks and history
+as Avro JSON again on Native 3.57.0 and later, and dictionaries keep their
+insertion order in Avro JSON in both directions. Users who have not opted in
+are unaffected.
+
+### Changed
+
+- Avro JSON maps keep their order (server#1794). The client writes each
+  dict's members in insertion order, no longer in UTF-8 key order, and
+  converts Avro JSON in a Server answer back to binary with each map's
+  entries in the order the members arrived, which reproduces the stored
+  bytes. The codec matches the Server's `avro-json-value-v2.json` vectors
+  byte for byte; `avro-json-value-v1.json` values still decode equal.
+- Workflow workers ask for Avro JSON workflow-task responses again, under
+  the version 2 descriptor only. A `Worker` lists
+  `avro_json_workflow_task_responses_v2` when discovery advertises it with
+  version 2 (Native 3.57.0 and later), keeps it only when the registration
+  reply confirms it, and sends the registration token on its polls, history
+  pages and completions. It never lists
+  `avro_json_workflow_task_responses_v1`: a Server that advertises only v1
+  (3.56.0 or older) stores Avro JSON maps in UTF-8 key order, and the worker
+  reads binary there.
+
+  Side-effect, local activity and activity continuation results stay binary,
+  and activity arguments stay binary because the SDK does not implement
+  provisional activity delivery.
+
 ## [2.47.1]
 
 With `Client(..., avro_json=True)`, a replayed run sees dictionaries in the

@@ -6349,6 +6349,7 @@ class Worker:
         # Query completions prove the lease with the worker's registration
         # token; share the mapping so later registrations reach this thread.
         client._lease_registration_tokens = self.client._lease_registration_tokens
+        client._avro_json_response_tokens = self.client._avro_json_response_tokens
         return client
 
     def _can_clone_client_for_query_tasks(self) -> bool:
