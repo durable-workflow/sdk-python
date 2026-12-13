@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.46.0]
+
+A Nexus call no longer loops on a Server that does not run service
+operations, and workers read recorded SDK behaviour flags. Native release
+builds do not author flags yet (server#1784). This release is one of the
+readers that must be deployed before authoring is turned on.
+
 ### Added
 
 - Workers read recorded SDK behaviour flags (worker protocol 1.24,
