@@ -7,12 +7,17 @@ converts one payload between the two forms:
 
 - `blob_to_datum` turns a base64 binary frame into an Avro JSON datum;
 - `transcode` reads Avro JSON text the way the server does and returns the
-  canonical base64 frame;
+  base64 frame;
 - `datum_to_blob` does the same for a datum already parsed by `json`.
 
-The canonical frame writes map entries in UTF-8 key order, an exact signed
-64-bit ``long``, a finite ``double`` that keeps ``-0.0``, and ``bytes`` as code
-points U+0000 to U+00FF. It is checked against the server's shared vectors.
+Map order is the writer's in both directions (server#1794): a frame's map
+entries become JSON members in entry order, and JSON members become map
+entries in member order, at every depth. So a Python ``dict`` keeps its
+insertion order, and converting a server's answer back reproduces the stored
+bytes. The frame also writes an exact signed 64-bit ``long``, a finite
+``double`` that keeps ``-0.0``, and ``bytes`` as code points U+0000 to
+U+00FF. It is checked against the server's shared vectors (version 2 for
+map order).
 """
 from __future__ import annotations
 
@@ -113,7 +118,7 @@ def _native_datum(value: Any, depth: int, counter: list[int]) -> dict[str, Any]:
     if isinstance(value, dict):
         return _branch(
             "MapValue",
-            {key: _native_datum(item, depth + 1, counter) for key, item in sorted(value.items())},
+            {key: _native_datum(item, depth + 1, counter) for key, item in value.items()},
         )
     raise AvroJsonError("invalid_datum")
 
@@ -126,11 +131,12 @@ def _branch(name: str, value: Any) -> dict[str, Any]:
 
 
 def transcode(text: str | bytes, max_payload_bytes: int | None = None) -> str:
-    """Read one Avro JSON Value datum and return its canonical base64 frame.
+    """Read one Avro JSON Value datum and return its base64 frame.
 
     This follows the server's reader: one fixed-shape datum, JSON whitespace
-    only, duplicate names refused, an exact decimal ``long``, a finite
-    ``double`` and ``bytes`` code points up to U+00FF.
+    only, duplicate names refused, map entries in member order, an exact
+    decimal ``long``, a finite ``double`` and ``bytes`` code points up to
+    U+00FF.
     """
     if isinstance(text, bytes):
         if max_payload_bytes is not None and len(text) > max_payload_bytes:
@@ -235,7 +241,7 @@ class _Reader:
                 if self.take("}"):
                     break
                 self.expect(",")
-        return dict(sorted(entries.items()))
+        return entries
 
     def field(self, expected: str) -> None:
         if self.string() != expected:
@@ -343,7 +349,7 @@ def _bytes(text: str) -> bytes:
 
 
 def datum_to_blob(datum: Any, max_payload_bytes: int | None = None) -> str:
-    """Return the canonical base64 frame of a datum parsed by `json`.
+    """Return the base64 frame of a datum parsed by `json`, maps in member order.
 
     The response normalizer uses this on server answers, which `json` has
     already parsed: duplicate names and number spellings are no longer
@@ -405,4 +411,4 @@ def _parsed_native(datum: Any, depth: int, counter: list[int]) -> Any:
     for key in value:
         if _has_surrogate(key):
             raise AvroJsonError("invalid_datum")
-    return {key: _parsed_native(item, depth + 1, counter) for key, item in sorted(value.items())}
+    return {key: _parsed_native(item, depth + 1, counter) for key, item in value.items()}
