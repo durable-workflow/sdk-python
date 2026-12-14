@@ -739,7 +739,7 @@ class FulfilOrder:
         def body(scope: CancellationScope):
             first = yield ctx.select({
                 "deadline": ctx.start_timer(3600),
-                "shipment": ctx.start_child_workflow("ship-order", [order_id], cancellation_policy="try_cancel"),
+                "shipment": ctx.schedule_activity("ship-order", [order_id]),
             })
             if first.key == "deadline":
                 yield scope.cancel("shipment took too long")
