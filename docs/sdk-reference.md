@@ -1770,9 +1770,44 @@ worker reads binary there. Every Avro JSON payload in an answer is converted
 back to binary in received member order before any SDK code reads it. That
 reproduces the stored bytes, so replay sees the same dictionaries as a binary
 worker, and a run can move between the two (a mixed fleet or a rollback).
-Activity arguments stay binary: Python does not implement provisional
-activity delivery (`activity_delivery_release_v1`), which
-`avro_json_activity_arguments_v1` and `_v2` need.
+A `Worker` with activities also asks for Avro JSON activity arguments
+(`DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED`) when discovery advertises
+`avro_json_activity_arguments_v2` with version 2 and provisional activity
+delivery (see below). It lists `avro_json_activity_arguments_v2`, never
+`_v1`, keeps it only when the registration reply confirms both, and then
+sends the registration token on its activity polls. The arguments are
+converted back to binary in received member order before the activity reads
+them, so `{"b": 1, "a": 2}` reaches the activity as `b, a`, the bytes a binary
+worker reads. A binary answer is still accepted.
+
+### Provisional activity delivery
+
+From 2.49.0, a `Worker` with activities lists `activity_delivery_release_v1`
+at registration. It is in force only when the registration reply advertises
+it (`{"supported": true, "version": 1}`, Native 3.39.0 and later) for that
+worker, namespace and queue, with a registration token. The Server then
+reserves an activity for the worker without starting its attempt, and the
+client admits the delivery (`POST /worker/activity-tasks/{id}/admit`) before
+anything else uses it. Admission records `ActivityStarted` and starts the
+attempt's clocks, and the lease and deadlines come from the admission grant.
+`Client.poll_activity_task(...)` returns only admitted tasks, so activity
+code sees no difference.
+
+- **Shutdown.** A draining worker releases a reserved delivery instead of
+  admitting it (`POST .../release`). The activity returns to its queue with
+  no failure, no retry and the same attempt number. `Worker.stop()` makes
+  no new activity poll and lets the one in flight answer for up to 2 seconds,
+  so a reservation already on its way is released too. A reply that has not
+  arrived by then is abandoned, and fenced deregistration returns its
+  reservation to the queue.
+- **Refusals and expiry.** An ambiguous admit is resent once with the same
+  fence. A refused admit (`409`: the reservation expired or was replaced, or
+  the activity's deadline or cancellation came first), or a reservation that
+  ends before admission, runs nothing. The Server returns that delivery to
+  the queue on expiry or fenced deregistration, again without a retry.
+- **Other paths.** Servers that don't advertise it, workflow-only workers,
+  local activities, worker-session activities and inline continuations keep
+  the existing protocol.
 
 Strict JSON-only mode is not exposed. The SDK always ships a binary codec, so
 SDK workers send Avro JSON where it is negotiated and fall back to binary. See

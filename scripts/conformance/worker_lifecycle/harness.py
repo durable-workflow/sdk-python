@@ -37,6 +37,8 @@ FIXTURE = HERE / "fixture.py"
 SCHEMA = "durable-workflow.worker-lifecycle-receipts/v1"
 WORKFLOW = "lifecycle.workflow"
 CANCEL_WORKFLOW = "lifecycle.cancel-workflow"
+SINGLE_ATTEMPT_WORKFLOW = "lifecycle.single-attempt-workflow"
+DELIVERY_CAPABILITY = "activity_delivery_release_v1"
 PROTOCOL = "1.20"
 # Each budget is an SDK default of durable-workflow 2.44.0, built from this
 # reviewed source commit. The receipt carries these citations.
@@ -109,6 +111,8 @@ class Proxy:
         self.report_held = asyncio.Event()
         self.hold_deregistration = False
         self.deregistered_at: float | None = None
+        self.registration: dict[str, bool] | None = None
+        self.releases: list[dict[str, Any]] = []
         self.connections: set[asyncio.Task[Any]] = set()
 
     async def start(self) -> str:
@@ -228,6 +232,17 @@ class Proxy:
                 self.cancellation_deliveries.append((responded_at, delivery))
         if path.endswith("/deregister") and response.is_success:
             self.deregistered_at = now()
+        if method == "POST" and path.endswith("/worker/register") and response.is_success:
+            offered = DELIVERY_CAPABILITY in (json.loads(body or b"{}").get("capabilities") or [])
+            reply = response.json()
+            descriptor = (reply.get("server_capabilities") or {}).get(DELIVERY_CAPABILITY) or {}
+            self.registration = {"offered": offered, "accepted": (
+                descriptor.get("supported") is True and descriptor.get("version") == 1
+                and DELIVERY_CAPABILITY in (reply.get("capabilities") or [DELIVERY_CAPABILITY])
+                and isinstance(reply.get("registration_token"), str))}
+        if verb == "release":
+            with contextlib.suppress(ValueError):
+                self.releases.append({"at": responded_at, "status": response.status_code, "body": response.json()})
         if poll and response.is_success:
             task = (response.json() or {}).get("task")
             if isinstance(task, dict) and self.claim is None:
@@ -769,6 +784,113 @@ async def cancellation_latency(life: Lifecycle) -> dict[str, Any]:
     }
 
 
+def provisional_claim(proxy: Proxy) -> dict[str, Any]:
+    claim = proxy.claim
+    if claim is None or claim.get("admission_required") is not True:
+        raise LifecycleFailure("the worker did not negotiate provisional delivery")
+    return claim
+
+
+def provisional_receipt(run: dict[str, str], events: list[dict[str, Any]], claim: dict[str, Any],
+                        original: WorkerProcess, replacement: WorkerProcess) -> dict[str, Any]:
+    """The replacement's single start on the same run, with no retry of the reservation."""
+    activity_id = claim["activity_execution_id"]
+    attempts = started_attempts(events, activity_id)
+    if claim["activity_attempt_id"] in attempts:
+        raise LifecycleFailure("the reserved delivery recorded a start")
+    if len(attempts) != 1:
+        raise LifecycleFailure(f"expected one started attempt, found {len(attempts)}")
+    (second,) = attempts.values()
+    scheduled = next(event["payload"] for event in events if event["event_type"] == "ActivityScheduled")
+    original_attempt = {"id": claim["activity_attempt_id"], "owner": claim["lease_owner"],
+                        "number": claim["attempt_number"]}
+    return {
+        "run_id": run["run_id"], "activity_id": activity_id,
+        "original_attempt": {**original_attempt, "callbacks": callbacks(original, original_attempt["id"])},
+        "replacement_attempt": {**second, "callbacks": callbacks(replacement, second["id"])},
+        "terminal_outcomes": outcomes(run, events, activity_id),
+        "max_attempts": scheduled["activity"]["retry_policy"]["max_attempts"],
+        "activity_starts": count(events, "ActivityStarted", activity_id),
+        "scheduled_retries": count(events, "ActivityRetryScheduled", activity_id),
+    }
+
+
+async def complete_replacement(life: Lifecycle, queue: str, run: dict[str, str],
+                               ) -> tuple[WorkerProcess, float, list[dict[str, Any]]]:
+    replacement = await life.worker("activity", queue, "replacement", "complete", await life.proxy())
+    await replacement.stage("callback_started")
+    recorded_at, _ = await life.first_event(run, "ActivityCompleted")
+    await replacement.stop()
+    return replacement, recorded_at, await life.settled(run)
+
+
+async def shutdown_provisional_delivery(life: Lifecycle) -> dict[str, Any]:
+    queue = f"lifecycle-provisional-{uuid.uuid4().hex[:8]}"
+    await life.worker("driver", queue, "driver")
+    proxy = await life.proxy()
+    proxy.hold_claim = True
+    original = await life.worker("activity", queue, "original", "hold", proxy)
+    origin = now()
+    run = await life.start(queue, SINGLE_ATTEMPT_WORKFLOW)
+    await until("the held reservation", proxy.claimed.is_set)
+    claim = provisional_claim(proxy)
+    sigterm = original.signal(signal.SIGTERM)
+    drain_at, _ = await original.stage("drain_started")
+    # The draining worker reads the held reply on its still-open poll.
+    await asyncio.sleep(0.1)
+    released_at = now()
+    proxy.release_claim.set()
+    release = await until("the release acknowledgement", lambda: proxy.releases[0] if proxy.releases else None)
+    if release["status"] != 200:
+        raise LifecycleFailure(f"Native refused the provisional release with status {release['status']}")
+    exit_at, status = await original.wait_exit(SHUTDOWN_TIMEOUT_MS / 1000 + 5)
+    replacement_started = now()
+    replacement, recorded_at, events = await complete_replacement(life, queue, run)
+    receipt = provisional_receipt(run, events, claim, original, replacement)
+    body = release["body"]
+    receipt["release"] = {"attempt_id": body.get("activity_attempt_id"), "owner": body.get("lease_owner"),
+                          "outcome": body.get("outcome")}
+    receipt["exit_status"] = status
+    receipt["timeline_ms"] = timeline(origin, claim=proxy.claim_at, sigterm=sigterm, drain_started=drain_at,
+                                      reply_released=released_at, release_acknowledged=release["at"],
+                                      exit=exit_at, replacement_started=replacement_started,
+                                      outcome_recorded=recorded_at)
+    return receipt
+
+
+async def shutdown_provisional_expiry(life: Lifecycle) -> dict[str, Any]:
+    queue = f"lifecycle-provisional-expiry-{uuid.uuid4().hex[:8]}"
+    await life.worker("driver", queue, "driver")
+    proxy = await life.proxy()
+    proxy.hold_claim = True
+    original = await life.worker("activity", queue, "original", "hold", proxy)
+    origin = now()
+    run = await life.start(queue, SINGLE_ATTEMPT_WORKFLOW)
+    await until("the held reservation", proxy.claimed.is_set)
+    claim = provisional_claim(proxy)
+    # The held reply never reaches the worker: it neither admits nor releases.
+    original.signal(signal.SIGKILL)
+    stopped_at, _ = await original.wait_exit()
+    await proxy.close()
+    if proxy.releases:
+        raise LifecycleFailure("the killed worker released its delivery")
+    replacement_started = now()
+    # Native returns the reservation to the queue when its lease expires.
+    replacement, recorded_at, events = await complete_replacement(life, queue, run)
+    receipt = provisional_receipt(run, events, claim, original, replacement)
+    receipt["timeline_ms"] = timeline(origin, claim=proxy.claim_at, process_stopped=stopped_at,
+                                      replacement_started=replacement_started, outcome_recorded=recorded_at)
+    return receipt
+
+
+async def negotiates_delivery_admission(life: Lifecycle) -> bool:
+    """Whether an activity worker and the runtime agree on provisional delivery."""
+    proxy = await life.proxy()
+    await life.worker("activity", f"lifecycle-negotiation-{uuid.uuid4().hex[:8]}", "probe", "hold", proxy)
+    registration = await until("the probe registration", lambda: proxy.registration)
+    return registration["offered"] and registration["accepted"]
+
+
 CASES = {
     "sigterm_drain": sigterm_drain,
     "shutdown_deregistration": shutdown_deregistration,
@@ -778,6 +900,15 @@ CASES = {
     "terminal_report": terminal_report,
     "cancellation_latency": cancellation_latency,
 }
+PROVISIONAL_CASES = {
+    "shutdown_provisional_delivery": shutdown_provisional_delivery,
+    "shutdown_provisional_expiry": shutdown_provisional_expiry,
+}
+# A worker that negotiates delivery admission never starts an attempt for a
+# held delivery, so the shared contract replaces the two v1 delivery cells.
+V1_DELIVERY_CASES = ("shutdown_deregistration", "shutdown_expiry")
+PROVISIONAL_MATRIX = ("sigterm_drain", "shutdown_provisional_delivery", "shutdown_provisional_expiry",
+                      "fenced_worker_release", "stale_report", "terminal_report", "cancellation_latency")
 
 
 async def main() -> int:
@@ -786,7 +917,7 @@ async def main() -> int:
     parser.add_argument("--token-file", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--identity", required=True, help="JSON file with sdk, runtime and source entries")
-    parser.add_argument("--case", action="append", choices=sorted(CASES))
+    parser.add_argument("--case", action="append", choices=sorted({*CASES, *PROVISIONAL_CASES}))
     args = parser.parse_args()
     if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", args.endpoint):
         raise SystemExit("the runtime must be reached on loopback")
@@ -797,10 +928,14 @@ async def main() -> int:
         raise SystemExit(f"installed durable-workflow {installed} is not the artifact under qualification")
     token = Path(args.token_file).read_text()
     receipt: dict[str, Any] = {"schema": SCHEMA, **identity, "cases": {}}
-    receipt.setdefault("run", {})["budgets"] = {
-        "source": {"repository": "durable-workflow/sdk-python", "revision": RELEASE_SOURCE},
+    candidate = receipt.setdefault("run", {}).get("candidate") is True
+    # A source candidate's budgets are the same defaults, read from its own
+    # revision (tests/test_worker_lifecycle_qualification.py checks them).
+    receipt["run"]["budgets"] = {
+        "source": {"repository": "durable-workflow/sdk-python",
+                   "revision": receipt["run"]["source"]["revision"] if candidate else RELEASE_SOURCE},
         "values_ms": {"shutdown_timeout_ms": SHUTDOWN_TIMEOUT_MS, **BUDGET_MS},
-        "lines": BUDGET_SOURCES,
+        **({} if candidate else {"lines": BUDGET_SOURCES}),
     }
     deadline = now() + 90
     async with httpx.AsyncClient(base_url=args.endpoint, timeout=2) as probe:
@@ -815,10 +950,21 @@ async def main() -> int:
         info = await client.get_cluster_info()
         if info.get("version") != identity["runtime"]["version"]:
             raise SystemExit(f"runtime reports {info.get('version')!r}")
-        for name in args.case or list(CASES):
+        async with Lifecycle(args, client) as life:
+            provisional = await negotiates_delivery_admission(life)
+        print(f"Activity delivery admission negotiated: {provisional}", flush=True)
+        receipt["run"]["activity_delivery_admission"] = provisional
+        selected = args.case or list(PROVISIONAL_MATRIX if provisional else CASES)
+        mismatched = set(selected) & set(V1_DELIVERY_CASES if provisional else PROVISIONAL_CASES)
+        if mismatched:
+            raise SystemExit(f"{', '.join(sorted(mismatched))} cannot run: the worker "
+                             + ("negotiates" if provisional else "does not negotiate")
+                             + " activity delivery admission")
+        cells = {**CASES, **PROVISIONAL_CASES}
+        for name in selected:
             async with Lifecycle(args, client) as life:
                 started = now()
-                receipt["cases"][name] = await CASES[name](life)
+                receipt["cases"][name] = await cells[name](life)
                 print(f"{name}: observed in {now() - started:.1f} s", flush=True)
     Path(args.out, "worker-lifecycle-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     return 0

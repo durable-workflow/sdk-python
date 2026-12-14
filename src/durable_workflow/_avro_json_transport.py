@@ -57,6 +57,11 @@ WORKFLOW_WORKER_INPUT = "avro_json_workflow_worker_input_v1"
 # Avro JSON input is stored in UTF-8 key order, so this SDK never lists v1.
 WORKFLOW_TASK_RESPONSES = "avro_json_workflow_task_responses_v2"
 WORKFLOW_TASK_RESPONSES_VERSION = 2
+# Avro JSON arguments on provisional activity polls, version 2 only, for the
+# same reason: maps arrive in stored order. It is granted only together with
+# provisional activity delivery (``activity_delivery_release_v1``).
+ACTIVITY_ARGUMENTS = "avro_json_activity_arguments_v2"
+ACTIVITY_ARGUMENTS_VERSION = 2
 
 # The server's default DW_MAX_PAYLOAD_BYTES, used until discovery names one.
 DEFAULT_PAYLOAD_LIMIT = 2 * 1024 * 1024
@@ -188,6 +193,20 @@ def responses_advertised(server_capabilities: Any) -> bool:
     """Whether worker ``server_capabilities`` advertise version 2 Avro JSON responses."""
     return isinstance(server_capabilities, Mapping) and advertised(
         server_capabilities.get(WORKFLOW_TASK_RESPONSES), WORKFLOW_TASK_RESPONSES_VERSION,
+    )
+
+
+def activity_arguments_advertised(server_capabilities: Any) -> bool:
+    """Whether worker ``server_capabilities`` advertise version 2 Avro JSON activity arguments."""
+    return isinstance(server_capabilities, Mapping) and advertised(
+        server_capabilities.get(ACTIVITY_ARGUMENTS), ACTIVITY_ARGUMENTS_VERSION,
+    )
+
+
+def discovery_activity_arguments_advertised(info: Any) -> bool:
+    protocol = info.get("worker_protocol") if isinstance(info, Mapping) else None
+    return activity_arguments_advertised(
+        protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None,
     )
 
 
