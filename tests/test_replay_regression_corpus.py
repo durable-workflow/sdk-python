@@ -476,6 +476,15 @@ class ScheduleOriginWindowWorkflow:
         }
 
 
+@workflow.defn(name="tests.replay.provisional-activity-arguments")
+class ProvisionalActivityArgumentsWorkflow:
+    """Recorded with provisional delivery and Avro JSON activity arguments (sdk-python#539)."""
+
+    def run(self, ctx: Any, value: dict[str, Any]) -> Any:
+        result = yield ctx.schedule_activity("tests.replay.provisional-echo", [value])
+        return {"result": result, "result_keys": list(result)}
+
+
 @workflow.defn(name="tests.replay.blank-failure")
 class BlankFailureWorkflow:
     def run(self, ctx: WorkflowContext, message: str) -> None:
@@ -507,6 +516,7 @@ WORKFLOWS = [
     EmptyGroupEntryWorkflow,
     PendingFinally,
     BlankFailureWorkflow,
+    ProvisionalActivityArgumentsWorkflow,
     IdentityAcrossReplay,
     IdentityContinueAsNew,
     PromotedContinueReplay,
