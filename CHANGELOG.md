@@ -6,6 +6,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Python workflows can cancel part of themselves. On a Native Server that
+advertises `cancellation_scopes` version 1, `ctx.cancellation_scope(...)`
+groups activities, timers and child workflows, and `scope.cancel(reason)`
+cancels them while the workflow keeps running (sdk-python#545).
+
+### Added
+
+- Cancellation scopes. A worker registered with `cooperative_cancellation`
+  enables them when discovery advertises `cancellation_scopes` version 1. A
+  scope body that takes a parameter receives the `CancellationScope`;
+  `yield scope.cancel(reason, cleanup_timeout_seconds=...)` records
+  `request_scope_cancellation`, and the call waiting in the scope when Server
+  delivers it raises `CancellationScopeCancelled`. Scoped child workflows
+  follow their `cancellation_policy`. A delivery that waits for a child to
+  close completes the workflow task and delivers again when the child closes.
+  Two-member selections can hold scoped members, and a call made before the
+  scope opened stays a root member beside them.
+- `CancellationScopeNotSupported`. It is raised in workflow code for scopes on
+  a Server without the capability (`cancellation_scope_execution_not_supported`),
+  for signal or condition waits and local activities in a scope
+  (`cancellation_scope_member_not_supported`), for scoped `abandon` activities
+  (`cancellation_scope_activity_abandon_not_supported`), and for a member kind
+  or policy the Server does not list.
+- `Replayer.replay(..., cancellation_scopes=True)` for offline replay of scope
+  histories.
+
+### Changed
+
+- `ctx.cancellation_scope(...)` without the capability now raises
+  `CancellationScopeNotSupported` in workflow code instead of abandoning the
+  workflow task. The private candidate switches still enable the preview.
+- A scoped member's descriptor hash keeps an all-group's
+  `parallel_group_policy`, as Native records it.
+
 ## [2.49.0]
 
 Python workers admit activities provisionally on Native servers that offer it,

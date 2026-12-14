@@ -200,6 +200,9 @@ def normalize_scope_members(field: str, members: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+_GROUP_POLICIES = frozenset({"propagate", "cancel_remaining", "settle"})
+
+
 def _address(payload: dict[str, Any], descriptor_key: str) -> str:
     descriptor = payload.get(descriptor_key, {})
     if not isinstance(descriptor, dict):
@@ -229,9 +232,13 @@ def _group_entry(payload: dict[str, Any]) -> dict[str, Any] | None:
     )) or payload["parallel_group_size"] < 1
         or (mode == "select" and not (type(key) is int and key >= 0 or isinstance(key, str) and bool(key)))):
         return None
+    policy = payload.get("parallel_group_policy")
     value = {
         "parallel_group_id": group_id, "parallel_group_kind": kind,
         "parallel_group_mode": mode if mode == "select" else None,
+        # An all-group's recorded policy sits after its kind (Native's
+        # parallel_path_json, Workflow's singleMetadataFromPayload).
+        "parallel_group_policy": policy if mode != "select" and policy in _GROUP_POLICIES else None,
         "parallel_group_base_sequence": payload["parallel_group_base_sequence"],
         "parallel_group_size": payload["parallel_group_size"], "parallel_group_index": payload["parallel_group_index"],
         "selection_member_key": key if mode == "select" else None,

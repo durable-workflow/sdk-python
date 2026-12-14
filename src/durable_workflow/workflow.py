@@ -45,7 +45,8 @@ from . import (
     replay_clock,
     serializer,
 )
-from ._cancellation_scope import CancellationScopeHistory, scope_identity
+from ._cancellation_scope import CAPABILITY_V1 as _SCOPE_CAPABILITY_V1
+from ._cancellation_scope import CancellationScopeCapability, CancellationScopeHistory, scope_identity
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
@@ -89,6 +90,8 @@ from .errors import (
     ActivityFailed,
     ActivityFailureCause,
     AvroNotInstalledError,
+    CancellationScopeCancelled,
+    CancellationScopeNotSupported,
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
     ChildWorkflowTerminated,
@@ -2125,11 +2128,78 @@ def _condition_predicate_fingerprint(predicate: Callable[[], bool]) -> str | Non
     return _stable_condition_fingerprint(predicate)
 
 
+
+_MAX_SCOPE_REASON_LENGTH = 1000
+
+
+@dataclass(frozen=True)
+class RequestScopeCancellation:
+    """Yieldable request to cancel a cancellation scope (``request_scope_cancellation``).
+
+    Build it with :meth:`CancellationScope.cancel`. Yielding it records the
+    request in history at the next authored sequence and resumes with ``None``.
+    The cancellation itself is raised later, as
+    :class:`~durable_workflow.errors.CancellationScopeCancelled`, at the call
+    inside the scope that is waiting when Server delivers it.
+    """
+
+    scope_id: str
+    reason: str | None = None
+    cleanup_timeout_seconds: int | None = None
+
+    def __post_init__(self) -> None:
+        if not scope_identity(self.scope_id) or self.scope_id == "root":
+            raise ValueError("scope cancellation needs an opened scope; cancel the run to cancel root")
+        if self.reason is not None and (
+            not isinstance(self.reason, str) or len(self.reason) > _MAX_SCOPE_REASON_LENGTH
+        ):
+            raise ValueError("scope cancellation reason must be a string of at most 1000 characters")
+        timeout = self.cleanup_timeout_seconds
+        if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 3600):
+            raise ValueError("scope cleanup_timeout_seconds must be an integer from 1 to 3600")
+
+    def to_server_command(self, task_queue: str, **_: Any) -> dict[str, Any]:
+        command: dict[str, Any] = {"type": "request_scope_cancellation", "scope_id": self.scope_id}
+        if self.reason is not None:
+            command["reason"] = self.reason
+        if self.cleanup_timeout_seconds is not None:
+            command["cleanup_timeout_seconds"] = self.cleanup_timeout_seconds
+        return command
+
+
+@dataclass(frozen=True)
+class CancellationScope:
+    """A durable cancellation scope opened by :meth:`WorkflowContext.cancellation_scope`.
+
+    Activities, timers and child workflows started while the scope's body
+    runs belong to it. ``yield scope.cancel(reason)`` asks Server to cancel
+    them; the workflow itself keeps running.
+    """
+
+    scope_id: str
+    parent_scope_id: str
+    shield_parent: bool
+
+    def cancel(
+        self, reason: str | None = None, *, cleanup_timeout_seconds: int | None = None,
+    ) -> RequestScopeCancellation:
+        """Return the yieldable request to cancel this scope.
+
+        ``cleanup_timeout_seconds`` (1 to 3600, default 30 on Server) bounds
+        how long the scope's members may take to clean up. The request
+        is recorded when the workflow task completes. Server then fences the
+        scope's activities and timers and asks its child workflows to cancel
+        under their ``cancellation_policy``. The next call that waits inside
+        the scope raises :class:`~durable_workflow.errors.CancellationScopeCancelled`.
+        """
+        return RequestScopeCancellation(self.scope_id, reason, cleanup_timeout_seconds)
+
+
 Command = (
     ScheduleActivity | RecordLocalActivity | StartTimer | CompleteWorkflow | FailWorkflow
     | CompleteUpdate | FailUpdate | ContinueAsNew | RecordSideEffect | StartChildWorkflow
     | NexusServiceCall | RecordVersionMarker | UpsertMemo | UpsertSearchAttributes | WaitCondition
-    | CancelDurableOperation | SignalExternalWorkflow | _ResolveConditionWait
+    | CancelDurableOperation | SignalExternalWorkflow | _ResolveConditionWait | RequestScopeCancellation
 )
 
 def _apply_parallel_group_metadata(
@@ -2564,6 +2634,7 @@ class _OpenCancellationScope:
     shield_parent: bool
 
 
+
 @dataclass(frozen=True)
 class ScheduleOrigin:
     """The schedule fire that started a run, read from its ``ScheduleTriggered`` event.
@@ -2610,6 +2681,21 @@ def _no_behavior_flag(flag_id: str) -> bool:
     return False
 
 
+def _body_takes_scope(body: Callable[..., Any]) -> bool:
+    """Whether a scope body accepts the :class:`CancellationScope` positionally."""
+    try:
+        parameters = inspect.signature(body).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_POSITIONAL or (
+            parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and parameter.default is inspect.Parameter.empty
+        )
+        for parameter in parameters
+    )
+
+
 class WorkflowContext:
     """Replay-safe helper surface passed to workflow ``run`` methods."""
 
@@ -2650,6 +2736,8 @@ class WorkflowContext:
         self._cancellation_replay_time_available = False
         self._cancellation_shield_depth = 0
         self._allow_cancellation_scope_authoring = allow_cancellation_scope_authoring
+        # Native's discovered scope contract; None in candidate replay tests.
+        self._cancellation_scope_capability: CancellationScopeCapability | None = None
         self._allow_continue_as_new_target_build = allow_continue_as_new_target_build
         self._cancellation_scope_id = "root"
         seed = int(hashlib.sha256(run_id.encode()).hexdigest()[:16], 16)
@@ -2688,19 +2776,40 @@ class WorkflowContext:
         return self._schedule_origin
 
     def cancellation_scope(
-        self, body: Callable[[], Any], *, shield_parent: bool = False,
+        self, body: Callable[..., Any], *, shield_parent: bool = False,
     ) -> Generator[Any, Any, Any]:
-        """Run a body inside its original durable scope using ``yield from``.
+        """Run ``body`` inside a durable cancellation scope, using ``yield from``.
 
-        Scope authoring remains disabled outside candidate qualification.
-        The body starts only after replay proves the canonical opening.
+        Activities, timers and child workflows that ``body`` starts belong to
+        the scope. A body that takes one positional parameter receives the
+        :class:`CancellationScope`; ``yield scope.cancel(reason)`` asks Server
+        to cancel the scope's members while the workflow keeps running. The
+        call in the scope that is waiting when Server delivers the
+        cancellation raises :class:`~durable_workflow.errors.CancellationScopeCancelled`.
+        Catch it to continue after the scope.
+
+        Scopes nest. ``shield_parent=True`` opens a scope that a cancellation
+        of its parent (or of the run) does not reach, for cleanup work.
+
+        Signal and condition waits and local activities cannot join a scope,
+        and a scoped activity cannot use the ``abandon`` policy. Those calls
+        raise :class:`~durable_workflow.errors.CancellationScopeNotSupported`.
+
+        Scopes need a Server that advertises ``cancellation_scopes`` version 1
+        and a worker registered with ``cooperative_cancellation``. Otherwise
+        this raises :class:`~durable_workflow.errors.CancellationScopeNotSupported`
+        with reason ``cancellation_scope_execution_not_supported``. The body
+        starts only after replay proves the scope's recorded opening.
         """
         if _ACTIVE_WORKFLOW_REPLAY.get() is not self or not self._allow_cancellation_scope_authoring:
-            raise LocalActivityExecutionAborted(
-                "cancellation_scope_execution_not_supported: candidate authoring is disabled",
+            raise CancellationScopeNotSupported(
+                "cancellation_scope_execution_not_supported",
+                "cancellation scopes need a Server that advertises cancellation_scopes version 1 and a worker "
+                "registered with the cooperative_cancellation capability",
             )
         if type(shield_parent) is not bool or not callable(body):
             raise TypeError("cancellation_scope requires a callable body and boolean shield_parent")
+        takes_scope = _body_takes_scope(body)
         parent = self._cancellation_scope_id
         prior = (self._cancel_requested, self._cancellation_request_id, self._cancellation_context)
         scope_id = yield _OpenCancellationScope(parent, shield_parent)
@@ -2712,7 +2821,7 @@ class WorkflowContext:
         self._cancellation_request_id = scoped_context.request_id if scoped_context is not None else None
         self._cancellation_context = scoped_context
         try:
-            result = body()
+            result = body(CancellationScope(scope_id, parent, shield_parent)) if takes_scope else body()
             if isinstance(result, Generator):
                 return (yield from result)
             return result
@@ -3647,12 +3756,17 @@ class Replayer:
         signing_key: str | None = None,
         staged_patch_ids: Iterable[str] = (),
         service_operations_supported: bool = True,
+        cancellation_scopes: bool = False,
     ) -> ReplayOutcome:
         """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads.
 
         Pass ``service_operations_supported=False`` for a run recorded against a
         Server without ``start_service_operation``, so a refused Nexus call
         raises at its yield as it did live (sdk-python#517).
+
+        Pass ``cancellation_scopes=True`` to replay a run recorded by a worker
+        whose Server advertised ``cancellation_scopes`` version 1. Without it,
+        a history with cancellation scopes is refused.
         """
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
@@ -3715,6 +3829,9 @@ class Replayer:
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
             service_operations_supported=service_operations_supported,
+            allow_cancellation_scope_authoring=cancellation_scopes,
+            allow_cancellation_scope_delivery=cancellation_scopes,
+            cancellation_scope_capability=_SCOPE_CAPABILITY_V1 if cancellation_scopes else None,
         )
         if tracked_turns is not None:
             try:
@@ -4314,6 +4431,7 @@ def replay(
     parallel_group_policies: tuple[str, ...] = (),
     allow_cancellation_scope_authoring: bool = False,
     allow_cancellation_scope_delivery: bool = False,
+    cancellation_scope_capability: CancellationScopeCapability | None = None,
     record_parallel_failure_order: bool = False,
     allow_continue_as_new_target_build: bool = False,
     allow_ordered_condition_inputs: bool = False,
@@ -4375,6 +4493,7 @@ def replay(
         parallel_group_policies=parallel_group_policies,
         allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
         allow_cancellation_scope_delivery=allow_cancellation_scope_delivery,
+        cancellation_scope_capability=cancellation_scope_capability,
         record_parallel_failure_order=record_parallel_failure_order,
         allow_continue_as_new_target_build=allow_continue_as_new_target_build,
         allow_ordered_condition_inputs=allow_ordered_condition_inputs,
@@ -4416,6 +4535,7 @@ def _prepare_query_state(
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
+    cancellation_scope_capability: CancellationScopeCapability | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     try:
@@ -4440,6 +4560,9 @@ def _prepare_query_state(
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
             service_operations_supported=service_operations_supported,
+            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
+            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
+            cancellation_scope_capability=cancellation_scope_capability,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -4541,6 +4664,7 @@ def apply_update(
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
+    cancellation_scope_capability: CancellationScopeCapability | None = None,
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
 
@@ -4571,6 +4695,9 @@ def apply_update(
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
             service_operations_supported=service_operations_supported,
+            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
+            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
+            cancellation_scope_capability=cancellation_scope_capability,
         )
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
@@ -4673,6 +4800,7 @@ class _UpdateValidationReplayOptions:
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
     service_operations_supported: bool = True
+    cancellation_scope_capability: CancellationScopeCapability | None = None
 
 
 def validate_update(
@@ -4752,6 +4880,9 @@ def _prepare_update_validation(
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
             service_operations_supported=replay_options.service_operations_supported,
+            allow_cancellation_scope_authoring=replay_options.cancellation_scope_capability is not None,
+            allow_cancellation_scope_delivery=replay_options.cancellation_scope_capability is not None,
+            cancellation_scope_capability=replay_options.cancellation_scope_capability,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -5348,6 +5479,7 @@ _DURABLE_COMMAND_KINDS: dict[str, str] = {
     **dict.fromkeys(("ServiceOperationScheduled", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed",
                      "ServiceCallCancelled"), "service_call"),
     "CancellationScopeOpened": "cancellation_scope",
+    "ScopeCancellationRequested": "scope_cancellation_request",
     # A delivered cancellation consumes the call it interrupts, scheduled or
     # not, and its sequence_span reserves the whole interrupted range.
     **dict.fromkeys(("CooperativeCancellationDelivered", "CancellationScopeDelivered"), "cancellation_delivery"),
@@ -5600,6 +5732,8 @@ def _recorded_step_details(payload: Mapping[str, Any]) -> dict[str, Any]:
             details["cancellation_scope_id"] = snapshot["cancellation_scope_id"]
     if "parent_scope_id" in payload:
         details["parent_scope_id"] = payload["parent_scope_id"]
+    if isinstance(payload.get("scope_id"), str):
+        details["scope_id"] = payload["scope_id"]
     if "shield_parent" in payload:
         details["shield_parent"] = payload["shield_parent"]
     activity_type = _activity_type_from_payload(payload)
@@ -5670,6 +5804,7 @@ def _is_resolved_step_event(
 ) -> bool:
     if event_type in (
         "CancellationScopeOpened",
+        "ScopeCancellationRequested",
         "ActivityCompleted",
         "ActivityFailed",
         "ActivityTimedOut",
@@ -5699,6 +5834,8 @@ def _is_resolved_step_event(
 def _command_history_shape(command: Any) -> str | None:
     if isinstance(command, _OpenCancellationScope):
         return "cancellation scope"
+    if isinstance(command, RequestScopeCancellation):
+        return "scope cancellation request"
     if isinstance(command, ScheduleActivity | RecordLocalActivity):
         return "activity"
     if isinstance(command, StartTimer):
@@ -5798,6 +5935,8 @@ def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
                  if isinstance(snapshot, dict) else None)
         if proof != command._cancellation_cleanup:
             return "cancellation_scope_cleanup_changed: operation changed its original delivery or shielding"
+    if isinstance(command, RequestScopeCancellation) and step.details.get("scope_id") != command.scope_id:
+        return "cancellation_scope_request_changed: workflow requested a different scope's cancellation"
     if isinstance(command, _OpenCancellationScope) and (
         step.details.get("parent_scope_id") != command.parent_scope_id
         or step.details.get("shield_parent") is not command.shield_parent
@@ -6112,6 +6251,7 @@ def _replay_state(
     reconstruction_only: bool = False,
     allow_cancellation_scope_authoring: bool = False,
     allow_cancellation_scope_delivery: bool = False,
+    cancellation_scope_capability: CancellationScopeCapability | None = None,
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     allow_continue_as_new_target_build: bool = False,
@@ -6483,6 +6623,9 @@ def _replay_state(
         allow_continue_as_new_target_build=can_author_target,
     )
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
+    ctx._cancellation_scope_capability = (
+        cancellation_scope_capability if allow_cancellation_scope_authoring else None
+    )
     ctx._schedule_origin = _schedule_origin(events)
     if tracked_turns is not None:
         ctx._behavior_flag = tracked_turns.behavior_flag
@@ -6745,11 +6888,12 @@ def _replay_state(
             event_types = [event_type]
         if not event_types:
             event_types = ["<unknown>"]
-        details = (
-            dict(details_by_sequence.get(workflow_sequence, {}))
-            if include_sequence_details
-            else {}
-        )
+        sequence_details = details_by_sequence.get(workflow_sequence, {})
+        details = dict(sequence_details) if include_sequence_details else {}
+        # Native records a member's scope on its admission only. A selection
+        # member's resolution keeps that membership.
+        if "cancellation_scope_id" in sequence_details:
+            details["cancellation_scope_id"] = sequence_details["cancellation_scope_id"]
         details.update(_recorded_step_details(payload))
         if shape == "child workflow":
             details.update(child_policies_by_sequence.get(workflow_sequence, {}))
@@ -7187,6 +7331,14 @@ def _replay_state(
             delivered_terminals[duplicate_key] = dict(payload)
         if etype == "CancellationScopeOpened":
             _append_resolved_result(payload["scope_id"], "cancellation scope", ev)
+        elif etype == "ScopeCancellationRequested":
+            if _workflow_sequence(payload) is None or not scope_identity(payload.get("scope_id")):
+                raise NonDeterministicReplayError(
+                    len(recorded_steps) + 1, "scope cancellation request with its sequence and scope",
+                    ["ScopeCancellationRequested"],
+                    detail="ScopeCancellationRequested history must retain its sequence and scope_id.",
+                )
+            _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
             if payload_protection is not None and payload.get("execution_mode") == "local":
                 raise PayloadProtectionError("payload_envelope_unsupported")
@@ -8686,7 +8838,7 @@ def _replay_state(
             operation_span = command.size
         if kind != "selection_handle" and (kind is not None or isinstance(
             command, RecordSideEffect | RecordVersionMarker | UpsertMemo | UpsertSearchAttributes | NexusServiceCall
-            | SignalExternalWorkflow | _OpenCancellationScope,
+            | SignalExternalWorkflow | _OpenCancellationScope | RequestScopeCancellation,
         )):
             authored_sequence += span
         if kind is None or span == 0 or cancellation.request is None and not allow_cancellation_scope_delivery:
@@ -8705,6 +8857,70 @@ def _replay_state(
         if isinstance(operation, SelectGroup):
             return any(_contains_local_activity(member) for _, member in operation.operations)
         return False
+
+    def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
+        """Refuse what Native's scope contract cannot cancel, at the call that starts it."""
+        capability = ctx._cancellation_scope_capability
+        if capability is None:
+            return None
+        if isinstance(operation, list):
+            members: list[Any] = list(operation)
+        elif isinstance(operation, SelectGroup):
+            members = [member for _, member in operation.operations]
+        else:
+            members = [operation]
+        for member in members:
+            if isinstance(member, list | SelectGroup | _ParallelGroup):
+                refusal = _scope_member_refusal(
+                    list(member.operations) if isinstance(member, _ParallelGroup) else member,
+                )
+                if refusal is not None:
+                    return refusal
+                continue
+            scope_id = getattr(member, "_cancellation_scope_id", "root")
+            if scope_id == "root":
+                continue
+            kind: str | None = None
+            policy: str | None = None
+            policies: frozenset[str] = frozenset()
+            if isinstance(member, WaitCondition):
+                return CancellationScopeNotSupported(
+                    "cancellation_scope_member_not_supported",
+                    "a condition wait cannot join a cancellation scope; wait outside the scope",
+                )
+            if isinstance(member, RecordLocalActivity):
+                return CancellationScopeNotSupported(
+                    "cancellation_scope_member_not_supported",
+                    "a local activity cannot join a cancellation scope; use a remote activity or call it "
+                    "outside the scope",
+                )
+            if isinstance(member, ScheduleActivity):
+                kind, policies = "activity", capability.activity_cancellation_policies
+                policy = _canonical_activity_policy(member.cancellation_policy) or "try_cancel"
+                if policy == "abandon":
+                    return CancellationScopeNotSupported(
+                        "cancellation_scope_activity_abandon_not_supported",
+                        "a scoped activity cannot use the abandon cancellation policy; use try_cancel or "
+                        "wait_cancellation_completed, or start it outside the scope",
+                    )
+            elif isinstance(member, StartTimer):
+                kind = "timer"
+            elif isinstance(member, StartChildWorkflow):
+                kind, policies = "child_workflow", capability.child_cancellation_policies
+                policy = _canonical_child_policies({"cancellation_policy": member.cancellation_policy}).get(
+                    "cancellation_policy", "abandon",
+                )
+            if kind is not None and kind not in capability.member_kinds:
+                return CancellationScopeNotSupported(
+                    "cancellation_scope_member_not_supported",
+                    f"the Server does not list {kind} as a cancellation scope member",
+                )
+            if policy is not None and policy not in policies:
+                return CancellationScopeNotSupported(
+                    "cancellation_scope_policy_not_supported",
+                    f"the Server does not list the {policy} policy for a scoped {kind}",
+                )
+        return None
 
     def _validate_local_activity_policies(operation: Any) -> None:
         if isinstance(operation, RecordLocalActivity) and operation._cancellation_cleanup is not None and (
@@ -8885,11 +9101,23 @@ def _replay_state(
         if isinstance(command, SelectGroup):
             leaves = [leaf for _, operation in command.operations
                       for leaf in (_parallel_leaves(operation) if isinstance(operation, list) else [operation])]
-            if any(getattr(leaf, "_cancellation_scope_id", "root") != "root" for leaf in leaves):
+            if all(getattr(leaf, "_cancellation_scope_id", "root") == "root" for leaf in leaves):
+                return "root"
+            if ctx._cancellation_scope_capability is None:
                 raise LocalActivityExecutionAborted(
                     "cancellation_scope_execution_not_supported: scoped selection requires its qualified consumer",
                 )
-            return "root"
+            # Native freezes and fences a selection's scoped members one by
+            # one, like a parallel group's (server#1800). A member made
+            # before the scope opened stays a root member: it is how a
+            # scoped child or group waits beside a signal or condition.
+            scoped = {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves} - {"root"}
+            if scoped != {ctx._cancellation_scope_id}:
+                raise NonDeterministicReplayError(
+                    current_call_sequence, "original active scoped selection", ["CancellationScopeDelivered"],
+                    detail="scoped selection changed its original member address or active scope",
+                )
+            return ctx._cancellation_scope_id
         if not isinstance(command, list):
             membership = getattr(command, "_cancellation_scope_id", "root")
             if membership != "root" and membership != ctx._cancellation_scope_id:
@@ -9106,7 +9334,7 @@ def _replay_state(
         _apply_due_receivers()
         try:
             _refresh_replay_logging()
-            advanced_cmd = _resume_business(gen.throw, WorkflowCancelled(
+            advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
                 "scope cancellation was requested", request_id=active_context.request_id, context=active_context,
             ))
             return None
@@ -9298,6 +9526,14 @@ def _replay_state(
                         "requires a capable server and worker",
                     )
                 cmd = list(cmd.operations)
+            scope_refusal = _scope_member_refusal(cmd)
+            if scope_refusal is not None:
+                try:
+                    _refresh_replay_logging()
+                    advanced_cmd = _resume_business(gen.throw, scope_refusal)
+                    continue
+                except StopIteration as stop:
+                    return _terminal_state(stop.value, include_pending=True)
             if payload_protection is not None and (
                 _contains_local_activity(cmd) or isinstance(cmd, NexusServiceCall | SignalExternalWorkflow)
                 or isinstance(cmd, RecordSideEffect) and cmd.workflow_stream is not None
@@ -9375,7 +9611,10 @@ def _replay_state(
                     _scope_call_membership(cmd), scope_history,
                 )
                 if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
-                    resolved_before_request = all(any(
+                    # A selection resolves with its first winner; its losers
+                    # stay open in the scope and are fenced at a later call.
+                    settled = any if isinstance(cmd, SelectGroup) else all
+                    resolved_before_request = settled(any(
                         _workflow_sequence(event.get("payload") or {}) == member_sequence
                         and _history_event_type(event) in {
                             "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
@@ -9937,6 +10176,21 @@ def _replay_state(
                     cmd._effect = None
                 pending.append(cmd)
                 next_value = cmd.result
+                continue
+            if isinstance(cmd, RequestScopeCancellation):
+                if not allow_cancellation_scope_authoring:
+                    raise LocalActivityExecutionAborted(
+                        "cancellation_scope_execution_not_supported: scope cancellation needs scope authoring",
+                    )
+                if result_cursor < len(resolved_results):
+                    _assert_next_step_matches(cmd)
+                    next_value = resolved_results[result_cursor]
+                    result_cursor += 1
+                    continue
+                _set_replaying(False)
+                _assert_pending_step_matches(cmd)
+                pending.append(cmd)
+                next_value = None
                 continue
             if isinstance(cmd, UpsertMemo | UpsertSearchAttributes):
                 if result_cursor < len(resolved_results):

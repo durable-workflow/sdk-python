@@ -1426,6 +1426,48 @@ class WorkflowCancelled(BaseException):
         self.context = context
 
 
+class CancellationScopeCancelled(WorkflowCancelled):
+    """A cancellation scope's cancellation reached the call that was waiting in it.
+
+    Raised inside :meth:`~durable_workflow.workflow.WorkflowContext.cancellation_scope`
+    at the recorded delivery, never when the request is authored. ``context`` is
+    the scope's :class:`~durable_workflow.cancellation.ScopedCancellationContext`.
+    Catch it to keep the workflow running after the scope is cancelled. Like
+    :class:`WorkflowCancelled` it is :class:`BaseException`-rooted.
+    """
+
+    @property
+    def scope_id(self) -> str | None:
+        """The cancelled scope that the interrupted call belongs to."""
+        context = self.context
+        return getattr(context, "scope_id", None)
+
+
+class CancellationScopeNotSupported(DurableWorkflowError):
+    """Workflow code used a cancellation scope in a way the run cannot support.
+
+    ``reason`` is the portable refusal code:
+
+    - ``cancellation_scope_execution_not_supported``: the Server did not
+      advertise ``cancellation_scopes`` version 1, or the worker did not
+      register ``cooperative_cancellation``;
+    - ``cancellation_scope_member_not_supported``: a signal wait, condition
+      wait or local activity was started inside a scope, or the Server does not
+      list the member kind;
+    - ``cancellation_scope_activity_abandon_not_supported``: a scoped activity
+      uses ``cancellation_policy="abandon"``;
+    - ``cancellation_scope_policy_not_supported``: a scoped activity or child
+      uses another cancellation policy the Server does not list.
+
+    It is raised into workflow code at the call that needs the scope, so the
+    workflow can catch it. Uncaught, it fails the run with this message.
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"{reason}: {message}")
+        self.reason = reason
+
+
 class WorkflowTimeoutCleanupRequested(WorkflowCancelled):
     """The run's work deadline passed and its timeout cleanup has started.
 

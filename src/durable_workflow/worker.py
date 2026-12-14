@@ -83,6 +83,8 @@ from ._activity_process import (
     SupervisedCallback,
     validate_spawn_readiness_timeout,
 )
+from ._cancellation_scope import CancellationScopeCapability
+from ._cancellation_scope import read_capability as read_cancellation_scope_capability
 from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import (
@@ -367,6 +369,12 @@ def _signal_handler_stack_trace(error: BaseException) -> str:
         traceback.format_exception(type(cause), cause, cause.__traceback__),
     )
     return text.encode("utf-8")[:SIGNAL_HANDLER_TRACE_BYTES].decode("utf-8", "ignore")
+
+
+_SCOPE_DELIVERY_WAITS = frozenset({
+    "cancellation_scope_child_completion_not_established",
+    "cancellation_scope_descendant_delivery_pending",
+})
 
 
 def _protected_diagnostics_scope(method: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R]]:
@@ -1892,6 +1900,7 @@ class Worker:
         self._prepared_local_activity_groups_supported = False
         self._allow_cancellation_scope_authoring = False
         self._allow_cancellation_scope_delivery = False
+        self._cancellation_scope_capability: CancellationScopeCapability | None = None
         self._local_activity_cancellation_policies: tuple[str, ...] = ()
         if "prepared_local_activity_cancellation_policies" in self.capabilities and (
             "prepared_local_activities" not in self.capabilities
@@ -2160,6 +2169,19 @@ class Worker:
         )
         if "cooperative_cancellation" in self.capabilities and not self._cooperative_cancellation_supported:
             raise RuntimeError("cooperative cancellation requires explicit compatible runtime and worker protocol 1.20")
+        # sdk-python#545: Native's cancellation_scopes v1 enables scope
+        # authoring and delivery on a cooperative registration. The private
+        # candidate switches still turn the preview on for qualification.
+        was_native = self._cancellation_scope_capability is not None
+        candidate_authoring = self._allow_cancellation_scope_authoring and not was_native
+        candidate_delivery = self._allow_cancellation_scope_delivery and not was_native
+        self._cancellation_scope_capability = (
+            read_cancellation_scope_capability(server_capabilities)
+            if self._cooperative_cancellation_supported else None
+        )
+        native_scopes = self._cancellation_scope_capability is not None
+        self._allow_cancellation_scope_authoring = candidate_authoring or native_scopes
+        self._allow_cancellation_scope_delivery = candidate_delivery or native_scopes
         self._nexus_cooperative_cancellation_supported = (
             self._cooperative_cancellation_supported
             and isinstance(server_capabilities, Mapping)
@@ -2907,6 +2929,7 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     allow_cancellation_scope_authoring=self._allow_cancellation_scope_authoring,
                     allow_cancellation_scope_delivery=self._allow_cancellation_scope_delivery,
+                    cancellation_scope_capability=self._cancellation_scope_capability,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     allow_continue_as_new_target_build=self._continue_as_new_target_build_supported,
                     allow_ordered_condition_inputs=self._ordered_condition_inputs_supported,
@@ -2948,13 +2971,24 @@ class Worker:
                             scope_intent.preparation, None, tuple(history),
                         )
                         replayed_receipt.assert_original_preparation(prepared)
-                    receipt = await self.client.cancellation_scope_boundary_on_claim(
-                        task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
-                        lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-                        scope_id=key, boundary=scope_intent.boundary,
-                        phase="prepare" if prepared is None else "deliver", preparation=prepared,
-                        budget=budget, enforce_authority_deadline=True,
-                    )
+                    try:
+                        receipt = await self.client.cancellation_scope_boundary_on_claim(
+                            task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
+                            lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
+                            scope_id=key, boundary=scope_intent.boundary,
+                            phase="prepare" if prepared is None else "deliver", preparation=prepared,
+                            budget=budget, enforce_authority_deadline=True,
+                        )
+                    except ServerError as error:
+                        if prepared is None or error.status != 409 or error.reason() not in _SCOPE_DELIVERY_WAITS:
+                            raise
+                        # A waited child (or an earlier descendant delivery)
+                        # holds the barrier. Its receipts are recorded; the
+                        # child's close wakes this run, and that task
+                        # delivers again (server#1800).
+                        log.info("workflow task %s waits for scope %s delivery: %s", task["task_id"], key,
+                                 error.reason())
+                        return ReplayOutcome([]), history
                     if receipt.preparation.context != scope_intent.context:
                         raise LocalActivityExecutionAborted("scope receipt changes its selected original request")
                     budget.restrict(receipt.preparation.authority_deadline)
@@ -3928,6 +3962,7 @@ class Worker:
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
                     service_operations_supported=self._service_operations_supported,
+                    cancellation_scope_capability=self._cancellation_scope_capability,
                 )
             except UnsupportedStagedWorkflowPatch as error:
                 await self._release_workflow_patch("workflow", task, task_id, attempt, error)
@@ -5430,6 +5465,7 @@ class Worker:
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
                 service_operations_supported=self._service_operations_supported,
+                cancellation_scope_capability=self._cancellation_scope_capability,
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -6210,6 +6246,7 @@ class Worker:
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
                         service_operations_supported=self._service_operations_supported,
+                        cancellation_scope_capability=self._cancellation_scope_capability,
                     ),
                 )
                 result = invoke()

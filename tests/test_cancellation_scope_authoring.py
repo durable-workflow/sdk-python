@@ -46,8 +46,10 @@ def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
                 return "done"
             return (yield from ctx.cancellation_scope(body))
 
-    with pytest.raises(LocalActivityExecutionAborted, match="candidate authoring is disabled"):
-        workflow.replay(Probe, [started()], [], run_id="run-one")
+    disabled = workflow.replay(Probe, [started()], [], run_id="run-one")
+    assert isinstance(disabled.commands[0], workflow.FailWorkflow)
+    assert disabled.commands[0].exception_type == "CancellationScopeNotSupported"
+    assert "cancellation_scope_execution_not_supported" in disabled.commands[0].message
     outcome = run(Probe, [started()])
     assert outcome.commands == []
     assert outcome.cancellation_scope_opening == workflow.CancellationScopeOpening(1, "root", False)

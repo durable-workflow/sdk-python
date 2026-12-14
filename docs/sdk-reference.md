@@ -723,6 +723,83 @@ Compensation stops at its first failure. `SagaCompensationFailed` retains the
 initiating failure, compensation failure, activity type, and deterministic
 registration order as structured fields.
 
+## Cancellation scopes
+
+A cancellation scope groups activities, timers and child workflows so the
+workflow can cancel them and keep running. Scopes need a Server that
+advertises `cancellation_scopes` version 1 (Native, the release after 3.57.0)
+and a worker registered with `capabilities=["cooperative_cancellation"]`.
+
+```python
+from durable_workflow import CancellationScope, CancellationScopeCancelled, workflow
+
+@workflow.defn(name="fulfil-order")
+class FulfilOrder:
+    def run(self, ctx, order_id):
+        def body(scope: CancellationScope):
+            first = yield ctx.select({
+                "deadline": ctx.start_timer(3600),
+                "shipment": ctx.start_child_workflow("ship-order", [order_id], cancellation_policy="try_cancel"),
+            })
+            if first.key == "deadline":
+                yield scope.cancel("shipment took too long")
+                try:
+                    yield ctx.start_timer(60)  # the scope's next wait receives the cancellation
+                except CancellationScopeCancelled:
+                    return "cancelled"
+            return "shipped"
+
+        outcome = yield from ctx.cancellation_scope(body)
+        yield ctx.schedule_activity("notify-customer", [order_id, outcome])
+        return outcome
+```
+
+- `ctx.cancellation_scope(body, shield_parent=False)` runs `body` with
+  `yield from`. A body that takes one positional parameter receives the
+  `CancellationScope`. Scopes nest. A scope opened with `shield_parent=True`
+  is not reached by its parent's cancellation or by run cancellation.
+- `yield scope.cancel(reason=None, cleanup_timeout_seconds=None)` records a
+  `request_scope_cancellation` command. It returns `None` and raises nothing.
+  Server then fences the scope's activities and timers and asks its child
+  workflows to cancel under their `cancellation_policy`.
+- The call inside the scope that is waiting when Server delivers the
+  cancellation raises `CancellationScopeCancelled`, a `WorkflowCancelled`
+  whose `context` is a `ScopedCancellationContext`. Catch it to continue. A
+  `select` member handle is not a delivery point; wait on an activity,
+  timer, child workflow or new group in the scope instead.
+- Activities may use `try_cancel` (the default) or
+  `wait_cancellation_completed`. Child workflows may also use `abandon`, which
+  leaves the child running. With `wait_cancellation_completed`, the delivery
+  waits for the child to close.
+- Signal and condition waits and local activities cannot join a scope, and a
+  scoped activity cannot use `abandon`. Those calls raise
+  `CancellationScopeNotSupported` with reason
+  `cancellation_scope_member_not_supported` or
+  `cancellation_scope_activity_abandon_not_supported`. Start them outside the
+  scope.
+- Native selections have two members: an activity and a timer, or a child
+  workflow and a signal or condition wait. A call made before the scope opens
+  stays outside it, so a scoped child can wait beside a condition wait made
+  outside the scope:
+
+  ```python
+  released = ctx.wait_condition(lambda: self.released, key="release")
+
+  def body(scope):
+      first = yield ctx.select({"release": released, "child": ctx.start_child_workflow("ship-order", [order_id])})
+      ...
+  ```
+- Against a Server that does not advertise the capability, or from a worker
+  without `cooperative_cancellation`, `ctx.cancellation_scope(...)` raises
+  `CancellationScopeNotSupported` with reason
+  `cancellation_scope_execution_not_supported`.
+- Scopes belong to one run: a continued run starts with none. Request a
+  scope's cancellation from the workflow's run code. Update handlers can set
+  state that the run code acts on. Run cancellation still reaches every
+  unshielded scope.
+- `Replayer.replay(..., cancellation_scopes=True)` replays scope histories
+  offline.
+
 ## Nexus service calls
 
 Workflow code can call a registered Nexus service operation through

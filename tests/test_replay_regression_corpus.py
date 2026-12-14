@@ -64,6 +64,8 @@ from tests.business_clock_workflows import (
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
+from tests.integration.test_cancellation_scopes import PARENT as SCOPE_PARENT
+from tests.integration.test_cancellation_scopes import ScopeParentWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.query_task_helpers import query_task_delivery
 from tests.test_coalescing_signal_timer_replay import CoalescingRefresh
@@ -646,6 +648,7 @@ class ObserveFailureCauses:
 
 
 WORKFLOW_TYPES["conformance.failure.causes.workflow"] = ObserveFailureCauses
+WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 
 
 def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1243,6 +1246,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
             parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
             service_operations_supported=workflow.get("service_operations_supported") is not False,
+            cancellation_scopes=workflow.get("cancellation_scopes") is True,
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors
