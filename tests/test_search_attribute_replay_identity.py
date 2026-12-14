@@ -374,6 +374,7 @@ EXPECTED_CLAIMS = {
     **dict.fromkeys(("ServiceOperationScheduled", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed",
                      "ServiceCallCancelled"), "service_call"),
     "CancellationScopeOpened": "cancellation_scope",
+    "ScopeCancellationRequested": "scope_cancellation_request",
     **dict.fromkeys(("CooperativeCancellationDelivered", "CancellationScopeDelivered"), "cancellation_delivery"),
     "WorkflowContinuedAsNew": "continue_as_new",
     "SideEffectRecorded": "side_effect",

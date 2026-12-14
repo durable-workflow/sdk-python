@@ -219,3 +219,59 @@ class CancellationScopeOpenReceipt:
             matching["scope_id"], receipt["history_event_id"], matching["sequence"],
             matching["parent_scope_id"], matching["shield_parent"], receipt["duplicate"], tuple(history),
         )
+
+
+CAPABILITY = "cancellation_scopes"
+REQUEST_COMMAND = "request_scope_cancellation"
+_ROUTES = frozenset({"open", "checkpoint", "prepare", "deliver"})
+
+
+@dataclass(frozen=True)
+class CancellationScopeCapability:
+    """The Server's advertised ``cancellation_scopes`` version 1 contract."""
+
+    member_kinds: frozenset[str]
+    activity_cancellation_policies: frozenset[str]
+    child_cancellation_policies: frozenset[str]
+
+
+#: What version 1 lists. Unit tests that enable scopes without discovery use it.
+CAPABILITY_V1 = CancellationScopeCapability(
+    frozenset({"activity", "timer", "child_workflow"}),
+    frozenset({"try_cancel", "wait_cancellation_completed"}),
+    frozenset({"try_cancel", "wait_cancellation_completed", "abandon"}),
+)
+
+
+def _strings(value: Any) -> frozenset[str] | None:
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        return None
+    return frozenset(value)
+
+
+def read_capability(server_capabilities: Any) -> CancellationScopeCapability | None:
+    """Read ``server_capabilities.cancellation_scopes``; ``None`` unless it is a usable version 1."""
+    if not isinstance(server_capabilities, Mapping):
+        return None
+    block = server_capabilities.get(CAPABILITY)
+    if not isinstance(block, Mapping) or block.get("supported") is not True:
+        return None
+    version = block.get("version")
+    if type(version) is not int or version != 1:
+        return None
+    commands = server_capabilities.get("supported_workflow_task_commands")
+    if isinstance(commands, list) and REQUEST_COMMAND not in commands:
+        return None
+    routes = _strings(block.get("routes"))
+    kinds = _strings(block.get("member_kinds"))
+    activity_policies = _strings(block.get("activity_cancellation_policies"))
+    child_policies = _strings(block.get("child_cancellation_policies"))
+    if (
+        block.get("minimum_protocol_version") != "1.20"
+        or block.get("worker_capability") != "cooperative_cancellation"
+        or block.get("request_command") != REQUEST_COMMAND
+        or routes is None or not routes >= _ROUTES
+        or kinds is None or activity_policies is None or child_policies is None
+    ):
+        return None
+    return CancellationScopeCapability(kinds, activity_policies, child_policies)

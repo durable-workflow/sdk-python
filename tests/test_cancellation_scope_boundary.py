@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from durable_workflow import workflow
 from durable_workflow._cancellation_scope_history import CancellationScopeBudget, CommittedCancellationScopeHistory
 from durable_workflow.client import Client
 from durable_workflow.errors import ServerError, WorkflowCancelled
@@ -333,3 +334,55 @@ async def test_lost_acknowledgment_reuses_original_claim_and_worker_credentials(
         assert request.headers["Authorization"] == "Bearer worker"
         assert request.headers["X-Namespace"] == history[0]["namespace"]
         assert request.headers["X-Durable-Workflow-Protocol-Version"] == "1.20"
+
+
+@workflow.defn(name="tests.scope-delivery-waiting-probe")
+class WaitingProbe:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        def inner():  # type: ignore[no-untyped-def]
+            try:
+                yield ctx.start_timer(10)
+            except WorkflowCancelled:
+                return "done"
+        return (yield from ctx.cancellation_scope(lambda: ctx.cancellation_scope(inner)))
+
+
+@pytest.mark.parametrize("reason", [
+    "cancellation_scope_child_completion_not_established", "cancellation_scope_descendant_delivery_pending",
+])
+async def test_worker_completes_without_commands_while_a_waited_child_holds_delivery(reason: str) -> None:
+    receipt, history, arguments = exchange()
+    offset = datetime.now(timezone.utc) - datetime(2026, 10, 4, tzinfo=timezone.utc) - timedelta(seconds=10)
+
+    def live(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: live(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [live(item) for item in value]
+        if isinstance(value, str) and value.startswith("2026-10-04T"):
+            return (datetime.fromisoformat(value.replace("Z", "+00:00")) + offset).isoformat(
+                timespec="microseconds",
+            ).replace("+00:00", "Z")
+        return value
+
+    receipt, history = live([receipt, history])
+
+    async with Client("http://server", namespace=history[0]["namespace"]) as client:
+        worker = Worker(client, task_queue="queue", workflows=[WaitingProbe], worker_id="original")
+        worker._cooperative_cancellation_supported = True
+        worker._allow_cancellation_scope_authoring = True
+        worker._allow_cancellation_scope_delivery = True
+        waiting = ServerError(409, {"delivered": False, "reason": reason})
+        with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[
+            receipt, page(history), waiting,
+        ]) as send:
+            outcome, proved_history = await worker._replay_workflow_claim(WaitingProbe, {
+                "task_id": "task/one", "workflow_id": arguments["workflow_id"], "run_id": arguments["run_id"],
+                "workflow_task_attempt": 4,
+            }, history[:-1], [], payload_codec="avro", execute_local=lambda operation: None)
+    # The prepared receipts stay recorded; the child's close wakes the run
+    # and that task delivers.
+    assert outcome.commands == []
+    assert proved_history == history
+    assert [call.args[1].rsplit("/", 1)[-1] for call in send.await_args_list] == ["prepare", "history", "deliver"]
+
