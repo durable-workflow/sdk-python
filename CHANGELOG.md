@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.48.0]
+
 With `Client(..., avro_json=True)`, workers read workflow tasks and history
 as Avro JSON again on Native 3.57.0 and later, and dictionaries keep their
 insertion order in Avro JSON in both directions. Users who have not opted in
