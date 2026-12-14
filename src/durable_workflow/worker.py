@@ -56,6 +56,7 @@ from typing import (
 import httpx
 
 from . import (
+    _activity_delivery,
     _behavior_flags,
     _condition_input_order,
     _condition_resolution_clock,
@@ -246,6 +247,7 @@ _WORKFLOW_COMMAND_CAPABILITIES = (
 )
 
 LEASE_REGISTRATION_TOKEN_CAPABILITY = "lease_registration_token"
+ACTIVITY_DELIVERY_CAPABILITY = _activity_delivery.CAPABILITY
 
 
 def _server_supports_lease_registration_token(ack: Any) -> bool:
@@ -514,6 +516,10 @@ def _transient_discovery_error(error: BaseException) -> bool:
 # Poll retries use the same full jitter with a 10 s cap, so a poller recovers
 # quickly after an outage. A long outage escalates from warnings to errors.
 _POLL_RETRY_MAX_SECONDS = 10.0
+# With provisional activity delivery, shutdown lets the in-flight activity
+# poll answer for this long before cancelling it, so a reservation already on
+# its way is released rather than left to fenced deregistration or expiry.
+_PROVISIONAL_POLL_SETTLE_SECONDS = 2.0
 _POLL_OUTAGE_ERROR_AFTER_SECONDS = 60.0
 _POLL_OUTAGE_ERROR_EVERY_SECONDS = 300.0
 
@@ -1942,6 +1948,7 @@ class Worker:
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._task_fault_backoff = _WorkflowTaskFaultBackoff()
         self._poller_tasks: set[asyncio.Task[Any]] = set()
+        self._activity_poller: asyncio.Task[Any] | None = None
         self._registered = False
         self._deregistration_fenced = False
         self._continue_as_new_target_build_supported = False
@@ -2268,6 +2275,12 @@ class Worker:
         # This worker proves its lease requests with its registration token
         # when the server advertises support.
         capabilities.append(LEASE_REGISTRATION_TOKEN_CAPABILITY)
+        if self.activities:
+            # Provisional activity delivery (server activity-delivery-admission
+            # contract): a reserved activity is admitted before it runs, and a
+            # draining worker releases it instead. It is in force only when the
+            # registration reply confirms it; other polls keep the old protocol.
+            capabilities.append(ACTIVITY_DELIVERY_CAPABILITY)
         if self.workflows:
             # Workflow replay keeps exception.causes on retained activity
             # failures and exposes them as ActivityFailed.causes (server#1477).
@@ -5943,6 +5956,7 @@ class Worker:
                     task_queue=self.task_queue,
                     timeout=self._poll_timeout,
                     build_id=self.build_id,
+                    release_provisional=self._stop.is_set,
                 )
             except asyncio.CancelledError:
                 self._status.request_abandoned("activity_poll")
@@ -5985,10 +5999,33 @@ class Worker:
                 await asyncio.sleep(0)
                 continue
             self._record_poll_metrics("activity", "task", time.perf_counter() - poll_start)
-            if self._stop.is_set():
+            if self._stop.is_set() and not self._activity_delivery_negotiated():
                 self._act_semaphore.release()
                 return
+            # A delivery admitted before the drain began has started its
+            # attempt (ActivityStarted is recorded), so the drain runs it.
             self._track(self._dispatch_activity_task(task))
+
+    async def _settle_activity_poll(self, pollers: list[asyncio.Task[Any]], deadline: float) -> None:
+        """Let the in-flight activity poll answer before shutdown cancels it.
+
+        With provisional delivery, a draining worker releases a reserved
+        activity instead of admitting it, but only if it reads the poll reply
+        that carries it. Stop is already set, so the poller makes no new poll:
+        it ends when its current one answers. After a short wait it is
+        cancelled as before; an unread reservation is then returned to the
+        queue by fenced deregistration or when it expires.
+        """
+        poller = self._activity_poller
+        if poller is None or poller not in pollers or poller.done() or not self._activity_delivery_negotiated():
+            return
+        settle = min(_PROVISIONAL_POLL_SETTLE_SECONDS, self._remaining_shutdown_time(deadline))
+        if settle > 0:
+            await asyncio.wait({poller}, timeout=settle)
+
+    def _activity_delivery_negotiated(self) -> bool:
+        tokens = getattr(self.client, "_activity_delivery_tokens", None)
+        return isinstance(tokens, dict) and self.worker_id in tokens
 
     async def _dispatch_activity_task(self, task: dict[str, Any]) -> None:
         claim = _current_activity_claim.set(task)
@@ -6516,7 +6553,12 @@ class Worker:
             query_thread = self._can_clone_client_for_query_tasks()
             roles.append(("query_poll", None if query_thread else self._poll_query_tasks()))
         self._status.roles_started(role for role, _ in roles)
-        loops = [self._start_status_role(role, loop) for role, loop in roles if loop is not None]
+        loops = []
+        for role, loop in roles:
+            if loop is not None:
+                loops.append(self._start_status_role(role, loop))
+                if role == "activity_poll":
+                    self._activity_poller = loops[-1]
         if query_thread:
             self._start_query_task_thread()
         return loops
@@ -6844,6 +6886,7 @@ class Worker:
                         task_queue=self.task_queue,
                         timeout=self._poll_timeout,
                         build_id=self.build_id,
+                        release_provisional=self._stop.is_set,
                     )
                 except Exception as error:
                     if await self._retry_run_until_poll_refusal(
@@ -7147,6 +7190,7 @@ class Worker:
         self._request_query_task_thread_stop()
         current_task = asyncio.current_task()
         pollers = [task for task in self._poller_tasks if task is not current_task]
+        await self._settle_activity_poll(pollers, deadline)
         for task in pollers:
             if not task.done():
                 task.cancel()

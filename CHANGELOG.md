@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Provisional activity delivery (`activity_delivery_release_v1`, sdk-python#539).
+  A `Worker` with activities lists it at registration and uses it when the
+  registration reply confirms it. A reserved activity is admitted before any
+  activity code, lease confirmation or payload resolution touches it. A
+  draining worker releases it instead, so it returns to its queue without a
+  failure or a retry. `Worker.stop()` lets the in-flight activity poll answer
+  for up to 2 seconds so a reservation already on its way is released too.
+  A refused or expired reservation runs nothing.
+  `Client.poll_activity_task(...)` takes `release_provisional` for low-level
+  pollers and still returns only admitted tasks.
+- Avro JSON activity arguments. With `Client(..., avro_json=True)`, an
+  activity worker that negotiated provisional delivery also lists
+  `avro_json_activity_arguments_v2` (never `_v1`) when discovery advertises
+  it with version 2, and sends its registration token on activity polls once
+  the registration confirms it. The arguments are converted back to binary
+  in received member order, so the activity reads `{"b": 1, "a": 2}` as
+  `b, a`, as a binary worker does.
+
 ## [2.48.0]
 
 With `Client(..., avro_json=True)`, workers read workflow tasks and history

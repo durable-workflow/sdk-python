@@ -1,16 +1,20 @@
-"""Qualify the published Python SDK against the shared worker lifecycle cells.
+"""Qualify the Python SDK against the shared worker lifecycle cells.
 
 Starts one disposable Native server and one harness container that shares
 only the server's network namespace, so the runtime is reached on loopback
 and no port is published. The harness container installs the exact published
-wheel from the hash-locked ``requirements.txt`` and runs ``harness.py``. The
-receipt is then checked with the lifecycle validator from the pinned
-``durable-workflow/.github`` commit. Both containers are removed by exact name.
+wheel from the hash-locked ``requirements.txt`` (or, with ``--sdk-wheel``, a
+candidate wheel built from this checkout over the same hash-locked
+dependencies) and runs ``harness.py``. A worker that negotiates provisional
+activity delivery runs the provisional matrix. The receipt is then checked
+with the lifecycle validator from the pinned ``durable-workflow/.github``
+commit. Both containers are removed by exact name.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,12 +29,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CONTRACT_REPOSITORY = "durable-workflow/.github"
-CONTRACT_COMMIT = "fe82fd46f1c8b10652d28a1e067d2f2a67995631"
+# 6a0e1b21: .github#668, the shutdown_provisional_expiry cell and --provisional-matrix.
+CONTRACT_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
 SDK = {"name": "durable-workflow", "version": "2.44.0",
        "sha256": "d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4"}
-NATIVE_INDEX = "99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8"
-RUNTIME = {"name": "durableworkflow/server", "version": "3.53.0", "sha256": NATIVE_INDEX}
+NATIVE_INDEX = "50e353f1dc3b243867200b2573fffe047c2b567655e2dc2e57d8ab94175fd3ac"
+RUNTIME = {"name": "durableworkflow/server", "version": "3.57.0", "sha256": NATIVE_INDEX}
 NATIVE_IMAGE = f"durableworkflow/server@sha256:{NATIVE_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
@@ -39,6 +44,8 @@ PYTHON_IMAGE = ("docker.io/library/python@sha256:"
 # defaults to 300 s. The SDK keeps its own defaults; it renews within the lease.
 RUNTIME_CONFIGURATION = {"DB_CONNECTION": "sqlite", "DW_ACTIVITY_TASK_TIMEOUT": "10"}
 COMMAND = "python scripts/conformance/worker_lifecycle/run.py --contract-checkout <.github checkout> --out <dir>"
+CANDIDATE_COMMAND = COMMAND + " --sdk-wheel <wheel built from the source revision>"
+WHEEL = re.compile(r"durable_workflow-([0-9][0-9A-Za-z.+]*)-py3-none-any\.whl")
 LIMITS = ["--init", "--cpus", "2", "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "512",
           "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 
@@ -84,13 +91,24 @@ def run(args: argparse.Namespace) -> int:
         case_arguments.extend(("--case", case))
     source = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, capture_output=True,
                             check=False).stdout.strip()
+    sdk, wheel = SDK, None
+    if args.sdk_wheel:
+        wheel = Path(args.sdk_wheel).resolve()
+        match = WHEEL.fullmatch(wheel.name)
+        if match is None or not wheel.is_file():
+            raise SystemExit("--sdk-wheel must name a durable_workflow-<version>-py3-none-any.whl file")
+        if not source:
+            raise SystemExit("a candidate wheel needs the checkout's source revision")
+        sdk = {"name": "durable-workflow", "version": match.group(1),
+               "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}
     identity = {
-        "sdk": SDK, "runtime": RUNTIME,
+        "sdk": sdk, "runtime": RUNTIME,
         "run": {
             "source": {"repository": "durable-workflow/sdk-python", "revision": source or None},
             "contract": {"repository": CONTRACT_REPOSITORY, "revision": CONTRACT_COMMIT, "validator": VALIDATOR},
             "runtime_image": NATIVE_IMAGE, "runtime_configuration": RUNTIME_CONFIGURATION,
-            "harness_image": PYTHON_IMAGE, "command": COMMAND,
+            "harness_image": PYTHON_IMAGE, "command": CANDIDATE_COMMAND if wheel else COMMAND,
+            **({"candidate": True} if wheel else {}),
         },
     }
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
@@ -110,10 +128,22 @@ def run(args: argparse.Namespace) -> int:
                    "exec /usr/local/bin/durable-workflow-server")
             if docker("port", native, check=False).stdout.strip():
                 raise RuntimeError("Native must not publish a port")
+            mounts = []
+            if wheel is None:
+                install = ("/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
+                           "--require-hashes --only-binary :all: --no-deps -r /app/harness/requirements.txt; ")
+            else:
+                # The same hash-locked dependencies, without the published SDK
+                # line, then the candidate wheel itself.
+                dependencies = Path(secret, "dependencies.txt")
+                dependencies.write_text(candidate_dependencies((HERE / "requirements.txt").read_text()))
+                mounts = ["--mount", f"type=bind,src={wheel},dst=/app/wheel/{wheel.name},readonly"]
+                install = ("/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
+                           "--require-hashes --only-binary :all: --no-deps -r /app/secret/dependencies.txt; "
+                           "/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
+                           f"--no-deps /app/wheel/{wheel.name}; ")
             script = (
-                "set -eu; python -m venv /tmp/sdk; "
-                "/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
-                "--require-hashes --only-binary :all: --no-deps -r /app/harness/requirements.txt; "
+                "set -eu; python -m venv /tmp/sdk; " + install +
                 "/tmp/sdk/bin/python -m pip check --disable-pip-version-check; "
                 "exec /tmp/sdk/bin/python -I /app/harness/harness.py --endpoint http://127.0.0.1:8080 "
                 '--token-file /app/secret/token --out /app/out --identity /app/out/identity.json "$@"'
@@ -123,7 +153,7 @@ def run(args: argparse.Namespace) -> int:
                  "-e", "HOME=/tmp", "--tmpfs", "/tmp:rw,exec,size=512m",
                  "--mount", f"type=bind,src={HERE},dst=/app/harness,readonly",
                  "--mount", f"type=bind,src={secret},dst=/app/secret,readonly",
-                 "--mount", f"type=bind,src={out},dst=/app/out",
+                 "--mount", f"type=bind,src={out},dst=/app/out", *mounts,
                  PYTHON_IMAGE, "/bin/sh", "-c", script, "lifecycle-harness", *case_arguments],
                 text=True, capture_output=True, timeout=900, check=False,
             )
@@ -139,11 +169,30 @@ def run(args: argparse.Namespace) -> int:
     text = receipt.read_text()
     if any(path in text for path in (str(ROOT), str(out), str(contract), str(Path.home()))):
         raise SystemExit("the receipt contains a host path")
-    command = [sys.executable, "-I", str(contract / VALIDATOR), str(receipt), *case_arguments]
+    provisional = json.loads(text)["run"].get("activity_delivery_admission") is True
+    selection = case_arguments or (["--provisional-matrix"] if provisional else [])
+    command = [sys.executable, "-I", str(contract / VALIDATOR), str(receipt), *selection]
     validation = subprocess.run(command, text=True, capture_output=True, check=False)
     (out / "validation.txt").write_text(validation.stdout + validation.stderr)
     sys.stdout.write(validation.stdout + validation.stderr)
     return validation.returncode
+
+
+def candidate_dependencies(requirements: str) -> str:
+    """``requirements.txt`` without its ``durable-workflow`` requirement and hashes."""
+    kept, skipping = [], False
+    for line in requirements.splitlines():
+        if line.startswith("durable-workflow=="):
+            skipping = True
+            continue
+        if skipping and line.startswith("    --hash="):
+            continue
+        skipping = False
+        kept.append(line)
+    text = "\n".join(kept) + "\n"
+    if "durable-workflow" in text.replace("durable-workflow-", ""):
+        raise SystemExit("the dependency lock still names the published SDK")
+    return text
 
 
 def main() -> int:
@@ -153,6 +202,8 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="a new directory for the receipt, logs and validation")
     parser.add_argument("--name-prefix", default=f"sdk-python-lifecycle-{secrets.token_hex(4)}")
     parser.add_argument("--case", action="append", help="run and validate a focused subset")
+    parser.add_argument("--sdk-wheel", help="qualify this candidate wheel, built from the checkout, "
+                                            "instead of the published one")
     return run(parser.parse_args())
 
 

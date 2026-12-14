@@ -25,10 +25,14 @@ from durable_workflow.errors import ActivityFailure, WorkflowCancelled
 
 WORKFLOW = "lifecycle.workflow"
 CANCEL_WORKFLOW = "lifecycle.cancel-workflow"
+SINGLE_ATTEMPT_WORKFLOW = "lifecycle.single-attempt-workflow"
 ACTIVITY = "lifecycle.activity"
 # Two attempts, an immediate retry and no configured non-retryable types, so
 # the worker's own flag decides whether a failure is retried.
 RETRY_POLICY = {"max_attempts": 2, "backoff_seconds": [0], "non_retryable_error_types": []}
+# The provisional delivery cells allow one application attempt: a released or
+# expired reservation must come back as attempt one, never as a retry.
+SINGLE_ATTEMPT_POLICY = {"max_attempts": 1, "backoff_seconds": [0], "non_retryable_error_types": []}
 MODES = ("drain", "complete", "release", "stale", "hold", "failure", "cancel")
 # The shared failure fixture's wrapped_non_retryable_failure case.
 FAILURE_TYPE = "ledger.period_closed"
@@ -44,6 +48,12 @@ def emit(stage: str, **fields: Any) -> None:
 class LifecycleWorkflow:
     def run(self, ctx: Any) -> Any:
         return (yield ctx.schedule_activity(ACTIVITY, [], retry_policy=RETRY_POLICY))
+
+
+@workflow.defn(name=SINGLE_ATTEMPT_WORKFLOW)
+class SingleAttemptWorkflow:
+    def run(self, ctx: Any) -> Any:
+        return (yield ctx.schedule_activity(ACTIVITY, [], retry_policy=SINGLE_ATTEMPT_POLICY))
 
 
 @workflow.defn(name=CANCEL_WORKFLOW)
@@ -109,7 +119,7 @@ async def run_worker(args: argparse.Namespace, client: Client) -> int:
     loop = asyncio.get_running_loop()
     if args.role == "driver":
         worker = Worker(client, task_queue=args.queue, worker_id=args.worker_id,
-                        workflows=[LifecycleWorkflow, CancelWorkflow],
+                        workflows=[LifecycleWorkflow, CancelWorkflow, SingleAttemptWorkflow],
                         capabilities=["cooperative_cancellation"])
     else:
         os.environ["LIFECYCLE_MODE"] = args.mode

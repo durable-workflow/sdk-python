@@ -470,6 +470,7 @@ class TestWorkerRegistration:
                 MESSAGE_STREAMS_CAPABILITY,
                 "condition_wait_resolution_clock",
                 "lease_registration_token",
+                "activity_delivery_release_v1",
                 "activity_failure_cause_chain_reader",
                 "worker_sessions",
             ],
@@ -832,6 +833,7 @@ class TestWorkerRegistration:
             MESSAGE_STREAMS_CAPABILITY,
             "condition_wait_resolution_clock",
             "lease_registration_token",
+            "activity_delivery_release_v1",
             "activity_failure_cause_chain_reader",
             "worker_sessions",
         ]

@@ -33,6 +33,7 @@ import time
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from enum import Enum
@@ -43,7 +44,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 
 import httpx
 
-from . import _avro_json_transport, _continue_as_new, serializer
+from . import _activity_delivery, _avro_json_transport, _continue_as_new, serializer
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._cancellation_scope import CancellationScopeOpenReceipt, scope_identity
@@ -2055,6 +2056,13 @@ class ScheduleHandle:
         )
 
 
+# The poll caller's draining check, read when a reserved activity delivery
+# arrives: true releases it instead of admitting it.
+_activity_delivery_draining: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "durable_workflow_activity_delivery_draining", default=None,
+)
+
+
 def _binary_answer(answer: Any) -> Any:
     """Normalize every Avro JSON payload in a Server answer to binary, maps in received member order."""
     try:
@@ -2282,6 +2290,13 @@ class Client:
         # Registration tokens, by worker id, of registrations the server
         # confirmed for Avro JSON workflow-task responses.
         self._avro_json_response_tokens: dict[str, str] = {}
+        # Registration tokens, by worker id, of registrations that negotiated
+        # provisional activity delivery (activity_delivery_release_v1). A
+        # reserved delivery is admitted or released with this token.
+        self._activity_delivery_tokens: dict[str, str] = {}
+        # Registration tokens, by worker id, of registrations the server
+        # confirmed for Avro JSON activity arguments; activity polls carry it.
+        self._avro_json_argument_tokens: dict[str, str] = {}
 
     @classmethod
     def from_env(
@@ -2807,6 +2822,11 @@ class Client:
                     and path.endswith("/heartbeat") and isinstance(result, dict)
                     and result.get("heartbeat_recorded") is True):
                 activity_authority.acknowledge_progress(result, request_started)
+            if activity_poll and _activity_delivery.required(result):
+                result = await self._settle_activity_delivery(result, request_json["worker_id"], request_started)
+                if result is None:
+                    outcome = "ok"
+                    return None
             if activity_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):
                 capabilities = result.get("server_capabilities")
                 if isinstance(capabilities, dict) and capabilities.get("activity_lease_renewal") is True:
@@ -7112,6 +7132,12 @@ class Client:
         avro_json_responses = await self._avro_json_responses_requested(supported_workflow_types)
         if avro_json_responses and _avro_json_transport.WORKFLOW_TASK_RESPONSES not in body.get("capabilities", []):
             body["capabilities"] = [*body.get("capabilities", []), _avro_json_transport.WORKFLOW_TASK_RESPONSES]
+        delivery_requested = bool(supported_activity_types) and (
+            _activity_delivery.CAPABILITY in body.get("capabilities", [])
+        )
+        avro_json_arguments = delivery_requested and await self._avro_json_arguments_requested()
+        if avro_json_arguments and _avro_json_transport.ACTIVITY_ARGUMENTS not in body["capabilities"]:
+            body["capabilities"] = [*body["capabilities"], _avro_json_transport.ACTIVITY_ARGUMENTS]
         if build_id is not None:
             body["build_id"] = build_id
         if max_concurrent_workflow_tasks is not None:
@@ -7142,7 +7168,54 @@ class Client:
             self._avro_json_response_tokens.pop(worker_id, None)
         else:
             self._avro_json_response_tokens[worker_id] = avro_json_token
+        delivery_token = _activity_delivery.confirmed_token(
+            ack, worker_id=worker_id, namespace=self.namespace, task_queue=task_queue,
+        ) if delivery_requested else None
+        if delivery_token is None:
+            self._activity_delivery_tokens.pop(worker_id, None)
+        else:
+            self._activity_delivery_tokens[worker_id] = delivery_token
+        flags = ack.get("capabilities") if isinstance(ack, dict) else None
+        arguments_token = delivery_token if (
+            avro_json_arguments and delivery_token is not None
+            and _avro_json_transport.activity_arguments_advertised(ack.get("server_capabilities"))
+            and (not isinstance(flags, list) or _avro_json_transport.ACTIVITY_ARGUMENTS in flags)
+        ) else None
+        if arguments_token is None:
+            self._avro_json_argument_tokens.pop(worker_id, None)
+        else:
+            self._avro_json_argument_tokens[worker_id] = arguments_token
         return ack
+
+    async def _avro_json_arguments_requested(self) -> bool:
+        """Whether a provisional-delivery registration should ask for Avro JSON activity arguments.
+
+        Only version 2 is requested, and only when discovery also advertises
+        provisional delivery, which the projection is granted with.
+        """
+        if not self.avro_json or self._payload_protection is not None:
+            return False
+        info = self._cluster_info
+        if info is None:
+            try:
+                info = await self._runtime_discovery(
+                    operation="Avro JSON activity arguments",
+                    required_path=f"worker_protocol.server_capabilities.{_avro_json_transport.ACTIVITY_ARGUMENTS}",
+                )
+            except Exception:  # noqa: BLE001 - binary needs no discovery
+                return False
+        return (_avro_json_transport.discovery_activity_arguments_advertised(info)
+                and _activity_delivery.discovery_advertised(info))
+
+    def activity_delivery_negotiated(self, worker_id: str) -> bool:
+        """Whether ``worker_id``'s live registration negotiated provisional activity delivery.
+
+        When it did, its activity polls may answer with a reserved delivery
+        that :meth:`poll_activity_task` admits (or, while draining, releases)
+        before returning it. See the server's activity delivery admission
+        contract.
+        """
+        return worker_id in self._activity_delivery_tokens
 
     async def _avro_json_responses_requested(self, supported_workflow_types: list[str] | None) -> bool:
         """Whether a registration should ask for Avro JSON workflow-task responses."""
@@ -7242,8 +7315,10 @@ class Client:
             )
         if self._lease_registration_tokens.get(worker_id) == registration_token:
             self._set_lease_registration_token(worker_id, None)
-        if self._avro_json_response_tokens.get(worker_id) == registration_token:
-            self._avro_json_response_tokens.pop(worker_id, None)
+        for tokens in (self._avro_json_response_tokens, self._activity_delivery_tokens,
+                       self._avro_json_argument_tokens):
+            if tokens.get(worker_id) == registration_token:
+                tokens.pop(worker_id, None)
         return cast(dict[str, Any], data)
 
     @staticmethod
@@ -8233,6 +8308,7 @@ class Client:
         timeout: float = 35.0,
         build_id: str | None = None,
         poll_request_id: str | None = None,
+        release_provisional: Callable[[], bool] | None = None,
     ) -> Any:
         """Long-poll for the next activity task on ``task_queue``.
 
@@ -8240,12 +8316,29 @@ class Client:
         endpoint — typically used by :class:`~durable_workflow.Worker`.
         ``timeout`` controls the server long-poll window; the HTTP request
         uses a small grace margin.
+
+        When ``worker_id``'s registration negotiated provisional activity
+        delivery (``activity_delivery_release_v1``), a reserved delivery is
+        admitted before it is returned, so the returned task is a started
+        attempt as before. If ``release_provisional`` returns true when the
+        delivery arrives (the worker is draining), the delivery is released
+        back to its queue instead, and the poll returns ``None``. A delivery
+        whose reservation ended first, or that the server refused to admit,
+        also returns ``None``: nothing ran, and the server returns it to the
+        queue without recording a failure or a retry. A repeated
+        ``poll_request_id`` replays a reservation the server already made
+        for it.
         """
         body: dict[str, Any] = {
             "worker_id": worker_id,
             "task_queue": task_queue,
             "poll_request_id": poll_request_id or f"activity-poll-{uuid.uuid4().hex}",
         }
+        arguments_token = self._avro_json_argument_tokens.get(worker_id)
+        if arguments_token is not None:
+            # The Avro JSON argument projection is granted only on a poll that
+            # names its live registration (avro-json-activity-poll.md).
+            body["registration_token"] = arguments_token
         timeout_seconds = _worker_poll_timeout_seconds(timeout)
         if timeout_seconds is not None:
             body["timeout_seconds"] = timeout_seconds
@@ -8253,21 +8346,104 @@ class Client:
             body["build_id"] = build_id
         http_timeout = _worker_poll_http_timeout(timeout)
 
-        for _ in range(2):
-            try:
-                data = await self._request(
-                    "POST",
-                    "/worker/activity-tasks/poll",
-                    worker=True,
-                    json=body,
-                    timeout=http_timeout,
-                )
-            except httpx.TimeoutException:
-                continue
+        draining = _activity_delivery_draining.set(release_provisional)
+        try:
+            for _ in range(2):
+                try:
+                    data = await self._request(
+                        "POST",
+                        "/worker/activity-tasks/poll",
+                        worker=True,
+                        json=body,
+                        timeout=http_timeout,
+                    )
+                except httpx.TimeoutException:
+                    continue
 
-            return _capture_activity_checkpoint(data or {}, self.namespace, worker_id, task_queue)
+                return _capture_activity_checkpoint(data or {}, self.namespace, worker_id, task_queue)
+        finally:
+            _activity_delivery_draining.reset(draining)
 
         return None
+
+    async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str,
+                                        requested: float) -> dict[str, Any] | None:
+        """Admit, or while draining release, a reserved activity delivery.
+
+        Returns the answer with the admitted lease and deadlines in place of
+        the reservation's, or ``None`` when nothing may run: the delivery was
+        released, its reservation ended, or the server refused it. Native
+        returns an unadmitted delivery to its queue on release, expiry or
+        fenced deregistration, without a failure or a retry.
+        """
+        token = self._activity_delivery_tokens.get(owner)
+        try:
+            if token is None:
+                raise _activity_delivery.InvalidDelivery("no registration of this worker negotiated it")
+            delivery = _activity_delivery.Delivery.from_answer(answer, owner)
+        except (_activity_delivery.InvalidDelivery, KeyError) as error:
+            # Nothing was admitted; the reservation expires on the server.
+            log.error("activity delivery for %s cannot be admitted (%s); leaving it to expire", owner, error)
+            return None
+        release_provisional = _activity_delivery_draining.get()
+        release = release_provisional is not None and release_provisional()
+        operation, outcome = ("release", "released") if release else ("admit", "admitted")
+
+        def refused(status: int, body: object, **_: Any) -> None:
+            raise ServerError(status, body)
+
+        receipt: Any = None
+        resent = False
+        while True:
+            remaining = delivery.seconds_left(requested, time.monotonic())
+            if remaining <= 0:
+                log.info("activity delivery %s reservation ended before it could be %s",
+                         delivery.task_id, outcome)
+                return None
+            try:
+                # The same fence and registration on a resend: an admit that
+                # already succeeded reports its existing grant.
+                receipt = await self._request(
+                    "POST", f"/worker/activity-tasks/{_path_segment(delivery.task_id)}/{operation}",
+                    worker=True, json=delivery.body(token),
+                    timeout=min(remaining, _activity_delivery.ADMIT_TIMEOUT_SECONDS),
+                    retry=False, raise_for_status=refused,
+                )
+                break
+            except ServerError as error:
+                if not resent and (error.status >= 500 or error.status == 429):
+                    resent = True
+                    continue
+                # 409: the reservation expired, was replaced, or the activity's
+                # deadline or cancellation won. Nothing ran.
+                log.info("activity delivery %s was not %s: %s", delivery.task_id, outcome,
+                         error.reason() or error.status)
+                return None
+            except (httpx.TransportError, asyncio.TimeoutError) as error:
+                if not resent:
+                    resent = True
+                    continue
+                log.warning("activity delivery %s %s outcome is unknown (%r); its reservation expires",
+                            delivery.task_id, operation, error)
+                return None
+        arrived = time.monotonic()
+        if not delivery.acknowledged(receipt, outcome):
+            log.error("activity delivery %s: invalid %s receipt", delivery.task_id, operation)
+            return None
+        if release:
+            log.info("released activity delivery %s while draining", delivery.task_id)
+            return None
+        try:
+            expires, deadlines = delivery.grant(receipt)
+            admitted_by = delivery.admitted_by(receipt, requested, arrived)
+        except _activity_delivery.InvalidDelivery as error:
+            log.error("activity delivery %s: invalid admission grant (%s)", delivery.task_id, error)
+            return None
+        task = {key: value for key, value in answer["task"].items() if key != "admission_required"}
+        task["lease_expires_at"] = expires
+        task["deadlines"] = deadlines
+        # The lease clock starts no earlier than admission, never at the poll.
+        return {**answer, "task": task, "server_time": admitted_by}
 
     async def complete_activity_task(
         self,
