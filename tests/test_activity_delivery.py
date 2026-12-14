@@ -282,15 +282,27 @@ async def test_a_delivery_without_a_negotiated_registration_is_never_admitted() 
     assert server.bodies(ADMIT) == []
 
 
-def test_the_admitted_lease_clock_starts_no_earlier_than_admission() -> None:
+def test_the_admitted_lease_is_measured_from_a_server_time_no_later_than_admission() -> None:
     delivery = _activity_delivery.Delivery.from_answer(reserved(), "worker")
-    # Without a receipt time: the poll's server time advanced by the local
-    # time from sending the poll to the admit reply, rounded up.
-    assert delivery.admitted_by({}, requested=10.0, arrived=10.2500004) == "2026-12-14T10:00:00.250001Z"
-    # A receipt time bounds admission directly.
-    assert delivery.admitted_by({"server_time": at(0.1)}, requested=10.0, arrived=11.0) == at(0.1)
+    # Without a heartbeat: the poll's server time, stamped before admission.
+    assert delivery.lease_reference({}, {"start_to_close": at(600)}) == SERVER_TIME
+    # With one: the admission instant, the heartbeat deadline less its interval.
+    task = {"retry_policy": {"heartbeat_timeout": 30}}
+    assert delivery.lease_reference(task, {"heartbeat": at(30.25)}) == at(0.25)
     # The reservation is charged from the moment the poll was sent.
     assert delivery.seconds_left(requested=10.0, now=12.0) == pytest.approx(298.0)
+
+
+async def test_an_admitted_heartbeat_activity_confirms_its_lease_from_the_admission_instant() -> None:
+    server = DeliveryServer()
+    answer = reserved()
+    answer["task"]["retry_policy"] = {"heartbeat_timeout": 30}
+    server.answers[POLL] = answer
+    server.answers[ADMIT] = admitted(deadlines={"heartbeat": at(30.5), "start_to_close": at(600)})
+    client, _ = await registered(server)
+    async with client:
+        task = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1)
+    assert task["deadlines"]["heartbeat"] == at(30.5)
 
 
 # Avro JSON activity arguments ------------------------------------------------

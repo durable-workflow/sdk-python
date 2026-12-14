@@ -17,7 +17,6 @@ their current protocol, so negotiation is safe to do by default.
 """
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -167,20 +166,23 @@ class Delivery:
             raise InvalidDelivery("admission carried no deadlines")
         return str(expires), deadlines
 
-    def admitted_by(self, receipt: Mapping[str, Any], requested: float, arrived: float) -> str:
-        """A server time no earlier than admission, for the admitted lease's clock.
+    def lease_reference(self, task: Mapping[str, Any], deadlines: Mapping[str, Any]) -> str | None:
+        """The server time the admitted lease's clock is measured from.
 
-        The admit reply's own ``server_time`` was stamped at or after
-        admission. Otherwise the poll's ``server_time``, which was stamped
-        after the poll was sent, advanced by the local time until the admit
-        reply arrived, is no earlier than the server's clock on arrival.
+        The activity lease authority charges a grant from the poll's send
+        time against a server time no later than the grant, and every later
+        renewal must carry a server time no earlier than it. The poll's
+        ``server_time`` meets both: it was stamped before admission. An
+        admitted heartbeat deadline is the admission instant plus the
+        recorded heartbeat interval, and the authority refuses a deadline
+        more than one interval after its reference, so with a heartbeat the
+        reference is that admission instant.
         """
-        stamped = receipt.get("server_time")
-        if stamped is not None:
-            return wire_time(_instant(stamped))
-        if self.server_time is None:
-            return wire_time(datetime.now(timezone.utc) + timedelta(microseconds=1))
-        elapsed = max(0.0, arrived - requested)
-        micros = math.ceil(elapsed * 1_000_000)
-        return wire_time(self.server_time + timedelta(microseconds=micros))
-
+        reference = self.server_time
+        heartbeat = deadlines.get("heartbeat")
+        policy = task.get("retry_policy")
+        interval = policy.get("heartbeat_timeout") if isinstance(policy, Mapping) else None
+        if heartbeat is not None and type(interval) is int and interval > 0:
+            admitted = _instant(heartbeat) - timedelta(seconds=interval)
+            reference = admitted if reference is None else max(reference, admitted)
+        return wire_time(reference) if reference is not None else None

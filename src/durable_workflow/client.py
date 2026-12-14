@@ -8426,7 +8426,6 @@ class Client:
                 log.warning("activity delivery %s %s outcome is unknown (%r); its reservation expires",
                             delivery.task_id, operation, error)
                 return None
-        arrived = time.monotonic()
         if not delivery.acknowledged(receipt, outcome):
             log.error("activity delivery %s: invalid %s receipt", delivery.task_id, operation)
             return None
@@ -8435,15 +8434,16 @@ class Client:
             return None
         try:
             expires, deadlines = delivery.grant(receipt)
-            admitted_by = delivery.admitted_by(receipt, requested, arrived)
+            reference = delivery.lease_reference(answer["task"], deadlines)
         except _activity_delivery.InvalidDelivery as error:
             log.error("activity delivery %s: invalid admission grant (%s)", delivery.task_id, error)
             return None
         task = {key: value for key, value in answer["task"].items() if key != "admission_required"}
         task["lease_expires_at"] = expires
         task["deadlines"] = deadlines
-        # The lease clock starts no earlier than admission, never at the poll.
-        return {**answer, "task": task, "server_time": admitted_by}
+        if reference is None:
+            return {**answer, "task": task}
+        return {**answer, "task": task, "server_time": reference}
 
     async def complete_activity_task(
         self,
