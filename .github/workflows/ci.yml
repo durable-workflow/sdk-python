@@ -168,7 +168,7 @@ jobs:
           path: published-activity-results/
           retention-days: 7
   worker-lifecycle:
-    name: Worker lifecycle (source candidate and published 2.44.0 on Native 3.57.0)
+    name: Worker lifecycle (source candidate and published 2.49.0 on Native 3.57.0, provisional matrix)
     if: ${{ github.server_url == 'https://github.com' }}
     needs: [action-policy, lint]
     runs-on: ubuntu-latest
@@ -199,12 +199,12 @@ jobs:
       - name: Run the provisional matrix on the source candidate and validate the receipt
         run: >-
           python scripts/conformance/worker_lifecycle/run.py
-          --contract-checkout .lifecycle-contract --out worker-lifecycle-candidate
+          --contract-checkout .lifecycle-contract --out worker-lifecycle-candidate --provisional-matrix
           --sdk-wheel "$(ls candidate-wheel/durable_workflow-*-py3-none-any.whl)"
-      - name: Run the lifecycle cells on the published SDK and validate the receipt
+      - name: Run the provisional matrix on the published SDK and validate the receipt
         run: >-
           python scripts/conformance/worker_lifecycle/run.py
-          --contract-checkout .lifecycle-contract --out worker-lifecycle-results
+          --contract-checkout .lifecycle-contract --out worker-lifecycle-results --provisional-matrix
       - name: Retain the receipts, validations and worker logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7

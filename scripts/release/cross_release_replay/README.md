@@ -96,6 +96,10 @@ owner does the following:
 3. Updates `commit` in [`corpus.json`](corpus.json) to the merged `.github`
    commit that contains the set, so that the next release gate can find its
    predecessor.
+4. In the same pull request, moves the published worker lifecycle cell to the
+   new release, as described in
+   [`scripts/conformance/worker_lifecycle/README.md`](../../conformance/worker_lifecycle/README.md).
+   Preparing the next release fails its tests until this is done.
 
 ## Running locally
 

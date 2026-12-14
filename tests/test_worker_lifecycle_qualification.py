@@ -200,10 +200,20 @@ async def test_delayed_history_does_not_change_the_callback_stop_measurement(mon
                                       "canonical_delivery": 2000, "callback_stopped": 3000}
 
 
+RELEASES = ROOT / ".github" / "release-candidates"
+
+
+def release_version(text: str) -> tuple[int, ...]:
+    assert re.fullmatch(r"\d+\.\d+\.\d+", text), text
+    return tuple(int(part) for part in text.split("."))
+
+
 def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     assert re.fullmatch(r"[0-9a-f]{40}", runner.CONTRACT_COMMIT)
-    release = json.loads((ROOT / ".github" / "release-candidates" / "2.44.0.json").read_text())
-    assert runner.SDK["sha256"] == release["files"]["durable_workflow-2.44.0-py3-none-any.whl"]
+    version = runner.SDK["version"]
+    release = json.loads((RELEASES / f"{version}.json").read_text())
+    assert release["version"] == version
+    assert runner.SDK["sha256"] == release["files"][f"durable_workflow-{version}-py3-none-any.whl"]
     requirements = (CELLS / "requirements.txt").read_text()
     assert f"durable-workflow=={runner.SDK['version']} \\\n    --hash=sha256:{runner.SDK['sha256']}\n" in requirements
     assert release["source_commit"] == harness.RELEASE_SOURCE
@@ -211,6 +221,26 @@ def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
     assert receipt_image == runner.NATIVE_IMAGE
     assert runner.RUNTIME["version"] == "3.57.0"
+
+
+def test_the_published_cell_tracks_the_newest_release() -> None:
+    # Like the replay corpus pin, the published cell moves after each release.
+    # Until the next release is prepared it may name the newest recorded
+    # release or the one before it; preparing a release that leaves the pin
+    # behind the newest earlier release fails here.
+    project = re.search(r'^version = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(), re.MULTILINE)
+    assert project is not None
+    current = release_version(project.group(1))
+    recorded = sorted(release_version(path.stem) for path in RELEASES.glob("*.json"))
+    earlier = [version for version in recorded if version < current]
+    allowed = {earlier[-1]} | ({current} if current in recorded else set())
+    assert release_version(runner.SDK["version"]) in allowed
+    assert f"published {runner.SDK['version']} on Native {runner.RUNTIME['version']}" in (
+        yaml.safe_load(CI.read_text())["jobs"]["worker-lifecycle"]["name"])
+    readme = (CELLS / "README.md").read_text()
+    assert f"`durable-workflow=={runner.SDK['version']}`" in readme
+    assert f"wheel `sha256:{runner.SDK['sha256']}`" in readme
+    assert f"sdk-python/tree/{harness.RELEASE_SOURCE}" in readme
 
 
 def test_a_negotiating_worker_runs_the_provisional_matrix() -> None:
@@ -242,5 +272,6 @@ def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
     assert all("--contract-checkout .lifecycle-contract" in run for run in runs)
     candidate, published = runs
     assert "--sdk-wheel" in candidate and "--sdk-wheel" not in published
+    assert all("--provisional-matrix" in run for run in runs)
     pulls = next(step["run"] for step in steps if "docker pull" in step.get("run", ""))
     assert runner.NATIVE_IMAGE in pulls and runner.PYTHON_IMAGE in pulls

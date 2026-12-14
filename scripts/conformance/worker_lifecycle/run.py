@@ -32,8 +32,12 @@ CONTRACT_REPOSITORY = "durable-workflow/.github"
 # 6a0e1b21: .github#668, the shutdown_provisional_expiry cell and --provisional-matrix.
 CONTRACT_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
-SDK = {"name": "durable-workflow", "version": "2.44.0",
-       "sha256": "d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4"}
+# The newest published release. Move it with the replay corpus pin after each
+# release (scripts/release/cross_release_replay/README.md, "After publication");
+# tests/test_worker_lifecycle_qualification.py refuses a release prep that
+# leaves it behind.
+SDK = {"name": "durable-workflow", "version": "2.49.0",
+       "sha256": "7d4bd379f22c74c81fef7520c0ece2826cc46615300d15b4adb96efb5a0f417e"}
 NATIVE_INDEX = "50e353f1dc3b243867200b2573fffe047c2b567655e2dc2e57d8ab94175fd3ac"
 RUNTIME = {"name": "durableworkflow/server", "version": "3.57.0", "sha256": NATIVE_INDEX}
 NATIVE_IMAGE = f"durableworkflow/server@sha256:{NATIVE_INDEX}"
@@ -170,6 +174,8 @@ def run(args: argparse.Namespace) -> int:
     if any(path in text for path in (str(ROOT), str(out), str(contract), str(Path.home()))):
         raise SystemExit("the receipt contains a host path")
     provisional = json.loads(text)["run"].get("activity_delivery_admission") is True
+    if args.provisional_matrix and not provisional:
+        raise SystemExit("--provisional-matrix: the worker did not negotiate provisional activity delivery")
     selection = case_arguments or (["--provisional-matrix"] if provisional else [])
     command = [sys.executable, "-I", str(contract / VALIDATOR), str(receipt), *selection]
     validation = subprocess.run(command, text=True, capture_output=True, check=False)
@@ -202,6 +208,8 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="a new directory for the receipt, logs and validation")
     parser.add_argument("--name-prefix", default=f"sdk-python-lifecycle-{secrets.token_hex(4)}")
     parser.add_argument("--case", action="append", help="run and validate a focused subset")
+    parser.add_argument("--provisional-matrix", action="store_true",
+                        help="refuse unless the worker negotiates provisional delivery and runs that matrix")
     parser.add_argument("--sdk-wheel", help="qualify this candidate wheel, built from the checkout, "
                                             "instead of the published one")
     return run(parser.parse_args())
