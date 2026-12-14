@@ -210,7 +210,24 @@ def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", runner.RUNTIME["sha256"])
     receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
     assert receipt_image == runner.NATIVE_IMAGE
-    assert runner.RUNTIME["version"] == "3.53.0"
+    assert runner.RUNTIME["version"] == "3.57.0"
+
+
+def test_a_negotiating_worker_runs_the_provisional_matrix() -> None:
+    # .github#668: the two v1 delivery cells give way to the provisional ones.
+    assert set(harness.PROVISIONAL_MATRIX) == (
+        set(harness.CASES) - set(harness.V1_DELIVERY_CASES)) | set(harness.PROVISIONAL_CASES)
+    assert len(harness.PROVISIONAL_MATRIX) == 7
+    assert fixture.SINGLE_ATTEMPT_POLICY["max_attempts"] == 1
+    assert harness.SINGLE_ATTEMPT_WORKFLOW == fixture.SINGLE_ATTEMPT_WORKFLOW
+
+
+def test_a_candidate_installs_the_same_locked_dependencies_without_the_published_sdk() -> None:
+    requirements = (CELLS / "requirements.txt").read_text()
+    dependencies = runner.candidate_dependencies(requirements)
+    assert "durable-workflow==" not in dependencies and runner.SDK["sha256"] not in dependencies
+    assert dependencies.count("--hash=") == requirements.count("--hash=") - 1
+    assert "httpx==" in dependencies and "fastavro==" in dependencies
 
 
 def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
@@ -221,7 +238,9 @@ def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
         "python", "scripts/ci/checkout-public-repository.py", ".github", ".lifecycle-contract",
         "--commit", runner.CONTRACT_COMMIT,
     ]
-    run = next(step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", ""))
-    assert "--contract-checkout .lifecycle-contract" in run
+    runs = [step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", "")]
+    assert all("--contract-checkout .lifecycle-contract" in run for run in runs)
+    candidate, published = runs
+    assert "--sdk-wheel" in candidate and "--sdk-wheel" not in published
     pulls = next(step["run"] for step in steps if "docker pull" in step.get("run", ""))
     assert runner.NATIVE_IMAGE in pulls and runner.PYTHON_IMAGE in pulls

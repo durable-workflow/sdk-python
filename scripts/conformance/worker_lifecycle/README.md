@@ -1,26 +1,38 @@
 # Worker lifecycle qualification
 
 These scripts produce the Python receipt for the shared
-[worker lifecycle fixture](https://github.com/durable-workflow/.github/tree/fe82fd46f1c8b10652d28a1e067d2f2a67995631/conformance/lifecycle)
+[worker lifecycle fixture](https://github.com/durable-workflow/.github/tree/6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e/conformance/lifecycle)
 and check it with that commit's `check_receipts.py`. The tuple is fixed:
 
 | Part | Artifact |
 | --- | --- |
-| SDK | `durable-workflow==2.44.0` from PyPI, wheel `sha256:d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4` ([`requirements.txt`](requirements.txt)) |
-| Runtime | Native 3.53.0, `durableworkflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8`, SQLite |
-| Contract | `durable-workflow/.github` at `fe82fd46f1c8b10652d28a1e067d2f2a67995631` |
+| SDK | `durable-workflow==2.44.0` from PyPI, wheel `sha256:d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4` ([`requirements.txt`](requirements.txt)), or with `--sdk-wheel` a candidate wheel built from this checkout over the same locked dependencies |
+| Runtime | Native 3.57.0, `durableworkflow/server@sha256:50e353f1dc3b243867200b2573fffe047c2b567655e2dc2e57d8ab94175fd3ac`, SQLite |
+| Contract | `durable-workflow/.github` at `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
+
+The harness first registers a probe activity worker and reads whether it
+offered `activity_delivery_release_v1` and Native confirmed it. A worker that
+negotiates provisional delivery (2.49.0 and later) never starts an attempt for
+a held delivery, so it runs the provisional matrix: `shutdown_deregistration`
+and `shutdown_expiry` give way to `shutdown_provisional_delivery` and
+`shutdown_provisional_expiry`, and the receipt is validated with
+`--provisional-matrix`. Published 2.44.0 does not negotiate it and runs the
+original seven cells. A `--case` that does not match the negotiation is
+refused.
 
 ## Running
 
 The `worker-lifecycle` job in `.github/workflows/ci.yml` runs on every push
-and pull request. To run it locally, use Docker and any Python 3.10 or later:
+and pull request, once on a wheel built from the pushed source and once on the
+published wheel. To run it locally, use Docker and any Python 3.10 or later:
 
 ```bash
 git clone https://github.com/durable-workflow/.github lifecycle-contract
-git -C lifecycle-contract checkout fe82fd46f1c8b10652d28a1e067d2f2a67995631
+git -C lifecycle-contract checkout 6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e
 python scripts/conformance/worker_lifecycle/run.py \
-  --contract-checkout lifecycle-contract --out <new directory>
+  --contract-checkout lifecycle-contract --out <new directory> \
+  [--sdk-wheel <durable_workflow-*-py3-none-any.whl built from this checkout>]
 ```
 
 `--case <name>` runs and validates a focused subset. `--name-prefix` names the
@@ -72,14 +84,18 @@ the workers' callback lines and are kept apart from the history.
 | `stale_report` | Holds the original completion and answers renewals with 503 so the lease expires. Releases the held reports while attempt two runs and requires HTTP 409 `stale_attempt` receipts for the original fence. |
 | `terminal_report` | Holds the failure report the handler selected, sends SIGTERM, then releases it. |
 | `cancellation_latency` | Timestamps acceptance, a matching successful delivery reply on the workflow driver's proxy, and callback exit on one monotonic clock. Reads the original activity fence's status, then confirms the delivery and terminal outcome in history. |
+| `shutdown_provisional_delivery` | Schedules a single-attempt activity and holds the poll reply that carries the reservation. Sends SIGTERM, then releases the reply to the worker's still-open poll once drain has started. Requires the release acknowledgement before the worker exits, no original callback, and a replacement that completes attempt one with one `ActivityStarted` and no retry. |
+| `shutdown_provisional_expiry` | Holds the reservation's reply and kills the worker, so it neither admits nor releases. Native returns the delivery when its lease expires; the replacement completes attempt one with one `ActivityStarted` and no retry. |
 
 Native's activity lease is set to 10 s (`DW_ACTIVITY_TASK_TIMEOUT=10`, default
-300 s) so the expiry cells finish in seconds. This is runtime configuration.
+300 s) so the expiry cells finish in seconds. A provisional reservation uses
+the same lease. This is runtime configuration.
 The SDK keeps its defaults and renews within the lease.
 
 ## Declared budgets
 
-The validator accepts the budgets the runner declares. Each one is a default of
+The validator accepts the budgets the runner declares. A source candidate's
+receipt cites its own revision for the same values. Each one is a default of
 the published SDK, which was built from source commit
 [`0ae711f`](https://github.com/durable-workflow/sdk-python/tree/0ae711fc672590431bb1c80774ce42b8ae3c09d8).
 The receipt's `run.budgets` repeats these citations, and
