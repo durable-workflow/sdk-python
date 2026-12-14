@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.49.0]
+
+Python workers admit activities provisionally on Native servers that offer it,
+so a worker that is shutting down hands a reserved activity back instead of
+leaving it to expire. With `avro_json=True`, they can also receive activity
+arguments as Avro JSON (Native 3.57.0 and later, server switch on). Workers
+without activities, and servers without either capability, behave as before.
+
 ### Added
 
 - Provisional activity delivery (`activity_delivery_release_v1`, sdk-python#539).
