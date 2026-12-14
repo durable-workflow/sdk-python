@@ -1737,12 +1737,19 @@ JSON). Plain JSON heartbeat details stay plain JSON. Signals and updates
 always carry a `request_id`, and stream appends a `message_id`, so a retry in
 either encoding returns the original receipt.
 
-Side-effect results and local activity results also stay binary. Workflow
-code reads these values in process on the first execution and from history
-on replay. The Server stores Avro JSON as canonical binary, with map keys in
-UTF-8 order, while Python dicts keep insertion order, so a converted
-dictionary could replay in a different key order than the first run saw.
-Binary keeps the SDK's own bytes.
+Dictionaries keep their insertion order in Avro JSON, in both directions.
+The client writes each dict's members in insertion order, and converts Avro
+JSON it receives back to binary with each map's entries in the order the
+members arrived. Native 3.57.0 and later store Avro JSON maps in member order
+(server#1794), so a dict reads back in the order it was written, in either
+encoding.
+
+Side-effect results and local activity results stay binary. Workflow code
+reads these values in process on the first execution and from history on
+replay. Native up to 3.56.0 stored Avro JSON maps in UTF-8 key order, and the
+ingress descriptors do not tell an SDK whether the Server it talks to sorts,
+so a converted dictionary could replay in a different key order than the
+first run saw. Binary keeps the SDK's own bytes on every Server.
 
 Discovery describes the instance that answered. If another instance refuses
 the codec during a rolling deploy or rollback (`422 unsupported_payload_codec`),
@@ -1751,17 +1758,21 @@ lease. The refusal wrote nothing, so the resend is the first write. That
 route then stays binary until `get_cluster_info()` refreshes discovery. Every
 other refusal is raised as before.
 
-Workers read workflow tasks and history as binary. They do not register
-`avro_json_workflow_task_responses_v1`, even when the Server advertises it
-(`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`). The Server writes the maps
-of those responses in UTF-8 key order, while Python dicts keep insertion
-order, so a run read through them could replay in a different order than it
-ran, and a run moving between such a worker and a binary worker would see
-two orders. Python will opt in again once the Server keeps the stored map
-order (server#1794). If an Avro JSON payload reaches the client in an answer
-anyway, it is converted to canonical binary before any SDK code reads it.
+A `Worker` asks for Avro JSON workflow-task responses
+(`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`) only when discovery
+advertises `avro_json_workflow_task_responses_v2` with version 2, from Native
+3.57.0 on. It lists that flag at registration, keeps it only when the
+registration reply confirms it, and then sends the registration token on its
+polls, history pages and completions. It never lists
+`avro_json_workflow_task_responses_v1`: a Server that advertises only v1 is
+3.56.0 or older, stores Avro JSON input with maps in UTF-8 key order, and the
+worker reads binary there. Every Avro JSON payload in an answer is converted
+back to binary in received member order before any SDK code reads it. That
+reproduces the stored bytes, so replay sees the same dictionaries as a binary
+worker, and a run can move between the two (a mixed fleet or a rollback).
 Activity arguments stay binary: Python does not implement provisional
-activity delivery, which `avro_json_activity_arguments_v1` needs.
+activity delivery (`activity_delivery_release_v1`), which
+`avro_json_activity_arguments_v1` and `_v2` need.
 
 Strict JSON-only mode is not exposed. The SDK always ships a binary codec, so
 SDK workers send Avro JSON where it is negotiated and fall back to binary. See

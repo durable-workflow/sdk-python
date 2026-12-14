@@ -1,11 +1,16 @@
 """Optional Avro JSON payloads (server#1598, the cross-SDK design on server#1598).
 
-The codec vectors are ``tests/Fixtures/Codec/avro-json-value-v1.json`` from
-durable-workflow/server, last changed in
-dadc8e016634b5acc52d6dfe80f44b8ab234a5e8, vendored byte for byte to
-``tests/fixtures/avro_json/avro-json-value-v1.json`` and pinned by SHA-256.
-They hold 26 valid datums with their exact wire bytes and 40 refusals with the
-server's error names.
+The codec vectors are ``tests/Fixtures/Codec/avro-json-value-v1.json`` and
+``avro-json-value-v2.json`` from durable-workflow/server, vendored byte for
+byte to ``tests/fixtures/avro_json/`` and pinned by SHA-256:
+
+- v1, last changed in dadc8e016634b5acc52d6dfe80f44b8ab234a5e8: 26 valid
+  datums with their exact wire bytes and 40 refusals with the server's error
+  names. Its map entries are in UTF-8 key order.
+- v2, from server main at e40083a24c2a14d204fa54ec99d879b805beec06
+  (server#1795, server#1794): the same cases with map entries in member
+  order, plus ``map-member-order-kept`` and ``map-sorted-members``; 28 valid
+  and 40 invalid. The codec matches v2 byte for byte in both directions.
 
 The transport tests drive the public client and worker methods against a fake
 Server and read the request bodies on the wire: each covered route sends Avro
@@ -43,8 +48,16 @@ from tests.test_worker import compatible_cluster_info
 FIXTURE = Path(__file__).parent / "fixtures" / "avro_json" / "avro-json-value-v1.json"
 SOURCE_COMMIT = "dadc8e016634b5acc52d6dfe80f44b8ab234a5e8"
 SOURCE_SHA256 = "4e92cd40b63e946b6761ea5ca8fc85257ebe92df7af665e1e52f803b1e7e606f"
+V2_FIXTURE = Path(__file__).parent / "fixtures" / "avro_json" / "avro-json-value-v2.json"
+V2_SOURCE_COMMIT = "e40083a24c2a14d204fa54ec99d879b805beec06"
+V2_SOURCE_SHA256 = "974c20d169f5c5927df2ef8f7da0d8cb62e35c403a589b6d3329d467e5361626"
+# v1 cases whose wire bytes are in UTF-8 key order while their JSON members are
+# not. A member-order reader decodes them to equal values, with other bytes.
+V1_SORTED_WIRE = frozenset({"nested-map-reversed"})
 TOKEN = "0123456789abcdef0123456789abcdef"
 ADVERTISED = {"supported": True, "version": 1}
+ADVERTISED_V2 = {"supported": True, "version": 2}
+RESPONSES_V1 = "avro_json_workflow_task_responses_v1"
 INGRESS_MEMBERS = (
     _avro_json_transport.SIGNAL_INPUT,
     _avro_json_transport.SELECTED_RUN_SIGNAL_INPUT,
@@ -60,6 +73,10 @@ def vectors() -> dict[str, Any]:
     return json.loads(FIXTURE.read_bytes())
 
 
+def v2_vectors() -> dict[str, Any]:
+    return json.loads(V2_FIXTURE.read_bytes())
+
+
 # Codec ----------------------------------------------------------------------
 
 
@@ -71,14 +88,39 @@ def test_the_vendored_vectors_are_the_pinned_server_file() -> None:
     assert (len(document["valid"]), len(document["invalid"])) == (26, 40)
 
 
+def test_the_vendored_v2_vectors_are_the_pinned_server_file() -> None:
+    assert len(V2_SOURCE_COMMIT) == 40
+    assert hashlib.sha256(V2_FIXTURE.read_bytes()).hexdigest() == V2_SOURCE_SHA256
+    document = v2_vectors()
+    assert document["fixture_schema"] == "durable-workflow.server-parity-avro-json-value/v2"
+    assert document["protocol"] == {"codec": "avro", "fingerprint": _avro.VALUE_SCHEMA_FINGERPRINT_HEX}
+    assert (len(document["valid"]), len(document["invalid"])) == (28, 40)
+    v1 = vectors()
+    assert [case["id"] for case in document["invalid"]] == [case["id"] for case in v1["invalid"]]
+    v1_valid = {case["id"]: case for case in v1["valid"]}
+    changed = {case["id"] for case in document["valid"]
+               if case["id"] in v1_valid and case != v1_valid[case["id"]]}
+    assert changed == V1_SORTED_WIRE
+    assert {case["id"] for case in document["valid"]} - set(v1_valid) == {
+        "map-member-order-kept", "map-sorted-members"}
+
+
 @pytest.mark.parametrize("case", vectors()["valid"], ids=lambda case: case["id"])
 def test_valid_vectors_convert_both_ways(case: dict[str, Any]) -> None:
     wire = case["wire_base64"]
-    # Avro JSON text -> exact canonical wire bytes, as the server reads it.
-    assert _avro_json.transcode(case["avro_json"]) == wire
-    assert _avro_json.transcode(case["avro_json"].encode("utf-8")) == wire
-    # The response path reads a datum `json` already parsed.
-    assert _avro_json.datum_to_blob(json.loads(case["avro_json"])) == wire
+    if case["id"] in V1_SORTED_WIRE:
+        # v1 pins UTF-8 key order bytes for JSON whose members are not sorted.
+        # Since server#1794 a reader keeps member order (v2 pins those bytes),
+        # so this case decodes to an equal value with the entries reordered.
+        for blob in (_avro_json.transcode(case["avro_json"]),
+                     _avro_json.datum_to_blob(json.loads(case["avro_json"]))):
+            assert blob != wire and _avro.decode(blob) == _avro.decode(wire)
+    else:
+        # Avro JSON text -> exact wire bytes, as the server reads it.
+        assert _avro_json.transcode(case["avro_json"]) == wire
+        assert _avro_json.transcode(case["avro_json"].encode("utf-8")) == wire
+        # The response path reads a datum `json` already parsed.
+        assert _avro_json.datum_to_blob(json.loads(case["avro_json"])) == wire
     # Wire bytes -> an Avro JSON datum with the same structure, which reads back
     # to the same wire bytes.
     datum = _avro_json.blob_to_datum(wire)
@@ -101,6 +143,41 @@ def _same(left: Any, right: Any) -> bool:
 
 @pytest.mark.parametrize("case", vectors()["invalid"], ids=lambda case: case["id"])
 def test_invalid_vectors_are_refused_with_the_servers_error(case: dict[str, Any]) -> None:
+    with pytest.raises(_avro_json.AvroJsonError) as refusal:
+        _avro_json.transcode(case["avro_json"])
+    assert refusal.value.code == case["error"]
+
+
+def _same_in_order(left: Any, right: Any) -> bool:
+    """`_same`, and every JSON object's members in the same order."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return list(left) == list(right) and all(_same_in_order(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(map(_same_in_order, left, right))
+    return _same(left, right)
+
+
+@pytest.mark.parametrize("case", v2_vectors()["valid"], ids=lambda case: case["id"])
+def test_v2_vectors_convert_both_ways_in_member_order(case: dict[str, Any]) -> None:
+    wire = case["wire_base64"]
+    # Avro JSON -> the exact stored bytes, map entries in member order.
+    assert _avro_json.transcode(case["avro_json"]) == wire
+    assert _avro_json.transcode(case["avro_json"].encode("utf-8")) == wire
+    # The response normalizer's path: a datum `json` already parsed.
+    assert _avro_json.datum_to_blob(json.loads(case["avro_json"])) == wire
+    assert _avro_json_transport.normalize({"codec": "avro-json", "value": json.loads(case["avro_json"])}) == {
+        "codec": "avro", "blob": wire}
+    # Wire bytes -> Avro JSON members in entry order, which read back to the
+    # same bytes.
+    datum = _avro_json.blob_to_datum(wire)
+    assert _same_in_order(datum, json.loads(case["avro_json"]))
+    assert _avro_json.transcode(json.dumps(datum)) == wire
+    # A Python dict written by the SDK's binary codec gives the same bytes.
+    assert _avro.encode(_avro.decode(wire)) == wire
+
+
+@pytest.mark.parametrize("case", v2_vectors()["invalid"], ids=lambda case: case["id"])
+def test_invalid_v2_vectors_are_refused_with_the_servers_error(case: dict[str, Any]) -> None:
     with pytest.raises(_avro_json.AvroJsonError) as refusal:
         _avro_json.transcode(case["avro_json"])
     assert refusal.value.code == case["error"]
@@ -132,15 +209,29 @@ def test_frames_that_are_not_one_plain_value_stay_binary() -> None:
             _avro_json.blob_to_datum(blob)
 
 
-def test_maps_are_written_in_utf8_key_order() -> None:
-    value = {"é": 1, "b": [None, {}], "01": 2.5, "a": b"\x00\xff"}
+def test_maps_keep_their_order_both_ways() -> None:
+    value = {"é": 1, "b": [None, {"z": 0, "y": 1}], "01": 2.5, "a": b"\x00\xff"}
     datum = _avro_json.blob_to_datum(_avro.encode(value))
     entries = datum["value"]["durable_workflow.protocol.MapValue"]["entries"]
-    assert list(entries) == ["01", "a", "b", "é"]
-    canonical = _avro_json.datum_to_blob(datum)
-    assert canonical == _avro.encode(dict(sorted(value.items())))
-    assert canonical != _avro.encode(value)
-    assert _avro.decode(canonical) == value
+    assert list(entries) == ["é", "b", "01", "a"]
+    inner = entries["b"]["value"]["durable_workflow.protocol.ArrayValue"]["items"][1]
+    assert list(inner["value"]["durable_workflow.protocol.MapValue"]["entries"]) == ["z", "y"]
+    blob = _avro_json.datum_to_blob(datum)
+    assert blob == _avro.encode(value) == _avro_json.transcode(json.dumps(datum))
+    assert blob != _avro.encode(dict(sorted(value.items())))
+    assert list(_avro.decode(blob)) == ["é", "b", "01", "a"]
+
+
+def test_a_repeated_stored_key_reads_as_binary_readers_read_it() -> None:
+    # Two entries "k" (1, then 2) and then "a": the key keeps its first
+    # position with its last value, as the response contract says.
+    entries = b"\x02k\x04\x02" + b"\x02k\x04\x04" + b"\x02a\x04\x06"
+    frame = b"\xc3\x01" + _avro.VALUE_SCHEMA_FINGERPRINT + b"\x0e\x06" + entries + b"\x00"
+    blob = base64.b64encode(frame).decode()
+    assert list(_avro.decode(blob).items()) == [("k", 2), ("a", 3)]
+    datum = _avro_json.blob_to_datum(blob)
+    assert list(datum["value"]["durable_workflow.protocol.MapValue"]["entries"]) == ["k", "a"]
+    assert _avro_json.datum_to_blob(datum) == _avro.encode({"k": 2, "a": 3})
 
 
 @pytest.mark.parametrize("datum", [
@@ -169,9 +260,14 @@ def test_a_parsed_datum_is_checked_before_it_is_encoded(datum: Any) -> None:
 class FakeServer:
     """Records each request body and answers the routes these tests use."""
 
-    def __init__(self, members: tuple[str, ...] = INGRESS_MEMBERS, *, responses: bool = True) -> None:
+    def __init__(
+        self, members: tuple[str, ...] = INGRESS_MEMBERS, *, responses: tuple[int, ...] = (1, 2),
+    ) -> None:
         self.members = set(members)
+        # Versions of the W2 descriptor advertised: (1, 2) is Native 3.57.0
+        # and later, (1,) is 3.55.0 and 3.56.0.
         self.responses = responses
+        self.registration: dict[str, Any] = {}
         self.requests: list[tuple[str, str, Any]] = []
         self.refuse: Callable[[str, Any], httpx.Response | None] = lambda path, body: None
         self.answers: dict[str, Any] = {}
@@ -185,8 +281,10 @@ class FakeServer:
             "update": {"fields": {"wait_for": {"canonical_values": ["accepted", "completed"]}}},
         }
         server_capabilities = info["worker_protocol"]["server_capabilities"]  # type: ignore[index]
-        if self.responses:
-            server_capabilities[_avro_json_transport.WORKFLOW_TASK_RESPONSES] = dict(ADVERTISED)
+        if 1 in self.responses:
+            server_capabilities[RESPONSES_V1] = dict(ADVERTISED)
+        if 2 in self.responses:
+            server_capabilities[_avro_json_transport.WORKFLOW_TASK_RESPONSES] = dict(ADVERTISED_V2)
         return info
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -204,6 +302,7 @@ class FakeServer:
                 "task_queue": body["task_queue"], "runtime": "python",
                 "capabilities": body.get("capabilities", []), "registration_token": TOKEN,
                 "server_capabilities": self.cluster_info()["worker_protocol"]["server_capabilities"],
+                **self.registration,
             })
         if path in self.answers:
             return httpx.Response(200, json=self.answers[path])
@@ -410,6 +509,27 @@ def test_only_an_exact_version_1_descriptor_counts(descriptor: Any) -> None:
         {"capabilities": {_avro_json_transport.SIGNAL_INPUT: dict(ADVERTISED)}}, _avro_json_transport.SIGNAL_INPUT)
 
 
+@pytest.mark.parametrize("capabilities", [
+    None, [], {},
+    {RESPONSES_V1: {"supported": True, "version": 1}},
+    {RESPONSES_V1: {"supported": True, "version": 2}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: {"supported": True, "version": 1}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: {"supported": True, "version": 2.0}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: {"supported": True, "version": True}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: {"supported": "true", "version": 2}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: {"version": 2}},
+    {_avro_json_transport.WORKFLOW_TASK_RESPONSES: True},
+])
+def test_responses_need_the_exact_version_2_descriptor(capabilities: Any) -> None:
+    assert _avro_json_transport.WORKFLOW_TASK_RESPONSES == "avro_json_workflow_task_responses_v2"
+    assert not _avro_json_transport.responses_advertised(capabilities)
+    assert not _avro_json_transport.discovery_responses_advertised(
+        {"worker_protocol": {"server_capabilities": capabilities}})
+    exact = {RESPONSES_V1: dict(ADVERTISED), _avro_json_transport.WORKFLOW_TASK_RESPONSES: dict(ADVERTISED_V2)}
+    assert _avro_json_transport.responses_advertised(exact)
+    assert _avro_json_transport.discovery_responses_advertised({"worker_protocol": {"server_capabilities": exact}})
+
+
 def test_the_option_is_a_bool_and_reaches_the_blocking_client() -> None:
     with pytest.raises(TypeError, match="avro_json must be a bool"):
         Client("http://fake.invalid", avro_json=1)  # type: ignore[arg-type]
@@ -505,7 +625,7 @@ def avro_json(value: Any) -> dict[str, Any]:
     return {"codec": "avro-json", "value": _avro_json.blob_to_datum(_avro.encode(value))}
 
 
-def test_the_normalizer_replaces_every_avro_json_envelope_with_canonical_binary() -> None:
+def test_the_normalizer_replaces_every_avro_json_envelope_with_the_stored_binary() -> None:
     value = {"b": 1, "a": [2.5, b"\x00"]}
     answer = {
         "task": {
@@ -521,7 +641,9 @@ def test_the_normalizer_replaces_every_avro_json_envelope_with_canonical_binary(
     normalized = _avro_json_transport.normalize(answer)
     task = normalized["task"]
     result = task["history_events"][0]["payload"]["result"]
-    assert result == {"codec": "avro", "blob": _avro.encode(dict(sorted(value.items())))}
+    # Map entries in the order the members arrived: the stored bytes.
+    assert result == {"codec": "avro", "blob": _avro.encode(value)}
+    assert list(_avro.decode(result["blob"])) == ["b", "a"]
     assert task["arguments"] == serializer.envelope(["x"])
     # Binary payloads and other members are untouched and shared, not copied.
     assert task["history_events"][1] is answer["task"]["history_events"][1]
@@ -571,47 +693,127 @@ async def _registered_worker(server: FakeServer, **options: Any) -> tuple[Client
     return client, worker
 
 
-async def test_a_worker_reads_binary_and_still_normalizes_avro_json_answers() -> None:
+async def test_a_worker_asks_for_v2_responses_and_reads_the_stored_order() -> None:
     server = FakeServer()
     person = {"tags": ["b", "a"], "name": "Ada"}
-    # A worker never asks for Avro JSON answers, but one that arrives anyway
-    # is converted to canonical binary before the SDK reads it.
     server.answers["/worker/workflow-tasks/poll"] = _poll_answer(person)
     client, worker = await _registered_worker(server, avro_json=True)
     async with client:
+        (registration,) = server.bodies("/worker/register")
+        assert _avro_json_transport.WORKFLOW_TASK_RESPONSES in registration["capabilities"]
+        assert RESPONSES_V1 not in registration["capabilities"]
+        assert client._avro_json_response_tokens == {"worker": TOKEN}
         answer = await client.poll_workflow_task_response(worker_id="worker", task_queue="queue", timeout=1)
         task = answer["task"]
-        assert task["arguments"] == {"codec": "avro", "blob": _avro.encode([dict(sorted(person.items()))])}
+        # The worker reads binary in the order the members arrived ("tags"
+        # before "name"): the bytes a binary worker reads for the same history.
+        assert task["arguments"] == serializer.envelope([person])
+        assert list(_avro.decode(task["arguments"]["blob"])[0]) == ["tags", "name"]
         assert task["history_events"][0]["payload"]["arguments"] == task["arguments"]
         await worker._run_workflow_task(task)
-    (registration,) = server.bodies("/worker/register")
-    assert _avro_json_transport.WORKFLOW_TASK_RESPONSES not in registration.get("capabilities", [])
+        await client.workflow_task_history(task_id="wt-1", next_history_page_token="p2", lease_owner="worker",
+                                           workflow_task_attempt=1)
+        await client.poll_query_task(worker_id="worker", task_queue="queue", timeout=1)
     (poll,) = server.bodies("/worker/workflow-tasks/poll")
-    assert "registration_token" not in poll and "accept_history_encoding" not in poll
+    assert poll["registration_token"] == TOKEN
+    # The SDK never asks for compressed history, so no history_events_compressed
+    # page can carry Avro JSON events past the normalizer.
+    assert "accept_history_encoding" not in poll
+    assert server.bodies("/worker/workflow-tasks/wt-1/history")[0]["registration_token"] == TOKEN
+    assert server.bodies("/worker/query-tasks/poll")[0]["registration_token"] == TOKEN
     (completion,) = server.bodies("/worker/workflow-tasks/wt-1/complete")
+    assert completion["registration_token"] == TOKEN
     (command,) = completion["commands"]
     assert command["type"] == "complete_workflow" and is_json(command["result"])
     assert decoded(command["result"]) == {"greeting": "hello Ada", "tags": ["b", "a"]}
+    assert list(command["result"]["value"]["value"]["durable_workflow.protocol.MapValue"]["entries"]) == [
+        "greeting", "tags"]
 
 
-@pytest.mark.parametrize("opted_in", [True, False])
-@pytest.mark.parametrize("advertised", [True, False])
-async def test_a_worker_never_registers_for_avro_json_workflow_task_responses(
-    opted_in: bool, advertised: bool,
-) -> None:
-    # The server writes W2 maps in UTF-8 key order and Python dicts keep
-    # insertion order, so a run could replay in a different order than it ran
-    # (server#1794). The registration decision is pinned until the server
-    # keeps the stored map order.
-    server = FakeServer(responses=advertised)
-    client, worker = await _registered_worker(server, avro_json=opted_in)
+@pytest.mark.parametrize("case", [
+    "not_opted_in", "v1_only", "not_advertised", "not_confirmed", "flag_not_echoed", "no_workflows", "protected",
+])
+async def test_v2_responses_need_the_opt_in_the_v2_descriptor_and_the_acknowledgement(case: str) -> None:
+    # A server that advertises only v1 is Native 3.56.0 or older, whose Avro
+    # JSON input is stored in UTF-8 key order: the worker stays binary there.
+    responses = {"v1_only": (1,), "not_advertised": ()}.get(case, (1, 2))
+    server = FakeServer(responses=responses)
+    if case == "not_confirmed":
+        server.registration = {"server_capabilities": {"query_tasks": True}}
+    if case == "flag_not_echoed":
+        server.registration = {"capabilities": []}
+    options: dict[str, Any] = {} if case == "not_opted_in" else {"avro_json": True}
+    if case == "protected":
+        options["payload_protection"] = PayloadProtection(keys={"k": b"\x01" * 32}, active_key_id="k")
+    client = client_for(server, **options)
     async with client:
+        workflows = [] if case == "no_workflows" else [Greeter]
+        activities = [lambda: None] if case == "no_workflows" else []
+        worker = Worker(client, task_queue="queue", worker_id="worker", workflows=workflows,
+                        activities=activities)
+        await worker._register()
         await client.poll_workflow_task_response(worker_id="worker", task_queue="queue", timeout=1)
-        async with worker._clone_client_for_query_tasks() as cloned:
-            assert cloned.avro_json is opted_in
     (registration,) = server.bodies("/worker/register")
-    assert _avro_json_transport.WORKFLOW_TASK_RESPONSES not in registration.get("capabilities", [])
+    flags = registration.get("capabilities", [])
+    assert RESPONSES_V1 not in flags
+    assert (_avro_json_transport.WORKFLOW_TASK_RESPONSES in flags) is (case in {"not_confirmed", "flag_not_echoed"})
+    assert client._avro_json_response_tokens == {}
     assert "registration_token" not in server.bodies("/worker/workflow-tasks/poll")[0]
+
+
+async def test_a_worker_never_registers_the_v1_response_flag() -> None:
+    for responses in ((1,), (1, 2)):
+        for opted_in in (True, False):
+            server = FakeServer(responses=responses)
+            client, worker = await _registered_worker(server, avro_json=opted_in)
+            async with client:
+                pass
+            (registration,) = server.bodies("/worker/register")
+            assert RESPONSES_V1 not in registration.get("capabilities", [])
+
+
+async def test_deregistration_forgets_the_token_and_the_query_thread_shares_it() -> None:
+    server = FakeServer()
+    server.answers["/worker/registrations/worker/deregister"] = {
+        "worker_id": "worker", "outcome": "deregistered", "recovered_workflow_task_count": 0,
+        "registration_token": TOKEN,
+    }
+    client, worker = await _registered_worker(server, avro_json=True)
+    async with client:
+        async with worker._clone_client_for_query_tasks() as cloned:
+            assert cloned.avro_json is True
+            assert cloned._avro_json_response_tokens is client._avro_json_response_tokens
+        await client.deregister_worker_registration("worker", registration_token=TOKEN)
+        assert client._avro_json_response_tokens == {}
+
+
+def test_tokens_go_only_to_the_requests_the_contract_lists() -> None:
+    tokens = {"worker": TOKEN}
+    listed = [
+        ("/worker/workflow-tasks/poll", {"worker_id": "worker"}),
+        ("/worker/query-tasks/poll", {"worker_id": "worker"}),
+        ("/worker/update-validation-tasks/poll", {"worker_id": "worker"}),
+        ("/worker/workflow-tasks/t/history", {"lease_owner": "worker"}),
+        ("/worker/workflow-tasks/t/complete", {"lease_owner": "worker"}),
+        ("/worker/activity-tasks/t/complete", {"lease_owner": "worker"}),
+        ("/worker/activity-tasks/t/continuation/complete", {"lease_owner": "worker"}),
+        ("/worker/activity-tasks/t/continuation/history", {"lease_owner": "worker"}),
+    ]
+    for path, body in listed:
+        assert _avro_json_transport.with_registration_token("POST", path, body, tokens) == {
+            **body, "registration_token": TOKEN}, path
+    for path, body in [
+        ("/worker/activity-tasks/poll", {"worker_id": "worker"}),
+        ("/worker/workflow-tasks/t/fail", {"lease_owner": "worker"}),
+        ("/worker/query-tasks/q/complete", {"lease_owner": "worker"}),
+        ("/worker/workflow-tasks/poll", {"worker_id": "other"}),
+    ]:
+        assert _avro_json_transport.with_registration_token("POST", path, body, tokens) == body, path
+    explicit = {"worker_id": "worker", "registration_token": "f" * 32}
+    assert _avro_json_transport.with_registration_token(
+        "POST", "/worker/workflow-tasks/poll", explicit, tokens) == explicit
+    assert _avro_json_transport.with_registration_token("GET", "/worker/workflow-tasks/poll",
+                                                        {"worker_id": "worker"}, tokens) == {"worker_id": "worker"}
 
 
 # Values workflow code reads in process ----------------------------------------
