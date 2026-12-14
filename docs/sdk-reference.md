@@ -727,7 +727,7 @@ registration order as structured fields.
 
 A cancellation scope groups activities, timers and child workflows so the
 workflow can cancel them and keep running. Scopes need a Server that
-advertises `cancellation_scopes` version 1 (Native, the release after 3.57.0)
+advertises `cancellation_scopes` version 1 (Native 3.58.0 and later)
 and a worker registered with `capabilities=["cooperative_cancellation"]`.
 
 ```python
