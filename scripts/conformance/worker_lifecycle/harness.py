@@ -40,9 +40,9 @@ CANCEL_WORKFLOW = "lifecycle.cancel-workflow"
 SINGLE_ATTEMPT_WORKFLOW = "lifecycle.single-attempt-workflow"
 DELIVERY_CAPABILITY = "activity_delivery_release_v1"
 PROTOCOL = "1.20"
-# Each budget is an SDK default of durable-workflow 2.49.0, built from this
+# Each budget is an SDK default of durable-workflow 2.50.0, built from this
 # reviewed source commit. The receipt carries these citations.
-RELEASE_SOURCE = "4c0add40178d728ac9eff87c17570cfa56de5d5b"
+RELEASE_SOURCE = "529e075cc17ca7264e8694bb13c1ab394c796e95"
 SHUTDOWN_TIMEOUT_MS = 30_000  # Worker(shutdown_timeout=30.0)
 BUDGET_MS = {
     # Worker._execute_cooperative_remote_callable.observe_ownership sleeps 1.0 s
@@ -53,8 +53,8 @@ BUDGET_MS = {
     "callback_cleanup_timeout_ms": 5_000,
 }
 BUDGET_SOURCES = {
-    "shutdown_timeout_ms": "src/durable_workflow/worker.py#L1816",
-    "observation_interval_ms": "src/durable_workflow/worker.py#L4645-L4648",
+    "shutdown_timeout_ms": "src/durable_workflow/worker.py#L1824",
+    "observation_interval_ms": "src/durable_workflow/worker.py#L4680-L4683",
     "observation_request_timeout_ms": "src/durable_workflow/client.py#L8617-L8620",
     "callback_cleanup_timeout_ms": "src/durable_workflow/_activity_process.py#L370-L380",
 }
