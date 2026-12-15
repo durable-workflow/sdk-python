@@ -6,10 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.50.0]
+
 Python workflows can cancel part of themselves. On a Native Server that
-advertises `cancellation_scopes` version 1, `ctx.cancellation_scope(...)`
-groups activities, timers and child workflows, and `scope.cancel(reason)`
-cancels them while the workflow keeps running (sdk-python#545).
+advertises `cancellation_scopes` version 1 (Native 3.58.0 and later),
+`ctx.cancellation_scope(...)` groups activities, timers and child workflows,
+and `scope.cancel(reason)` cancels them while the workflow keeps running
+(sdk-python#545).
 
 ### Added
 
