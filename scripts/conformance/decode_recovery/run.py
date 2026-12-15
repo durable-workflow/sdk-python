@@ -27,8 +27,8 @@ ROOT = HERE.parents[2]
 SDK = {"name": "durable-workflow", "version": "2.44.0",
        "sha256": "d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4"}
 NATIVE_INDEX = "99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8"
-RUNTIME = {"name": "durableworkflow/server", "version": "3.53.0", "sha256": NATIVE_INDEX}
-NATIVE_IMAGE = f"durableworkflow/server@sha256:{NATIVE_INDEX}"
+RUNTIME = {"name": "ghcr.io/durable-workflow/server", "version": "3.53.0", "sha256": NATIVE_INDEX}
+NATIVE_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{NATIVE_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
                 "935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df")

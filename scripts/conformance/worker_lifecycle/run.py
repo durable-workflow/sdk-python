@@ -39,8 +39,8 @@ VALIDATOR = "conformance/lifecycle/check_receipts.py"
 SDK = {"name": "durable-workflow", "version": "2.50.0",
        "sha256": "bd6a4f87a33e1a5502f4d75279cde8a075c85552b944a24f1a1e2e21d83bf8a0"}
 NATIVE_INDEX = "fed9099ad2d2afb8c91ba89d6915397df998f946259d12d254dcc7e2c92ee39f"
-RUNTIME = {"name": "durableworkflow/server", "version": "3.58.0", "sha256": NATIVE_INDEX}
-NATIVE_IMAGE = f"durableworkflow/server@sha256:{NATIVE_INDEX}"
+RUNTIME = {"name": "ghcr.io/durable-workflow/server", "version": "3.58.0", "sha256": NATIVE_INDEX}
+NATIVE_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{NATIVE_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
                 "935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df")
