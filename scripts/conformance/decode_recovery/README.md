@@ -10,7 +10,7 @@ The tuple is fixed:
 | Part | Artifact |
 | --- | --- |
 | SDK | `durable-workflow==2.44.0` from PyPI, wheel `sha256:d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4` ([`requirements.txt`](requirements.txt)) |
-| Runtime | Native 3.53.0, `durableworkflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8`, SQLite |
+| Runtime | Native 3.53.0, `ghcr.io/durable-workflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8`, SQLite |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
 
 ## Running
