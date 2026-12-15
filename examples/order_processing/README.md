@@ -20,18 +20,18 @@ and exits with a non-zero code if the workflow fails.
 
 ## Configuration
 
-The Compose file uses `durableworkflow/server:0.2.2` by default. Override it
-when testing a specific server release:
+The Compose file runs the Native Server, `durableworkflow/server:3`, on SQLite
+in a single container. Override it to test a specific release:
 
 ```bash
-SERVER_IMAGE=durableworkflow/server:0.1.9 docker compose up --build --exit-code-from python-worker python-worker
+SERVER_IMAGE=durableworkflow/server:3.58.0 docker compose up --build --exit-code-from python-worker python-worker
 ```
 
 Useful environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SERVER_IMAGE` | `durableworkflow/server:0.2.2` | Server image used by bootstrap, API, and queue worker services |
+| `SERVER_IMAGE` | `durableworkflow/server:3` | Native Server image |
 | `SERVER_PORT` | `8080` | Host port for the server API |
 | `WORKFLOW_SERVER_AUTH_TOKEN` | `sample-token` | Token accepted by the local server and sent by the Python SDK |
 | `ORDER_ID` | generated | Order id used as the workflow id |
