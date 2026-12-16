@@ -23,6 +23,13 @@ LEASE_PATHS = [
     "/worker/activity-tasks/t-1/continuation/history", "/worker/activity-tasks/t-1/continuation/complete",
     "/worker/query-tasks/q-1/complete", "/worker/query-tasks/q-1/fail",
     "/worker/update-validation-tasks/t-1/approve", "/worker/update-validation-tasks/t-1/reject",
+    "/worker/workflow-tasks/t-1/local-activities/prepare", "/worker/workflow-tasks/t-1/local-activities/recover",
+    "/worker/workflow-tasks/t-1/local-activities/checkpoint",
+    "/worker/workflow-tasks/t-1/local-activities/checkpoint-group",
+    "/worker/workflow-tasks/t-1/local-activities/a-1/control",
+    "/worker/workflow-tasks/t-1/local-activities/a-1/heartbeat",
+    "/worker/workflow-tasks/t-1/local-activities/a-1/outcome",
+    "/worker/workflow-tasks/t-1/local-activities/a-1/acknowledge-cancellation",
 ]
 
 
