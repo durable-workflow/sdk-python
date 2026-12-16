@@ -6,7 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.50.1]
+## [2.50.2]
+
+The `2.50.1` tag was pushed before its release approval was recorded, so it
+was never published. 2.50.2 ships the same change.
 
 ### Fixed
 
