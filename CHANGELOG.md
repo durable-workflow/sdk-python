@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.50.1]
+
 ### Fixed
 
 - Prepared local activities send the lease owner's `registration_token` on
