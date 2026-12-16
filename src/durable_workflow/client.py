@@ -2115,11 +2115,14 @@ def _client_options_from_env(
 
 
 # Worker lease requests that prove the lease with the owner's registration
-# token when the server advertises lease_registration_token.
+# token when the server advertises lease_registration_token. The prepared
+# local-activity routes are workflow-task lease requests too.
 _LEASE_REQUEST_PATH = re.compile(
     r"^/worker/(?:workflow|activity|query|update-validation)-tasks/[^/]+/"
     r"(?:complete|fail|heartbeat|history|deliver-cancellation|cancellation-scopes/(?:open|prepare|deliver|checkpoint)"
-    r"|renew-lease|acknowledge-cancellation|continuation/(?:history|complete)|approve|reject)$"
+    r"|renew-lease|acknowledge-cancellation|continuation/(?:history|complete)|approve|reject"
+    r"|local-activities/(?:prepare|recover|checkpoint|checkpoint-group)"
+    r"|local-activities/[^/]+/(?:control|heartbeat|outcome|acknowledge-cancellation))$"
 )
 def _advertised_lease_token(ack: Any, worker_id: str) -> str | None:
     """The registration token, when the acknowledgement advertises lease tokens."""

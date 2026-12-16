@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Prepared local activities send the lease owner's `registration_token` on
+  the `local-activities` routes: `prepare`, `recover`, `checkpoint`,
+  `checkpoint-group`, and each attempt's `control`, `heartbeat`, `outcome`
+  and `acknowledge-cancellation`. Native verifies the token there, as on
+  every other lease request (durable-workflow/server#1827), and refuses a
+  request without it with `409 lease_credential_mismatch`.
+
 ## [2.50.0]
 
 Python workflows can cancel part of themselves. On a Native Server that
