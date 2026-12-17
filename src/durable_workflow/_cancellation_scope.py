@@ -233,13 +233,34 @@ class CancellationScopeCapability:
     member_kinds: frozenset[str]
     activity_cancellation_policies: frozenset[str]
     child_cancellation_policies: frozenset[str]
+    #: The boundary kinds scope delivery accepts. A Server that lists none
+    #: accepts every kind but ``selection_handle`` (Native 3.63.0).
+    delivery_call_kinds: frozenset[str] = frozenset()
 
+    def __post_init__(self) -> None:
+        if not self.delivery_call_kinds:
+            object.__setattr__(self, "delivery_call_kinds", DEFAULT_DELIVERY_CALL_KINDS)
+
+
+#: The boundary kinds a Server without ``delivery_call_kinds`` delivers at.
+DEFAULT_DELIVERY_CALL_KINDS = frozenset({
+    "activity", "local_activity", "timer", "condition", "signal", "child", "parallel",
+})
 
 #: What version 1 lists. Unit tests that enable scopes without discovery use it.
 CAPABILITY_V1 = CancellationScopeCapability(
     frozenset({"activity", "timer", "child_workflow"}),
     frozenset({"try_cancel", "wait_cancellation_completed"}),
     frozenset({"try_cancel", "wait_cancellation_completed", "abandon"}),
+)
+
+#: What Native 3.63.0 and later list: waits join a scope, and a selection
+#: handle is a delivery boundary (Server #1808).
+CAPABILITY_V1_WAITS = CancellationScopeCapability(
+    CAPABILITY_V1.member_kinds | {"local_activity", "signal_wait", "condition_wait"},
+    CAPABILITY_V1.activity_cancellation_policies,
+    CAPABILITY_V1.child_cancellation_policies,
+    DEFAULT_DELIVERY_CALL_KINDS | {"selection_handle"},
 )
 
 
@@ -266,12 +287,41 @@ def read_capability(server_capabilities: Any) -> CancellationScopeCapability | N
     kinds = _strings(block.get("member_kinds"))
     activity_policies = _strings(block.get("activity_cancellation_policies"))
     child_policies = _strings(block.get("child_cancellation_policies"))
+    delivery_kinds = (
+        _strings(block.get("delivery_call_kinds")) if "delivery_call_kinds" in block
+        else DEFAULT_DELIVERY_CALL_KINDS
+    )
     if (
         block.get("minimum_protocol_version") != "1.20"
         or block.get("worker_capability") != "cooperative_cancellation"
         or block.get("request_command") != REQUEST_COMMAND
         or routes is None or not routes >= _ROUTES
         or kinds is None or activity_policies is None or child_policies is None
+        or delivery_kinds is None or not delivery_kinds
     ):
         return None
-    return CancellationScopeCapability(kinds, activity_policies, child_policies)
+    return CancellationScopeCapability(kinds, activity_policies, child_policies, delivery_kinds)
+
+
+def offline_capability(history: Sequence[Mapping[str, Any]]) -> CancellationScopeCapability:
+    """The capability offline replay checks new scoped calls against.
+
+    A history that records a scoped condition or signal wait, or a scope
+    delivery at a wait or a selection handle, came from a Server that lists
+    waits as members (Native 3.63.0 and later). Any other history replays
+    under version 1's first lists.
+    """
+    for event in history:
+        kind = event.get("event_type", event.get("type"))
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if kind in {"SignalWaitOpened", "ConditionWaitOpened"} and payload.get(
+            "cancellation_scope_id", "root",
+        ) != "root":
+            return CAPABILITY_V1_WAITS
+        if kind in {"CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"} and payload.get(
+            "call_kind",
+        ) in {"signal", "condition", "selection_handle"}:
+            return CAPABILITY_V1_WAITS
+    return CAPABILITY_V1

@@ -725,8 +725,9 @@ registration order as structured fields.
 
 ## Cancellation scopes
 
-A cancellation scope groups activities, timers and child workflows so the
-workflow can cancel them and keep running. Scopes need a Server that
+A cancellation scope groups activities, timers, child workflows and, on
+Native 3.63.0 and later, condition waits, so the workflow can cancel them
+and keep running. Scopes need a Server that
 advertises `cancellation_scopes` version 1 (Native 3.58.0 and later)
 and a worker registered with `capabilities=["cooperative_cancellation"]`.
 
@@ -764,15 +765,34 @@ class FulfilOrder:
   workflows to cancel under their `cancellation_policy`.
 - The call inside the scope that is waiting when Server delivers the
   cancellation raises `CancellationScopeCancelled`, a `WorkflowCancelled`
-  whose `context` is a `ScopedCancellationContext`. Catch it to continue. A
-  `select` member handle is not a delivery point; wait on an activity,
+  whose `context` is a `ScopedCancellationContext`. Catch it to continue.
+  On Native 3.63.0 and later, whose capability lists `selection_handle` in
+  `delivery_call_kinds`, awaiting a scoped `select` member's handle is a
+  delivery point too. On older servers it is not; wait on an activity,
   timer, child workflow or new group in the scope instead.
 - Activities may use `try_cancel` (the default) or
   `wait_cancellation_completed`. Child workflows may also use `abandon`, which
   leaves the child running. With `wait_cancellation_completed`, the delivery
   waits for the child to close.
-- Signal and condition waits and local activities cannot join a scope, and a
-  scoped activity cannot use `abandon`. Those calls raise
+- Condition waits join a scope on Native 3.63.0 and later, whose capability
+  lists `condition_wait` in `member_kinds`. `ctx.wait_condition(...)` in the
+  scope opens a scoped wait, and its timeout joins the scope too:
+  - The scope's cancellation closes the open wait with
+    `ConditionWaitCancelled` and cancels its timeout in the same step. The
+    wait raises `CancellationScopeCancelled`, whether the cancellation is
+    delivered at the wait, at its `select` handle, or at another call first.
+  - A wait that was satisfied or timed out before the cancellation keeps its
+    result.
+  - A signal that arrives after the cancellation still runs its handler, but
+    it does not satisfy the cancelled wait. The next wait sees the state the
+    handler set.
+  - A signal received before the cancellation is applied by a later
+    workflow task. Start runs after the worker registers, so the run records
+    the worker's signal contract and Native gives that signal its own task.
+- Python workflows have no signal wait: signals go to `@workflow.signal`
+  handlers. Local activities cannot join a scope, and a scoped activity
+  cannot use `abandon`. Those calls, and a condition wait in a scope on a
+  Server that does not list `condition_wait`, raise
   `CancellationScopeNotSupported` with reason
   `cancellation_scope_member_not_supported` or
   `cancellation_scope_activity_abandon_not_supported`. Start them outside the

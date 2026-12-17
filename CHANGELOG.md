@@ -6,6 +6,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Condition waits join cancellation scopes on Native 3.63.0 and later
+  (sdk-python#563, durable-workflow/server#1808). When the Server's
+  `cancellation_scopes` capability lists `condition_wait` in `member_kinds`,
+  `ctx.wait_condition(...)` inside a scope sends `cancellation_scope_id`,
+  and Native records its timeout in the scope too. The scope's cancellation
+  closes the open wait with `ConditionWaitCancelled` and cancels its timeout
+  in the same step, and the wait raises `CancellationScopeCancelled`. A wait
+  that resolved first keeps its result. A signal sent after the cancellation
+  runs its handler but does not satisfy the cancelled wait.
+- A `select` member's handle is a scope delivery point when the capability
+  lists `selection_handle` in `delivery_call_kinds` (Native 3.63.0 and
+  later). Awaiting a scoped member's handle after `scope.cancel(...)`
+  raises `CancellationScopeCancelled` there, with no extra wait. A Server
+  without `delivery_call_kinds` delivers at every call kind but a selection
+  handle, as before.
+- The worker checks the deliver route's `wait_cancellations`: one receipt per
+  frozen wait, naming the wait's scoped cancellation or the outcome it kept.
+  Replay checks each scoped `ConditionWaitCancelled` against its preparation
+  and frozen wait, as it already checks `wait_members` and their descriptor
+  hashes.
+
+### Changed
+
+- On a Server that does not list `condition_wait`, a scoped
+  `ctx.wait_condition(...)` still raises `CancellationScopeNotSupported`
+  (`cancellation_scope_member_not_supported`). Python workflows have no
+  signal wait, so `signal_wait` changes nothing. Replay keeps a refusal that
+  history recorded on such a Server after the Server is upgraded.
+  `Replayer.replay(..., cancellation_scopes=True)` replays a history with
+  scoped waits under the 3.63.0 lists.
+
 ### Fixed
 
 - A workflow that appends to, closes or errors a workflow stream now fails
