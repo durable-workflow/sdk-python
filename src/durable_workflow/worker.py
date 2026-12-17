@@ -206,6 +206,7 @@ from .workflow import (
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
+    RecordSideEffect,
     ReplayOutcome,
     ScheduleActivity,
     SignalExternalWorkflow,
@@ -903,6 +904,23 @@ def _resolution_clock_refusal(error: BaseException | None) -> bool:
             return True
         error = error.__cause__ or error.__context__
     return False
+
+
+# sdk-python#561: Native before 3.62.0 records a `record_side_effect` that
+# carries a `workflow_stream` directive and drops the directive (server#1870),
+# so stream items emitted from workflow code would be lost without an error.
+# Only a Server whose cluster info advertises `workflow_stream_directives`
+# applies them; on any other, the workflow task fails before the command is
+# sent and is retried once the Server is upgraded.
+WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE = (
+    "workflow_stream_directives_unavailable: the Server does not apply workflow stream directives; "
+    "upgrade it to a release that advertises workflow_stream_directives (Native 3.62.0 or later)"
+)
+
+
+def _supports_workflow_stream_directives(info: Mapping[str, Any]) -> bool:
+    capabilities = info.get("capabilities")
+    return isinstance(capabilities, Mapping) and capabilities.get("workflow_stream_directives") is True
 
 
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
@@ -1896,6 +1914,7 @@ class Worker:
             raise ValueError("sticky_execution requires a positive sticky_cache_capacity")
         self._cooperative_cancellation_supported = False
         self._nexus_cooperative_cancellation_supported = False
+        self._workflow_stream_directives_supported = False
         self._prepared_local_activities_supported = False
         self._prepared_local_activity_groups_supported = False
         self._allow_cancellation_scope_authoring = False
@@ -2115,6 +2134,7 @@ class Worker:
             raise RuntimeError(f"Server compatibility error: unable to read /api/cluster/info: {e}") from e
 
         _validate_server_compatibility(info)
+        self._workflow_stream_directives_supported = _supports_workflow_stream_directives(info)
         protocol = info.get("worker_protocol")
         server_capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
         offer_staged = self._supported_patch_ids is not None and supports_staged_turns(server_capabilities)
@@ -3231,6 +3251,8 @@ class Worker:
     async def _checkpoint_prepared_commands(
         self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int, *, group: bool = False,
     ) -> dict[str, Any]:
+        if not self._workflow_stream_directives_supported and any("workflow_stream" in command for command in commands):
+            raise LocalActivityExecutionAborted(WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE)
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
         start = next_sequence - len(commands)
@@ -4245,6 +4267,19 @@ class Worker:
                 )
             except Exception as failure_error:
                 log.warning("failed to report child cancellation policy capability failure: %s", failure_error)
+            return None
+
+        if not self._workflow_stream_directives_supported and any(
+            isinstance(command, RecordSideEffect) and command.workflow_stream is not None
+            for command in workflow_commands
+        ):
+            try:
+                await self._fail_workflow_task(
+                    task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                    message=WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE, failure_type="RuntimeCapabilityUnsupported",
+                )
+            except Exception as failure_error:
+                log.warning("failed to report workflow stream directives capability failure: %s", failure_error)
             return None
 
         def serialize_commands(source: list[Command]) -> list[dict[str, Any]]:

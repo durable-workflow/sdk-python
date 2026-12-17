@@ -6,6 +6,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A workflow that appends to, closes or errors a workflow stream now fails
+  its workflow task with `workflow_stream_directives_unavailable` (failure
+  type `RuntimeCapabilityUnsupported`) when the Server's cluster info does
+  not advertise `workflow_stream_directives`. Native before 3.62.0 recorded
+  the `record_side_effect` and dropped its `workflow_stream` directive, so
+  stream readers never saw the items or the close
+  (durable-workflow/server#1870). The task is retried, and it succeeds once
+  the Server is upgraded to Native 3.62.0 or later. A prepared local-activity
+  checkpoint carrying a stream directive is abandoned on such a Server for
+  the same reason (#561).
+
 ## [2.50.2]
 
 The `2.50.1` tag was pushed before its release approval was recorded, so it
