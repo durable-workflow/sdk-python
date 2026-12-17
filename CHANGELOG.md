@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.51.0]
+
+Condition waits can join cancellation scopes on Native 3.63.0 and later, and
+workflow stream emits refuse cleanly on a Server that would drop them. Both
+are additive. Histories recorded by 2.50.2 replay unchanged.
+
 ### Added
 
 - Condition waits join cancellation scopes on Native 3.63.0 and later
