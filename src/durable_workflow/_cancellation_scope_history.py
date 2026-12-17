@@ -439,6 +439,124 @@ def scope_descendants_from_prefix(
     return members
 
 
+_WAIT_FENCE_SCHEMA = "durable-workflow.scoped-wait-cancellation/v1"
+#: Each wait kind's identity field (Server #1808).
+_WAIT_IDS = {"signal": "signal_wait_id", "condition": "condition_wait_id"}
+_WAIT_CANCELLATIONS = {"SignalWaitCancelled": "signal", "ConditionWaitCancelled": "condition"}
+
+
+def frozen_wait_members(preparation: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The preparation's wait members with their own scopes, descendants included."""
+    frozen = [(str(preparation["scope_id"]), member) for member in preparation.get("wait_members") or []]
+    for descendant in preparation.get("descendant_members") or []:
+        frozen.extend((str(descendant["scope_id"]), member) for member in descendant.get("wait_members") or [])
+    return frozen
+
+
+def scoped_wait_cancellation(event: dict[str, Any]) -> bool:
+    """A wait closed by a scope's delivery, not by a failed group."""
+    payload = event.get("payload")
+    return _kind(event) in _WAIT_CANCELLATIONS and isinstance(payload, dict) and "cancellation_scope" in payload
+
+
+def wait_outcome(history: Sequence[dict[str, Any]], member: dict[str, Any]) -> dict[str, Any] | None:
+    """The wait's first outcome in history, as Native's ``wait_terminal`` reads it."""
+    signal = member["kind"] == "signal"
+    id_key = _WAIT_IDS[member["kind"]]
+    outcomes = ({"SignalReceived", "SignalApplied", "SignalWaitCancelled"} if signal
+                else {"ConditionWaitSatisfied", "ConditionWaitTimedOut", "ConditionWaitCancelled"})
+    for event in history:
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = _kind(event)
+        if payload.get(id_key) == member["wait_id"] and kind in outcomes:
+            return event
+        if member["timer_id"] is not None and payload.get("timer_id") == member["timer_id"] and (
+            kind == "TimerFired" or signal and kind == "TimerCancelled"
+        ):
+            return event
+        base, size = payload.get("member_base_sequence"), payload.get("member_size")
+        if not (type(base) is int and type(size) is int):
+            continue
+        if (kind == "SelectionOperationCancelled" and _positive(base) and _positive(size)
+            and base <= member["sequence"] < base + size):
+            return event
+    return None
+
+
+def _assert_wait_fence(
+    index: int, history: Sequence[dict[str, Any]], run_id: str, preparations: dict[str, ScopeBoundary],
+) -> None:
+    """A scope's cancellation of a wait names a frozen member of its earlier preparation."""
+    event = history[index]
+    payload = event["payload"]
+    block = payload["cancellation_scope"]
+    wait_kind = _WAIT_CANCELLATIONS[_kind(event)]
+    id_key = _WAIT_IDS[wait_kind]
+    preparation = next((item for item in preparations.values() if isinstance(block, dict)
+                        and item.event["id"] == block.get("preparation_history_event_id")), None)
+    if (not isinstance(block, dict) or block.get("schema") != _WAIT_FENCE_SCHEMA
+        or block.get("workflow_run_id") != run_id or preparation is None):
+        raise _invalid("scope wait cancellation changes its original preparation or request")
+    prepared = preparation.event["payload"]
+    members = [(scope, member) for scope, member in frozen_wait_members(prepared)
+               if member["kind"] == wait_kind and member["wait_id"] == payload.get(id_key)]
+    if len(members) != 1:
+        raise _invalid("scope wait cancellation names a wait its preparation did not freeze")
+    # The block names the wait's own scope and that scope's request: the
+    # prepared scope's, or the one its preparation propagated to a descendant.
+    requests = {prepared["scope_id"]: preparation.context.request_id, **{
+        descendant["scope_id"]: descendant.get("request_id") for descendant in prepared.get("descendant_members") or []
+    }}
+    scope, member = members[0]
+    if block.get("scope_id") != scope or block.get("request_id") != requests.get(scope):
+        raise _invalid("scope wait cancellation changes its original preparation or request")
+    if (not _same(payload.get("sequence"), member["sequence"])
+        or payload.get("timer_id") != member["timer_id"]
+        or wait_outcome(history, member) is not event):
+        raise _invalid("scope wait cancellation changes its wait or follows another outcome")
+    others = {"SignalReceived", "SignalApplied", "ConditionWaitSatisfied", "ConditionWaitTimedOut", _kind(event)}
+    for other in history[index + 1:]:
+        other_payload = other.get("payload")
+        if not isinstance(other_payload, dict):
+            continue
+        if (other_payload.get(id_key) == member["wait_id"] and _kind(other) in others
+            or member["timer_id"] is not None and other_payload.get("timer_id") == member["timer_id"]
+            and _kind(other) == "TimerFired"):
+            raise _invalid("a wait its scope cancelled also records another outcome")
+
+
+def assert_wait_receipts(receipts: Any, preparation: dict[str, Any], history: Sequence[dict[str, Any]]) -> None:
+    """The deliver route's ``wait_cancellations`` name each frozen wait's recorded outcome.
+
+    A cancelled wait names its scoped ``SignalWaitCancelled`` or
+    ``ConditionWaitCancelled``; a wait that kept its own outcome names that.
+    """
+    frozen = frozen_wait_members(preparation)
+    if receipts is None and not frozen:
+        return
+    if not isinstance(receipts, list) or len(receipts) != len(frozen):
+        raise _invalid("scope delivery receipt omits or adds a frozen wait")
+    by_id = {event.get("id"): event for event in history}
+    seen: set[tuple[str, str]] = set()
+    for receipt in receipts:
+        if (not isinstance(receipt, dict) or not {
+            "kind", "wait_id", "sequence", "cancelled", "history_event_id",
+        } <= set(receipt) or type(receipt["cancelled"]) is not bool or not scope_identity(receipt["history_event_id"])):
+            raise _invalid("scope wait receipt is incomplete")
+        members = [member for _, member in frozen
+                   if member["kind"] == receipt["kind"] and member["wait_id"] == receipt["wait_id"]]
+        identity = (str(receipt["kind"]), str(receipt["wait_id"]))
+        if len(members) != 1 or identity in seen or not _same(receipt["sequence"], members[0]["sequence"]):
+            raise _invalid("scope wait receipt names a wait its preparation did not freeze")
+        seen.add(identity)
+        outcome = wait_outcome(history, members[0])
+        if (outcome is None or by_id.get(receipt["history_event_id"]) is not outcome
+            or scoped_wait_cancellation(outcome) is not receipt["cancelled"]):
+            raise _invalid("scope wait receipt differs from the wait's recorded outcome")
+
+
 @dataclass(frozen=True)
 class ScopeRequest:
     context: ScopedCancellationContext
@@ -549,6 +667,8 @@ class CancellationScopeDeliveryReceipt:
         if delivering and (delivery is None or delivery.event["id"] != receipt["history_event_id"]
                            or delivery.context != context or delivery.boundary != boundary):
             raise _invalid("scope receipt lacks its original committed delivery")
+        if delivering:
+            assert_wait_receipts(receipt.get("wait_cancellations"), preparation.event["payload"], history)
         return cls(preparation, delivery, tuple(history))
 
     def assert_original_preparation(self, original: CancellationScopeDeliveryReceipt) -> None:
@@ -613,6 +733,9 @@ class CommittedCancellationScopeHistory:
                 admissions.setdefault(kind, {})[payload["sequence"]] = scopes.memberships.get(
                     payload["sequence"], "root",
                 )
+            if scoped_wait_cancellation(event):
+                _assert_wait_fence(index, history, run_id, preparations)
+                continue
             if kind not in {
                 "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
             }:
@@ -683,7 +806,11 @@ class CommittedCancellationScopeHistory:
                 operation_scope = scopes.memberships.get(boundary.sequence, identity)
                 if operation_scope not in by_scope:
                     raise _invalid("scope boundary consumes an operation outside its frozen subtree")
-                if boundary.call_kind == "parallel":
+                if boundary.call_kind == "selection_handle":
+                    # The handle sits at the next sequence; its member's
+                    # range was admitted below it, in the frozen subtree.
+                    _assert_selection_handle(boundary, prefix, scopes, set(by_scope))
+                elif boundary.call_kind == "parallel":
                     _assert_complete_group(boundary, operation_scope, prefix, scopes)
                 elif boundary.call_kind not in {"activity", "local_activity", "timer", "condition", "child"}:
                     raise _invalid("scope boundary uses an unsupported operation kind")
@@ -757,6 +884,35 @@ class CommittedCancellationScopeHistory:
                 raise _invalid("pending scope selection changes its original ancestor lineage")
             request = ancestor
         return request
+
+
+def _assert_selection_handle(
+    boundary: CancellationDelivery, prefix: Sequence[dict[str, Any]], scopes: CancellationScopeHistory,
+    subtree: set[str],
+) -> None:
+    """A selection handle names one selection member admitted in the frozen subtree."""
+    start = boundary.operation_sequence
+    if start is None:
+        raise _invalid("scope selection handle omits its member range")
+    admitted: dict[int, dict[str, Any]] = {}
+    for event in prefix:
+        kind, payload = _kind(event), event["payload"]
+        sequence = payload.get("sequence")
+        if (kind not in _ADMISSIONS or not _positive(sequence) or not boundary.interrupts(sequence)
+            or kind == "TimerScheduled" and payload.get("timer_kind") in {"condition_timeout", "signal_timeout"}):
+            continue
+        if scopes.memberships.get(sequence, "root") not in subtree or sequence in admitted:
+            raise _invalid("scope selection handle names an operation outside its frozen subtree")
+        admitted[sequence] = payload
+    if start not in admitted or len(admitted) != boundary.operation_sequence_span:
+        raise _invalid("scope selection handle omits an admitted member operation")
+    for payload in admitted.values():
+        path = payload.get("parallel_group_path", [payload])
+        if (not isinstance(path, list) or not path or not isinstance(path[0], dict)
+            or path[0].get("parallel_group_mode") != "select"
+            or path[0].get("selection_member_base_sequence") != start
+            or path[0].get("selection_member_size") != boundary.operation_sequence_span):
+            raise _invalid("scope selection handle changes its original selection member")
 
 
 def _assert_complete_group(

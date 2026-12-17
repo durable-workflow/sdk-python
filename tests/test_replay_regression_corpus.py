@@ -64,6 +64,8 @@ from tests.business_clock_workflows import (
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
+from tests.integration.test_cancellation_scope_waits import WAITS as SCOPE_WAITS
+from tests.integration.test_cancellation_scope_waits import ScopeWaitsWorkflow
 from tests.integration.test_cancellation_scopes import PARENT as SCOPE_PARENT
 from tests.integration.test_cancellation_scopes import ScopeParentWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
@@ -649,6 +651,7 @@ class ObserveFailureCauses:
 
 WORKFLOW_TYPES["conformance.failure.causes.workflow"] = ObserveFailureCauses
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
+WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 
 
 def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:

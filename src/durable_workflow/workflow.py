@@ -45,12 +45,14 @@ from . import (
     replay_clock,
     serializer,
 )
-from ._cancellation_scope import CAPABILITY_V1 as _SCOPE_CAPABILITY_V1
+from ._cancellation_scope import DEFAULT_DELIVERY_CALL_KINDS as _SCOPE_DELIVERY_CALL_KINDS
 from ._cancellation_scope import CancellationScopeCapability, CancellationScopeHistory, scope_identity
+from ._cancellation_scope import offline_capability as _offline_scope_capability
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
     ScopeBoundary,
+    scoped_wait_cancellation,
 )
 from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
 from ._condition_fingerprint import fingerprint_verdict, is_legacy
@@ -2171,9 +2173,10 @@ class RequestScopeCancellation:
 class CancellationScope:
     """A durable cancellation scope opened by :meth:`WorkflowContext.cancellation_scope`.
 
-    Activities, timers and child workflows started while the scope's body
-    runs belong to it. ``yield scope.cancel(reason)`` asks Server to cancel
-    them; the workflow itself keeps running.
+    Activities, timers, child workflows and, on Native 3.63.0 and later,
+    condition waits started while the scope's body runs belong to it.
+    ``yield scope.cancel(reason)`` asks Server to cancel them; the workflow
+    itself keeps running.
     """
 
     scope_id: str
@@ -2188,9 +2191,10 @@ class CancellationScope:
         ``cleanup_timeout_seconds`` (1 to 3600, default 30 on Server) bounds
         how long the scope's members may take to clean up. The request
         is recorded when the workflow task completes. Server then fences the
-        scope's activities and timers and asks its child workflows to cancel
-        under their ``cancellation_policy``. The next call that waits inside
-        the scope raises :class:`~durable_workflow.errors.CancellationScopeCancelled`.
+        scope's activities, timers and open condition waits and asks its
+        child workflows to cancel under their ``cancellation_policy``. The
+        next call that waits inside the scope raises
+        :class:`~durable_workflow.errors.CancellationScopeCancelled`.
         """
         return RequestScopeCancellation(self.scope_id, reason, cleanup_timeout_seconds)
 
@@ -2780,9 +2784,10 @@ class WorkflowContext:
     ) -> Generator[Any, Any, Any]:
         """Run ``body`` inside a durable cancellation scope, using ``yield from``.
 
-        Activities, timers and child workflows that ``body`` starts belong to
-        the scope. A body that takes one positional parameter receives the
-        :class:`CancellationScope`; ``yield scope.cancel(reason)`` asks Server
+        Activities, timers, child workflows and condition waits that ``body``
+        starts belong to the scope. A body that takes one positional
+        parameter receives the :class:`CancellationScope`;
+        ``yield scope.cancel(reason)`` asks Server
         to cancel the scope's members while the workflow keeps running. The
         call in the scope that is waiting when Server delivers the
         cancellation raises :class:`~durable_workflow.errors.CancellationScopeCancelled`.
@@ -2791,9 +2796,11 @@ class WorkflowContext:
         Scopes nest. ``shield_parent=True`` opens a scope that a cancellation
         of its parent (or of the run) does not reach, for cleanup work.
 
-        Signal and condition waits and local activities cannot join a scope,
-        and a scoped activity cannot use the ``abandon`` policy. Those calls
-        raise :class:`~durable_workflow.errors.CancellationScopeNotSupported`.
+        A condition wait joins the scope when the Server lists
+        ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
+        and later); its timeout joins with it. Otherwise it raises
+        :class:`~durable_workflow.errors.CancellationScopeNotSupported`, as do
+        local activities and scoped activities with the ``abandon`` policy.
 
         Scopes need a Server that advertises ``cancellation_scopes`` version 1
         and a worker registered with ``cooperative_cancellation``. Otherwise
@@ -3831,7 +3838,7 @@ class Replayer:
             service_operations_supported=service_operations_supported,
             allow_cancellation_scope_authoring=cancellation_scopes,
             allow_cancellation_scope_delivery=cancellation_scopes,
-            cancellation_scope_capability=_SCOPE_CAPABILITY_V1 if cancellation_scopes else None,
+            cancellation_scope_capability=_offline_scope_capability(events) if cancellation_scopes else None,
         )
         if tracked_turns is not None:
             try:
@@ -6205,6 +6212,17 @@ def _first_yield_failure(values: Iterable[Any]) -> ActivityFailed | ChildWorkflo
     return None
 
 
+def _selection_operation_cancelled(event: Mapping[str, Any], sequence: int) -> bool:
+    """A ``SelectionOperationCancelled`` whose member range covers ``sequence``."""
+    if _history_event_type(event) != "SelectionOperationCancelled":
+        return False
+    payload = event.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    base, size = payload.get("member_base_sequence"), payload.get("member_size")
+    return type(base) is int and type(size) is int and base >= 1 and base <= sequence < base + size
+
+
 def _assert_cancellation_scope_replay_supported(
     events: list[dict[str, Any]], *, allow_authoring: bool = False, allow_delivery: bool = False,
 ) -> None:
@@ -8498,6 +8516,23 @@ def _replay_state(
             return True, values[0], None
         return True, _parallel_result_shape(shape, values), None
 
+    def _scoped_wait_cancellation_for_handle(handle: DurableOperationHandle) -> ScopedCancellationContext | None:
+        """The delivered scope context of a member wait its scope cancelled (Server #1808)."""
+        for event in events:
+            payload = event.get("payload") or {}
+            sequence = _workflow_sequence(payload)
+            if (sequence is None or not handle.base_sequence <= sequence < handle.base_sequence + handle.size
+                    or not scoped_wait_cancellation(event)):
+                continue
+            context = ctx._scope_cancellation_states.get(scope_history.memberships.get(sequence, "root"))
+            if context is None:
+                raise NonDeterministicReplayError(
+                    sequence, "consumed scope delivery", ["CancellationScopeDelivered"],
+                    detail="a selection member's scoped wait cancellation precedes its scope's delivery",
+                )
+            return context
+        return None
+
     def _selection_cancellation_for_handle(
         handle: DurableOperationHandle,
     ) -> dict[str, Any] | None:
@@ -8858,6 +8893,25 @@ def _replay_state(
             return any(_contains_local_activity(member) for _, member in operation.operations)
         return False
 
+    def _scoped_wait_refused_when_recorded(command: WaitCondition) -> bool:
+        """Whether history shows this scoped wait was refused when the run executed.
+
+        A run recorded on a Server that did not list ``condition_wait`` caught
+        the refusal and went on. Replay keeps that refusal: the history goes
+        on past this call with no wait opened, and no scope delivery, at its
+        sequence. A wait whose predicate holds opens nothing either way, so
+        it is not refused.
+        """
+        if _next_unconsumed_recorded_step() is None or authored_sequence in committed_scopes.deliveries:
+            return False
+        if any(_history_event_type(event) == "ConditionWaitOpened"
+               and _workflow_sequence(event.get("payload") or {}) == authored_sequence for event in events):
+            return False
+        try:
+            return not command.predicate()
+        except Exception:
+            return False
+
     def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
         """Refuse what Native's scope contract cannot cancel, at the call that starts it."""
         capability = ctx._cancellation_scope_capability
@@ -8883,10 +8937,15 @@ def _replay_state(
             kind: str | None = None
             policy: str | None = None
             policies: frozenset[str] = frozenset()
-            if isinstance(member, WaitCondition):
+            if isinstance(member, WaitCondition) and (
+                "condition_wait" not in capability.member_kinds
+                or member is operation and _scoped_wait_refused_when_recorded(member)
+            ):
+                # Native 3.63.0 lists condition_wait (Server #1808).
                 return CancellationScopeNotSupported(
                     "cancellation_scope_member_not_supported",
-                    "a condition wait cannot join a cancellation scope; wait outside the scope",
+                    "a condition wait can join a cancellation scope only when the Server lists condition_wait "
+                    "as a scope member; wait outside the scope",
                 )
             if isinstance(member, RecordLocalActivity):
                 return CancellationScopeNotSupported(
@@ -9098,6 +9157,14 @@ def _replay_state(
                         )
 
     def _scope_call_membership(command: Any) -> str:
+        if isinstance(command, DurableOperationHandle):
+            # A handle belongs where its member's operations do. A member
+            # made before the scope opened stays a root member.
+            leaves = _parallel_leaves(command.operation) if isinstance(command.operation, list) else [
+                command.operation,
+            ]
+            memberships = {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves}
+            return next(iter(memberships)) if len(memberships) == 1 else "root"
         if isinstance(command, SelectGroup):
             leaves = [leaf for _, operation in command.operations
                       for leaf in (_parallel_leaves(operation) if isinstance(operation, list) else [operation])]
@@ -9292,7 +9359,7 @@ def _replay_state(
 
     def _consume_scope_delivery(command: Any, delivery: ScopeBoundary) -> _ReplayState | None:
         ctx._business_clock.unavailable()
-        nonlocal advanced_cmd, wait_yield_count
+        nonlocal advanced_cmd, wait_yield_count, authored_sequence
         boundary = delivery.boundary
         _assert_cancellation_call_matches(command, boundary)
         membership = _scope_call_membership(command)
@@ -9332,6 +9399,9 @@ def _replay_state(
         ctx._cancellation_request_id = active_context.request_id
         ctx._cancellation_context = active_context
         _apply_due_receivers()
+        if isinstance(command, DurableOperationHandle):
+            # The delivery at a selection handle takes the next sequence.
+            authored_sequence += 1
         try:
             _refresh_replay_logging()
             advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
@@ -9597,6 +9667,8 @@ def _replay_state(
                 if boundary is None or (
                     boundary.call_kind != scoped_delivery.boundary.call_kind
                     or boundary.sequence_span != scoped_delivery.boundary.sequence_span
+                    or boundary.operation_sequence != scoped_delivery.boundary.operation_sequence
+                    or boundary.operation_sequence_span != scoped_delivery.boundary.operation_sequence_span
                 ):
                     raise NonDeterministicReplayError(
                         current_call_sequence, "original scoped authored call", ["CancellationScopeDelivered"],
@@ -9614,24 +9686,35 @@ def _replay_state(
                     # A selection resolves with its first winner; its losers
                     # stay open in the scope and are fenced at a later call.
                     settled = any if isinstance(cmd, SelectGroup) else all
+                    # A selection handle names its member's range below the
+                    # next sequence (Server #1808).
+                    range_start = boundary.operation_sequence or current_call_sequence
+                    range_span = (
+                        boundary.operation_sequence_span if boundary.operation_sequence is not None
+                        else boundary.sequence_span
+                    )
                     resolved_before_request = settled(any(
-                        _workflow_sequence(event.get("payload") or {}) == member_sequence
-                        and _history_event_type(event) in {
-                            "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
-                            "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
-                            "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
-                        } for event in events[:request.history_index]
-                    ) for member_sequence in range(
-                        current_call_sequence, current_call_sequence + boundary.sequence_span,
-                    ))
+                        (_workflow_sequence(event.get("payload") or {}) == member_sequence
+                         and _history_event_type(event) in {
+                             "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
+                             "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
+                             "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+                         }) or _selection_operation_cancelled(event, member_sequence)
+                        for event in events[:request.history_index]
+                    ) for member_sequence in range(range_start, range_start + range_span))
                     if not resolved_before_request:
-                        if boundary.call_kind not in {"activity", "timer", "condition", "child", "parallel"}:
+                        capability = ctx._cancellation_scope_capability
+                        delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
+                            capability.delivery_call_kinds if capability is not None
+                            else _SCOPE_DELIVERY_CALL_KINDS
+                        )
+                        if boundary.call_kind not in delivers:
                             raise LocalActivityExecutionAborted(
                                 "cancellation_scope_execution_not_supported: this boundary needs its scope consumer",
                             )
                         scope_boundary = CancellationDelivery(
                             request.context.request_id, current_call_sequence, boundary.call_kind,
-                            boundary.sequence_span,
+                            boundary.sequence_span, boundary.operation_sequence, boundary.operation_sequence_span,
                         )
                         preparation = committed_scopes.preparations.get(request.context.scope_id)
                         if preparation is not None and preparation.boundary != scope_boundary:
@@ -10020,6 +10103,18 @@ def _replay_state(
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=False)
+                fenced = _scoped_wait_cancellation_for_handle(cmd)
+                if fenced is not None:
+                    # Its scope's delivery cancelled the member's wait at an
+                    # earlier call; awaiting it raises that cancellation.
+                    try:
+                        _refresh_replay_logging()
+                        advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
+                            "scope cancellation was requested", request_id=fenced.request_id, context=fenced,
+                        ))
+                        continue
+                    except StopIteration as stop:
+                        return _terminal_state(stop.value, include_pending=True)
                 selection_shape: list[Any] | None = None
                 selection_leaves: list[Any]
                 if isinstance(cmd.operation, list):

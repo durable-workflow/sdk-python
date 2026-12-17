@@ -25,14 +25,54 @@ def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
 
 
+def fence_waits(
+    history: list[dict[str, Any]], run_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Record the scoped cancellation Native 3.63.0 writes for each frozen wait without an outcome.
+
+    Returns the delivered history and the deliver route's ``wait_cancellations``.
+    """
+    history = deepcopy(history)
+    delivered, preparation = history[-1], history[-2]
+    prepared = preparation["payload"]
+    fences: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
+    # Each fence names the wait's own scope and that scope's request.
+    frozen = [(prepared, member) for member in prepared["wait_members"]] + [
+        (descendant, member) for descendant in prepared["descendant_members"] for member in descendant["wait_members"]
+    ]
+    for offset, (owner, member) in enumerate(frozen):
+        fence = {
+            "id": f"wait-fence-{offset}", "sequence": delivered["sequence"] + offset,
+            "namespace": delivered["namespace"], "event_type": "ConditionWaitCancelled",
+            "recorded_at": delivered.get("recorded_at", delivered.get("timestamp")),
+            "payload": {
+                "condition_wait_id": member["wait_id"], "sequence": member["sequence"], "timer_id": member["timer_id"],
+                "cancellation_scope": {
+                    "schema": "durable-workflow.scoped-wait-cancellation/v1", "workflow_run_id": run_id,
+                    "scope_id": owner["scope_id"], "request_id": owner["request_id"],
+                    "preparation_history_event_id": preparation["id"],
+                },
+            },
+        }
+        fences.append(fence)
+        receipts.append({"kind": member["kind"], "wait_id": member["wait_id"], "sequence": member["sequence"],
+                         "cancelled": True, "history_event_id": fence["id"]})
+    delivered["sequence"] += len(fences)
+    return [*history[:-1], *fences, delivered], receipts
+
+
 def exchange(
     delivering: bool = False, layout: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     value = (fixture("committed-scope-delivery.json", "unshielded") if layout is None
              else fixture("populated-scope-groups.json", layout))
     history = value["history"] if delivering else value["history"][:-1]
-    event = history[-1]
     preparation = value["history"][-2]
+    wait_receipts: list[dict[str, Any]] = []
+    if delivering:
+        history, wait_receipts = fence_waits(history, value["task"]["run_id"])
+    event = history[-1]
     receipt = {
         **event["payload"], **{field: preparation["payload"][field] for field in (
             "activity_members", "timer_members", "wait_members", "child_members",
@@ -42,6 +82,8 @@ def exchange(
         "history_event_id": event["id"], "preparation_history_event_id": preparation["id"],
         "history_refresh_page_token": "opaque-start",
     }
+    if delivering:
+        receipt["wait_cancellations"] = wait_receipts
     committed = CommittedCancellationScopeHistory.read(history, value["task"]["run_id"], value["task"]["workflow_id"])
     original = next(iter(committed.preparations.values()))
     arguments = {
@@ -123,6 +165,29 @@ async def test_pending_stop_does_not_renew_the_original_budget() -> None:
         mutations = [call for call in send.await_args_list if call.args[1].endswith("/deliver")]
         assert len(mutations) >= 2
         assert all(call.kwargs["json"] == mutations[0].kwargs["json"] for call in mutations)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda receipt: receipt.pop("wait_cancellations"),
+    lambda receipt: receipt["wait_cancellations"].clear(),
+    lambda receipt: receipt["wait_cancellations"][0].update(cancelled=False),
+    lambda receipt: receipt["wait_cancellations"][0].update(history_event_id="another-event"),
+])
+async def test_a_delivery_whose_wait_receipts_differ_from_history_is_refused(edit: Any) -> None:
+    receipt, history, arguments = exchange(layout="flat")
+    delivered_receipt, delivered_history, delivered_arguments = exchange(True, "flat")
+    assert delivered_receipt["wait_cancellations"][0]["cancelled"] is True
+    edit(delivered_receipt)
+    budget = CancellationScopeBudget.start()
+    async with Client("http://server", namespace=history[0]["namespace"]) as client:
+        with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[
+            receipt, page(history), delivered_receipt, page(delivered_history),
+        ]):
+            prepared = await client.cancellation_scope_boundary_on_claim(**arguments, budget=budget)
+            with pytest.raises(ServerError, match="invalid_cancellation_scope_boundary"):
+                await client.cancellation_scope_boundary_on_claim(
+                    **delivered_arguments, preparation=prepared, budget=budget,
+                )
 
 
 @pytest.mark.parametrize("layout", [None, "flat", "nested"])
