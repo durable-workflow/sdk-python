@@ -1049,6 +1049,15 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
+    if workflow_type == "sdk.workflow-stream-directives-gate":
+        from tests.test_workflow_stream_directives import observe_stream_directive_gate
+
+        assert "history" not in fixture
+        observed = asyncio.run(observe_stream_directive_gate())
+        commands = [{"type": "workflow_stream_directives_gate", "observed": observed}]
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
     if workflow_type == "sdk.workflow-task-fault-backoff":
         from tests.test_workflow_task_fault_backoff import observe_fault_backoff
 
