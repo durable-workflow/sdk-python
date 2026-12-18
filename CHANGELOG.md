@@ -6,6 +6,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Update handlers can cancel a cancellation scope (sdk-python#548), as Go,
+  PHP 3.59.0 and Rust 6.3.0 can. `ctx.cancellation_scope_id()` names the
+  scope of the operation the run is waiting on, from an update or query
+  handler. `ctx.request_scope_cancellation(scope_id, reason=None,
+  cleanup_timeout_seconds=None)` cancels a scope this run opened, from an
+  update handler. The worker sends `request_scope_cancellation` ahead of the
+  update's `complete_update` in the same completion, and Server delivers the
+  cancellation on a later workflow task. A failed update sends no request.
+  Query handlers stay read-only.
+- Replay leaves a scope request that an update made out of the workflow's
+  steps, and the workflow's sequence skips it. It recognises the request by
+  the update's workflow task in history. Replaying the update must make the
+  same requests. Two live Native 3.65.0 exports join the replay corpus.
+
+### Fixed
+
+- A query or update-validation task on a run with cancellation scopes no
+  longer fails replay with `invalid_cancellation_scope_history`. Native
+  leaves each event's namespace out of these tasks' history, and scope replay
+  checks it. The worker now gives those events its own namespace, which the
+  task was claimed in.
+
 ## [2.52.1]
 
 A sticky worker no longer binds a signal to a selection-group condition wait

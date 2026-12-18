@@ -203,6 +203,7 @@ from .worker_status import (
 )
 from .workflow import (
     Command,
+    CompleteUpdate,
     FailWorkflow,
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
@@ -1232,6 +1233,7 @@ def _query_history_events(
     history_export: Any,
     *,
     default_codec: str | None,
+    namespace: Any = None,
 ) -> Any:
     events = history if isinstance(history, list) else []
 
@@ -1240,11 +1242,22 @@ def _query_history_events(
         if isinstance(export_events, list) and len(export_events) > len(events):
             events = export_events
 
-    return _query_history_with_export_signal_arguments(
+    events = _query_history_with_export_signal_arguments(
         events,
         history_export,
         default_codec=default_codec,
     )
+    # Native's query and update-validation task history omits each event's
+    # namespace, which scope replay checks. The task was claimed in the
+    # worker's namespace, so its events belong to it (sdk-python#548).
+    if isinstance(namespace, str) and namespace and isinstance(events, list) and any(
+        isinstance(event, Mapping) and event.get("event_type") == "CancellationScopeOpened" for event in events
+    ):
+        events = [
+            {**event, "namespace": namespace} if isinstance(event, Mapping) and "namespace" not in event else event
+            for event in events
+        ]
+    return events
 
 
 def _callable_fingerprint_payload(value: object) -> str:
@@ -4070,8 +4083,11 @@ class Worker:
                 except Exception as failure_error:
                     log.warning("failed to report update replay failure: %s", failure_error)
                 return None
-            command, = commands_to_server_commands(
-                [update_command],
+            # An update handler's scope requests go ahead of its
+            # complete_update in the same completion (sdk-python#548).
+            scope_requests = update_command.scope_requests if isinstance(update_command, CompleteUpdate) else ()
+            commands = commands_to_server_commands(
+                [*scope_requests, update_command],
                 self.task_queue,
                 payload_codec=command_codec,
                 size_warning=self._payload_size_warning_config(),
@@ -4088,14 +4104,14 @@ class Worker:
                 "completing workflow update task %s for update %s with %s",
                 task_id,
                 update_id,
-                command["type"],
+                ", ".join(command["type"] for command in commands),
             )
             try:
                 await self._complete_workflow_task_with_retry(
                     task_id=task_id,
                     attempt=attempt,
-                    commands=[command],
-                    sticky_cache=self._sticky_cache_claim(task, history, [command]),
+                    commands=commands,
+                    sticky_cache=self._sticky_cache_claim(task, history, commands),
                     lease_expires_at=task.get("lease_expires_at"),
                     payload_protection=payload_protection,
                 )
@@ -4106,7 +4122,7 @@ class Worker:
                 if _should_fail_workflow_task_after_completion_error(e):
                     await self._report_workflow_task_after_completion_error(task_id, attempt, e)
                     return None
-            return [command]
+            return commands
 
         loop = asyncio.get_running_loop()
 
@@ -5490,6 +5506,7 @@ class Worker:
             tracked_turns = self._observation_turns(task, query_task_id, attempt)
             history = task["history_events"] if tracked_turns is not None else _query_history_events(
                 task.get("history_events", []), task.get("history_export"), default_codec=codec,
+                namespace=getattr(client, "namespace", None),
             )
             payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
@@ -6267,6 +6284,7 @@ class Worker:
             tracked_turns = self._observation_turns(task, task_id, attempt)
             history = task["history_events"] if tracked_turns is not None else _query_history_events(
                 task.get("history_events", []), task.get("history_export"), default_codec=codec,
+                namespace=getattr(self.client, "namespace", None),
             )
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),

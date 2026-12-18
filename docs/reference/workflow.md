@@ -34,7 +34,12 @@ already present at workflow start are applied after `run()` reaches its first
 yield, so constructor and pre-yield initialization happen before those handlers.
 Signal and update handlers mutate that replayed state; queries inspect it and
 update validators check a request before acceptance. Put durable activities,
-timers and child workflow commands in `run()`, not in a handler.
+timers and child workflow commands in `run()`, not in a handler. The one
+exception is cancelling a cancellation scope: an update handler can pass the
+scope that `ctx.cancellation_scope_id()` names to
+`ctx.request_scope_cancellation()`, and the worker sends the request with the
+update's result. See
+[Cancel a scope from an update](../sdk-reference.md#cancel-a-scope-from-an-update).
 
 An exception from a signal handler faults the workflow task instead of failing
 the run. While history has no record of the signal's application
