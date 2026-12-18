@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.53.0]
+
+Update handlers can cancel a cancellation scope, as in the Go, PHP and Rust
+SDKs (sdk-python#548), and queries work on runs with cancellation scopes on
+Native 3.65.0 and earlier. Histories that 2.52.1 wrote replay unchanged.
+
 ### Added
 
 - Update handlers can cancel a cancellation scope (sdk-python#548), as Go,
