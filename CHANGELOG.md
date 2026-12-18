@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.52.1]
+
+A sticky worker no longer binds a signal to a selection-group condition wait
+differently from a cold replay (sdk-python#573). Histories that 2.52.0 wrote
+replay unchanged.
+
 ### Fixed
 
 - A sticky worker now replays a signal consumed by a selection-group
