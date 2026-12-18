@@ -15,19 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not recurse and checks every array and map block header before it
   reads any item. A payload is refused with `AvroDecodeLimitExceeded`, a
   `ValueError`, whose `codec_error` is one of these codes:
-  - `avro_value_limit_exceeded`: more than 1,048,576 decoded values.
+  - `avro_value_limit_exceeded`: more than 1,048,576 decoded values. The
+    top-level value, each array item, and each map key and value count as
+    one each, so a top-level array of 1,048,575 items still decodes.
   - `avro_block_count_exceeds_input`: a block that declares more items than
     there are bytes left.
-  - `avro_depth_limit_exceeded`: arrays and maps nested more than 1,024
-    deep.
 
-  Replay reports the code as `failure.codec_error`. The Go, PHP, Python and
-  Rust SDKs share these defaults. Change them for the whole process with
+  Arrays and maps nested more than 1,024 deep are refused as
+  `invalid_payload_framing`. Replay reports these codes as
+  `failure.codec_error`. The Go, PHP, Python and Rust SDKs share these
+  defaults. Change them for the whole process with
   `serializer.set_avro_decode_limits(AvroDecodeLimits(...))`, or for one
-  block of code with `serializer.avro_decode_limits(...)`. The reader also
-  refuses malformed input that fastavro accepted: a boolean byte other than
-  0 or 1, a long wider than 64 bits, and a sized block whose byte size does
-  not match its items. The SDK's encoder never writes any of these. Decoding
+  block of code with `serializer.avro_decode_limits(...)`. The depth limit
+  can only be lowered. The reader also refuses malformed input that fastavro
+  accepted, as `invalid_payload_framing`: a boolean byte other than 0 or 1,
+  a long wider than 64 bits, the most negative block count, and a sized
+  block whose byte size does not match its items. The SDK's encoder never writes any of these. Decoding
   the benchmark payload is about 2.5 times faster than before.
 
 ## [2.51.0]

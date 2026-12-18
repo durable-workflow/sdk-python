@@ -67,15 +67,20 @@ class AvroDecodeLimits:
 
     ``max_values`` caps the decoded values in one payload: the top-level
     value, each array item, and each map entry's key and value count as one
-    each. ``max_depth`` caps how many arrays and maps may nest inside one
-    another: ``max_depth=1`` allows a list of scalars but not a list of lists.
-    A payload over either limit is refused with
-    :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`.
+    each; the schema's wrapper records and union branches do not count.
+    ``max_depth`` caps how many arrays and maps may nest inside one another:
+    ``max_depth=1`` allows a list of scalars but not a list of lists.
+
+    A payload over ``max_values`` is refused with
+    :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`
+    (``avro_value_limit_exceeded``). Nesting past ``max_depth`` is refused as
+    ``invalid_payload_framing``, like the Go SDK.
 
     The defaults (1,048,576 values and depth 1,024) are shared by the Go,
-    PHP, Python and Rust SDKs. Lowering ``max_depth`` (as low as the Server's
-    64 for inline ``avro-json``) or ``max_values`` can refuse histories that
-    were recorded under the defaults, so they stop replaying.
+    PHP, Python and Rust SDKs. ``max_depth`` can only be lowered, for example
+    to the Server's 64 for inline ``avro-json``: the encoder never writes
+    values deeper than 1,024. Lowering either limit can refuse histories
+    recorded under the defaults, so they stop replaying.
     """
 
     max_values: int = DEFAULT_MAX_DECODED_VALUES
@@ -86,6 +91,8 @@ class AvroDecodeLimits:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"Avro decode limit {name} must be a positive integer")
+        if self.max_depth > DEFAULT_MAX_DEPTH:
+            raise ValueError(f"Avro decode limit max_depth must not exceed {DEFAULT_MAX_DEPTH}")
 
 
 DEFAULT_AVRO_DECODE_LIMITS = AvroDecodeLimits()
@@ -275,10 +282,8 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
             pos += length
         elif branch in (_ARRAY, _MAP):
             if len(stack) >= max_depth:
-                raise AvroDecodeLimitExceeded(
-                    "avro_depth_limit_exceeded",
-                    f"Avro Value arrays and maps nest deeper than {max_depth} levels.",
-                    limit=max_depth,
+                raise ValueError(
+                    f"invalid_payload_framing: Avro Value nesting exceeds {max_depth} levels."
                 )
             value = {} if branch == _MAP else []
         else:
@@ -310,6 +315,8 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
                     continue
                 frame[3] = -1
                 if count < 0:
+                    if count == _INT64_MIN:
+                        raise ValueError("invalid_payload_framing: invalid Avro block count.")
                     count = -count
                     size, pos = _read_long(data, pos)
                     if size < 0 or size > end - pos:

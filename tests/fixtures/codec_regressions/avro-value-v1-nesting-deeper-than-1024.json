@@ -20,6 +20,6 @@
   },
   "failure_policy": {
     "operation": "decode_reject",
-    "error": "^avro_depth_limit_exceeded: "
+    "error": "^invalid_payload_framing: Avro Value nesting exceeds 1024 levels"
   }
 }

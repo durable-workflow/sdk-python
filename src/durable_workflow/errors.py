@@ -44,16 +44,17 @@ class PayloadProtectionError(DurableWorkflowError, ValueError):
 class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
     """A binary Avro payload exceeds a decode limit and was refused unread.
 
-    ``codec_error`` is one of three fixed codes, which also starts the
-    message. The limits come from
-    :class:`~durable_workflow.serializer.AvroDecodeLimits`:
+    ``codec_error`` is one of two fixed codes, which also starts the
+    message:
 
     - ``avro_value_limit_exceeded``: the payload declares more decoded values
-      than ``max_values`` allows.
+      than ``max_values`` of
+      :class:`~durable_workflow.serializer.AvroDecodeLimits` allows.
     - ``avro_block_count_exceeds_input``: an array or map block declares more
       items than there are bytes left in the payload, so it cannot be real.
-    - ``avro_depth_limit_exceeded``: arrays and maps nest deeper than
-      ``max_depth`` allows.
+
+    Nesting deeper than ``max_depth`` is an ``invalid_payload_framing``
+    ``ValueError``, not this error.
 
     It is a ``ValueError`` like every other payload decode failure, and
     replay reports its code as ``failure.codec_error``.
@@ -63,8 +64,8 @@ class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
         super().__init__(f"{codec_error}: {message}")
         #: The fixed refusal code, reported as ``failure.codec_error``.
         self.codec_error = codec_error
-        #: The configured limit that was exceeded, or ``None`` for a block
-        #: count that exceeds the remaining input.
+        #: The configured value limit that was exceeded, or ``None`` for a
+        #: block count that exceeds the remaining input.
         self.limit = limit
 
 
@@ -2128,7 +2129,6 @@ PAYLOAD_CODEC_ERRORS = frozenset({
     # The binary Avro frame exceeds a decode limit.
     "avro_value_limit_exceeded",
     "avro_block_count_exceeds_input",
-    "avro_depth_limit_exceeded",
     # Payload protection refused the recorded value.
     "payload_protection_required",
     "payload_authentication_failed",

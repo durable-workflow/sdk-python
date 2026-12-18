@@ -1,8 +1,10 @@
 """Decode limits for binary Avro Value payloads (sdk-python#564).
 
-Every SDK shares the defaults: at most 1,048,576 decoded values and 1,024
-nested arrays or maps per payload. Block headers are checked before any item
-is read, so a compact hostile frame is refused without a large allocation.
+Every SDK shares the defaults and the counting rule (sdk-go#412): at most
+1,048,576 decoded values (the top-level value, each array item, each map key
+and each map value) and 1,024 nested arrays or maps per payload. Block headers
+are checked before any item is read, so a compact hostile frame is refused
+without a large allocation.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ NULL = b"\x00"
 ARRAY = b"\x0c"
 MAP = b"\x0e"
 END = b"\x00"
+DEPTH_REFUSAL = "^invalid_payload_framing: Avro Value nesting exceeds"
 
 
 def _long(value: int) -> bytes:
@@ -121,6 +124,13 @@ class TestValueCount:
         # Only the base64-decoded frame is held: the items are never built.
         assert peak < 3 * items
 
+    def test_one_fewer_item_than_the_default_limit_decodes(self) -> None:
+        # The shared rule: 1,048,575 items plus the array itself is exactly
+        # the 1,048,576-value default.
+        items = serializer.DEFAULT_AVRO_DECODE_LIMITS.max_values - 1
+        decoded = _avro.decode(_frame(ARRAY + _long(items) + NULL * items + END))
+        assert len(decoded) == items
+
     def test_exactly_the_limit_decodes(self) -> None:
         blob = _frame(ARRAY + _long(9) + NULL * 9 + END)
         assert _avro.decode(blob, limits=AvroDecodeLimits(max_values=10)) == [None] * 9
@@ -183,10 +193,6 @@ class TestBlockCounts:
         blob = _frame(ARRAY + _long(-(2**40)) + _long(1) + NULL + END)
         assert _refusal(blob).codec_error == "avro_block_count_exceeds_input"
 
-    def test_the_most_negative_count_does_not_overflow(self) -> None:
-        blob = _frame(ARRAY + _long(-(2**63)) + _long(1) + NULL + END)
-        assert _refusal(blob).codec_error == "avro_block_count_exceeds_input"
-
     @pytest.mark.parametrize(
         "datum",
         [
@@ -194,8 +200,9 @@ class TestBlockCounts:
             ARRAY + _long(-1) + _long(-1) + NULL + END,  # negative byte size
             ARRAY + _long(-1) + _long(2) + NULL + END + END,  # byte size disagrees with the items
             ARRAY + b"\xff" * 10 + b"\x01",  # count wider than 64 bits
+            ARRAY + _long(-(2**63)) + _long(1) + NULL + END,  # most negative count
         ],
-        ids=["size-beyond-input", "negative-size", "size-mismatch", "count-over-64-bits"],
+        ids=["size-beyond-input", "negative-size", "size-mismatch", "count-over-64-bits", "most-negative-count"],
     )
     def test_malformed_block_headers_are_framing_errors(self, datum: bytes) -> None:
         with pytest.raises(ValueError, match="^invalid_payload_framing"):
@@ -208,28 +215,30 @@ class TestDepth:
         assert _depth_of(_avro.decode(_frame(_nested_arrays(depth)))) == depth
         assert _depth_of(_avro.decode(_frame(_nested_maps(depth)))) == depth
 
-    def test_one_level_deeper_than_the_default_is_refused(self) -> None:
-        error = _refusal(_frame(_nested_arrays(1_025)))
-        assert error.codec_error == "avro_depth_limit_exceeded"
-        assert error.limit == 1_024
-        assert _refusal(_frame(_nested_maps(1_025))).codec_error == "avro_depth_limit_exceeded"
+    @pytest.mark.parametrize("nested", [_nested_arrays, _nested_maps])
+    def test_one_level_deeper_than_the_default_is_a_framing_error(self, nested: Any) -> None:
+        with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 1024 levels") as caught:
+            _avro.decode(_frame(nested(1_025)))
+        assert not isinstance(caught.value, AvroDecodeLimitExceeded)
+        assert payload_codec_error(caught.value) == "invalid_payload_framing"
 
     def test_hostile_depth_is_refused_quickly_and_without_a_recursion_error(self) -> None:
         started = time.perf_counter()
-        error = _refusal(_frame(_nested_arrays(200_000)))
-        assert error.codec_error == "avro_depth_limit_exceeded"
+        with pytest.raises(ValueError, match=DEPTH_REFUSAL):
+            _avro.decode(_frame(_nested_arrays(200_000)))
         assert time.perf_counter() - started < 0.5
 
     def test_depth_can_be_lowered_to_the_servers_inline_limit(self) -> None:
         limits = AvroDecodeLimits(max_depth=64)
         assert _depth_of(_avro.decode(_frame(_nested_arrays(64)), limits=limits)) == 64
-        assert _refusal(_frame(_nested_arrays(65)), max_depth=64).codec_error == "avro_depth_limit_exceeded"
+        with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 64 levels"):
+            _avro.decode(_frame(_nested_arrays(65)), limits=limits)
 
     def test_depth_one_allows_a_list_of_scalars_but_not_a_list_of_lists(self) -> None:
         limits = AvroDecodeLimits(max_depth=1)
         assert _avro.decode(_avro.encode([1, "a"]), limits=limits) == [1, "a"]
         assert _avro.decode(_avro.encode(7), limits=limits) == 7
-        with pytest.raises(AvroDecodeLimitExceeded, match="^avro_depth_limit_exceeded"):
+        with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 1 levels"):
             _avro.decode(_avro.encode([[1]]), limits=limits)
 
 
@@ -242,10 +251,16 @@ class TestOptions:
         with pytest.raises(ValueError, match="positive integer"):
             AvroDecodeLimits(**kwargs)
 
+    def test_depth_can_only_be_lowered(self) -> None:
+        assert AvroDecodeLimits(max_depth=1_024).max_depth == 1_024
+        with pytest.raises(ValueError, match="must not exceed 1024"):
+            AvroDecodeLimits(max_depth=1_025)
+        assert AvroDecodeLimits(max_values=10_000_000).max_values == 10_000_000
+
     def test_the_process_default_applies_to_every_serializer_decode(self) -> None:
         blob = serializer.encode([[1]], codec="avro")
-        serializer.set_avro_decode_limits(AvroDecodeLimits(max_depth=1))
-        assert serializer.get_avro_decode_limits().max_depth == 1
+        serializer.set_avro_decode_limits(AvroDecodeLimits(max_values=2))
+        assert serializer.get_avro_decode_limits().max_values == 2
         for decode in (
             lambda: serializer.decode(blob, codec="avro"),
             lambda: serializer.decode_many([blob], codec="avro"),
@@ -292,14 +307,13 @@ class TestOptions:
 
 class TestErrorMapping:
     def test_limit_errors_are_value_errors_with_fixed_codec_error_codes(self) -> None:
-        codes = {"avro_value_limit_exceeded", "avro_block_count_exceeds_input", "avro_depth_limit_exceeded"}
-        assert codes <= PAYLOAD_CODEC_ERRORS
+        assert {"avro_value_limit_exceeded", "avro_block_count_exceeds_input"} <= PAYLOAD_CODEC_ERRORS
+        assert "avro_depth_limit_exceeded" not in PAYLOAD_CODEC_ERRORS
         blobs = {
             "avro_value_limit_exceeded": _frame(ARRAY + _long(3) + NULL * 3 + END),
             "avro_block_count_exceeds_input": _frame(ARRAY + _long(99) + NULL + END),
-            "avro_depth_limit_exceeded": _frame(_nested_arrays(3)),
         }
-        limits = AvroDecodeLimits(max_values=3, max_depth=2)
+        limits = AvroDecodeLimits(max_values=3)
         for code, blob in blobs.items():
             with pytest.raises(ValueError) as caught:
                 _avro.decode(blob, limits=limits)
@@ -314,11 +328,11 @@ class TestErrorMapping:
         pytest.importorskip("nacl.bindings")
         protection = PayloadProtection({"key-1": bytes(range(32))}, active_key_id="key-1")
         context = ProtectionContext("default", "workflow_input")
-        blob = protection.protect([[1]], context)
-        assert protection.open(blob, context) == [[1]]
+        blob = protection.protect([1, 2], context)
+        assert protection.open(blob, context) == [1, 2]
         with (
-            serializer.avro_decode_limits(AvroDecodeLimits(max_depth=1)),
-            pytest.raises(AvroDecodeLimitExceeded, match="^avro_depth_limit_exceeded"),
+            serializer.avro_decode_limits(AvroDecodeLimits(max_values=2)),
+            pytest.raises(AvroDecodeLimitExceeded, match="^avro_value_limit_exceeded"),
         ):
             protection.open(blob, context)
 

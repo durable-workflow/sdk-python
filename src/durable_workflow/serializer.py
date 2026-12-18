@@ -132,8 +132,10 @@ def set_avro_decode_limits(limits: AvroDecodeLimits | None) -> None:
 
     Every payload decode in the process uses them: client results, worker
     task arguments, history replay, protected payloads and external payloads.
-    Pass ``None`` to restore ``DEFAULT_AVRO_DECODE_LIMITS``. A payload
-    over a limit raises :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`.
+    Pass ``None`` to restore ``DEFAULT_AVRO_DECODE_LIMITS``. A payload with
+    too many values raises
+    :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`; one nested too
+    deeply raises an ``invalid_payload_framing`` ``ValueError``.
     """
     _avro.set_decode_limits(limits)
 
@@ -659,9 +661,10 @@ def decode(
 ) -> Any:
     """Decode a payload blob into a Python value.
 
-    Raises ``ValueError`` for unknown codecs or malformed blobs,
+    Raises ``ValueError`` for unknown codecs or malformed blobs (including
+    nesting past :func:`get_avro_decode_limits`),
     :class:`~durable_workflow.errors.AvroDecodeLimitExceeded` (also a
-    ``ValueError``) for a blob over the :func:`get_avro_decode_limits` limits,
+    ``ValueError``) for a blob with too many values or an impossible block,
     and :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
     runtime dependency is missing from a broken or partial installation.
     """
