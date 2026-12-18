@@ -6,6 +6,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A scoped activity can use the `abandon` cancellation policy on Native
+  3.67.0 and later (sdk-python#582), when the Server lists `abandon` in
+  `cancellation_scopes.activity_cancellation_policies`. It still needs a
+  `schedule_to_close_timeout`. The scope's cancellation leaves the activity
+  running and records its result as usual. The call that receives the
+  delivery raises `CancellationScopeCancelled`. A later await of the
+  activity's `select` handle returns its result if it was recorded before
+  `CancellationScopeDelivered`. Otherwise the await raises the scoped
+  cancellation at once, and a result recorded later doesn't change that.
+  Without `abandon` in the list the refusal is unchanged, and replay keeps a
+  refusal an older Server recorded. Offline replay reads a history that
+  records a scoped `abandon` activity as coming from such a Server.
+- Live coverage for the selection pairs Native 3.67.0 adds: a timer racing
+  a child workflow, an all-group of children or a condition wait, in and out
+  of a cancellation scope. The SDK already left pair checks to the Server, so
+  these need no code change. When the condition reads its inputs in receipt
+  order, the timer's fire is a `SelectionCandidateReady`, and replay
+  resolves the condition first, over the signals received before the fire.
+- Fifteen live Native 3.67.0 exports join the replay corpus: each new pair
+  with both winners, in and out of a scope, and a scoped `abandon` activity
+  that finishes before or after the scope's delivery.
+
 ## [2.53.0]
 
 Update handlers can cancel a cancellation scope, as in the Go, PHP and Rust

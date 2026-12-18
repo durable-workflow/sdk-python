@@ -55,6 +55,7 @@ from ._cancellation_scope import (
     waited_scope,
 )
 from ._cancellation_scope import offline_capability as _offline_scope_capability
+from ._cancellation_scope import scoped_abandon_activity as _scoped_abandon_activity
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
@@ -2145,6 +2146,8 @@ def _condition_predicate_fingerprint(predicate: Callable[[], bool]) -> str | Non
 
 
 _MAX_SCOPE_REASON_LENGTH = 1000
+#: An activity's outcomes, as an abandoned scoped member records them.
+_ACTIVITY_OUTCOMES = frozenset({"ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "ActivityCancelled"})
 
 
 @dataclass(frozen=True)
@@ -2830,7 +2833,14 @@ class WorkflowContext:
         ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
         and later); its timeout joins with it. Otherwise it raises
         :class:`~durable_workflow.errors.CancellationScopeNotSupported`, as do
-        local activities and scoped activities with the ``abandon`` policy.
+        local activities.
+
+        A scoped activity may use the ``abandon`` policy when the Server lists
+        ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 and
+        later); otherwise it raises ``CancellationScopeNotSupported``. The
+        scope's cancellation leaves it running. Awaiting its selection handle
+        after the delivery returns a result recorded before the delivery, and
+        otherwise raises the scoped cancellation.
 
         Scopes need a Server that advertises ``cancellation_scopes`` version 1
         and a worker registered with ``cooperative_cancellation``. Otherwise
@@ -6456,6 +6466,8 @@ def _replay_state(
     condition_resolution_confirmation: str | None = None
     scope_intent: CancellationScopeDeliveryIntent | None = None
     consumed_scope_deliveries: set[int] = set()
+    # Each scope a consumed delivery reached, with that delivery's history index.
+    scope_delivery_indexes: dict[str, int] = {}
     workflow_id = workflow_id or _workflow_id_from_history(events)
     try:
         committed_scopes = (
@@ -8649,6 +8661,31 @@ def _replay_state(
             return context
         return None
 
+    def _abandoned_activity_cancellation_for_handle(
+        handle: DurableOperationHandle,
+    ) -> ScopedCancellationContext | None:
+        """The delivered scope context of an abandoned member activity (Server #1808).
+
+        A scope's delivery leaves a scoped ``abandon`` activity running. An
+        outcome recorded before the delivery is the await's result; without
+        one, the await raises the scoped cancellation, and an outcome
+        recorded later never changes that.
+        """
+        operation = handle.operation
+        if (not isinstance(operation, ScheduleActivity)
+                or _canonical_activity_policy(operation.cancellation_policy) != "abandon"):
+            return None
+        scope_id = scope_history.memberships.get(handle.base_sequence, "root")
+        delivered_at = scope_delivery_indexes.get(scope_id)
+        context = ctx._scope_cancellation_states.get(scope_id)
+        if scope_id == "root" or delivered_at is None or context is None:
+            return None
+        if any(_history_event_type(event) in _ACTIVITY_OUTCOMES
+               and _workflow_sequence(event.get("payload") or {}) == handle.base_sequence
+               for event in events[:delivered_at]):
+            return None
+        return context
+
     def _selection_cancellation_for_handle(
         handle: DurableOperationHandle,
     ) -> dict[str, Any] | None:
@@ -9036,11 +9073,40 @@ def _replay_state(
         except Exception:
             return False
 
-    def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
+    def _call_span(operation: Any) -> int:
+        """The authored sequences a call takes: one per leaf operation."""
+        if isinstance(operation, _ParallelGroup):
+            return sum(_call_span(member) for member in operation.operations)
+        if isinstance(operation, list):
+            return sum(_call_span(member) for member in operation)
+        if isinstance(operation, SelectGroup):
+            return sum(_call_span(member) for _, member in operation.operations)
+        return 1
+
+    def _scoped_abandon_refused_when_recorded(call: Any) -> bool:
+        """Whether history shows this call's scoped ``abandon`` activity was refused when the run executed.
+
+        A run recorded on a Server that did not list ``abandon`` for scoped
+        activities caught the refusal and went on. Replay keeps that refusal:
+        the history goes on past this call with no scoped ``abandon``
+        activity scheduled in its range.
+        """
+        _skip_update_requests()
+        if _next_unconsumed_recorded_step() is None or authored_sequence in committed_scopes.deliveries:
+            return False
+        end = authored_sequence + _call_span(call)
+        return not any(
+            _history_event_type(event) == "ActivityScheduled"
+            and authored_sequence <= (_workflow_sequence(event.get("payload") or {}) or 0) < end
+            and _scoped_abandon_activity(event.get("payload") or {}) for event in events
+        )
+
+    def _scope_member_refusal(operation: Any, call: Any = None) -> CancellationScopeNotSupported | None:
         """Refuse what Native's scope contract cannot cancel, at the call that starts it."""
         capability = ctx._cancellation_scope_capability
         if capability is None:
             return None
+        call = operation if call is None else call
         if isinstance(operation, list):
             members: list[Any] = list(operation)
         elif isinstance(operation, SelectGroup):
@@ -9050,7 +9116,7 @@ def _replay_state(
         for member in members:
             if isinstance(member, list | SelectGroup | _ParallelGroup):
                 refusal = _scope_member_refusal(
-                    list(member.operations) if isinstance(member, _ParallelGroup) else member,
+                    list(member.operations) if isinstance(member, _ParallelGroup) else member, call,
                 )
                 if refusal is not None:
                     return refusal
@@ -9080,11 +9146,17 @@ def _replay_state(
             if isinstance(member, ScheduleActivity):
                 kind, policies = "activity", capability.activity_cancellation_policies
                 policy = _canonical_activity_policy(member.cancellation_policy) or "try_cancel"
-                if policy == "abandon":
+                if policy == "abandon" and (
+                    "abandon" not in policies or _scoped_abandon_refused_when_recorded(call)
+                ):
+                    # Native 3.67.0 lists abandon (Server #1808). Its
+                    # schedule_to_close_timeout is required when the call
+                    # is made.
                     return CancellationScopeNotSupported(
                         "cancellation_scope_activity_abandon_not_supported",
-                        "a scoped activity cannot use the abandon cancellation policy; use try_cancel or "
-                        "wait_cancellation_completed, or start it outside the scope",
+                        "a scoped activity can use the abandon cancellation policy only when the Server lists "
+                        "abandon in activity_cancellation_policies; use try_cancel or wait_cancellation_completed, "
+                        "or start it outside the scope",
                     )
             elif isinstance(member, StartTimer):
                 kind = "timer"
@@ -9508,7 +9580,9 @@ def _replay_state(
         if not isinstance(delivery_id, str) or not delivery_id:
             raise LocalActivityExecutionAborted("scoped cleanup requires its canonical delivery identity")
         ctx._observe_cancellation_replay_time(delivery.event)
+        delivery_index = next(index for index, event in enumerate(events) if event.get("id") == delivery_id)
         for scope_id, (original_context, authority_deadline) in states.items():
+            scope_delivery_indexes[scope_id] = delivery_index
             ctx._scope_cleanup_proofs[scope_id] = {
                 "scope_id": delivery.context.scope_id, "request_id": delivery.context.request_id,
                 "delivery_history_event_id": delivery_id,
@@ -10227,9 +10301,10 @@ def _replay_state(
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=False)
-                fenced = _scoped_wait_cancellation_for_handle(cmd)
+                fenced = _scoped_wait_cancellation_for_handle(cmd) or _abandoned_activity_cancellation_for_handle(cmd)
                 if fenced is not None:
-                    # Its scope's delivery cancelled the member's wait at an
+                    # Its scope's delivery cancelled the member's wait, or
+                    # left its abandoned activity without an outcome, at an
                     # earlier call; awaiting it raises that cancellation.
                     try:
                         _refresh_replay_logging()

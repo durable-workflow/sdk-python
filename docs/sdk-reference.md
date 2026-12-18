@@ -698,6 +698,33 @@ Keep the original policy on code paths that replay an existing group. Use
 `parallel_group_policies` on `replay()` or `Replayer.replay()` to replay those
 histories without a Server connection.
 
+## Race a timer in a selection
+
+`ctx.select(...)` waits for the first of its members. On Native 3.67.0 and
+later a timer can race a child workflow, an all-group of children, or a
+condition wait, as well as an activity:
+
+```python
+first = yield ctx.select({
+    "approved": ctx.wait_condition(lambda: self.approved, key="approval"),
+    "deadline": ctx.start_timer(3600),
+})
+if first.key == "approved":
+    yield first.handles["deadline"].cancel()  # cancel the losing timer
+```
+
+- A losing timer can be cancelled with `yield handle.cancel()`. A losing
+  child, group or condition wait keeps running; awaiting its handle later
+  returns its outcome.
+- When the condition reads its inputs in receipt order (a timed wait on a
+  Server that grants ordered condition authoring), a timer that fires first
+  is only a candidate (`SelectionCandidateReady`). The condition decides
+  first, over the signals received before the fire: it wins if they satisfy
+  it, and the timer wins otherwise. Replay makes the same decision.
+- Native lists the pairs it accepts in
+  `server_capabilities.selection_member_pairs` and refuses other shapes. The
+  SDK leaves that check to the Server.
+
 ## Saga compensation
 
 `ctx.saga()` registers ordinary activity commands as compensations and runs
@@ -774,6 +801,37 @@ class FulfilOrder:
   `wait_cancellation_completed`. Child workflows may also use `abandon`, which
   leaves the child running. With `wait_cancellation_completed`, the delivery
   waits for the child to close.
+- A scoped activity may use `abandon` on Native 3.67.0 and later, whose
+  capability lists `abandon` in `activity_cancellation_policies`. It needs a
+  `schedule_to_close_timeout`, as every `abandon` activity does; without one,
+  `ctx.schedule_activity(...)` raises `ValueError`. The scope's cancellation
+  writes nothing for the activity and doesn't ask it to stop: it runs until it
+  finishes or its schedule-to-close deadline passes, and its result is
+  recorded as usual.
+  - The call that receives the delivery raises `CancellationScopeCancelled`,
+    as for any other member. That includes the activity's own call or its
+    `select` handle.
+  - A later await of the activity's handle returns its result if that result
+    was recorded before the scope's `CancellationScopeDelivered`. Otherwise it
+    raises `CancellationScopeCancelled` at once, without waiting for the
+    activity. A result recorded after the delivery never changes that.
+
+  ```python
+  def body(scope):
+      first = yield ctx.select({
+          "deadline": ctx.start_timer(60),
+          "report": ctx.schedule_activity(
+              "build-report", [order_id], cancellation_policy="abandon", schedule_to_close_timeout=3600,
+          ),
+      })
+      if first.key == "deadline":
+          yield scope.cancel("report took too long")
+          try:
+              return (yield first.handles["report"])  # receives the cancellation
+          except CancellationScopeCancelled:
+              return "report still running"
+      return first.value
+  ```
 - Condition waits join a scope on Native 3.63.0 and later, whose capability
   lists `condition_wait` in `member_kinds`. `ctx.wait_condition(...)` in the
   scope opens a scoped wait, and its timeout joins the scope too:
@@ -790,17 +848,21 @@ class FulfilOrder:
     workflow task. Start runs after the worker registers, so the run records
     the worker's signal contract and Native gives that signal its own task.
 - Python workflows have no signal wait: signals go to `@workflow.signal`
-  handlers. Local activities cannot join a scope, and a scoped activity
-  cannot use `abandon`. Those calls, and a condition wait in a scope on a
-  Server that does not list `condition_wait`, raise
-  `CancellationScopeNotSupported` with reason
+  handlers. Local activities cannot join a scope. A local activity in a scope,
+  a condition wait in a scope on a Server that does not list
+  `condition_wait`, and a scoped `abandon` activity on a Server that does not
+  list `abandon` raise `CancellationScopeNotSupported` with reason
   `cancellation_scope_member_not_supported` or
   `cancellation_scope_activity_abandon_not_supported`. Start them outside the
-  scope.
-- Native selections have two members: an activity and a timer, or a child
-  workflow and a signal or condition wait. A call made before the scope opens
-  stays outside it, so a scoped child can wait beside a condition wait made
-  outside the scope:
+  scope. Replay keeps a refusal that a run recorded on an older Server.
+- Native selections have two members: an activity and a timer; a child
+  workflow, or an all-group of children, and a signal or condition wait; and,
+  on Native 3.67.0 and later, a child workflow, a group of children or a
+  condition wait and a timer (see
+  [Race a timer in a selection](#race-a-timer-in-a-selection)). They work
+  inside a scope too, and the scope's cancellation is delivered at the losing
+  member's handle. A call made before the scope opens stays outside it, so a
+  scoped child can wait beside a condition wait made outside the scope:
 
   ```python
   released = ctx.wait_condition(lambda: self.released, key="release")
