@@ -1800,6 +1800,49 @@ activities, for example `OrderInput(order_id=UUID(data["order_id"]), ...)`.
 Adapter output is part of the durable history contract, so changing that shape
 is a workflow compatibility change.
 
+### Avro decode limits
+
+The SDK decodes every binary Avro payload within two limits. This covers
+client results, worker task arguments, history replay, protected payloads and
+external payloads. The Go, PHP, Python and Rust SDKs share the defaults.
+
+| Limit | Default | Counts |
+| --- | --- | --- |
+| `max_values` | 1,048,576 | The top-level value, each array item, and each map entry's key and value. |
+| `max_depth` | 1,024 | Arrays and maps nested inside one another. `max_depth=1` allows a list of scalars but not a list of lists. |
+
+The decoder checks each array and map block header before it reads the
+block's items. A header that declares more items than there are bytes left
+in the payload is refused at once, because every Avro Value takes at least
+one byte. A payload over a limit raises `AvroDecodeLimitExceeded`, a
+`ValueError`. Its `codec_error` and the start of its message name the limit:
+
+| Code | Cause |
+| --- | --- |
+| `avro_value_limit_exceeded` | The payload declares more values than `max_values`. |
+| `avro_block_count_exceeds_input` | An array or map block declares more items than there are bytes left in the payload. |
+| `avro_depth_limit_exceeded` | Arrays and maps nest deeper than `max_depth`. |
+
+Set the limits for the whole process, or for one block of code. The
+override for one block is held in a context variable, so it also covers
+`asyncio` tasks started inside the block:
+
+```python
+from durable_workflow import AvroDecodeLimits, serializer
+
+serializer.set_avro_decode_limits(AvroDecodeLimits(max_depth=64))
+
+with serializer.avro_decode_limits(AvroDecodeLimits(max_values=100_000)):
+    value = serializer.decode(blob, codec="avro")
+
+serializer.set_avro_decode_limits(None)  # back to the defaults
+```
+
+`max_depth` can be as low as the Server's limit of 64 for inline `avro-json`
+payloads. Lower limits can refuse values already in workflow histories, and
+a history with such a value fails to replay. Keep the defaults unless every
+recorded value fits the lower limits.
+
 ## Avro JSON payloads
 
 Binary Avro stays the default. With `Client(..., avro_json=True)` the client
@@ -2094,6 +2137,7 @@ fixed code for the failed decode step, available as
 | `external_payload_integrity_mismatch` | The Server refused the external object without naming the failed check. |
 | `external_payload_unsupported` | The worker cannot read this kind of external reference. |
 | `invalid_payload_framing`, `unsupported_payload_codec`, `unsupported_payload_schema`, `payload_envelope_unsupported` | The recorded envelope or Avro frame does not decode. |
+| `avro_value_limit_exceeded`, `avro_block_count_exceeds_input`, `avro_depth_limit_exceeded` | The recorded Avro frame exceeds a [decode limit](#avro-decode-limits). |
 | `payload_protection_required`, `payload_authentication_failed`, `payload_key_unavailable`, `payload_plaintext_invalid` | Payload protection refused the recorded value. |
 | `payload_decode_failed` | Any other decode failure. |
 

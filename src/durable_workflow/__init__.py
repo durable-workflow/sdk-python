@@ -82,6 +82,7 @@ from .errors import (
     ActivityFailureCausesRefused,
     ActivityHeartbeatResumeUnavailable,
     ActivityHeartbeatUnavailable,
+    AvroDecodeLimitExceeded,
     CancellationScopeCancelled,
     CancellationScopeNotSupported,
     ChildWorkflowCancelled,
@@ -255,6 +256,7 @@ from .replay_verify import (
 )
 from .retry_policy import RetryPolicy, TransportRetryPolicy
 from .serializer import (
+    AvroDecodeLimits,
     PayloadSizeWarningConfig,
     PayloadSizeWarningContext,
     external_storage_envelope,
@@ -297,6 +299,8 @@ __all__ = [
     "ActivityFailureCausesRefused",
     "ActivityFailure",
     "ActivityContext",
+    "AvroDecodeLimitExceeded",
+    "AvroDecodeLimits",
     "ActivityHandler",
     "ActivityInfo",
     "ActivityRetryInfo",

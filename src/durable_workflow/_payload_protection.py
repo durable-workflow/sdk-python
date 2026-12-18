@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from . import _avro
-from .errors import PayloadProtectionError
+from .errors import AvroDecodeLimitExceeded, PayloadProtectionError
 
 BoundaryKind = Literal[
     "workflow_input", "workflow_result", "activity_input", "activity_result", "signal_input",
@@ -161,6 +161,9 @@ class PayloadProtection:
             raise PayloadProtectionError("payload_plaintext_invalid")
         try:
             return _avro.decode(base64.b64encode(plaintext).decode("ascii"))
+        except AvroDecodeLimitExceeded:
+            # Authentic plaintext over a configured limit keeps its own code.
+            raise
         except (ValueError, RecursionError):
             raise PayloadProtectionError("payload_plaintext_invalid") from None
 

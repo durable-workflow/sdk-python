@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -29,6 +30,10 @@ from typing import Any, TypeGuard, cast
 from uuid import UUID
 
 from . import _avro
+from ._avro import DEFAULT_AVRO_DECODE_LIMITS as DEFAULT_AVRO_DECODE_LIMITS
+from ._avro import DEFAULT_MAX_DECODED_VALUES as DEFAULT_MAX_DECODED_VALUES
+from ._avro import DEFAULT_MAX_DEPTH as DEFAULT_MAX_DEPTH
+from ._avro import AvroDecodeLimits as AvroDecodeLimits
 from ._payload_protection import BoundPayloadProtection
 from .errors import ExternalPayloadUnsupported, PayloadProtectionError
 from .external_storage import (
@@ -110,6 +115,40 @@ class PayloadSizeWarningContext:
 DEFAULT_PAYLOAD_SIZE_WARNING = PayloadSizeWarningConfig()
 PayloadWarningContext = PayloadSizeWarningContext | Mapping[str, Any] | None
 PayloadWarningContexts = PayloadWarningContext | Sequence[PayloadWarningContext]
+
+
+def get_avro_decode_limits() -> AvroDecodeLimits:
+    """The :class:`AvroDecodeLimits` that binary Avro payload decodes use here.
+
+    That is the limits of the innermost :func:`avro_decode_limits` block, else
+    the process default from :func:`set_avro_decode_limits`, else
+    :data:`DEFAULT_AVRO_DECODE_LIMITS`.
+    """
+    return _avro.get_decode_limits()
+
+
+def set_avro_decode_limits(limits: AvroDecodeLimits | None) -> None:
+    """Set the process-wide limits for decoding binary Avro payloads.
+
+    Every payload decode in the process uses them: client results, worker
+    task arguments, history replay, protected payloads and external payloads.
+    Pass ``None`` to restore :data:`DEFAULT_AVRO_DECODE_LIMITS`. A payload
+    over a limit raises :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`.
+    """
+    _avro.set_decode_limits(limits)
+
+
+def avro_decode_limits(limits: AvroDecodeLimits) -> AbstractContextManager[AvroDecodeLimits]:
+    """Use *limits* for binary Avro payload decodes inside a ``with`` block.
+
+    The override is held in a context variable, so it covers ``asyncio``
+    tasks started inside the block and leaves other tasks and threads on the
+    process default::
+
+        with serializer.avro_decode_limits(AvroDecodeLimits(max_depth=64)):
+            value = serializer.decode(blob, codec="avro")
+    """
+    return _avro.decode_limits(limits)
 
 
 def to_avro_payload_value(value: Any) -> Any:
@@ -620,8 +659,10 @@ def decode(
 ) -> Any:
     """Decode a payload blob into a Python value.
 
-    Raises ``ValueError`` for unknown codecs or malformed blobs, and
-    :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
+    Raises ``ValueError`` for unknown codecs or malformed blobs,
+    :class:`~durable_workflow.errors.AvroDecodeLimitExceeded` (also a
+    ``ValueError``) for a blob over the :func:`get_avro_decode_limits` limits,
+    and :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
     runtime dependency is missing from a broken or partial installation.
     """
     if protection is not None:
