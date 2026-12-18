@@ -61,6 +61,7 @@ from . import (
     _condition_input_order,
     _condition_resolution_clock,
     _continue_as_new,
+    _late_signal_sequence,
     _parallel_group_policy,
     _timeout_cleanup,
     serializer,
@@ -2709,23 +2710,34 @@ class Worker:
             if not self._staged_turns_registered:
                 raise LocalActivityExecutionAborted("Tracked workflow claims require a negotiated registration")
             prefix: list[dict[str, Any]] = []
+            key = self._sticky_cache_key(task)
             after = task.get("history_after_sequence", 0)
             if first_page_token is None and type(after) is int and after > 0:
-                key = self._sticky_cache_key(task)
                 cached = self._sticky_cache.lookup(key) if key is not None else None
                 if cached is None or len(cached[0]) != after:
-                    refresh = task.get("history_refresh_page_token")
-                    # Native accepts the start cursor for a fresh, full
-                    # snapshot of the same leased turn at protocol 1.24.
-                    first_page_token = refresh if isinstance(refresh, str) and refresh else "MA=="
+                    first_page_token = self._tracked_refresh_token(task)
                     self._sticky_cache.record_replay(hit=False, forced=True)
                 else:
                     prefix = cached[0]
-                    self._sticky_cache.record_replay(hit=True)
             try:
                 snapshot = await self.client.tracked_workflow_task_history(
                     task, cached_prefix=prefix, refresh_page_token=first_page_token,
                 )
+                if prefix:
+                    # Server #1878: bring the cached receipts up to this snapshot.
+                    events = _late_signal_sequence.refresh_retained(
+                        snapshot.events, retained=len(prefix), appended=len(prefix),
+                        inputs={application.history_sequence for application in snapshot.applications},
+                    )
+                    self._sticky_cache.record_replay(hit=events is not None, forced=events is None)
+                    if events is not None:
+                        snapshot = dataclasses.replace(snapshot, events=tuple(events))
+                    else:
+                        if key is not None:
+                            self._sticky_cache.discard(key)
+                        snapshot = await self.client.tracked_workflow_task_history(
+                            task, refresh_page_token=self._tracked_refresh_token(task),
+                        )
             except ActivityFailureCauseReaderRequired as error:
                 raise _cause_reader_required(task) from error
             task["_tracked_turn_history"] = snapshot
@@ -2747,7 +2759,7 @@ class Worker:
             raw_last_sequence = task.get("last_history_sequence", task.get("total_history_events"))
             last_sequence = raw_last_sequence if isinstance(raw_last_sequence, int) else -1
             anchored = (
-                complete_history(inline) and inline[:overlap] == prefix[:overlap]
+                complete_history(inline) and _late_signal_sequence.same_events(prefix[:overlap], inline[:overlap])
                 and type(raw_last_sequence) is int and last_sequence >= len(prefix)
             )
             if anchored:
@@ -2760,8 +2772,17 @@ class Worker:
                         if error.status != 400 or error.reason() != "invalid_page_token":
                             raise
                         tail = []
-                    if tail[:len(prefix) - resume_offset] == prefix[resume_offset:]:
-                        history = prefix[:resume_offset] + tail
+                    refreshed = (
+                        # The tail starts at the resume offset: bring the cached
+                        # receipts before it up to date (Server #1878).
+                        _late_signal_sequence.refresh_retained(
+                            prefix[:resume_offset] + tail, retained=resume_offset, appended=len(prefix),
+                        )
+                        if _late_signal_sequence.same_events(prefix[resume_offset:], tail[:len(prefix) - resume_offset])
+                        else None
+                    )
+                    if refreshed is not None:
+                        history = refreshed
                         if complete_history(history) and len(history) >= last_sequence:
                             # Paging measured the offset within the tail; retain its absolute boundary.
                             task["_sticky_resume_offset"] += resume_offset
@@ -2771,7 +2792,10 @@ class Worker:
                     history = await self._fetch_workflow_claim_history_pages(
                         task, inline, task.get("next_history_page_token"),
                     )
-                    if complete_history(history) and history[:len(prefix)] == prefix and len(history) >= last_sequence:
+                    if (
+                        complete_history(history) and _late_signal_sequence.same_events(prefix, history[:len(prefix)])
+                        and len(history) >= last_sequence
+                    ):
                         self._sticky_cache.record_replay(hit=True)
                         return history
             # A cached prefix must never replace an inconsistent authoritative page.
@@ -2786,6 +2810,13 @@ class Worker:
                 raise LocalActivityExecutionAborted("cold replay lacks a complete canonical history prefix")
             return history
         return await self._fetch_workflow_claim_history_pages(task, inline, task.get("next_history_page_token"))
+
+    @staticmethod
+    def _tracked_refresh_token(task: dict[str, Any]) -> str:
+        refresh = task.get("history_refresh_page_token")
+        # Native accepts the start cursor for a fresh, full snapshot of the
+        # same leased turn at protocol 1.24.
+        return refresh if isinstance(refresh, str) and refresh else "MA=="
 
     async def _load_suffix_history(self, task: dict[str, Any], after: int) -> list[dict[str, Any]]:
         """Replay a sticky_history_suffix v1 answer (server#1017) or refetch full history.
@@ -2808,8 +2839,13 @@ class Worker:
         if cached is not None:
             prefix = cached[0]
             if prefix and prefix[-1].get("sequence") == after and _suffix_continues(suffix, after, last):
-                history = prefix + suffix
-                if complete_history(history):
+                # The suffix starts after the cache: bring the cached receipts
+                # up to date with it (Server #1878).
+                refreshed = _late_signal_sequence.refresh_retained(
+                    prefix + suffix, retained=len(prefix), appended=len(prefix),
+                )
+                if refreshed is not None and complete_history(refreshed):
+                    history = refreshed
                     task["_sticky_resume_token"] = None
                     task["_sticky_resume_offset"] = 0
                     self._sticky_cache.record_replay(hit=True)

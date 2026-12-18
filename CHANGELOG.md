@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A sticky worker now replays a signal consumed by a selection-group
+  condition wait the same way a cold read does (sdk-python#573). Once a
+  signal is applied, Native adds `workflow_sequence` to the worker's view of
+  its `SignalReceived` event (Server#1878). A sticky history suffix, a
+  resumed tail or a tracked prefix starts after the events the worker
+  already caches, so the cached event kept its earlier form, and replay
+  could bind the signal to a different wait than a cold read of the same
+  history. The worker now adds the member to the cached event from the
+  `SignalApplied` or `ConditionWaitSatisfied` that applied the signal. When
+  those events cannot determine it, and the member would choose a
+  selection-group condition wait, the worker reads the full history
+  instead. A full-history read on a sticky hit now accepts this one added
+  member and keeps the fresh copy, instead of discarding the cache and
+  replaying cold.
+
 ## [2.52.0]
 
 Hardens binary Avro decoding against payloads that expand into millions of
