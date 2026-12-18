@@ -168,7 +168,7 @@ jobs:
           path: published-activity-results/
           retention-days: 7
   worker-lifecycle:
-    name: Worker lifecycle (source candidate and published 2.52.1 on Native 3.58.0, provisional matrix)
+    name: Worker lifecycle (source candidate and published 2.53.0 on Native 3.58.0, provisional matrix)
     if: ${{ github.server_url == 'https://github.com' }}
     needs: [action-policy, lint]
     runs-on: ubuntu-latest
