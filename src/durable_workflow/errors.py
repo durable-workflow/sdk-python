@@ -41,6 +41,34 @@ class PayloadProtectionError(DurableWorkflowError, ValueError):
         super().__init__(reason)
 
 
+class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
+    """A binary Avro payload exceeds a decode limit and was refused unread.
+
+    ``codec_error`` is one of two fixed codes, which also starts the
+    message:
+
+    - ``avro_value_limit_exceeded``: the payload declares more decoded values
+      than ``max_values`` of
+      :class:`~durable_workflow.serializer.AvroDecodeLimits` allows.
+    - ``avro_block_count_exceeds_input``: an array or map block declares more
+      items than there are bytes left in the payload, so it cannot be real.
+
+    Nesting deeper than ``max_depth`` is an ``invalid_payload_framing``
+    ``ValueError``, not this error.
+
+    It is a ``ValueError`` like every other payload decode failure, and
+    replay reports its code as ``failure.codec_error``.
+    """
+
+    def __init__(self, codec_error: str, message: str, *, limit: int | None = None) -> None:
+        super().__init__(f"{codec_error}: {message}")
+        #: The fixed refusal code, reported as ``failure.codec_error``.
+        self.codec_error = codec_error
+        #: The configured value limit that was exceeded, or ``None`` for a
+        #: block count that exceeds the remaining input.
+        self.limit = limit
+
+
 class ContinueAsNewTargetUnsupported(DurableWorkflowError):
     """The current worker registration cannot send a continue-as-new target."""
 
@@ -2098,6 +2126,9 @@ PAYLOAD_CODEC_ERRORS = frozenset({
     "unsupported_payload_codec",
     "unsupported_payload_schema",
     "payload_envelope_unsupported",
+    # The binary Avro frame exceeds a decode limit.
+    "avro_value_limit_exceeded",
+    "avro_block_count_exceeds_input",
     # Payload protection refused the recorded value.
     "payload_protection_required",
     "payload_authentication_failed",

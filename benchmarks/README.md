@@ -12,7 +12,10 @@ takes seven paired samples in alternating order, and enforces the median ratio
 between the production path and direct typed fastavro work from the same run.
 The default encode/decode ratio ceilings are 1.75/2.00 and can be calibrated
 with `AVRO_VALUE_ENCODE_RATIO_BUDGET` and
-`AVRO_VALUE_DECODE_RATIO_BUDGET`.
+`AVRO_VALUE_DECODE_RATIO_BUDGET`. Since sdk-python#564 the production decode
+path is the SDK's bounded reader, not fastavro; direct fastavro decode stays
+the reference for the ratio. On Python 3.12 the bounded reader decodes the
+corpus in about half the time fastavro takes.
 
 The dedicated advisory benchmark runs with `--enforce-absolute`, publishes all
 samples and median/p95 summaries, and retains the 125/100 µs absolute budgets.

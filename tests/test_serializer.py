@@ -506,27 +506,19 @@ class TestAvroCodec:
         assert schemas[0] is schemas[1]
         assert schemas[0] is avro_codec._load_avro_schema()
 
-    def test_decode_many_reuses_parsed_writer_and_reader_schema(
+    def test_decode_many_uses_the_bounded_reader_not_fastavro(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import fastavro
 
         blobs = serializer.encode_many([{"i": 1}, {"i": 2}], codec="avro")
-        schemas: list[tuple[object, object]] = []
-        original_reader = fastavro.schemaless_reader
 
-        def counting_reader(
-            buffer: object, writer_schema: object, reader_schema: object
-        ) -> object:
-            schemas.append((writer_schema, reader_schema))
-            return original_reader(buffer, writer_schema, reader_schema)
+        def unbounded_reader(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("payload decode must not use fastavro's unbounded reader")
 
-        monkeypatch.setattr(fastavro, "schemaless_reader", counting_reader)
+        monkeypatch.setattr(fastavro, "schemaless_reader", unbounded_reader)
 
         assert serializer.decode_many(blobs, codec="avro") == [{"i": 1}, {"i": 2}]
-        assert len(schemas) == 2
-        assert all(writer is schemas[0][0] for writer, _ in schemas)
-        assert all(reader is schemas[0][1] for _, reader in schemas)
 
     def test_round_trip_primitives(self) -> None:
         for value in (None, True, False, 0, -1, 42, 3.14, "hello"):
