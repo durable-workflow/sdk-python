@@ -813,12 +813,57 @@ class FulfilOrder:
   without `cooperative_cancellation`, `ctx.cancellation_scope(...)` raises
   `CancellationScopeNotSupported` with reason
   `cancellation_scope_execution_not_supported`.
-- Scopes belong to one run: a continued run starts with none. Request a
-  scope's cancellation from the workflow's run code. Update handlers can set
-  state that the run code acts on. Run cancellation still reaches every
-  unshielded scope.
+- Scopes belong to one run: a continued run starts with none. Run
+  cancellation still reaches every unshielded scope. An update handler can
+  cancel a scope too; a query handler cannot. See below.
 - `Replayer.replay(..., cancellation_scopes=True)` replays scope histories
   offline.
+
+### Cancel a scope from an update
+
+Update handlers can't yield commands, so they cancel a scope through the
+workflow context. Keep the context that `run()` receives:
+
+```python
+@workflow.defn(name="fulfil-order")
+class FulfilOrder:
+    @workflow.update("stop-shipping")
+    def stop_shipping(self, reason: str) -> str | None:
+        scope_id = self.ctx.cancellation_scope_id()
+        if scope_id is not None:
+            self.ctx.request_scope_cancellation(scope_id, reason, cleanup_timeout_seconds=30)
+        return scope_id
+
+    def run(self, ctx, order_id):
+        self.ctx = ctx
+        ...
+```
+
+- `ctx.cancellation_scope_id()` returns the scope of the operation the run is
+  waiting on: its latest activity, timer, child workflow or condition wait
+  that hasn't closed. It returns `None` when that operation runs outside every
+  scope, or when nothing is open. Update and query handlers can call it.
+- `ctx.request_scope_cancellation(scope_id, reason=None,
+  cleanup_timeout_seconds=None)` requests the cancellation of a scope this run
+  opened. It validates `reason` and `cleanup_timeout_seconds` as
+  `scope.cancel(...)` does, and raises `ValueError` for a scope the run didn't
+  open.
+- The worker sends `request_scope_cancellation` ahead of `complete_update`, in
+  the same workflow task completion. If the handler raises, the update fails
+  and the worker sends no request.
+- Server delivers the cancellation on a later workflow task, as it does for
+  `yield scope.cancel(...)`: the call waiting inside the scope raises
+  `CancellationScopeCancelled`.
+- Replay doesn't count the request as a workflow step. History ties it to the
+  update by its `workflow_task_id`. Replaying the update must make the same
+  requests, in the same order, or replay raises `NonDeterministicReplayError`.
+- A query handler that calls `request_scope_cancellation()` fails with
+  `RuntimeError`, because queries are read-only. So do `run()` and signal
+  handlers: workflow code yields `scope.cancel(...)` instead. Without a Server
+  that advertises `cancellation_scopes` version 1 to a worker registered with
+  `cooperative_cancellation`, the call raises `CancellationScopeNotSupported`
+  with reason `cancellation_scope_execution_not_supported`, and the update
+  fails.
 
 ## Nexus service calls
 

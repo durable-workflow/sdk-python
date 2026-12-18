@@ -325,3 +325,74 @@ def offline_capability(history: Sequence[Mapping[str, Any]]) -> CancellationScop
         ) in {"signal", "condition", "selection_handle"}:
             return CAPABILITY_V1_WAITS
     return CAPABILITY_V1
+
+
+_MEMBER_CLOSES = {
+    "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "ActivityCancelled",
+    "TimerFired", "TimerCancelled",
+    "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+    "ConditionWaitSatisfied", "ConditionWaitTimedOut", "ConditionWaitCancelled",
+    "SignalWaitReceived", "SignalWaitTimedOut", "SignalWaitCancelled",
+}
+
+
+def waited_scope(history: Sequence[dict[str, Any]], run_id: str) -> str | None:
+    """The scope of the operation the run is waiting on (sdk-python#548).
+
+    That is the immediate scope of the run's latest activity, timer, child
+    workflow or wait that has not closed. ``None`` when it runs in root, when
+    nothing is open, or when the run opened no scope.
+    """
+    open_sequences: set[int] = set()
+    for event in history:
+        kind = event.get("event_type", event.get("type"))
+        payload = event.get("payload")
+        sequence = payload.get("sequence") if isinstance(payload, dict) else None
+        if type(sequence) is not int:
+            continue
+        if kind in _ADMISSIONS:
+            open_sequences.add(sequence)
+        elif kind in _MEMBER_CLOSES:
+            open_sequences.discard(sequence)
+    if not open_sequences:
+        return None
+    scope_id = CancellationScopeHistory.read(history, run_id).memberships.get(max(open_sequences), "root")
+    return None if scope_id == "root" else scope_id
+
+
+def opened_scopes(history: Sequence[dict[str, Any]], run_id: str) -> frozenset[str]:
+    """The identities of the scopes this run opened."""
+    openings = CancellationScopeHistory.read(history, run_id).openings
+    return frozenset(opening["scope_id"] for opening in openings.values())
+
+
+def update_scope_requests(history: Sequence[dict[str, Any]]) -> dict[int, tuple[str, str]]:
+    """Scope requests that update handlers made, as ``{sequence: (update_id, scope_id)}``.
+
+    Native records an update handler's ``request_scope_cancellation`` in the
+    completion that carries the update's outcome (sdk-python#548), so its
+    ``ScopeCancellationRequested`` shares a ``workflow_task_id`` with that
+    update's ``UpdateApplied`` or ``UpdateCompleted``. Workflow code never
+    authors these requests: replay leaves them out of its recorded steps, and
+    its authored sequence skips them.
+    """
+    updates: dict[str, str] = {}
+    for event in history:
+        kind = event.get("event_type", event.get("type"))
+        task_id = event.get("workflow_task_id")
+        payload = event.get("payload")
+        update_id = payload.get("update_id") if isinstance(payload, dict) else None
+        if (kind in {"UpdateApplied", "UpdateCompleted"} and isinstance(task_id, str) and task_id
+                and isinstance(update_id, str) and update_id):
+            updates.setdefault(task_id, update_id)
+    requests: dict[int, tuple[str, str]] = {}
+    for event in history:
+        task_id = event.get("workflow_task_id")
+        payload = event.get("payload")
+        if (event.get("event_type", event.get("type")) != "ScopeCancellationRequested"
+                or not isinstance(task_id, str) or task_id not in updates or not isinstance(payload, dict)):
+            continue
+        sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
+        if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
+            requests[sequence] = (updates[task_id], scope_id)
+    return requests

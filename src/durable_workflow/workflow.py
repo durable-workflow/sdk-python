@@ -46,7 +46,14 @@ from . import (
     serializer,
 )
 from ._cancellation_scope import DEFAULT_DELIVERY_CALL_KINDS as _SCOPE_DELIVERY_CALL_KINDS
-from ._cancellation_scope import CancellationScopeCapability, CancellationScopeHistory, scope_identity
+from ._cancellation_scope import (
+    CancellationScopeCapability,
+    CancellationScopeHistory,
+    opened_scopes,
+    scope_identity,
+    update_scope_requests,
+    waited_scope,
+)
 from ._cancellation_scope import offline_capability as _offline_scope_capability
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
@@ -1158,10 +1165,16 @@ class FailWorkflow:
 
 @dataclass
 class CompleteUpdate:
-    """Worker command completing an accepted workflow update."""
+    """Worker command completing an accepted workflow update.
+
+    ``scope_requests`` holds the scope cancellations the update handler
+    requested with :meth:`WorkflowContext.request_scope_cancellation`. The
+    worker sends them ahead of ``complete_update`` in the same completion.
+    """
 
     update_id: str
     result: Any
+    scope_requests: tuple[RequestScopeCancellation, ...] = ()
 
     def to_server_command(
         self,
@@ -2638,6 +2651,21 @@ class _OpenCancellationScope:
     shield_parent: bool
 
 
+@dataclass
+class _HandlerScopeAccess:
+    """What an update or query handler may do with the run's scopes (sdk-python#548).
+
+    ``history`` is the committed history the handler sees. ``kind`` is
+    ``"update"`` for an update running now, ``"replayed_update"`` for a
+    recorded update that replay reproduces, or ``"query"``, which is read-only.
+    """
+
+    kind: str
+    history: Sequence[dict[str, Any]]
+    run_id: str
+    requests: list[RequestScopeCancellation] = field(default_factory=list)
+
+
 
 @dataclass(frozen=True)
 class ScheduleOrigin:
@@ -2744,6 +2772,8 @@ class WorkflowContext:
         self._cancellation_scope_capability: CancellationScopeCapability | None = None
         self._allow_continue_as_new_target_build = allow_continue_as_new_target_build
         self._cancellation_scope_id = "root"
+        # Set while an update or query handler runs (sdk-python#548).
+        self._handler_scope_access: _HandlerScopeAccess | None = None
         seed = int(hashlib.sha256(run_id.encode()).hexdigest()[:16], 16)
         self._rng = random.Random(seed)
         self._uuid7_counter = 0
@@ -2841,6 +2871,65 @@ class WorkflowContext:
                 self._cancel_requested = True
                 self._cancellation_request_id = parent_context.request_id
                 self._cancellation_context = parent_context
+
+    def cancellation_scope_id(self) -> str | None:
+        """The scope of the operation the run is waiting on, from an update or query handler.
+
+        That is the scope of the run's latest activity, timer, child workflow
+        or condition wait that has not closed. Returns ``None`` when that
+        operation runs outside every scope, or when nothing is open. Pass the
+        identity to :meth:`request_scope_cancellation` to cancel the scope.
+
+        Workflow code knows its scope from :meth:`cancellation_scope`, so
+        calling this from ``run()`` or a signal handler raises
+        ``RuntimeError``.
+        """
+        access = self._handler_scope_access
+        if access is None:
+            raise RuntimeError(
+                "cancellation_scope_id() is available in update and query handlers; workflow code receives "
+                "its CancellationScope from ctx.cancellation_scope()",
+            )
+        return waited_scope(access.history, access.run_id)
+
+    def request_scope_cancellation(
+        self, scope_id: str, reason: str | None = None, *, cleanup_timeout_seconds: int | None = None,
+    ) -> None:
+        """Request the cancellation of a scope this run opened, from an update handler.
+
+        The worker sends ``request_scope_cancellation`` in the same workflow
+        task completion as the update's ``complete_update``. Server delivers
+        the cancellation on a later workflow task, exactly as for
+        ``yield scope.cancel(...)``: the call waiting inside the scope raises
+        :class:`~durable_workflow.errors.CancellationScopeCancelled`. If the
+        handler raises, the update fails and no request is sent.
+
+        ``reason`` and ``cleanup_timeout_seconds`` (1 to 3600) are validated as
+        :meth:`CancellationScope.cancel` validates them. A scope the run did
+        not open raises ``ValueError``. Without a Server that advertises
+        ``cancellation_scopes`` version 1 to a worker registered with
+        ``cooperative_cancellation``, this raises
+        :class:`~durable_workflow.errors.CancellationScopeNotSupported` with
+        reason ``cancellation_scope_execution_not_supported``. Query handlers
+        are read-only and get ``RuntimeError``, as do ``run()`` and signal
+        handlers: workflow code yields :meth:`CancellationScope.cancel`.
+        """
+        access = self._handler_scope_access
+        if access is None or access.kind == "query":
+            raise RuntimeError(
+                "only an update handler can request a cancellation scope's cancellation; query handlers are "
+                "read-only, and workflow code yields scope.cancel()",
+            )
+        if self._cancellation_scope_capability is None:
+            raise CancellationScopeNotSupported(
+                "cancellation_scope_execution_not_supported",
+                "cancelling a scope needs a Server that advertises cancellation_scopes version 1 and a worker "
+                "registered with cooperative_cancellation",
+            )
+        request = RequestScopeCancellation(scope_id, reason, cleanup_timeout_seconds)
+        if scope_id not in opened_scopes(access.history, access.run_id):
+            raise ValueError(f"an update handler can only cancel a scope this run opened; {scope_id!r} is not one")
+        access.requests.append(request)
 
     def message_stream(self, name: str) -> MessageStream:
         """Open an instance-scoped durable input stream by its portable name."""
@@ -4545,6 +4634,7 @@ def _prepare_query_state(
     cancellation_scope_capability: CancellationScopeCapability | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
+    history_events = list(history_events)
     try:
         state = _replay_state(
             workflow_cls,
@@ -4591,6 +4681,8 @@ def _prepare_query_state(
     if handler is None:
         state.outcome.close()
         raise QueryFailed(f"query handler {query_name!r} is not available")
+    # A query may read the waited-on scope but stays read-only (sdk-python#548).
+    state.context._handler_scope_access = _HandlerScopeAccess("query", history_events, run_id)
 
     def invoke() -> Any:
         try:
@@ -4782,11 +4874,16 @@ def apply_update(
             return _update_argument_decode_failed(update_id, exc)
         if state.outcome._lifetime is not None:
             state.outcome._lifetime.logger._set_replaying(False)
+        # The handler may request scope cancellations; they ride in this
+        # update's completion, and a failed update sends none (sdk-python#548).
+        access = _HandlerScopeAccess("update", events, run_id)
+        state.context._handler_scope_access = access
         result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-        return CompleteUpdate(update_id=update_id, result=deepcopy(result))
+        return CompleteUpdate(update_id=update_id, result=deepcopy(result), scope_requests=tuple(access.requests))
     except Exception as exc:
         return _fail_update_from_exception(update_id, "update handler failed", exc)
     finally:
+        state.context._handler_scope_access = None
         state.outcome.close()
 
 
@@ -6327,6 +6424,9 @@ def _replay_state(
     # an all() group and never supplies replay time: the workflow had closed
     # past it. Every history reader below sees the activity as still open.
     events = [event for event in retained_events if not _settled_at_close(event)]
+    # Scope requests an update handler made are not workflow code's steps,
+    # and its authored sequence skips them (sdk-python#548).
+    update_requests = update_scope_requests(events)
     ordered_condition_history = _condition_input_order.read(events)
     if len(events) != len(retained_events):
         recorded_group_policies = _read_parallel_group_policies(events, parallel_group_policies)
@@ -7356,7 +7456,8 @@ def _replay_state(
                     ["ScopeCancellationRequested"],
                     detail="ScopeCancellationRequested history must retain its sequence and scope_id.",
                 )
-            _append_resolved_result(None, "scope cancellation request", ev)
+            if _workflow_sequence(payload) not in update_requests:
+                _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
             if payload_protection is not None and payload.get("execution_mode") == "local":
                 raise PayloadProtectionError("payload_envelope_unsupported")
@@ -7739,6 +7840,14 @@ def _replay_state(
                 recorded.workflow_sequence, recorded.receipt_history_sequence, error, recorded="update_arguments",
             ) from error
         _set_replaying(True)
+        # The handler sees the history it saw when it ran. Its scope requests
+        # were recorded with its completion, so it must make the same ones
+        # (sdk-python#548).
+        applied = events[receiver.history_index]
+        applied_payload = applied.get("payload")
+        applied_update_id = applied_payload.get("update_id") if isinstance(applied_payload, Mapping) else None
+        access = _HandlerScopeAccess("replayed_update", events[:receiver.history_index], run_id)
+        ctx._handler_scope_access = access
         try:
             result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
         except (
@@ -7748,6 +7857,13 @@ def _replay_state(
             raise
         except Exception as error:
             raise _recorded_update_mismatch(recorded, "the update handler failed") from error
+        finally:
+            ctx._handler_scope_access = None
+        recorded_requests = [
+            scope_id for _, (update_id, scope_id) in sorted(update_requests.items()) if update_id == applied_update_id
+        ]
+        if [request.scope_id for request in access.requests] != recorded_requests:
+            raise _recorded_update_mismatch(recorded, "the update requested different scope cancellations")
         try:
             current = serializer.decode(
                 serializer.encode(to_payload_value(result), size_warning=None), codec=serializer.AVRO_CODEC,
@@ -8822,10 +8938,17 @@ def _replay_state(
                 break
             wait_yield_count += 1
 
+    def _skip_update_requests() -> None:
+        """Step past sequences an update handler's scope requests took."""
+        nonlocal authored_sequence
+        while authored_sequence in update_requests:
+            authored_sequence += 1
+
     def _cancellation_boundary(command: Any) -> CancellationDelivery | None:
         nonlocal authored_sequence, current_call_sequence
         if cancellation.request is None and not prepare_local_activities and not allow_cancellation_scope_authoring:
             return None
+        _skip_update_requests()
         current_call_sequence = authored_sequence
         kind: str | None = None
         span = 1
@@ -8902,6 +9025,7 @@ def _replay_state(
         sequence. A wait whose predicate holds opens nothing either way, so
         it is not refused.
         """
+        _skip_update_requests()
         if _next_unconsumed_recorded_step() is None or authored_sequence in committed_scopes.deliveries:
             return False
         if any(_history_event_type(event) == "ConditionWaitOpened"
