@@ -6,7 +6,7 @@ and check it with that commit's `check_receipts.py`. The tuple is fixed:
 
 | Part | Artifact |
 | --- | --- |
-| SDK | `durable-workflow==2.52.0` from PyPI, wheel `sha256:c56fd203ff00e4268e6b5c36635970f733353c774cd77583a80bcc1ff8ed24f4` ([`requirements.txt`](requirements.txt)), or with `--sdk-wheel` a candidate wheel built from this checkout over the same locked dependencies |
+| SDK | `durable-workflow==2.52.1` from PyPI, wheel `sha256:2968155115ef9bacee3f19404625dd192b73f37a3e890143d6b528cfd8c8e3ae` ([`requirements.txt`](requirements.txt)), or with `--sdk-wheel` a candidate wheel built from this checkout over the same locked dependencies |
 | Runtime | Native 3.58.0, `ghcr.io/durable-workflow/server@sha256:fed9099ad2d2afb8c91ba89d6915397df998f946259d12d254dcc7e2c92ee39f`, SQLite |
 | Contract | `durable-workflow/.github` at `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
@@ -111,17 +111,17 @@ The SDK keeps its defaults and renews within the lease.
 The validator accepts the budgets the runner declares. A source candidate's
 receipt cites its own revision for the same values. Each one is a default of
 the published SDK, which was built from source commit
-[`ed105aa`](https://github.com/durable-workflow/sdk-python/tree/ed105aab77bc52b76c2e2bae0cdace20960ff386).
+[`0f64c72`](https://github.com/durable-workflow/sdk-python/tree/0f64c7280583fb2b2f981f4e7c9f32d0a63b9267).
 The receipt's `run.budgets` repeats these citations, and
 `tests/test_worker_lifecycle_qualification.py` fails if the SDK source stops
 matching them.
 
 | Budget | Value | Source |
 | --- | --- | --- |
-| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/ed105aab77bc52b76c2e2bae0cdace20960ff386/src/durable_workflow/worker.py#L1842). This equals the fixture's `exit_limit_ms`. |
-| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/ed105aab77bc52b76c2e2bae0cdace20960ff386/src/durable_workflow/worker.py#L4715-L4718) checks the remote claim every 1.0 s. |
-| `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/ed105aab77bc52b76c2e2bae0cdace20960ff386/src/durable_workflow/client.py#L8623-L8626) bounds each observation at 5.0 s. |
-| `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/ed105aab77bc52b76c2e2bae0cdace20960ff386/src/durable_workflow/_activity_process.py#L370-L380) waits 5.0 s for the stopped callback. |
+| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/0f64c7280583fb2b2f981f4e7c9f32d0a63b9267/src/durable_workflow/worker.py#L1843). This equals the fixture's `exit_limit_ms`. |
+| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/0f64c7280583fb2b2f981f4e7c9f32d0a63b9267/src/durable_workflow/worker.py#L4751-L4754) checks the remote claim every 1.0 s. |
+| `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/0f64c7280583fb2b2f981f4e7c9f32d0a63b9267/src/durable_workflow/client.py#L8623-L8626) bounds each observation at 5.0 s. |
+| `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/0f64c7280583fb2b2f981f4e7c9f32d0a63b9267/src/durable_workflow/_activity_process.py#L370-L380) waits 5.0 s for the stopped callback. |
 
 The cancellation cell's callback-stop limit is their sum, 11,000 ms, from
 canonical delivery. Request acceptance to delivery is recorded in the same
