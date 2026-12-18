@@ -45,16 +45,15 @@ class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
     """A binary Avro payload exceeds a decode limit and was refused unread.
 
     ``codec_error`` is one of three fixed codes, which also starts the
-    message:
+    message. The limits come from
+    :class:`~durable_workflow.serializer.AvroDecodeLimits`:
 
     - ``avro_value_limit_exceeded``: the payload declares more decoded values
-      than :attr:`AvroDecodeLimits.max_values
-      <durable_workflow.serializer.AvroDecodeLimits.max_values>` allows.
+      than ``max_values`` allows.
     - ``avro_block_count_exceeds_input``: an array or map block declares more
       items than there are bytes left in the payload, so it cannot be real.
     - ``avro_depth_limit_exceeded``: arrays and maps nest deeper than
-      :attr:`AvroDecodeLimits.max_depth
-      <durable_workflow.serializer.AvroDecodeLimits.max_depth>` allows.
+      ``max_depth`` allows.
 
     It is a ``ValueError`` like every other payload decode failure, and
     replay reports its code as ``failure.codec_error``.

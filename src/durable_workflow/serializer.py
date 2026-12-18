@@ -122,7 +122,7 @@ def get_avro_decode_limits() -> AvroDecodeLimits:
 
     That is the limits of the innermost :func:`avro_decode_limits` block, else
     the process default from :func:`set_avro_decode_limits`, else
-    :data:`DEFAULT_AVRO_DECODE_LIMITS`.
+    ``DEFAULT_AVRO_DECODE_LIMITS``.
     """
     return _avro.get_decode_limits()
 
@@ -132,7 +132,7 @@ def set_avro_decode_limits(limits: AvroDecodeLimits | None) -> None:
 
     Every payload decode in the process uses them: client results, worker
     task arguments, history replay, protected payloads and external payloads.
-    Pass ``None`` to restore :data:`DEFAULT_AVRO_DECODE_LIMITS`. A payload
+    Pass ``None`` to restore ``DEFAULT_AVRO_DECODE_LIMITS``. A payload
     over a limit raises :class:`~durable_workflow.errors.AvroDecodeLimitExceeded`.
     """
     _avro.set_decode_limits(limits)
