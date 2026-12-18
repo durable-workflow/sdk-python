@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.52.0]
+
+Hardens binary Avro decoding against payloads that expand into millions of
+allocations (sdk-python#564), with limits shared by every Durable Workflow
+SDK, and decodes 2 to 3 times faster. Legitimate payloads and recorded
+histories decode unchanged.
+
 ### Security
 
 - Binary Avro payloads are decoded within nesting-depth and value-count
