@@ -39,6 +39,7 @@ from durable_workflow.worker import RECORD_PARALLEL_FAILURE_ORDER_ENV
 from durable_workflow.workflow import (
     ContinueAsNew,
     LocalActivityExecutionAborted,
+    ScheduleActivity,
     WorkflowContext,
     commands_to_server_commands,
     query_state,
@@ -118,6 +119,7 @@ from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
 from tests.test_staged_workflow_turn_replay import ConditionUpdateWorkflow, TurnTailWorkflow, claim_replay
+from tests.test_sticky_late_signal_sequence import AwaitedSelectionConditionWorkflow
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
 from tests.test_update_signal_condition_replay import (
@@ -852,6 +854,57 @@ def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
 
     return [asyncio.run(run(scenario)) for scenario in inputs]
 
+def _execute_sticky_late_signal_sequence(inputs: Any, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Retain the history a claim read before its signal was applied, without the late
+    ``workflow_sequence`` (Server #1878), then load the rest through the real worker and
+    replay what it loaded beside the authoritative read (sdk-python #573)."""
+    assert isinstance(inputs, list) and inputs and all(isinstance(item, dict) for item in inputs)
+
+    def activities(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        outcome = replay(AwaitedSelectionConditionWorkflow, deepcopy(events), [])
+        return [{"activity_type": command.activity_type, "arguments": command.arguments}
+                for command in outcome.commands if isinstance(command, ScheduleActivity)]
+
+    async def run(scenario: dict[str, Any]) -> dict[str, Any]:
+        through = scenario["cached_through"]
+        retained = deepcopy(history[:through])
+        for event in retained:
+            if event["event_type"] == "SignalReceived":
+                event["payload"].pop("workflow_sequence", None)
+        client = AsyncMock(spec=Client)
+        client.workflow_task_history.return_value = {"history_events": deepcopy(history),
+                                                      "next_history_page_token": None}
+        worker = Worker(client, task_queue="queue", worker_id="holder", build_id="build", sticky_cache_capacity=1)
+        worker._sticky_history_suffix_supported = scenario["path"] == "sticky_history_suffix"
+        assert worker._sticky_cache.remember(("workflow", "run", "build"), retained)
+        task = {
+            "task_id": "task", "workflow_id": "workflow", "run_id": "run", "workflow_task_attempt": 1,
+            "sticky_replay_mode": "sticky_hit_expected", "last_history_sequence": len(history),
+            "next_history_page_token": None,
+        }
+        if scenario["path"] == "sticky_history_suffix":
+            task.update(history_events=deepcopy(history[through:]), history_after_sequence=through,
+                        history_last_sequence=len(history))
+        else:
+            assert scenario["path"] == "full_history"
+            task["history_events"] = deepcopy(history)
+        loaded = await worker._load_workflow_claim_history(task)
+        metrics = worker.sticky_cache_metrics()
+        (receipt,) = [event for event in loaded if event["event_type"] == "SignalReceived"]
+        return {
+            "type": "sticky_late_signal_sequence",
+            "receipt_workflow_sequence": receipt["payload"].get("workflow_sequence"),
+            "sticky_commands": activities(loaded),
+            "cold_commands": activities(history),
+            "authoritative_fetch_tokens": [
+                call.kwargs["next_history_page_token"] for call in client.workflow_task_history.await_args_list
+            ],
+            "hit": metrics["hit"],
+            "forced_cold_replay": metrics["forced_cold_replay"],
+        }
+
+    return [asyncio.run(run(scenario)) for scenario in inputs]
+
 @workflow.defn(name="sdk.completion-size-limit.fan-out")
 class CompletionSizeFanOutWorkflow:
     def run(self, ctx, activities, argument_bytes):  # type: ignore[no-untyped-def]
@@ -942,6 +995,11 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         return _execute_observed_worker_replay(fixture)
     if workflow_type == "sdk.sticky-suffix":
         commands = _execute_sticky_suffix(workflow.get("input"))
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
+    if workflow_type == "sdk.sticky-late-signal-sequence":
+        commands = _execute_sticky_late_signal_sequence(workflow.get("input"), fixture["history"])
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
@@ -1398,7 +1456,7 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
     if workflow.get("type") in {
         "sdk.replay-conformance-report", "sdk.query-task-dispatch", "sdk.generator-query-task-dispatch",
         "sdk.generator-side-effect-query-task-dispatch", "sdk.observed-worker-replay", "sdk.local-activity-backoff",
-        "sdk.sticky-suffix", "sdk.completion-size-limit",
+        "sdk.sticky-suffix", "sdk.completion-size-limit", "sdk.sticky-late-signal-sequence",
     }:
         _execute_fixture(fixture)
         return
