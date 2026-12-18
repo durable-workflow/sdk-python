@@ -65,12 +65,16 @@ from tests.business_clock_workflows import (
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
+from tests.integration.test_cancellation_scope_abandon import ABANDON as SCOPE_ABANDON
+from tests.integration.test_cancellation_scope_abandon import ScopeAbandonWorkflow
 from tests.integration.test_cancellation_scope_update import UPDATE as SCOPE_UPDATE
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
 from tests.integration.test_cancellation_scope_waits import WAITS as SCOPE_WAITS
 from tests.integration.test_cancellation_scope_waits import ScopeWaitsWorkflow
 from tests.integration.test_cancellation_scopes import PARENT as SCOPE_PARENT
 from tests.integration.test_cancellation_scopes import ScopeParentWorkflow
+from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
+from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.query_task_helpers import query_task_delivery
 from tests.test_coalescing_signal_timer_replay import CoalescingRefresh
@@ -657,6 +661,8 @@ WORKFLOW_TYPES["conformance.failure.causes.workflow"] = ObserveFailureCauses
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
+WORKFLOW_TYPES[SCOPE_ABANDON] = ScopeAbandonWorkflow
+WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 
 
 def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:

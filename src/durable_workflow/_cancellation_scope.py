@@ -263,6 +263,15 @@ CAPABILITY_V1_WAITS = CancellationScopeCapability(
     DEFAULT_DELIVERY_CALL_KINDS | {"selection_handle"},
 )
 
+#: What Native 3.67.0 and later list: a scoped activity may also use
+#: ``abandon`` (Server #1808).
+CAPABILITY_V1_ABANDON = CancellationScopeCapability(
+    CAPABILITY_V1_WAITS.member_kinds,
+    CAPABILITY_V1_WAITS.activity_cancellation_policies | {"abandon"},
+    CAPABILITY_V1_WAITS.child_cancellation_policies,
+    CAPABILITY_V1_WAITS.delivery_call_kinds,
+)
+
 
 def _strings(value: Any) -> frozenset[str] | None:
     if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
@@ -308,23 +317,37 @@ def offline_capability(history: Sequence[Mapping[str, Any]]) -> CancellationScop
 
     A history that records a scoped condition or signal wait, or a scope
     delivery at a wait or a selection handle, came from a Server that lists
-    waits as members (Native 3.63.0 and later). Any other history replays
-    under version 1's first lists.
+    waits as members (Native 3.63.0 and later). One that records a scoped
+    activity under ``abandon`` came from a Server that also lists that policy
+    (Native 3.67.0 and later). Any other history replays under version 1's
+    first lists.
     """
+    capability = CAPABILITY_V1
     for event in history:
         kind = event.get("event_type", event.get("type"))
         payload = event.get("payload")
         if not isinstance(payload, Mapping):
             continue
+        if kind == "ActivityScheduled" and scoped_abandon_activity(payload):
+            return CAPABILITY_V1_ABANDON
         if kind in {"SignalWaitOpened", "ConditionWaitOpened"} and payload.get(
             "cancellation_scope_id", "root",
         ) != "root":
-            return CAPABILITY_V1_WAITS
+            capability = CAPABILITY_V1_WAITS
         if kind in {"CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"} and payload.get(
             "call_kind",
         ) in {"signal", "condition", "selection_handle"}:
-            return CAPABILITY_V1_WAITS
-    return CAPABILITY_V1
+            capability = CAPABILITY_V1_WAITS
+    return capability
+
+
+def scoped_abandon_activity(payload: Mapping[str, Any]) -> bool:
+    """Whether an ``ActivityScheduled`` payload records a scoped activity under ``abandon``."""
+    activity = payload.get("activity")
+    if not isinstance(activity, Mapping):
+        return False
+    scope_id = payload.get("cancellation_scope_id", activity.get("cancellation_scope_id", "root"))
+    return scope_id != "root" and activity.get("cancellation_policy") == "abandon"
 
 
 _MEMBER_CLOSES = {

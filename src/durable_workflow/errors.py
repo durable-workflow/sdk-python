@@ -1483,7 +1483,9 @@ class CancellationScopeNotSupported(DurableWorkflowError):
       wait or local activity was started inside a scope, or the Server does not
       list the member kind;
     - ``cancellation_scope_activity_abandon_not_supported``: a scoped activity
-      uses ``cancellation_policy="abandon"``;
+      uses ``cancellation_policy="abandon"`` and the Server does not list
+      ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 lists
+      it);
     - ``cancellation_scope_policy_not_supported``: a scoped activity or child
       uses another cancellation policy the Server does not list.
 
