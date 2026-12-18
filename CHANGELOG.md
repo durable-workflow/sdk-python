@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.54.0]
+
+Activities in a cancellation scope can use the `abandon` policy on Native
+3.67.0 and later, and selections can race a child, a group of children or a
+condition against a timer (sdk-python#582). Histories that 2.53.0 wrote replay
+unchanged.
+
 ### Added
 
 - A scoped activity can use the `abandon` cancellation policy on Native
