@@ -203,7 +203,15 @@ def exercise_identity(page: Page, theme: str) -> None:
     page.wait_for_function("document.querySelector('[data-sdk-switcher]').open")
     assert switcher.get_by_role("link", name="Rust", exact=True).get_attribute("href") == "https://rust.durable-workflow.com/"
     footer_sdks = page.get_by_role("navigation", name="SDKs", exact=True)
+    sdk_links = [
+        "https://go.durable-workflow.com/",
+        "https://php.durable-workflow.com/",
+        "https://python.durable-workflow.com/",
+        "https://rust.durable-workflow.com/",
+        "https://typescript.durable-workflow.com/",
+    ]
     for navigation in (switcher, footer_sdks):
+        assert navigation.locator("a").evaluate_all("links => links.map(link => link.href)") == sdk_links
         go_link = navigation.get_by_role("link", name="Go", exact=True)
         assert go_link.is_visible()
         assert go_link.get_attribute("href") == "https://go.durable-workflow.com/"
