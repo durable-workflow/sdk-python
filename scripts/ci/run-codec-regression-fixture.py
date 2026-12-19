@@ -215,6 +215,11 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
     wire = fixture["framing"]["wire_base64"]
     operation = fixture["failure_policy"]["operation"]
     error = fixture["failure_policy"]["error"]
+    if fixture["framing"]["encoding"] == "utf8-blob-text":
+        # The wire bytes are the blob text exactly as received, such as a
+        # non-canonical base64 spelling that the corpus can't hold directly.
+        _require(operation == "decode_reject", "blob-text fixtures can only declare a decode rejection")
+        wire = base64.b64decode(wire, validate=True).decode("utf-8")
 
     if operation == "round_trip":
         _require(codec.encode(value) == wire, "encoded wire bytes do not match the fixture")

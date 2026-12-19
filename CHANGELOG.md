@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A payload blob whose base64 text sets padding bits, such as
+  `wwHioz3/VYAiNwB=` for `wwHioz3/VYAiNwA=`, is refused with
+  `invalid_payload_framing`. `base64.b64decode(validate=True)` ignores those
+  bits, so the codec accepted blobs that the Go, Rust and TypeScript SDKs
+  refuse ([.github issue 824](https://github.com/durable-workflow/.github/issues/824)).
+  The tests decode the shared framing vectors in
+  `schema/avro-value-framing-v1.json`.
+
 ## [2.54.1]
 
 Ordered condition waits under a scope's cancellation replay offline and no
