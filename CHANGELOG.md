@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.54.2]
+
+The payload codec refuses blobs whose base64 padding bits are set
+([.github issue 824](https://github.com/durable-workflow/.github/issues/824)).
+Histories that 2.54.1 wrote replay unchanged.
+
 ### Fixed
 
 - A payload blob whose base64 text sets padding bits, such as
