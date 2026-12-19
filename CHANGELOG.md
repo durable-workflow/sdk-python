@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.54.1]
+
+Ordered condition waits under a scope's cancellation replay offline and no
+longer leave a run stuck (sdk-python#583). Histories that 2.54.0 wrote replay
+unchanged.
+
 ### Fixed
 
 - Receipt-ordered condition waits in cancellation scopes, on a Server started
