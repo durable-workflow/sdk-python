@@ -1911,7 +1911,8 @@ is a workflow compatibility change.
 
 The SDK decodes every binary Avro payload within two limits. This covers
 client results, worker task arguments, history replay, protected payloads and
-external payloads. The Go, PHP, Python and Rust SDKs share the defaults.
+external payloads. The Go, PHP, Python, Rust and TypeScript SDKs share the
+defaults.
 
 | Limit | Default | Counts |
 | --- | --- | --- |
