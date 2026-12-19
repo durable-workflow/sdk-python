@@ -8,8 +8,8 @@
 
 Build durable Python workflows and activities against a
 [self-hosted Server](https://github.com/durable-workflow/server). The SDK uses
-the same language-neutral runtime protocol as the first-party PHP and Rust
-SDKs.
+the same language-neutral runtime protocol as the first-party Go, PHP, Rust
+and TypeScript SDKs.
 
 ## Install
 
