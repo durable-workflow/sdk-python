@@ -65,6 +65,22 @@ def test_shared_malformed_frames_are_rejected() -> None:
             _avro.decode(case["wire_base64"])
 
 
+def test_shared_framing_vectors() -> None:
+    """Exactly one datum per frame, in canonical base64 (.github conformance/payloads)."""
+    fixture = json.loads(
+        (Path(__file__).parents[1] / "schema" / "avro-value-framing-v1.json").read_text()
+    )
+    assert fixture["fixture_schema"] == "durable-workflow.avro-value-framing/v1"
+    for case in fixture["valid"]:
+        assert _avro.encode(_avro.decode(case["wire_base64"])) == case["wire_base64"], case["id"]
+    causes = set()
+    for case in fixture["invalid"]:
+        causes.add(case["cause"])
+        with pytest.raises(ValueError, match=f"^{case['error']}:"):
+            _avro.decode(case["wire_base64"])
+    assert causes == {"trailing_bytes", "truncated", "base64_text"}
+
+
 def test_shared_alternate_map_orders_decode_to_the_same_nested_value() -> None:
     fixture = json.loads(
         (Path(__file__).parents[1] / "schema" / "avro-value-v1-golden.json").read_text()

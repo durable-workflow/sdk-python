@@ -429,6 +429,13 @@ def _decode_base64(blob: str) -> bytes:
         _diagnose_ingress(blob, exc)
     if not raw:
         raise ValueError("invalid_payload_framing: Avro payload is empty.")
+    # validate=True refuses whitespace and missing padding but ignores the
+    # padding bits, so the last quantum must re-encode to the blob's last four
+    # characters: a blob is only the canonical text of its bytes.
+    if base64.b64encode(raw[-(len(raw) % 3 or 3):]).decode("ascii") != blob[-4:]:
+        raise ValueError(
+            "invalid_payload_framing: Avro payload blob is not canonical base64."
+        )
     return raw
 
 
