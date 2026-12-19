@@ -7988,9 +7988,16 @@ def _replay_state(
                     apply(receiver)
                 return None, None, None
 
-            if not allow_ordered_condition_inputs or pending_condition_input is None:
+            first_pending: int | None
+            if allow_ordered_condition_inputs and pending_condition_input is not None:
+                first_pending = pending_condition_input[0]
+            elif pending_condition_input is None and ordered_condition_history.inputs_applied:
+                # Offline, a history that applied every input it received
+                # determines the snapshot a claim of it carried: no pending
+                # input (sdk-python#583).
+                first_pending = None
+            else:
                 raise LocalActivityExecutionAborted("ordered condition replay requires the Server input snapshot")
-            first_pending = pending_condition_input[0]
             terminal_boundary = min(
                 wait.fired_sequence if wait.fired_sequence is not None else math.inf,
                 competing.sequence if competing is not None else math.inf,
@@ -9596,6 +9603,14 @@ def _replay_state(
         ctx._cancel_requested = True
         ctx._cancellation_request_id = active_context.request_id
         ctx._cancellation_context = active_context
+        # A receipt-ordered wait the fence cancelled never decides, so the
+        # applied inputs it held are applied in order from here, before any
+        # later condition evaluates (sdk-python#583).
+        for event in events[:delivery_index]:
+            fenced_wait = (event.get("payload") or {}).get("condition_wait_id")
+            if (_history_event_type(event) == "ConditionWaitCancelled" and isinstance(fenced_wait, str)
+                    and fenced_wait in ordered_condition_history.waits):
+                _release_ordered_condition_receivers(fenced_wait)
         _apply_due_receivers()
         if isinstance(command, DurableOperationHandle):
             # The delivery at a selection handle takes the next sequence.
