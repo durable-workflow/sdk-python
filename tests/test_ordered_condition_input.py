@@ -3,8 +3,16 @@ from __future__ import annotations
 from collections.abc import Generator
 from typing import Any
 
+import pytest
+
 from durable_workflow import serializer, workflow
-from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, commands_to_server_commands, replay
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    LocalActivityExecutionAborted,
+    WorkflowContext,
+    commands_to_server_commands,
+    replay,
+)
 
 
 @workflow.defn(name="tests.ordered-condition-input")
@@ -47,6 +55,9 @@ def test_a_replacement_worker_replays_the_first_applied_true_prefix() -> None:
                *receipts, event(7, "TimerFired", timer)]
     still_pending = replay(Approval, history, [], allow_ordered_condition_inputs=True, pending_condition_input=(5,))
     assert not still_pending.commands
+    # Offline, only the claim's snapshot says which received input is pending.
+    with pytest.raises(LocalActivityExecutionAborted, match="requires the Server input snapshot"):
+        replay(Approval, history, [])
 
     history.extend([
         event(8, "SignalApplied", {"workflow_command_id": "approve", "signal_name": "approval"}),
@@ -57,6 +68,9 @@ def test_a_replacement_worker_replays_the_first_applied_true_prefix() -> None:
     assert commands[0] == {"type": "resolve_condition_wait", "condition_wait_id": "approval-wait",
                            "satisfied": True, "input_receipt_sequence": 5}
     assert isinstance(outcome.commands[-1], CompleteWorkflow) and outcome.commands[-1].result is True
+    # With every received input applied, history alone gives that empty
+    # snapshot, so offline replay reaches the same decision (sdk-python#583).
+    assert commands_to_server_commands(replay(Approval, history, []).commands, "test") == commands
 
     history.append(event(10, "ConditionWaitSatisfied", {
         **opened, "input_receipt_sequence": 5, "timer_fired_sequence": 7, "timer_id": "original-timer",

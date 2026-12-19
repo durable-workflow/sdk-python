@@ -67,6 +67,9 @@ class History:
     waits: dict[str, Wait]
     applied_signal_receipts: frozenset[int]
     update_receipts: dict[int, int]
+    # Whether every signal and update this history received is applied in it.
+    # Then the Server's snapshot of the first pending input can only be empty.
+    inputs_applied: bool = True
 
 
 def read(events: Sequence[Mapping[str, Any]]) -> History:
@@ -80,6 +83,7 @@ def read(events: Sequence[Mapping[str, Any]]) -> History:
     receipts: dict[tuple[str, str], int] = {}
     applied_signals: set[int] = set()
     update_receipts: dict[int, int] = {}
+    applied_commands: set[tuple[str, str]] = set()
     for event in events:
         kind = event.get("event_type", event.get("type"))
         payload = event.get("payload")
@@ -98,6 +102,8 @@ def read(events: Sequence[Mapping[str, Any]]) -> History:
                 receipt = receipts.get(("UpdateAccepted", command_id))
                 if receipt is not None:
                     update_receipts[sequence] = receipt
+            if kind in ("SignalApplied", "UpdateApplied"):
+                applied_commands.add((kind, command_id))
         wait_id = payload.get("condition_wait_id")
         if not isinstance(wait_id, str) or not wait_id:
             continue
@@ -137,4 +143,6 @@ def read(events: Sequence[Mapping[str, Any]]) -> History:
             wait.satisfying_receipt = receipt
     if any(wait.scheduled_sequence is None for wait in waits.values()):
         raise ValueError("ordered condition is missing its original timer schedule")
-    return History(waits, frozenset(applied_signals), update_receipts)
+    applied_kind = {"SignalReceived": "SignalApplied", "UpdateAccepted": "UpdateApplied"}
+    inputs_applied = all((applied_kind[kind], command_id) in applied_commands for kind, command_id in receipts)
+    return History(waits, frozenset(applied_signals), update_receipts, inputs_applied)

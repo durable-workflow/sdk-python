@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Receipt-ordered condition waits in cancellation scopes, on a Server started
+  with `DW_ORDERED_CONDITION_WAIT_AUTHORING=1` (sdk-python#583):
+  - A signal received before a scope's fence, while a scoped ordered wait
+    could take it, no longer leaves the run waiting. Once the fence cancels
+    the wait at another call (a selection handle or a timer), the worker now
+    applies the signal at the delivery. Before, it stayed bound to the
+    cancelled wait and never ran. The next ordered wait then saw the state
+    its handler set, and the condition evaluation that follows the signal's
+    task settles that wait.
+  - Offline replay no longer needs the Server's pending-input snapshot to
+    decide an open ordered wait when the history applied every signal and
+    update it received. The snapshot can only be empty then. With an
+    unapplied input in history, replay still needs the claim's snapshot.
+- Five live Native 3.67.0 exports with ordered authoring join the replay
+  corpus. They cover a scoped wait cancelled at the wait, at a selection
+  handle, at a timer and from an outer scope, and a signal received before
+  the fence.
+
 ## [2.54.0]
 
 Activities in a cancellation scope can use the `abandon` policy on Native
