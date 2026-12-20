@@ -719,12 +719,18 @@ class NamespaceList:
 
 @dataclass
 class StoragePayloadTestResult:
-    """Result for one payload size exercised by the server storage probe."""
+    """Result for one payload size exercised by the server storage probe.
+
+    Native's ``local`` probe reports ``reference_identity_sha256``, the
+    SHA-256 of the stored reference, and never the reference itself.
+    ``reference_uri`` is filled only by a runtime that returns one.
+    """
 
     status: str
     bytes: int | None = None
     sha256: str | None = None
     reference_uri: str | None = None
+    reference_identity_sha256: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StoragePayloadTestResult:
@@ -733,6 +739,7 @@ class StoragePayloadTestResult:
             bytes=data.get("bytes"),
             sha256=data.get("sha256"),
             reference_uri=data.get("reference_uri"),
+            reference_identity_sha256=data.get("reference_identity_sha256"),
         )
 
 
@@ -4238,6 +4245,18 @@ class Client:
     ) -> NamespaceDescription:
         """Configure external payload storage for a namespace.
 
+        Native stores external payloads only with the ``local`` driver, and
+        from its ``config`` keeps only ``uri`` (a ``file://`` root on the
+        Server's host), for example
+        ``driver="local", config={"uri": "file:///var/lib/durable-workflow/payloads/billing"}``.
+        Without a ``uri`` it uses its default directory for the namespace.
+
+        ``driver`` and ``config`` are sent as given, not checked here, so the
+        same call works against a runtime that accepts other drivers. Native
+        refuses any other driver with ``422
+        development_external_storage_driver_unqualified``, raised as
+        :class:`~durable_workflow.errors.InvalidArgument`.
+
         The first positional argument is the namespace ``name``, matching
         :meth:`describe_namespace`, :meth:`create_namespace`, and
         :meth:`update_namespace`. The ``namespace=`` keyword is accepted as a
@@ -4279,7 +4298,16 @@ class Client:
         small_payload_bytes: int | None = None,
         large_payload_bytes: int | None = None,
     ) -> StorageTestResult:
-        """Ask the server to verify its configured external payload storage."""
+        """Ask the server to verify its configured external payload storage.
+
+        The Server writes, reads back and deletes a small and a large payload
+        with the namespace's configured driver. ``driver`` names the driver to
+        check and must match the configured one. Native checks only
+        ``local``; any other driver is refused with ``422
+        storage_driver_unavailable``, raised as
+        :class:`~durable_workflow.errors.InvalidArgument`. As with
+        :meth:`set_namespace_external_storage`, ``driver`` is sent as given.
+        """
         body: dict[str, Any] = {}
         if small_payload_bytes is not None:
             body["small_payload_bytes"] = small_payload_bytes

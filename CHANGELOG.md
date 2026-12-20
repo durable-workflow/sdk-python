@@ -23,6 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ChildWorkflowScheduled.requested_child_id` and refuses a change with
   `child_workflow_id_changed`; histories without an explicit ID replay as
   before. The PHP, Rust and TypeScript SDKs set the same field.
+- `StoragePayloadTestResult.reference_identity_sha256`, which Native's `local`
+  storage check returns in place of a reference URI.
+
+### Changed
+
+- The `namespace-set-storage-driver-parity.json` and `storage-test-parity.json`
+  control-plane fixtures model Native's `local` policy with `config.uri`
+  instead of an `s3` policy with disk, bucket, prefix, region, endpoint and
+  auth profile, which Native refuses
+  ([sdk-python#602](https://github.com/durable-workflow/sdk-python/issues/602)).
+  The `dw` CLI's copy moved too.
+- `Client.set_namespace_external_storage` and `Client.test_external_storage`
+  still send `driver` and `config` as given, so they keep working with
+  runtimes that accept other drivers. Their docstrings and the SDK reference
+  now say that Native accepts only `local` and keeps only `config.uri`, and
+  that its `422 development_external_storage_driver_unqualified` and
+  `422 storage_driver_unavailable` refusals are raised as `InvalidArgument`.
 
 ## [2.54.2]
 

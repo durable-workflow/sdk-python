@@ -1637,6 +1637,33 @@ client = Client(
 )
 ```
 
+### Set a namespace's storage policy
+
+`Client.set_namespace_external_storage` sets the policy the Server applies to
+a namespace, and `Client.test_external_storage` asks the Server to write, read
+back and delete a small and a large payload with it. Native stores external
+payloads only with the `local` driver, and from the policy's `config` keeps
+only `uri`, a `file://` root on the Server's host:
+
+```python
+await client.set_namespace_external_storage(
+    "billing",
+    driver="local",
+    threshold_bytes=2 * 1024 * 1024,
+    config={"uri": "file:///var/lib/durable-workflow/payloads/billing"},
+)
+result = await client.test_external_storage(
+    driver="local", small_payload_bytes=128, large_payload_bytes=3 * 1024 * 1024,
+)
+assert result.status == "passed"
+```
+
+Both calls send `driver` and `config` as given, so they also work with a
+runtime that accepts other drivers. Native refuses any other driver: the
+policy with `422 development_external_storage_driver_unqualified` and the
+check with `422 storage_driver_unavailable`, both raised as `InvalidArgument`.
+The `dw` CLI refuses them before sending anything.
+
 The local filesystem, S3, GCS, and Azure Blob drivers remain available only as
 explicit self-hosted integrations for runtimes that advertise acceptance of
 direct provider references. Selecting one requires passing an
