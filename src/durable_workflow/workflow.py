@@ -1324,6 +1324,37 @@ class RecordSideEffect:
         return command
 
 
+_REQUESTED_CHILD_ID = "requested_child_id"
+_CHILD_WORKFLOW_ID_MAX_LENGTH = 128
+_CHILD_WORKFLOW_ID_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-"
+)
+
+
+def _validate_child_workflow_id(workflow_id: object) -> None:
+    """Apply the Server's explicit workflow ID rule to a child's ``workflow_id``.
+
+    The ID is 1 to 128 ASCII letters, digits or ``._:-`` and not ``.`` or
+    ``..``, so it survives as one HTTP path segment (server ``start_request``).
+    """
+    if workflow_id is None:
+        return
+    if (
+        not isinstance(workflow_id, str)
+        or not 1 <= len(workflow_id) <= _CHILD_WORKFLOW_ID_MAX_LENGTH
+        or workflow_id in {".", ".."}
+        or not set(workflow_id) <= _CHILD_WORKFLOW_ID_CHARACTERS
+    ):
+        raise ValueError(
+            f"child workflow_id {workflow_id!r} must be 1 to 128 ASCII letters, digits or ._:- "
+            "and not . or .."
+        )
+
+
+def _shown_child_id(workflow_id: object) -> str:
+    return "a Server-assigned ID" if workflow_id is None else repr(workflow_id)
+
+
 @dataclass
 class StartChildWorkflow:
     """Command requesting a child workflow run.
@@ -1331,6 +1362,8 @@ class StartChildWorkflow:
     ``execution_timeout_seconds`` limits the overall child workflow execution.
     ``run_timeout_seconds`` limits one child run. These budgets are durable
     server-side workflow budgets and are separate from client HTTP timeouts.
+    ``workflow_id`` names the child instead of letting the Server assign an
+    ID; see :meth:`WorkflowContext.start_child_workflow`.
     """
 
     workflow_type: str
@@ -1343,6 +1376,7 @@ class StartChildWorkflow:
     cancellation_policy: str | CancellationPolicy | None = None
     # Opt-in local decoding of the child's result; never sent or compared.
     result_type: Any = field(default=None, repr=False, compare=False)
+    workflow_id: str | None = None
     _cancellation_scope_id: str = field(
         default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
     )
@@ -1362,6 +1396,7 @@ class StartChildWorkflow:
             "parent_close_policy": self.parent_close_policy,
             "cancellation_policy": self.cancellation_policy,
         })
+        _validate_child_workflow_id(self.workflow_id)
 
     def to_server_command(
         self,
@@ -1409,6 +1444,8 @@ class StartChildWorkflow:
             cmd["execution_timeout_seconds"] = self.execution_timeout_seconds
         if self.run_timeout_seconds is not None:
             cmd["run_timeout_seconds"] = self.run_timeout_seconds
+        if self.workflow_id is not None:
+            cmd["workflow_id"] = self.workflow_id
         return cmd
 
     def _validate_timeouts(self) -> None:
@@ -2398,6 +2435,8 @@ def commands_to_server_commands(
                 server_command["execution_timeout_seconds"] = command.execution_timeout_seconds
             if command.run_timeout_seconds is not None:
                 server_command["run_timeout_seconds"] = command.run_timeout_seconds
+            if command.workflow_id is not None:
+                server_command["workflow_id"] = command.workflow_id
             server_commands.append(server_command)
             continue
 
@@ -3396,12 +3435,37 @@ class WorkflowContext:
         execution_timeout_seconds: int | None = None,
         run_timeout_seconds: int | None = None,
         result_type: Any = None,
+        workflow_id: str | None = None,
     ) -> StartChildWorkflow:
         """Yield a child workflow start.
 
         Dataclass and ``Enum`` arguments are sent as their neutral values.
         ``result_type`` opts in to decoding the child's result, with the same
         rules and failure behavior as ``schedule_activity(result_type=...)``.
+
+        ``workflow_id`` gives the child that workflow ID instead of one the
+        Server assigns, so other code can address it by a business-derived ID
+        such as ``"order-42-shipment"``. It is 1 to 128 ASCII letters, digits
+        or ``._:-``, and not ``.`` or ``..``, as for a client start; any other
+        value raises :class:`ValueError` before anything is sent. The child
+        runs in the parent's namespace and keeps the ID across retries and
+        continue-as-new.
+
+        The Server must advertise ``child_workflow_explicit_id``, as Native
+        does. Otherwise the Worker fails the workflow task with
+        ``child_workflow_explicit_id_unavailable`` before submitting anything.
+        An ID that already names a workflow in the namespace, open or closed,
+        is refused with HTTP 409 ``child_workflow_id_unavailable``: the
+        Server rolls back the whole workflow task completion, so nothing is
+        recorded; the Worker fails that workflow task and keeps running, and
+        the retried task meets the same conflict. Use IDs that are unique to
+        the call.
+
+        Replay compares the ID with the ``requested_child_id`` recorded on
+        ``ChildWorkflowScheduled``, so adding, removing or changing the ID of
+        a child that history already records fails with
+        ``child_workflow_id_changed``. Guard such a change with
+        :meth:`patched`.
         """
         return StartChildWorkflow(
             workflow_type=workflow_type,
@@ -3413,6 +3477,7 @@ class WorkflowContext:
             execution_timeout_seconds=execution_timeout_seconds,
             run_timeout_seconds=run_timeout_seconds,
             result_type=result_type,
+            workflow_id=workflow_id,
         )
 
     def call_nexus_service(
@@ -6126,6 +6191,11 @@ def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
                     f"child_workflow_policy_changed: recorded {field} {recorded_policy!r}, "
                     f"but current workflow requested {actual_policy!r}."
                 )
+        if _REQUESTED_CHILD_ID in step.details and step.details[_REQUESTED_CHILD_ID] != command.workflow_id:
+            return (
+                f"child_workflow_id_changed: recorded {_shown_child_id(step.details[_REQUESTED_CHILD_ID])}, "
+                f"but current workflow requested {_shown_child_id(command.workflow_id)}."
+            )
     elif isinstance(command, StartTimer):
         if "delay_seconds" in step.details and step.details["delay_seconds"] != command.delay_seconds:
             return (
@@ -6667,6 +6737,18 @@ def _replay_state(
                 **(previous_policies or {}), **incoming_policies,
             }
             details_by_sequence[sequence].update(child_policies_by_sequence[sequence])
+        if event_type == "ChildWorkflowScheduled":
+            # Native records the explicit child ID only on the schedule
+            # (sdk-python#600); without one the Server assigned the ID.
+            requested_child_id = payload.get("requested_child_id")
+            if requested_child_id is not None and (
+                not isinstance(requested_child_id, str) or requested_child_id == ""
+            ):
+                raise NonDeterministicReplayError(
+                    sequence, "child workflow", [event_type],
+                    detail="invalid_child_workflow_id_history: requested_child_id must be a non-empty string.",
+                )
+            details_by_sequence[sequence][_REQUESTED_CHILD_ID] = requested_child_id
         if event_type == "ExternalSignalRequested":
             # Only the request names the intended target run; a resolution
             # names the run that received or refused it.

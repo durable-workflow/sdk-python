@@ -6,6 +6,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `WorkflowContext.start_child_workflow(..., workflow_id=...)` and the
+  `StartChildWorkflow.workflow_id` field give a child workflow an explicit ID
+  instead of one the Server assigns
+  ([sdk-python#600](https://github.com/durable-workflow/sdk-python/issues/600)).
+  The ID is checked against the Server's rule (1 to 128 ASCII letters, digits
+  or `._:-`, and not `.` or `..`) and sent as the `start_child_workflow`
+  command's `workflow_id`. When the Server doesn't advertise
+  `child_workflow_explicit_id`, the Worker fails the workflow task with
+  `child_workflow_explicit_id_unavailable` before submitting anything. An ID
+  that already names a workflow is refused by the Server with
+  `409 child_workflow_id_unavailable`, which rolls back the completion.
+  Replay compares the ID with the recorded
+  `ChildWorkflowScheduled.requested_child_id` and refuses a change with
+  `child_workflow_id_changed`; histories without an explicit ID replay as
+  before. The PHP, Rust and TypeScript SDKs set the same field.
+
 ## [2.54.2]
 
 The payload codec refuses blobs whose base64 padding bits are set
