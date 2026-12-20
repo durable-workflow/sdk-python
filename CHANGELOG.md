@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.0]
+
+A start or child can reserve time for cleanup before its timeout, workflow
+code can read the history budget replay-safely, and the client can check
+which open runs still use a version branch
+([sdk-python#599](https://github.com/durable-workflow/sdk-python/issues/599)).
+`Replayer.replay()` now replays a continue-as-new successor's history export
+with its arguments. Histories that 2.55.0 wrote replay unchanged.
+
 ### Added
 
 - `Client.workflow_version_usage(workflow_type, change_id, min_version, *,
