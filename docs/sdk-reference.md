@@ -1838,7 +1838,7 @@ For event ordering, use Workflow Stream offsets, the relevant message/outbox
 sequence, or a deterministic workflow-local counter paired with `run_id`.
 Carry application sequence state explicitly through continue-as-new when
 needed. Identical timestamps do not order events across independent streams or
-runs. The [cross-SDK clock comparison](https://durable-workflow.com/docs/2.0/polyglot/python/#clock-differences-across-sdks)
+runs. The [cross-SDK clock comparison](https://durable-workflow.com/docs/polyglot/python/#clock-differences-across-sdks)
 distinguishes Python's fixed anchor, embedded PHP's advancing event clock, and
 the separate PHP and Rust service-mode APIs.
 
@@ -2125,7 +2125,7 @@ code sees no difference.
 
 Strict JSON-only mode is not exposed. The SDK always ships a binary codec, so
 SDK workers send Avro JSON where it is negotiated and fall back to binary. See
-[Avro JSON workers](https://durable-workflow.com/docs/2.0/polyglot/avro-json-workers/)
+[Avro JSON workers](https://durable-workflow.com/docs/polyglot/avro-json-workers/)
 for the Server switches, strict workers and rollback order.
 
 ## Whole run histories and workflow lists
@@ -2598,7 +2598,7 @@ worker = Worker(
 
 Full documentation is available at:
 
-- [Python SDK guide](https://durable-workflow.com/docs/2.0/polyglot/python)
+- [Python SDK guide](https://durable-workflow.com/docs/polyglot/python/)
 - [API reference](https://python.durable-workflow.com/)
 
 ## Requirements

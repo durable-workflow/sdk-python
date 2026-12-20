@@ -231,13 +231,13 @@ Hello, world!
 ## Continue building
 
 <div class="dw-link-grid">
-  <a class="dw-link-card" data-docs-destination="sdk-guide" href="https://durable-workflow.com/docs/2.0/polyglot/python/"><strong>Python SDK guide</strong><span>Tutorials, architecture, testing, and operations.</span><span>Read the guide →</span></a>
+  <a class="dw-link-card" data-docs-destination="sdk-guide" href="https://durable-workflow.com/docs/polyglot/python/"><strong>Python SDK guide</strong><span>Tutorials, architecture, testing, and operations.</span><span>Read the guide →</span></a>
   <a class="dw-link-card" data-docs-destination="api-reference" href="reference/client/"><strong>Generated API reference</strong><span>Signatures, return types, exceptions, and public modules.</span><span>Browse reference →</span></a>
   <a class="dw-link-card" data-docs-destination="pypi" href="https://pypi.org/project/durable-workflow/"><strong>PyPI package</strong><span>Release files, Python requirements, and package metadata.</span><span>Open PyPI →</span></a>
   <a class="dw-link-card" data-docs-destination="github" href="https://github.com/durable-workflow/sdk-python"><strong>SDK source</strong><span>Examples, changelog, source, and contribution guide.</span><span>View source →</span></a>
-  <a class="dw-link-card" data-docs-destination="main-docs" href="https://durable-workflow.com/docs/2.0/introduction/"><strong>Durable Workflow 2.0 docs</strong><span>Concepts, runtime choices, operations, and platform guides.</span><span>Open the docs →</span></a>
-  <a class="dw-link-card" data-docs-destination="capability-authority" href="https://durable-workflow.com/docs/2.0/capabilities/"><strong>Capability authority</strong><span>The supported SDK, runtime, protocol, and feature matrix.</span><span>Check capabilities →</span></a>
-  <a class="dw-link-card" data-docs-destination="compatibility-authority" href="https://durable-workflow.com/docs/2.0/compatibility/"><strong>Version compatibility</strong><span>Compatibility contracts and machine-owned release boundaries.</span><span>Check compatibility →</span></a>
+  <a class="dw-link-card" data-docs-destination="main-docs" href="https://durable-workflow.com/docs/introduction/"><strong>Durable Workflow docs</strong><span>Concepts, runtime choices, operations, and platform guides.</span><span>Open the docs →</span></a>
+  <a class="dw-link-card" data-docs-destination="capability-authority" href="https://durable-workflow.com/docs/capabilities/"><strong>Capability authority</strong><span>The supported SDK, runtime, protocol, and feature matrix.</span><span>Check capabilities →</span></a>
+  <a class="dw-link-card" data-docs-destination="compatibility-authority" href="https://durable-workflow.com/docs/compatibility/"><strong>Version compatibility</strong><span>Compatibility contracts and machine-owned release boundaries.</span><span>Check compatibility →</span></a>
   <a class="dw-link-card" data-docs-destination="python-django-app" href="https://github.com/durable-workflow/sample-app/tree/main/apps/python-django"><strong>Sample App Django app</strong><span>A Django project on this SDK. Run it with <code>scripts/dev python-django</code>.</span><span>Open the app →</span></a>
 </div>
 

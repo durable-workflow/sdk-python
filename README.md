@@ -119,13 +119,13 @@ See [workflow deadlines](docs/sdk-reference.md#workflow-deadlines).
 - Replay verification and an in-process workflow test environment
 - Avro payloads, optional Avro JSON payloads, external payload storage, metrics, and interceptors
 
-See the [capability matrix](https://durable-workflow.com/docs/2.0/capabilities/)
+See the [capability matrix](https://durable-workflow.com/docs/capabilities/)
 for the complete cross-SDK contract.
 
 ## Documentation
 
 - [Python SDK portal and API reference](https://python.durable-workflow.com/)
-- [Python SDK guide](https://durable-workflow.com/docs/2.0/polyglot/python/)
+- [Python SDK guide](https://durable-workflow.com/docs/polyglot/python/)
 - [Complete SDK reference](docs/sdk-reference.md)
 - [Runnable examples](examples/)
 - [Checkpointed batch source example](examples/CHECKPOINTED_BATCH.md) (SDK 2.18.0 accessor; synthetic provider)
@@ -142,7 +142,7 @@ Server major to its minimum stable release. Readers validate every entry before
 selection and refuse missing majors, malformed entries, or a contradiction with
 the unchanged legacy `supported-server-versions` 2.x baseline. An absent map
 retains legacy reader behavior. This declaration does not replace protocol or
-capability negotiation. The [compatibility guide](https://durable-workflow.com/docs/2.0/compatibility/)
+capability negotiation. The [compatibility guide](https://durable-workflow.com/docs/compatibility/)
 documents protocol and upgrade guarantees.
 
 ## Worker protocol and cooperative cancellation
