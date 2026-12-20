@@ -93,7 +93,7 @@ The workflow passes `queue="heavy"` to `ctx.schedule_activity(...)`. With no
 override, the activity uses the workflow's queue. An activity worker on `heavy`
 will not serve work scheduled to `orders`. Namespace, queue and supported type
 must all match. Build compatibility adds another routing constraint during
-[worker rollouts](https://durable-workflow.com/docs/2.0/polyglot/worker-build-id-rollout/).
+[worker rollouts](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/).
 
 ## Size and stop each process
 
@@ -101,7 +101,7 @@ must all match. Build compatibility adds another routing constraint during
 process CPU and memory limits independently. Activity slots must also fit the
 database, HTTP connection pool, downstream rate limits and callback memory
 budget. More processes multiply local capacity; use
-[server-side admission budgets](https://durable-workflow.com/docs/2.0/polyglot/task-queue-admission/)
+[server-side admission budgets](https://durable-workflow.com/docs/polyglot/task-queue-admission/)
 when the whole namespace or queue needs a ceiling.
 
 An `async def` activity must yield while waiting. Blocking CPU or synchronous

@@ -173,9 +173,9 @@ no test in this repo notices.
 - SDK neutrality authority:
   `workflow/docs/architecture/sdk-neutrality.md`, manifest class
   `Workflow\V2\Support\SdkNeutralityContract`, public docs page at
-  <https://durable-workflow.com/docs/2.0/sdk-neutrality/>
+  <https://durable-workflow.com/docs/sdk-neutrality/>
 - Public conformance docs page:
-  <https://durable-workflow.com/docs/2.0/platform-conformance/>
+  <https://durable-workflow.com/docs/platform-conformance/>
 - Public static suite manifest:
   <https://durable-workflow.com/platform-conformance-contract.json>
 - Signal/query runtime scenarios:
@@ -193,6 +193,6 @@ no test in this repo notices.
 - Worker-versioning runtime scenarios:
   <https://durable-workflow.com/platform-conformance/worker-versioning-runtime-scenarios.json>
 - Compatibility authority:
-  <https://durable-workflow.com/docs/2.0/compatibility/>
+  <https://durable-workflow.com/docs/compatibility/>
 - Existing per-repo gates: `tests/test_control_plane_parity_fixtures.py` and
   `tests/test_history_event_contract.py`.
