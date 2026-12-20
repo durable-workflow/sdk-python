@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.replay.child-timeout-cleanup",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "id": "python-child-timeout-cleanup-emission",
+  "description": "A child start that reserves timeout-cleanup time sends the allowance beside the child's execution timeout on start_child_workflow (sdk-python#599).",
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "tests.replay.child-timeout-cleanup"
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "start_child_workflow",
+        "workflow_type": "cleaning-child",
+        "execution_timeout_seconds": 60,
+        "timeout_cleanup_seconds": 10
+      }
+    ]
+  }
+}

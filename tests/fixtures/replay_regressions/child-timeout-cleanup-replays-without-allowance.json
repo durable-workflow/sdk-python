@@ -1,0 +1,67 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.replay.child-timeout-cleanup",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "id": "python-child-timeout-cleanup-replays-without-allowance",
+  "description": "Native does not record the child's timeout-cleanup allowance on ChildWorkflowScheduled, so a recorded child start replays without comparing it (sdk-python#599).",
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "payload": {}
+    },
+    {
+      "event_type": "ChildWorkflowScheduled",
+      "sequence": 2,
+      "payload": {
+        "sequence": 1,
+        "child_call_id": "call-1",
+        "child_workflow_instance_id": "child-1",
+        "child_workflow_run_id": "run-1",
+        "child_workflow_type": "cleaning-child"
+      }
+    },
+    {
+      "event_type": "ChildRunStarted",
+      "sequence": 3,
+      "payload": {
+        "sequence": 1,
+        "child_call_id": "call-1",
+        "child_workflow_instance_id": "child-1",
+        "child_workflow_run_id": "run-1",
+        "child_workflow_type": "cleaning-child"
+      }
+    },
+    {
+      "event_type": "ChildRunCompleted",
+      "sequence": 4,
+      "payload": {
+        "sequence": 1,
+        "child_call_id": "call-1",
+        "child_workflow_instance_id": "child-1",
+        "child_workflow_run_id": "run-1",
+        "child_workflow_type": "cleaning-child",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoOY2xlYW5lZA=="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": "cleaned"
+      }
+    ]
+  }
+}

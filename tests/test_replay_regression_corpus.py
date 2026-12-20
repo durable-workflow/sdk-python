@@ -415,6 +415,16 @@ class ChildPolicyAuthorWorkflow:
         return (yield ctx.start_child_workflow("child", []))
 
 
+@workflow.defn(name="tests.replay.child-timeout-cleanup")
+class ChildTimeoutCleanupWorkflow:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        return (
+            yield ctx.start_child_workflow(
+                "cleaning-child", [], execution_timeout_seconds=60, timeout_cleanup_seconds=10,
+            )
+        )
+
+
 class UnsupportedAsyncWorkflow:
     __workflow_name__ = "tests.replay.unsupported-async"
 
@@ -506,6 +516,7 @@ class BlankFailureWorkflow:
 
 WORKFLOWS = [
     ReorderedWorkflow,
+    ChildTimeoutCleanupWorkflow,
     NativeExportTwoArguments,
     NativeExportContinued,
     CoalescingRefresh,
