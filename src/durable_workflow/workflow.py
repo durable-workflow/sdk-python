@@ -3983,6 +3983,15 @@ class Replayer:
                     events, payload_codec=payload_codec, external_storage=external_storage,
                     external_storage_cache=external_storage_cache, protection=protection,
                 )
+                if not replay_input and protection is None and isinstance(history, Mapping):
+                    # A continue-as-new successor's WorkflowStarted carries no
+                    # input; its export keeps the arguments in payloads.
+                    exported = _export_arguments(
+                        history, payload_codec=payload_codec, external_storage=external_storage,
+                        external_storage_cache=external_storage_cache,
+                    )
+                    if exported is not None:
+                        replay_input = exported
         outcome = replay(
             workflow_cls,
             events,
@@ -4449,6 +4458,42 @@ def _portable_replay_events(
     if snapshot.current_turn.history_end_sequence is None:
         raise ValueError("Portable history replay requires a committed turn projection")
     return events, WorkflowTurnReplay(snapshot, None, patch_ids)
+
+
+def _export_arguments(
+    history: Mapping[str, Any],
+    *,
+    payload_codec: str | None,
+    external_storage: ExternalStorageDriver | None = None,
+    external_storage_cache: ExternalPayloadCache | None = None,
+) -> list[Any] | None:
+    """The run's arguments from a history export's ``payloads`` section, or ``None``.
+
+    Native records a continue-as-new successor's arguments there and not on
+    its ``WorkflowStarted`` event, so replaying such an export needs them.
+    """
+    payloads = history.get("payloads")
+    if not isinstance(payloads, Mapping):
+        return None
+    arguments = payloads.get("arguments")
+    if not isinstance(arguments, Mapping) or arguments.get("available") is not True:
+        return None
+    data = arguments.get("data")
+    codec = payloads.get("codec")
+    if not isinstance(codec, str):
+        return None
+    replay_codec = _validated_replay_payload_codec({"payload_codec": codec}, payload_codec)
+    if isinstance(data, Mapping) and "codec" in data:
+        decoded = serializer.decode_envelope(
+            data, external_storage=external_storage, external_storage_cache=external_storage_cache,
+        )
+    elif isinstance(data, str):
+        decoded = serializer.decode(data, codec=replay_codec)
+    else:
+        return None
+    if decoded is None:
+        return []
+    return decoded if isinstance(decoded, list) else [decoded]
 
 
 def _workflow_type_from_history(events: Iterable[dict[str, Any]]) -> str | None:

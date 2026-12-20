@@ -88,6 +88,7 @@ from tests.test_golden_history_replay import (
     GoldenTimeoutWaitWorkflow,
     GoldenVersionMarkerWorkflow,
 )
+from tests.test_native_export_replay import Continued as NativeExportContinued
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
 from tests.test_nexus_capability_gate import FallbackCaller
 from tests.test_nexus_durable_wait import DurableNexusCaller
@@ -506,6 +507,7 @@ class BlankFailureWorkflow:
 WORKFLOWS = [
     ReorderedWorkflow,
     NativeExportTwoArguments,
+    NativeExportContinued,
     CoalescingRefresh,
     ScheduleOriginWindowWorkflow,
     ExternalSignalSenderWorkflow,
