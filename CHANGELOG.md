@@ -23,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches the PHP SDK's `workflowVersionUsage()` and the Go client's
   `WorkflowVersionUsage`.
 
+- `Client.start_workflow()`, `signal_with_start()` and
+  `prepare_signal_with_start()` (async and sync) take
+  `timeout_cleanup_seconds`, which reserves the last part of a run's timeout
+  for cleanup written in the workflow
+  ([#599](https://github.com/durable-workflow/sdk-python/issues/599)). The
+  workflow receives `WorkflowTimeoutCleanupRequested`, runs its cleanup and
+  re-raises, and the run still closes as timed out. The client checks native
+  Server's rule before a request (1 to 86,400 seconds, an execution or run
+  timeout must be set, and the allowance must be shorter than each) and sends
+  the field only when set. Native's HTTP 422 `timeout_cleanup_not_supported`,
+  when no live worker on the queue advertises timeout cleanup, raises the new
+  `TimeoutCleanupNotSupported` with `task_queue`; nothing is started. It
+  matches the PHP SDK's `timeoutCleanupSeconds` from 3.63.0.
+- `ctx.start_child_workflow(..., timeout_cleanup_seconds=...)` gives a child
+  its own allowance on the `start_child_workflow` command, checked against
+  the child's own timeouts. Native doesn't record it on
+  `ChildWorkflowScheduled`, so replay doesn't compare it.
+
 ### Fixed
 
 - `Replayer.replay()` given a Native history export of a continue-as-new

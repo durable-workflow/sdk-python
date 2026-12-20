@@ -422,6 +422,7 @@ class Client:
         compatibility: str | None = None,
         execution_timeout_seconds: int | None = None,
         run_timeout_seconds: int | None = None,
+        timeout_cleanup_seconds: int | None = None,
     ) -> SyncWorkflowHandle:
         handle = self._runner.run(
             self._async.start_workflow(
@@ -439,6 +440,7 @@ class Client:
                 fairness_weight=fairness_weight,
                 build_id=build_id,
                 compatibility=compatibility,
+                timeout_cleanup_seconds=timeout_cleanup_seconds,
             )
         )
         return SyncWorkflowHandle(handle, self._runner)

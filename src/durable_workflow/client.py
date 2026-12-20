@@ -44,7 +44,7 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 
-from . import _activity_delivery, _avro_json_transport, _continue_as_new, serializer
+from . import _activity_delivery, _avro_json_transport, _continue_as_new, _timeout_cleanup, serializer
 from . import version_usage as _version_usage
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
@@ -102,6 +102,7 @@ from .errors import (
     ServerCapabilitiesDigestError,
     ServerError,
     SignalFailed,
+    TimeoutCleanupNotSupported,
     UnrecognizedUpdateOutcome,
     UpdateFailed,
     UpdateRejected,
@@ -361,6 +362,12 @@ def _command_request_failure(exc: Exception, *, command: str, request_id: str) -
         )
     _attach_request_id(exc, request_id)
     return exc
+
+
+def _requested_queue_refusal(exc: BaseException, task_queue: object) -> None:
+    """Name the requested queue on a timeout-cleanup refusal that didn't name one."""
+    if isinstance(exc, TimeoutCleanupNotSupported) and exc.task_queue is None and isinstance(task_queue, str):
+        exc.task_queue = task_queue
 
 
 def _update_outcome_value(
@@ -4818,6 +4825,7 @@ class Client:
         fairness_weight: int | None = None,
         build_id: str | None = None,
         compatibility: str | None = None,
+        timeout_cleanup_seconds: int | None = None,
     ) -> WorkflowHandle:
         """Start a new workflow instance and return a handle bound to it.
 
@@ -4862,7 +4870,27 @@ class Client:
         multiple worker versions share a task queue. ``compatibility`` is an
         alias accepted by the server for SDK-neutral callers; when both are
         provided, the server gives ``build_id`` precedence.
+
+        ``timeout_cleanup_seconds`` reserves the last part of the run's
+        timeout for cleanup written in the workflow. When the execution or run
+        timeout is that close, the Server raises
+        :class:`~durable_workflow.errors.WorkflowTimeoutCleanupRequested` in
+        workflow code instead of closing the run at once; the workflow runs
+        its cleanup and re-raises, and the run still closes as timed out. It
+        is a whole number of seconds from 1 to 86,400, needs an execution or
+        run timeout, and must be shorter than each one that is set; anything
+        else raises :class:`ValueError` before a request. It is sent only
+        when set. If no live worker on ``task_queue`` advertises timeout
+        cleanup (a worker with ``cooperative_cancellation`` enabled does),
+        the Server starts nothing and the call raises
+        :class:`~durable_workflow.errors.TimeoutCleanupNotSupported` naming
+        the queue.
         """
+        _timeout_cleanup.validate_allowance(
+            timeout_cleanup_seconds,
+            execution_timeout_seconds=execution_timeout_seconds,
+            run_timeout_seconds=run_timeout_seconds,
+        )
         body: dict[str, Any] = {
             "workflow_id": workflow_id,
             "workflow_type": workflow_type,
@@ -4900,10 +4928,16 @@ class Client:
             body["build_id"] = build_id
         if compatibility is not None:
             body["compatibility"] = compatibility
-        data = await self._request(
-            "POST", "/workflows", json=self._with_observability_context(body), context=workflow_id,
-            protected_payload_slots=(("input",),),
-        )
+        if timeout_cleanup_seconds is not None:
+            body["timeout_cleanup_seconds"] = timeout_cleanup_seconds
+        try:
+            data = await self._request(
+                "POST", "/workflows", json=self._with_observability_context(body), context=workflow_id,
+                protected_payload_slots=(("input",),),
+            )
+        except TimeoutCleanupNotSupported as exc:
+            _requested_queue_refusal(exc, task_queue)
+            raise
         return WorkflowHandle(
             self,
             workflow_id=data["workflow_id"],
@@ -5905,6 +5939,8 @@ class Client:
             receipt["request_id"] = key
             return receipt
         except Exception as exc:
+            if command.operation == "signal-with-start":
+                _requested_queue_refusal(exc, command._start_options().get("task_queue"))
             failure = _command_request_failure(exc, command=command.operation, request_id=key)
             if failure is exc:
                 raise
@@ -6047,6 +6083,7 @@ class Client:
         priority: int | None = None,
         fairness_key: str | None = None,
         fairness_weight: int | None = None,
+        timeout_cleanup_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Start the workflow or reuse its open run, and signal it, atomically.
 
@@ -6077,7 +6114,12 @@ class Client:
 
         Execution and run timeouts default to ``None`` and are omitted from
         the request. A Server with configured namespace time limits can still
-        set the effective deadlines on a new run.
+        set the effective deadlines on a new run. ``timeout_cleanup_seconds``
+        reserves cleanup time before those timeouts on a new run, with the
+        rules of :meth:`start_workflow`; an open run keeps its own. When no
+        live worker on ``task_queue`` advertises timeout cleanup, the call
+        raises :class:`~durable_workflow.errors.TimeoutCleanupNotSupported`
+        and nothing is started or signalled.
 
         ``request_id`` is the signal's command key (1-255 opaque,
         case-sensitive characters). When omitted the client generates
@@ -6110,6 +6152,7 @@ class Client:
             execution_timeout_seconds=execution_timeout_seconds, run_timeout_seconds=run_timeout_seconds,
             memo=memo, search_attributes=search_attributes, business_key=business_key, priority=priority,
             fairness_key=fairness_key, fairness_weight=fairness_weight,
+            timeout_cleanup_seconds=timeout_cleanup_seconds,
         )
         path = (
             f"/workflows/{_path_segment(workflow_id)}"
@@ -6122,6 +6165,7 @@ class Client:
                 protected_payload_slots=(("input",), ("signal_input",)),
             )
         except Exception as exc:
+            _requested_queue_refusal(exc, task_queue)
             failure = _command_request_failure(exc, command="signal-with-start", request_id=key)
             if failure is exc:
                 raise
@@ -6150,9 +6194,15 @@ class Client:
         priority: int | None = None,
         fairness_key: str | None = None,
         fairness_weight: int | None = None,
+        timeout_cleanup_seconds: int | None = None,
     ) -> dict[str, Any]:
         if closed_run_policy is not None and closed_run_policy not in _CLOSED_RUN_POLICIES:
             raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
+        _timeout_cleanup.validate_allowance(
+            timeout_cleanup_seconds,
+            execution_timeout_seconds=execution_timeout_seconds,
+            run_timeout_seconds=run_timeout_seconds,
+        )
         body: dict[str, Any] = {
             "workflow_type": workflow_type,
             "task_queue": task_queue,
@@ -6181,6 +6231,7 @@ class Client:
             "priority": priority,
             "fairness_key": fairness_key,
             "fairness_weight": fairness_weight,
+            "timeout_cleanup_seconds": timeout_cleanup_seconds,
         }
         body.update({field: value for field, value in optional.items() if value is not None})
         if search_attributes is not None:
@@ -6210,7 +6261,8 @@ class Client:
         Takes the options from :meth:`signal_with_start`. Save the returned
         record and send it with :meth:`send_prepared_command` so retries use
         the original request key, both inputs, and the same start options.
-        The prepared request includes timeouts only when you supply values.
+        The prepared request includes timeouts and ``timeout_cleanup_seconds``
+        only when you supply values.
         """
         if self._payload_protection is None:
             raise PayloadProtectionError("payload_protection_required")

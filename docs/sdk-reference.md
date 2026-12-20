@@ -143,6 +143,49 @@ ten-minute run limits, pass `execution_timeout_seconds=3600` and
 `run_timeout_seconds=600` explicitly. Sending a command prepared before the
 upgrade keeps its saved options.
 
+### Reserve cleanup time before a timeout
+
+`timeout_cleanup_seconds` on `start_workflow()`, `signal_with_start()` and
+`prepare_signal_with_start()` reserves the last part of a run's timeout for
+cleanup written in the workflow. When the execution or run timeout is that
+close, the Server raises `WorkflowTimeoutCleanupRequested` at the workflow's
+current call instead of closing the run at once. The workflow runs its cleanup
+under `ctx.cancellation_shield()` and re-raises, and the run still closes as
+timed out:
+
+```python
+from durable_workflow.errors import WorkflowTimeoutCleanupRequested
+
+
+@workflow.defn(name="orders.reserve")
+class ReserveOrder:
+    def run(self, ctx, order_id):
+        try:
+            yield ctx.schedule_activity("orders.reserve_stock", [order_id])
+        except WorkflowTimeoutCleanupRequested:
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("orders.release_stock", [order_id])
+            raise
+
+
+await client.start_workflow(
+    workflow_type="orders.reserve", task_queue="orders", workflow_id="order-42",
+    input=["order-42"], execution_timeout_seconds=600, timeout_cleanup_seconds=60,
+)
+```
+
+The allowance is 1 to 86,400 seconds, needs an execution or run timeout, and
+must be shorter than each one that is set. The client raises `ValueError` for
+anything else before it sends a request. A child gets its own allowance with
+`ctx.start_child_workflow(..., timeout_cleanup_seconds=...)`.
+
+Native Server admits the start only while a live worker on the queue
+advertises timeout cleanup, which a worker created with
+`capabilities=["cooperative_cancellation"]` does. Otherwise it starts nothing,
+and the client raises `TimeoutCleanupNotSupported` with the queue in
+`task_queue`. For a child, Native refuses the parent's workflow task
+completion instead.
+
 ## Inspect a run's activities (unreleased)
 
 Read a run's activities alongside its description, without parsing raw history:
