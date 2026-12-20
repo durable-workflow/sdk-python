@@ -1,0 +1,22 @@
+{
+  "description": "Unmodified response body of GET /api/workflows/{id}/runs/{run}/history/export (schema 2) for the continue-as-new successor run, from Native Server 3.71.0, captured after the run completed. Never regenerate or normalize this file in place.",
+  "server_version": "3.71.0",
+  "server_image": "docker.io/durableworkflow/server@sha256:aaf452efb1837c8b056da8e6e8993c00545ce5ddb59ad107764f45256261704b",
+  "database": "sqlite",
+  "workflow_type": "native-export.continued",
+  "workflow_input": [
+    "Ada"
+  ],
+  "successor_input": [
+    "Ada",
+    3
+  ],
+  "captured_at_utc": "2026-12-20T21:30:18Z",
+  "exports": {
+    "continued-successor-completed": {
+      "file_sha256": "6db91e4de3dd8cf115d8ff0660043ff85a61b31b324f95bb8e6985bfda3b6bbd",
+      "history_event_count": 5,
+      "schema_version": 2
+    }
+  }
+}

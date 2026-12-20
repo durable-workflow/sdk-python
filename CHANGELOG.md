@@ -23,6 +23,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches the PHP SDK's `workflowVersionUsage()` and the Go client's
   `WorkflowVersionUsage`.
 
+### Fixed
+
+- `Replayer.replay()` given a Native history export of a continue-as-new
+  successor now replays it with the run's arguments. Native records those
+  arguments only in the export's `payloads.arguments`, not on the
+  successor's `WorkflowStarted` event, so the replayer used to start the run
+  with no arguments: a workflow with required parameters failed with
+  `workflow_entry_arguments_mismatch`, and one with defaults could replay
+  down a different path. When `WorkflowStarted` carries no input, the
+  replayer now reads the export's arguments. A regression test replays an
+  unmodified Native 3.71.0 export of a successor run.
+
 ## [2.55.0]
 
 A parent can give a child workflow an explicit workflow ID
