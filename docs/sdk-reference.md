@@ -1757,6 +1757,34 @@ library separately when using a direct adapter.
 - **Worker interceptors**: Typed hooks around workflow tasks, activity calls, and query tasks for tracing, logging, and custom metrics
 - **Metrics hooks**: Pluggable counters and histograms, with an optional Prometheus adapter
 
+## Read the history budget
+
+`budget = yield ctx.history_budget()` returns a `HistoryBudget` with the
+Server's figures for the run when the current workflow task began:
+`event_count`, `size_bytes`, `fan_out`, `continue_as_new_recommended`,
+`pressure` (`"ok"`, `"approaching"` or `"continue_as_new_recommended"`) and
+`pressure_dimensions` (`"event_count"`, `"size_bytes"` or `"fan_out"`). Use it
+to continue as new before the history grows too large:
+
+```python
+@workflow.defn(name="orders.feed")
+class OrderFeed:
+    def run(self, ctx, cursor=None):
+        while True:
+            budget = yield ctx.history_budget()
+            if budget.continue_as_new_recommended:
+                return ctx.continue_as_new(cursor)
+            cursor = yield ctx.schedule_activity("orders.next_batch", [cursor])
+```
+
+The first run records each reading as a side effect, so replay returns the
+recorded figures rather than the history's current ones, and the branch the
+workflow took stays the same. A recorded side effect that isn't a budget
+reading fails replay with `history_budget_record_mismatch`. Without Server
+figures, `event_count` counts the history the worker received and the other
+figures are `None`. Native Server sends the figures on every workflow task.
+The PHP SDK records the same value with `WorkflowContext::historyBudget()`.
+
 ## Continue on the promoted build
 
 A continue-as-new successor inherits its predecessor's build by default.

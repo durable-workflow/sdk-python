@@ -3027,6 +3027,7 @@ class Worker:
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
                     service_operations_supported=self._service_operations_supported,
+                    history_budget_task=task,
                 )
                 if outcome.condition_wait_resolution_clock_wait_id is not None:
                     # Later passes on this claim keep the decision after it commits work.
