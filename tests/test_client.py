@@ -1652,9 +1652,35 @@ class TestNamespaces:
         assert result.external_payload_storage.driver == fixture["semantic_body"]["driver"]
         assert result.external_payload_storage.enabled is fixture["semantic_body"]["enabled"]
         assert result.external_payload_storage.threshold_bytes == fixture["semantic_body"]["threshold_bytes"]
-        assert result.external_payload_storage.config["disk"] == fixture["semantic_body"]["disk"]
-        assert result.external_payload_storage.config["bucket"] == fixture["semantic_body"]["bucket"]
-        assert result.external_payload_storage.prefix == fixture["semantic_body"]["prefix"]
+        assert dict(result.external_payload_storage.config) == {"uri": fixture["semantic_body"]["uri"]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "args", "reason"),
+        [
+            ("set_namespace_external_storage",
+             {"name": "billing", "driver": "s3", "config": {"bucket": "dw-payloads"}},
+             "development_external_storage_driver_unqualified"),
+            ("test_external_storage",
+             {"driver": "s3", "small_payload_bytes": 128, "large_payload_bytes": 1024},
+             "storage_driver_unavailable"),
+        ],
+    )
+    async def test_non_local_drivers_are_sent_as_given_and_native_refusals_are_typed(
+        self, client: Client, method: str, args: dict[str, Any], reason: str,
+    ) -> None:
+        resp = _mock_response(422, {"reason": reason, "message": reason})
+
+        with (
+            patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock,
+            pytest.raises(InvalidArgument, match=reason),
+        ):
+            await getattr(client, method)(**args)
+
+        sent = mock.call_args.kwargs["json"]
+        assert sent["driver"] == "s3"
+        if "config" in args:
+            assert sent["config"] == args["config"]
 
     @pytest.mark.asyncio
     async def test_set_namespace_external_storage_accepts_deprecated_namespace_alias(
@@ -1713,7 +1739,10 @@ class TestStorage:
         assert result.small_payload.bytes == fixture["semantic_body"]["small_payload_bytes"]
         assert result.large_payload is not None
         assert result.large_payload.bytes == fixture["semantic_body"]["large_payload_bytes"]
-        assert result.large_payload.reference_uri == fixture["semantic_body"]["large_payload_reference_uri"]
+        assert result.large_payload.reference_uri is None
+        assert result.large_payload.reference_identity_sha256 == (
+            fixture["semantic_body"]["large_payload_reference_identity_sha256"]
+        )
 
 
 class TestSystemMaintenance:

@@ -6,30 +6,20 @@
     "method": "PUT",
     "path": "/namespaces/billing/external-storage",
     "body": {
-      "driver": "s3",
+      "driver": "local",
       "enabled": true,
       "threshold_bytes": 2097152,
       "config": {
-        "disk": "external-payload-objects",
-        "bucket": "dw-payloads",
-        "prefix": "billing/",
-        "region": "us-east-1",
-        "endpoint": "https://s3.us-east-1.amazonaws.com",
-        "auth_profile": "billing-prod"
+        "uri": "file:///var/lib/durable-workflow/payloads/billing"
       }
     }
   },
   "cli": {
     "argv": {
       "name": "billing",
-      "driver": "s3",
+      "driver": "local",
       "--threshold-bytes": "2097152",
-      "--disk": "external-payload-objects",
-      "--bucket": "dw-payloads",
-      "--prefix": "billing/",
-      "--region": "us-east-1",
-      "--endpoint": "https://s3.us-east-1.amazonaws.com",
-      "--auth-profile": "billing-prod",
+      "--uri": "file:///var/lib/durable-workflow/payloads/billing",
       "--json": true
     }
   },
@@ -37,43 +27,31 @@
     "method": "set_namespace_external_storage",
     "args": {
       "name": "billing",
-      "driver": "s3",
+      "driver": "local",
       "enabled": true,
       "threshold_bytes": 2097152,
       "config": {
-        "disk": "external-payload-objects",
-        "bucket": "dw-payloads",
-        "prefix": "billing/",
-        "region": "us-east-1",
-        "endpoint": "https://s3.us-east-1.amazonaws.com",
-        "auth_profile": "billing-prod"
+        "uri": "file:///var/lib/durable-workflow/payloads/billing"
       }
     }
   },
   "response_body": {
     "name": "billing",
     "external_payload_storage": {
-      "driver": "s3",
+      "driver": "local",
       "enabled": true,
       "threshold_bytes": 2097152,
       "config": {
-        "disk": "external-payload-objects",
-        "bucket": "dw-payloads",
-        "prefix": "billing/",
-        "region": "us-east-1",
-        "endpoint": "https://s3.us-east-1.amazonaws.com",
-        "auth_profile": "billing-prod"
+        "uri": "file:///var/lib/durable-workflow/payloads/billing"
       }
     },
     "updated_at": "2026-04-22T15:25:00Z"
   },
   "semantic_body": {
     "namespace": "billing",
-    "driver": "s3",
+    "driver": "local",
     "enabled": true,
     "threshold_bytes": 2097152,
-    "disk": "external-payload-objects",
-    "bucket": "dw-payloads",
-    "prefix": "billing/"
+    "uri": "file:///var/lib/durable-workflow/payloads/billing"
   }
 }
