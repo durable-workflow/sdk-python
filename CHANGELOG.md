@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.55.0]
+
+A parent can give a child workflow an explicit workflow ID
+([sdk-python#600](https://github.com/durable-workflow/sdk-python/issues/600)),
+and the storage fixtures and docs follow Native's `local`-only storage policy
+([sdk-python#602](https://github.com/durable-workflow/sdk-python/issues/602)).
+Histories that 2.54.2 wrote replay unchanged.
+
 ### Added
 
 - `WorkflowContext.start_child_workflow(..., workflow_id=...)` and the
