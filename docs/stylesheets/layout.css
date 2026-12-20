@@ -232,6 +232,12 @@
 }
 
 /* One Identity: shared chrome and Python documentation components. */
+:root {
+  /* Height of the single header bar. Material positions the sticky sidebars
+     from the measured header; anchors use this value. */
+  --dw-header-height: 72px;
+}
+
 :root, [data-md-color-scheme="default"], [data-md-color-scheme="slate"] {
   --md-text-font: var(--dw-font-body);
   --md-code-font: var(--dw-font-mono);
@@ -281,7 +287,11 @@ body {
   font-family: var(--dw-font-display);
   font-weight: 600;
   letter-spacing: -.03em;
-  scroll-margin-top: 150px;
+}
+
+/* Land linked headings and API entries just below the header bar. */
+.md-typeset :target {
+  --md-scroll-margin: calc(var(--dw-header-height) + 16px);
 }
 
 .md-typeset a {
@@ -306,9 +316,30 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
 .dw-global-bar {
   display: flex;
   align-items: center;
-  gap: 32px;
-  min-height: 76px;
-  padding: 12px 24px;
+  justify-content: space-between;
+  gap: 16px;
+  height: var(--dw-header-height);
+  padding: 0 24px;
+}
+
+.dw-global-start {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dw-header .md-header__button {
+  flex-shrink: 0;
+  width: 40px;
+  height: 44px;
+  padding: 10px 8px;
+  margin: 0;
+  color: var(--dw-ink-2);
+}
+
+.dw-global-start > .md-header__button[for="__drawer"] {
+  margin-inline-start: -8px;
 }
 
 .dw-brand {
@@ -351,12 +382,37 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
   font: 500 13px var(--dw-font-mono);
 }
 
+.dw-channel-label {
+  flex-shrink: 0;
+  margin-inline-start: -4px;
+  color: var(--dw-muted);
+  font: 400 11px var(--dw-font-mono);
+  white-space: nowrap;
+}
+
+.dw-channel-label__separator {
+  margin-inline-end: 6px;
+}
+
+.dw-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .dw-global-nav {
   display: flex;
   align-items: center;
-  flex: 1;
   gap: 24px;
+  margin-inline-start: 24px;
   font-size: 14px;
+  white-space: nowrap;
 }
 
 .dw-global-nav > a, .dw-sdk-switcher summary {
@@ -417,57 +473,173 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
 .dw-global-actions {
   display: flex;
   align-items: center;
-  gap: 20px;
+  flex-shrink: 0;
+  gap: 4px;
   font-size: 14px;
+  white-space: nowrap;
 }
 
 .dw-github-link {
+  margin-inline: 12px 8px;
   color: var(--dw-ink-2);
 }
 
-.dw-docs-toolbar {
-  padding: 0 20px;
-  min-height: 48px;
-  border-block: 1px solid var(--dw-line);
-  gap: 12px;
+.dw-global-actions .dw-button {
+  min-height: 40px;
+  padding: 0 16px;
+  font-size: 14px;
 }
 
-.dw-docs-toolbar__title {
-  font-size: 13px;
-  color: var(--dw-ink-2);
-}
-
-.dw-channel-label {
-  font: 400 11px var(--dw-font-mono);
-  color: var(--dw-muted);
-}
-
-.dw-docs-toolbar__controls {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-}
-
-.dw-docs-toolbar .md-header__button {
-  width: 40px;
-  height: 44px;
-  padding: 10px;
-  margin: 0;
-  color: var(--dw-ink-2);
-}
-
-.dw-docs-toolbar .md-search__form {
+.dw-header .md-search__form {
   background: var(--dw-paper);
   border: 1px solid var(--dw-line);
   color: var(--dw-ink);
 }
 
-.dw-docs-toolbar .md-search__input {
+.dw-header .md-search__input {
   color: var(--dw-ink);
 }
 
-.dw-docs-toolbar .md-search__input::placeholder {
+.dw-header .md-search__input::placeholder {
   color: var(--dw-muted);
+}
+
+.dw-header .md-search__form .md-search__icon {
+  color: var(--dw-muted);
+}
+
+/* The inline search keeps its place in the bar and opens over the brand. */
+@media screen and (min-width: 60em) {
+  .dw-header .md-search {
+    position: relative;
+    width: 11rem;
+    height: 40px;
+    padding: 0;
+    margin-inline-end: 4px;
+  }
+  .dw-header .md-search__inner {
+    position: absolute;
+    top: 2px;
+    right: 0;
+    width: 11rem;
+    padding: 0;
+  }
+}
+
+/* Global navigation that the narrow header leaves to the drawer. */
+.dw-drawer-global {
+  display: none;
+  margin-inline: -0.2rem;
+  padding: 12px 0 8px;
+  background: var(--dw-surface);
+  color: var(--dw-ink-2);
+  border-bottom: 1px solid var(--dw-line);
+  font-size: 14px;
+  white-space: normal;
+}
+
+.dw-drawer-global__channel, .dw-drawer-global__heading {
+  margin: 0;
+  padding: 4px 16px;
+  color: var(--dw-muted);
+  font: 400 11px var(--dw-font-mono);
+}
+
+.dw-drawer-global__heading {
+  margin-top: 8px;
+}
+
+.dw-drawer-global__sdks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dw-drawer-global__link {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 16px;
+  color: var(--dw-ink-2);
+}
+
+.dw-drawer-global__link:hover, .dw-drawer-global__link[aria-current] {
+  color: var(--dw-action);
+}
+
+/* Below 1220px the repository link is also in the drawer. */
+@media (max-width: 1100px) {
+  .dw-global-bar {
+    padding: 0 20px;
+  }
+  .dw-github-link {
+    display: none;
+  }
+  .dw-global-nav {
+    margin-inline-start: 16px;
+  }
+}
+
+@media screen and (min-width: 60em) and (max-width: 1100px) {
+  .dw-header .md-search, .dw-header .md-search__inner {
+    width: 9rem;
+  }
+}
+
+@media (max-width: 840px) {
+  .dw-global-nav {
+    display: none;
+  }
+  .dw-drawer-global {
+    display: block;
+  }
+}
+
+@media (max-width: 760px) {
+  :root {
+    --dw-header-height: 60px;
+  }
+  .dw-global-bar {
+    gap: 8px;
+    padding: 0 16px;
+  }
+}
+
+@media (max-width: 600px) {
+  .dw-brand__name, .dw-brand__slash {
+    display: none;
+  }
+}
+
+@media (max-width: 460px) {
+  .dw-channel-label {
+    display: none;
+  }
+}
+
+@media (max-width: 370px) {
+  .dw-global-bar {
+    gap: 4px;
+    padding: 0 12px;
+  }
+  .dw-header .md-header__button {
+    width: 36px;
+    padding-inline: 6px;
+  }
+  .dw-global-start > .md-header__button[for="__drawer"] {
+    margin-inline-start: -6px;
+  }
+  .dw-header .dw-brand {
+    gap: 5px;
+  }
+  .dw-header .dw-brand__mark {
+    width: 24px;
+    height: 24px;
+  }
+  .dw-header .dw-global-actions .dw-button {
+    padding: 0 10px;
+  }
 }
 
 .md-sidebar {
@@ -894,17 +1066,6 @@ body:has(.dw-landing) .md-content__inner {
   .dw-role-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .dw-global-bar {
-    flex-wrap: wrap;
-    gap: 8px 24px;
-  }
-  .dw-global-nav {
-    order: 3;
-    flex-basis: 100%;
-  }
-  .dw-global-actions {
-    margin-left: auto;
-  }
   .dw-hero {
     grid-template-columns: minmax(0, 1fr) minmax(300px, .8fr);
     gap: 32px;
@@ -919,10 +1080,6 @@ body:has(.dw-landing) .md-content__inner {
     inset-inline-start: auto;
     inset-inline-end: 0;
   }
-  .dw-global-bar {
-    padding: 12px 20px 0;
-    gap: 4px 12px;
-  }
   .dw-brand {
     gap: 7px;
   }
@@ -930,37 +1087,16 @@ body:has(.dw-landing) .md-content__inner {
     font-size: 14px;
   }
   .dw-brand__surface {
-    font-size: 11px;
+    font-size: 12px;
   }
   .dw-brand__mark {
     width: 26px;
     height: 26px;
   }
-  .dw-global-actions {
-    gap: 0;
-  }
   .dw-global-actions .dw-button {
-    display: inline-flex;
+    min-height: 36px;
     font-size: 13px;
     padding: 0 12px;
-  }
-  .dw-github-link {
-    display: none;
-  }
-  .dw-global-nav {
-    gap: 22px;
-    font-size: 13px;
-    justify-content: space-between;
-  }
-  .dw-docs-toolbar {
-    padding: 0 12px;
-    gap: 8px;
-  }
-  .dw-docs-toolbar__title {
-    font-size: 12px;
-  }
-  .dw-channel-label {
-    font-size: 10px;
   }
   body:has(.dw-landing) .md-content__inner {
     margin: 0 20px;
@@ -1023,24 +1159,6 @@ body:has(.dw-landing) .md-content__inner {
 }
 
 @media (max-width: 370px) {
-  .dw-global-bar {
-    padding-inline: 16px;
-  }
-  .dw-brand__name {
-    font-size: 13px;
-  }
-  .dw-brand {
-    gap: 5px;
-  }
-  .dw-github-link {
-    font-size: 11px;
-  }
-  .dw-docs-toolbar__title {
-    font-size: 11px;
-  }
-  .dw-channel-label {
-    display: none;
-  }
   .dw-role-grid {
     grid-template-columns: 1fr;
   }

@@ -211,6 +211,7 @@
       if (
         !desktopLayout.matches
         && document.activeElement instanceof HTMLElement
+        && document.activeElement !== document.body
         && !isReachablyRendered(document.activeElement)
       ) {
         openControl.focus({ preventScroll: true });
