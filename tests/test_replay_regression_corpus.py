@@ -65,6 +65,7 @@ from tests.business_clock_workflows import (
 )
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
+from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.integration.test_cancellation_scope_abandon import ABANDON as SCOPE_ABANDON
 from tests.integration.test_cancellation_scope_abandon import ScopeAbandonWorkflow
 from tests.integration.test_cancellation_scope_update import UPDATE as SCOPE_UPDATE
@@ -541,6 +542,7 @@ WORKFLOWS = [
     EmptyGroupEntryWorkflow,
     PendingFinally,
     BlankFailureWorkflow,
+    NativeHistoryBudgetLoop,
     ProvisionalActivityArgumentsWorkflow,
     IdentityAcrossReplay,
     IdentityContinueAsNew,
@@ -706,6 +708,46 @@ def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     )
     cold_documents = _command_documents(cold.commands)
     assert [command["result"] for command in cold_documents] == [command["result"] for command in commands]
+    _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+    return commands
+
+
+HISTORY_BUDGET_TASK_FIELDS = (
+    "total_history_events", "last_history_sequence", "history_size_bytes", "history_fan_out",
+    "continue_as_new_recommended", "history_budget_pressure", "history_budget_pressure_dimensions",
+)
+
+
+def _execute_history_budget_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:
+    """Replay a Native history on a worker claim that carries the task's history budget figures.
+
+    Recorded readings replay from history; a new one records the claim's
+    figures (sdk-python#599).
+    """
+    workflow_doc = fixture["workflow"]
+    workflow_cls = WORKFLOW_TYPES[workflow_doc["type"]]
+    task_doc = workflow_doc["task"]
+    figures = {field: task_doc[field] for field in HISTORY_BUDGET_TASK_FIELDS if field in task_doc}
+
+    async def claim() -> list[dict[str, Any]]:
+        worker = Worker(AsyncMock(spec=Client), task_queue="regression-corpus", workflows=[workflow_cls])
+        commands = await worker._run_workflow_task({
+            "task_id": "workflow-task", "workflow_type": workflow_doc["type"], "workflow_task_attempt": 1,
+            "workflow_id": task_doc["workflow_id"], "run_id": task_doc["run_id"],
+            "history_events": deepcopy(fixture["history"]), "payload_codec": workflow_doc["payload_codec"],
+            "arguments": serializer.envelope(workflow_doc["input"], codec=workflow_doc["payload_codec"]),
+            **figures,
+        })
+        assert commands is not None
+        decoded = _decode_envelopes(commands)
+        assert isinstance(decoded, list)
+        for command in decoded:
+            # A side effect's result travels as a bare blob in the command's codec.
+            if command.get("type") == "record_side_effect" and isinstance(command.get("result"), str):
+                command["result"] = serializer.decode(command["result"], codec=workflow_doc["payload_codec"])
+        return decoded
+
+    commands = asyncio.run(claim())
     _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
     return commands
 
@@ -1210,6 +1252,8 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
 
     if fixture.get("live_worker_claim") is True:
         return _execute_live_worker_claim(fixture)
+    if fixture.get("history_budget_claim") is True:
+        return _execute_history_budget_claim(fixture)
 
     tracked = fixture.get("tracked_claim")
     if isinstance(tracked, dict):

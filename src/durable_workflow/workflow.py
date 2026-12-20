@@ -1324,6 +1324,116 @@ class RecordSideEffect:
         return command
 
 
+HISTORY_BUDGET_RECORD_TYPE = "durable-workflow.history-budget"
+_HISTORY_BUDGET_PRESSURES = ("ok", "approaching", "continue_as_new_recommended")
+_HISTORY_BUDGET_DIMENSIONS = ("event_count", "size_bytes", "fan_out")
+_HISTORY_BUDGET_FIELDS = frozenset({
+    "type", "event_count", "size_bytes", "fan_out", "continue_as_new_recommended", "pressure",
+    "pressure_dimensions",
+})
+
+
+def _budget_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+@dataclass(frozen=True)
+class HistoryBudget:
+    """The Server's history budget for a run, as :meth:`WorkflowContext.history_budget` recorded it.
+
+    The figures describe the run's history when the workflow task that first
+    made the reading began: ``event_count`` events, ``size_bytes`` of history
+    and ``fan_out`` open children and other fan-out. ``pressure`` is ``"ok"``,
+    ``"approaching"`` (at or past a warning threshold) or
+    ``"continue_as_new_recommended"`` (at or past a hard threshold), and
+    ``pressure_dimensions`` names the dimensions that caused it:
+    ``"event_count"``, ``"size_bytes"`` or ``"fan_out"``. A Server that sends
+    no budget leaves ``size_bytes``, ``fan_out`` and ``pressure`` ``None``,
+    ``continue_as_new_recommended`` false, and counts the history the worker
+    received. The PHP SDK's ``HistoryBudget`` records the same value.
+    """
+
+    event_count: int
+    size_bytes: int | None = None
+    fan_out: int | None = None
+    continue_as_new_recommended: bool = False
+    pressure: str | None = None
+    pressure_dimensions: tuple[str, ...] = ()
+
+    @classmethod
+    def _from_task(cls, task: Mapping[str, Any], history: Sequence[Mapping[str, Any]]) -> HistoryBudget:
+        """Read a workflow task's figures; missing or malformed ones fall back to the received history.
+
+        Native sends ``total_history_events``, ``history_size_bytes``,
+        ``history_fan_out``, ``continue_as_new_recommended``,
+        ``history_budget_pressure`` and ``history_budget_pressure_dimensions``.
+        """
+        recorded_total = task.get("total_history_events")
+        count = _budget_count(recorded_total if recorded_total is not None else task.get("last_history_sequence"))
+        if count is None:
+            count = len(history)
+            for event in history:
+                sequence = _budget_count(event.get("sequence"))
+                if sequence is not None and sequence > count:
+                    count = sequence
+        pressure = task.get("history_budget_pressure")
+        dimensions = task.get("history_budget_pressure_dimensions")
+        return cls(
+            event_count=count,
+            size_bytes=_budget_count(task.get("history_size_bytes")),
+            fan_out=_budget_count(task.get("history_fan_out")),
+            continue_as_new_recommended=task.get("continue_as_new_recommended") is True,
+            pressure=pressure if pressure in _HISTORY_BUDGET_PRESSURES else None,
+            pressure_dimensions=tuple(
+                dimension for dimension in dimensions if dimension in _HISTORY_BUDGET_DIMENSIONS
+            ) if isinstance(dimensions, list | tuple) else (),
+        )
+
+    def _to_record(self) -> dict[str, Any]:
+        """The value recorded in history, the same shape every SDK records."""
+        return {
+            "type": HISTORY_BUDGET_RECORD_TYPE,
+            "event_count": self.event_count,
+            "size_bytes": self.size_bytes,
+            "fan_out": self.fan_out,
+            "continue_as_new_recommended": self.continue_as_new_recommended,
+            "pressure": self.pressure,
+            "pressure_dimensions": list(self.pressure_dimensions),
+        }
+
+    @classmethod
+    def _from_record(cls, record: object) -> HistoryBudget | None:
+        """Read a recorded value back, or ``None`` when a budget reading never records it."""
+        if not isinstance(record, Mapping) or set(record) != _HISTORY_BUDGET_FIELDS:
+            return None
+        event_count = _budget_count(record["event_count"])
+        dimensions = record["pressure_dimensions"]
+        if (
+            record["type"] != HISTORY_BUDGET_RECORD_TYPE or event_count is None
+            or not all(record[key] is None or _budget_count(record[key]) is not None
+                       for key in ("size_bytes", "fan_out"))
+            or not isinstance(record["continue_as_new_recommended"], bool)
+            or not (record["pressure"] is None or record["pressure"] in _HISTORY_BUDGET_PRESSURES)
+            or not isinstance(dimensions, list)
+            or not all(dimension in _HISTORY_BUDGET_DIMENSIONS for dimension in dimensions)
+        ):
+            return None
+        return cls(
+            event_count=event_count, size_bytes=record["size_bytes"], fan_out=record["fan_out"],
+            continue_as_new_recommended=record["continue_as_new_recommended"], pressure=record["pressure"],
+            pressure_dimensions=tuple(dimensions),
+        )
+
+
+@dataclass
+class RecordHistoryBudget(RecordSideEffect):
+    """A side effect that records the run's :class:`HistoryBudget`.
+
+    It travels and replays as an ordinary ``record_side_effect`` command;
+    yielding it returns a :class:`HistoryBudget` instead of the raw record.
+    """
+
+
 _REQUESTED_CHILD_ID = "requested_child_id"
 _CHILD_WORKFLOW_ID_MAX_LENGTH = 128
 _CHILD_WORKFLOW_ID_CHARACTERS = frozenset(
@@ -2816,6 +2926,8 @@ class WorkflowContext:
             [], workflow_id, run_id, sequence_claim=_workflow_sequence,
         )
         self._workflow_command_id = workflow_command_id or run_id or workflow_id
+        # The workflow task's history budget figures (sdk-python#599).
+        self._task_history_budget: HistoryBudget | None = None
         self._cancel_requested = bool(cancel_requested)
         self._cancellation_request_id: str | None = None
         self._cancellation_context: CancellationContext | ScopedCancellationContext | None = None
@@ -3330,6 +3442,32 @@ class WorkflowContext:
 
     def side_effect(self, fn: Callable[[], Any]) -> RecordSideEffect:
         return RecordSideEffect(result=None, _effect=fn)
+
+    def history_budget(self) -> RecordHistoryBudget:
+        """Yield a replay-safe reading of the run's history budget.
+
+        ``budget = yield ctx.history_budget()`` returns a
+        :class:`HistoryBudget`: the Server's event count, history size,
+        fan-out and pressure for the run when the current workflow task
+        began. The first run records the reading as a side effect, so replay
+        returns the same figures instead of the history's current ones, and
+        the workflow can branch on it, for example to continue as new::
+
+            budget = yield ctx.history_budget()
+            if budget.continue_as_new_recommended:
+                return ctx.continue_as_new(state)
+
+        Each call records its own reading. Replay that finds another side
+        effect at this position, or a record that isn't a budget reading,
+        raises :class:`~durable_workflow.errors.NonDeterministicReplayError`
+        with ``history_budget_record_mismatch``. Without Server figures, such
+        as in offline replay that authors a new reading or a Server that sends
+        none, ``event_count`` counts the history the worker received and the
+        other figures are ``None``. It records the same value as the PHP
+        SDK's ``WorkflowContext::historyBudget()``.
+        """
+        budget = self._task_history_budget or HistoryBudget._from_task({}, ())
+        return RecordHistoryBudget(result=None, _effect=budget._to_record)
 
     def append_workflow_stream(
         self,
@@ -4656,6 +4794,20 @@ def _decode_receiver_args(
         ) from exc
 
 
+def _recorded_history_budget(value: object, recorded_steps: Sequence[Any], cursor: int) -> HistoryBudget:
+    """The budget a recorded side effect holds, or a replay fault naming its position."""
+    budget = HistoryBudget._from_record(value)
+    if budget is not None:
+        return budget
+    step = recorded_steps[cursor] if cursor < len(recorded_steps) else None
+    raise NonDeterministicReplayError(
+        step.workflow_sequence if step is not None else 0, "history budget reading",
+        list(step.event_types) if step is not None else ["SideEffectRecorded"],
+        detail="history_budget_record_mismatch: the recorded side effect is not a history budget reading.",
+        reason="history_budget_record_mismatch",
+    )
+
+
 def replay(
     workflow_cls: type,
     history_events: Iterable[dict[str, Any]],
@@ -4688,6 +4840,7 @@ def replay(
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
+    history_budget_task: Mapping[str, Any] | None = None,
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -4718,6 +4871,11 @@ def replay(
     :class:`~durable_workflow.errors.ServiceOperationsUnavailable` at its yield
     instead of authoring a command the Server would refuse (sdk-python#517).
     Offline replay keeps the default.
+
+    ``history_budget_task`` is the workflow task whose history budget figures
+    a new :meth:`WorkflowContext.history_budget` reading records. Without it,
+    a new reading counts ``history_events``. Recorded readings always replay
+    from history.
     """
     return _replay_state(
         workflow_cls,
@@ -4750,6 +4908,7 @@ def replay(
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
         service_operations_supported=service_operations_supported,
+        history_budget_task=history_budget_task,
     ).outcome
 
 
@@ -6534,6 +6693,7 @@ def _replay_state(
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
+    history_budget_task: Mapping[str, Any] | None = None,
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -6914,6 +7074,7 @@ def _replay_state(
         cancellation_scope_capability if allow_cancellation_scope_authoring else None
     )
     ctx._schedule_origin = _schedule_origin(events)
+    ctx._task_history_budget = HistoryBudget._from_task(history_budget_task or {}, events)
     if tracked_turns is not None:
         ctx._behavior_flag = tracked_turns.behavior_flag
     ctx._business_clock = replay_clock.BusinessReplayClock(
@@ -10620,6 +10781,8 @@ def _replay_state(
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     next_value = resolved_results[result_cursor]
+                    if isinstance(cmd, RecordHistoryBudget):
+                        next_value = _recorded_history_budget(next_value, recorded_steps, result_cursor)
                     result_cursor += 1
                     continue
                 _set_replaying(False)
@@ -10642,6 +10805,8 @@ def _replay_state(
                     cmd._effect = None
                 pending.append(cmd)
                 next_value = cmd.result
+                if isinstance(cmd, RecordHistoryBudget):
+                    next_value = HistoryBudget._from_record(cmd.result)
                 continue
             if isinstance(cmd, RequestScopeCancellation):
                 if not allow_cancellation_scope_authoring:

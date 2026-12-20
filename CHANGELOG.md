@@ -22,7 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or doesn't hold together raises the new `InvalidVersionUsageResponse`. It
   matches the PHP SDK's `workflowVersionUsage()` and the Go client's
   `WorkflowVersionUsage`.
-
 - `Client.start_workflow()`, `signal_with_start()` and
   `prepare_signal_with_start()` (async and sync) take
   `timeout_cleanup_seconds`, which reserves the last part of a run's timeout
@@ -40,6 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own allowance on the `start_child_workflow` command, checked against
   the child's own timeouts. Native doesn't record it on
   `ChildWorkflowScheduled`, so replay doesn't compare it.
+- `WorkflowContext.history_budget()` yields a replay-safe reading of the
+  Server's history budget for the run
+  ([#599](https://github.com/durable-workflow/sdk-python/issues/599)):
+  `budget = yield ctx.history_budget()` returns the new `HistoryBudget`, with
+  `event_count`, `size_bytes`, `fan_out`, `continue_as_new_recommended`,
+  `pressure` and `pressure_dimensions` from the workflow task that first made
+  the reading. The first run records it as a side effect of type
+  `durable-workflow.history-budget`, the same record the PHP SDK writes since
+  3.63.0, and replay returns the recorded figures. A recorded side effect that
+  isn't a budget reading fails replay with `NonDeterministicReplayError`
+  reason `history_budget_record_mismatch`. Without Server figures,
+  `event_count` counts the received history. `replay()` takes
+  `history_budget_task`, which the worker passes for each claim.
 
 ### Fixed
 

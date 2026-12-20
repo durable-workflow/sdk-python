@@ -1,0 +1,285 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "python-native-history-budget-successor",
+  "description": "The successor reads its own budget once and returns every reading.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "history_budget_claim": true,
+  "workflow": {
+    "type": "tests.native-history-budget",
+    "input": [
+      [
+        {
+          "event_count": 2,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 5,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 8,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 11,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 14,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 17,
+          "pressure": "ok",
+          "recommended": false,
+          "dimensions": []
+        },
+        {
+          "event_count": 20,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 23,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 26,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 29,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 32,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 35,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 38,
+          "pressure": "approaching",
+          "recommended": false,
+          "dimensions": [
+            "event_count"
+          ]
+        },
+        {
+          "event_count": 41,
+          "pressure": "continue_as_new_recommended",
+          "recommended": true,
+          "dimensions": [
+            "event_count"
+          ]
+        }
+      ]
+    ],
+    "payload_codec": "avro",
+    "task": {
+      "workflow_id": "history-budget-d3ce31e8e0",
+      "run_id": "01MAANZG9ND4F3A7EVCMAWYJR8",
+      "total_history_events": 1,
+      "last_history_sequence": 1,
+      "history_size_bytes": 513,
+      "history_fan_out": 0,
+      "continue_as_new_recommended": false,
+      "history_budget_pressure": "ok",
+      "history_budget_pressure_dimensions": []
+    },
+    "recorded_by": "durable-workflow/server 3.71.0 (docker.io/durableworkflow/server@sha256:aaf452ef\u2026, DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD=40, DW_V2_HISTORY_EVENT_WARNING_THRESHOLD=20), Python worker claim figures and history export, tests/integration/test_history_budget.py, sdk-python#599"
+  },
+  "history": [
+    {
+      "id": "01MAANZG9PXWAQ00YRBDAJQJ8K",
+      "sequence": 1,
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_class": "tests.native-history-budget",
+        "workflow_type": "tests.native-history-budget",
+        "workflow_instance_id": "history-budget-d3ce31e8e0",
+        "workflow_run_id": "01MAANZG9ND4F3A7EVCMAWYJR8",
+        "build_transition": {
+          "from_compatibility": null,
+          "to_compatibility": null,
+          "resolution": "inherited"
+        },
+        "continued_from_run_id": "01MAANYWCDG3NHQCFCK845NDZF",
+        "workflow_link_id": "01MAANZG9ND4F3A7EVCMAWYJR9",
+        "child_call_id": null,
+        "parent_workflow_instance_id": null,
+        "parent_workflow_run_id": null,
+        "parent_sequence": null
+      },
+      "recorded_at": "2026-12-20T21:33:30.294000Z",
+      "workflow_task_id": null,
+      "workflow_command_id": null
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "record_side_effect",
+        "result": {
+          "type": "durable-workflow.history-budget",
+          "event_count": 1,
+          "size_bytes": 513,
+          "fan_out": 0,
+          "continue_as_new_recommended": false,
+          "pressure": "ok",
+          "pressure_dimensions": []
+        }
+      },
+      {
+        "type": "complete_workflow",
+        "result": [
+          {
+            "event_count": 2,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 5,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 8,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 11,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 14,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 17,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          },
+          {
+            "event_count": 20,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 23,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 26,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 29,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 32,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 35,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 38,
+            "pressure": "approaching",
+            "recommended": false,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 41,
+            "pressure": "continue_as_new_recommended",
+            "recommended": true,
+            "dimensions": [
+              "event_count"
+            ]
+          },
+          {
+            "event_count": 1,
+            "pressure": "ok",
+            "recommended": false,
+            "dimensions": []
+          }
+        ]
+      }
+    ]
+  }
+}
