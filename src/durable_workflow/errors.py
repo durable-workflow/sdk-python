@@ -801,6 +801,38 @@ class InvalidVersionUsageResponse(DurableWorkflowError):
     """
 
 
+class TimeoutCleanupNotSupported(ServerError):
+    """No live worker on the task queue advertises timeout cleanup; nothing was started.
+
+    Native Server refuses a start, a signal-with-start or a child start that
+    sets ``timeout_cleanup_seconds`` with HTTP 422
+    ``timeout_cleanup_not_supported`` until a worker that delivers cooperative
+    cancellation polls the queue (Python workers with cooperative cancellation enabled do from 2.24.0). The refusal
+    is atomic, so the same call can be sent again once such a worker runs.
+    :attr:`task_queue` names the queue, from the Server's answer or else the
+    one the caller asked for; :attr:`status` and :attr:`body` keep the
+    response.
+    """
+
+    reason_code = "timeout_cleanup_not_supported"
+
+    def __init__(self, status: int, body: object, *, task_queue: str | None = None) -> None:
+        super().__init__(status, body)
+        answered = body.get("task_queue") if isinstance(body, dict) else None
+        message = body.get("message") if isinstance(body, dict) else None
+        self.task_queue: str | None = answered if isinstance(answered, str) and answered else task_queue
+        self.message: str = (
+            message if isinstance(message, str) and message
+            else f"no live worker on task queue {self.task_queue!r} advertises timeout cleanup"
+        )
+
+    def __str__(self) -> str:
+        return (
+            f"timeout_cleanup_not_supported: no live worker on task queue {self.task_queue!r} "
+            "advertises timeout cleanup; nothing was started"
+        )
+
+
 class ScheduleListError(ServerError):
     """A schedule visibility filter or continuation cursor was refused.
 
@@ -1955,6 +1987,11 @@ def _raise_for_status(
         "update_validation_worker_failed",
         "stale_update_validation_completion",
     }
+
+    if status == 422 and reason == TimeoutCleanupNotSupported.reason_code:
+        # Checked before signal-with-start's refusals, so every start path
+        # that asked for an allowance raises the same type (sdk-python#599).
+        raise TimeoutCleanupNotSupported(status, body)
 
     if (
         operation == "signal_with_start"

@@ -23,6 +23,8 @@ _ATOMIC_FIELDS = _FIELDS | {"start", "signal_input"}
 _START_FIELDS = frozenset({
     "workflow_type", "task_queue", "execution_timeout_seconds", "run_timeout_seconds", "duplicate_policy",
     "closed_run_policy", "memo", "search_attributes", "business_key", "priority", "fairness_key", "fairness_weight",
+    # Written from 2.56.0 when a start reserves cleanup time (sdk-python#599).
+    "timeout_cleanup_seconds",
 })
 
 

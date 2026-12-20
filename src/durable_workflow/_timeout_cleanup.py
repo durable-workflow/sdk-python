@@ -27,6 +27,43 @@ MINIMUM_PROTOCOL_VERSION = "1.20"
 VERSION = 1
 
 
+MAX_ALLOWANCE_SECONDS = 86_400
+"""The longest cleanup allowance native Server accepts, one day."""
+
+REFUSAL = "timeout_cleanup_not_supported"
+"""Native's 422 reason when no live worker on the queue advertises timeout cleanup."""
+
+
+def validate_allowance(
+    allowance: object,
+    *,
+    execution_timeout_seconds: int | None,
+    run_timeout_seconds: int | None,
+    subject: str = "timeout_cleanup_seconds",
+) -> None:
+    """Apply native Server's start rule for a cleanup allowance (sdk-python#599).
+
+    ``None`` asks for no allowance. Otherwise it is a whole number of seconds
+    from 1 to :data:`MAX_ALLOWANCE_SECONDS`, the start must set an execution or
+    run timeout to reserve the time from, and it must be shorter than each
+    timeout that is set (Native 3.71.0 ``timeout_cleanup::admission_error``).
+    Raises :class:`ValueError` before anything is sent.
+    """
+    if allowance is None:
+        return
+    if isinstance(allowance, bool) or not isinstance(allowance, int) or not 1 <= allowance <= MAX_ALLOWANCE_SECONDS:
+        raise ValueError(
+            f"{subject} must be a whole number of seconds from 1 to {MAX_ALLOWANCE_SECONDS}, got {allowance!r}"
+        )
+    if execution_timeout_seconds is None and run_timeout_seconds is None:
+        raise ValueError(f"{subject} needs an execution or run timeout to reserve time from")
+    for kind, timeout in (("execution", execution_timeout_seconds), ("run", run_timeout_seconds)):
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and allowance >= timeout:
+            raise ValueError(
+                f"{subject} ({allowance}s) must be shorter than the {kind} timeout ({timeout}s)"
+            )
+
+
 def manifest_entry() -> dict[str, Any]:
     """The registration ``capability_manifest`` entry native Server admits."""
     return {"supported": True, "minimum_protocol_version": MINIMUM_PROTOCOL_VERSION, "version": VERSION}

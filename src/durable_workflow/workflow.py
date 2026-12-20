@@ -1363,7 +1363,8 @@ class StartChildWorkflow:
     ``run_timeout_seconds`` limits one child run. These budgets are durable
     server-side workflow budgets and are separate from client HTTP timeouts.
     ``workflow_id`` names the child instead of letting the Server assign an
-    ID; see :meth:`WorkflowContext.start_child_workflow`.
+    ID, and ``timeout_cleanup_seconds`` reserves cleanup time before the
+    child's own timeouts; see :meth:`WorkflowContext.start_child_workflow`.
     """
 
     workflow_type: str
@@ -1377,6 +1378,8 @@ class StartChildWorkflow:
     # Opt-in local decoding of the child's result; never sent or compared.
     result_type: Any = field(default=None, repr=False, compare=False)
     workflow_id: str | None = None
+    # Not recorded on ChildWorkflowScheduled, so replay doesn't compare it.
+    timeout_cleanup_seconds: int | None = None
     _cancellation_scope_id: str = field(
         default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
     )
@@ -1397,6 +1400,15 @@ class StartChildWorkflow:
             "cancellation_policy": self.cancellation_policy,
         })
         _validate_child_workflow_id(self.workflow_id)
+        self._validate_timeout_cleanup()
+
+    def _validate_timeout_cleanup(self) -> None:
+        _timeout_cleanup.validate_allowance(
+            self.timeout_cleanup_seconds,
+            execution_timeout_seconds=self.execution_timeout_seconds,
+            run_timeout_seconds=self.run_timeout_seconds,
+            subject="child timeout_cleanup_seconds",
+        )
 
     def to_server_command(
         self,
@@ -1446,6 +1458,8 @@ class StartChildWorkflow:
             cmd["run_timeout_seconds"] = self.run_timeout_seconds
         if self.workflow_id is not None:
             cmd["workflow_id"] = self.workflow_id
+        if self.timeout_cleanup_seconds is not None:
+            cmd["timeout_cleanup_seconds"] = self.timeout_cleanup_seconds
         return cmd
 
     def _validate_timeouts(self) -> None:
@@ -1458,6 +1472,7 @@ class StartChildWorkflow:
             and self.run_timeout_seconds > self.execution_timeout_seconds
         ):
             raise ValueError("run_timeout_seconds must be <= execution_timeout_seconds")
+        self._validate_timeout_cleanup()
 
 
 @dataclass
@@ -2437,6 +2452,8 @@ def commands_to_server_commands(
                 server_command["run_timeout_seconds"] = command.run_timeout_seconds
             if command.workflow_id is not None:
                 server_command["workflow_id"] = command.workflow_id
+            if command.timeout_cleanup_seconds is not None:
+                server_command["timeout_cleanup_seconds"] = command.timeout_cleanup_seconds
             server_commands.append(server_command)
             continue
 
@@ -3436,6 +3453,7 @@ class WorkflowContext:
         run_timeout_seconds: int | None = None,
         result_type: Any = None,
         workflow_id: str | None = None,
+        timeout_cleanup_seconds: int | None = None,
     ) -> StartChildWorkflow:
         """Yield a child workflow start.
 
@@ -3466,6 +3484,17 @@ class WorkflowContext:
         a child that history already records fails with
         ``child_workflow_id_changed``. Guard such a change with
         :meth:`patched`.
+
+        ``timeout_cleanup_seconds`` gives the child its own cleanup
+        allowance before its own timeouts, with the rules of
+        :meth:`~durable_workflow.client.Client.start_workflow`: 1 to 86,400
+        seconds, with an ``execution_timeout_seconds`` or
+        ``run_timeout_seconds`` that is longer. Any other value raises
+        :class:`ValueError` here. Native refuses the workflow task
+        completion when no live worker on the child's queue advertises
+        timeout cleanup, so run such a worker there first. The allowance
+        isn't recorded on ``ChildWorkflowScheduled``, so adding or changing
+        it doesn't affect replay.
         """
         return StartChildWorkflow(
             workflow_type=workflow_type,
@@ -3478,6 +3507,7 @@ class WorkflowContext:
             run_timeout_seconds=run_timeout_seconds,
             result_type=result_type,
             workflow_id=workflow_id,
+            timeout_cleanup_seconds=timeout_cleanup_seconds,
         )
 
     def call_nexus_service(
