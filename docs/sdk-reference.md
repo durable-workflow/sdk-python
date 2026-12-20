@@ -1271,6 +1271,41 @@ raises `RuntimeCapabilityUnsupported` before sending anything. Refusals raise
 nothing is written. See the method docstring for `duplicate_policy`,
 `closed_run_policy` and `request_id` retries.
 
+## Name a child workflow
+
+By default the Server assigns a child workflow's ID. Pass `workflow_id` to
+`ctx.start_child_workflow(...)` to give the child a business-derived ID, so
+other code can signal, query or describe it without reading the ID from the
+parent:
+
+```python
+@workflow.defn(name="orders.parent")
+class OrderWorkflow:
+    def run(self, ctx: WorkflowContext, order_id: str):  # type: ignore[no-untyped-def]
+        return (yield ctx.start_child_workflow(
+            "orders.ship", [order_id], task_queue="shipping", workflow_id=f"{order_id}-shipment",
+        ))
+```
+
+The ID follows the client start rule: 1 to 128 ASCII letters, digits or
+`._:-`, and not `.` or `..`. Any other value raises `ValueError` before
+anything is sent. The child runs in the parent's namespace and keeps the ID
+across retries and continue-as-new. Children yielded together as a parallel
+group or a selection take the same argument.
+
+The Server must advertise `child_workflow_explicit_id`, as Native does.
+Otherwise the Worker fails the workflow task with
+`child_workflow_explicit_id_unavailable` before submitting anything, and the
+run stays open. An ID that already names a workflow in the namespace, open or
+closed, is refused with HTTP 409 `child_workflow_id_unavailable`: the Server
+rolls back the whole completion, so nothing is recorded, and the Worker fails
+that workflow task and keeps running. Use IDs that are unique to the call.
+
+The Server records the ID as `requested_child_id` on `ChildWorkflowScheduled`.
+Replay compares it with the code's ID, so adding, removing or changing the ID
+of a child that history already records fails with
+`child_workflow_id_changed`. Guard such a change with `ctx.patched(...)`.
+
 ## Signal another workflow
 
 Workflow code can signal another workflow in its namespace with

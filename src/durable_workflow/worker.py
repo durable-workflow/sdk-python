@@ -1741,6 +1741,22 @@ def _server_supports_signal_external_workflow(info: dict[str, Any]) -> bool:
     )
 
 
+def _server_supports_child_workflow_explicit_id(info: dict[str, Any]) -> bool:
+    """Whether the Server takes a child's explicit ``workflow_id`` (sdk-python#600).
+
+    Native advertises ``child_workflow_explicit_id`` in the worker
+    ``server_capabilities``.
+    """
+    worker_protocol = info.get("worker_protocol")
+    if not isinstance(worker_protocol, dict):
+        return False
+    capabilities = worker_protocol.get("server_capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    advertised = capabilities.get("child_workflow_explicit_id")
+    return advertised is True or (isinstance(advertised, dict) and advertised.get("supported") is True)
+
+
 def _server_supports_service_operations(info: dict[str, Any]) -> bool:
     """Whether the Server runs authored Nexus calls (sdk-python#517).
 
@@ -2005,6 +2021,7 @@ class Worker:
         self._query_tasks_supported = False
         self._workflow_memo_updates_supported = False
         self._signal_external_workflow_supported = False
+        self._child_workflow_explicit_id_supported = False
         self._service_operations_supported = False
         self._ordered_condition_inputs_supported = False
         self._update_validation_tasks_supported = False
@@ -2270,6 +2287,7 @@ class Worker:
                                "Server query_task_authority=true before registration")
         self._workflow_memo_updates_supported = _server_supports_workflow_memo_updates(info)
         self._signal_external_workflow_supported = _server_supports_signal_external_workflow(info)
+        self._child_workflow_explicit_id_supported = _server_supports_child_workflow_explicit_id(info)
         self._service_operations_supported = _server_supports_service_operations(info)
         self._ordered_condition_inputs_supported = (
             isinstance(server_capabilities, Mapping) and _condition_input_order.marked(server_capabilities)
@@ -4282,6 +4300,31 @@ class Worker:
                 )
             except Exception as failure_error:
                 log.warning("failed to report signal_external_workflow capability failure: %s", failure_error)
+            return None
+
+        if (
+            any(
+                isinstance(command, StartChildWorkflow) and command.workflow_id is not None
+                for command in workflow_commands
+            )
+            and not self._child_workflow_explicit_id_supported
+        ):
+            # A Server without the capability would start the child under an
+            # ID of its own, so refuse before submitting (sdk-python#600).
+            message = (
+                "child_workflow_explicit_id_unavailable: the connected runtime did not advertise "
+                "child_workflow_explicit_id, so a child workflow cannot be given a workflow_id"
+            )
+            try:
+                await self._fail_workflow_task(
+                    task_id=task_id,
+                    lease_owner=self.worker_id,
+                    workflow_task_attempt=attempt,
+                    message=message,
+                    failure_type="RuntimeCapabilityUnsupported",
+                )
+            except Exception as failure_error:
+                log.warning("failed to report child_workflow_explicit_id capability failure: %s", failure_error)
             return None
 
         if not self._cooperative_cancellation_supported and any(
