@@ -40,11 +40,12 @@ from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any, Literal, cast
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 
 from . import _activity_delivery, _avro_json_transport, _continue_as_new, serializer
+from . import version_usage as _version_usage
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._cancellation_scope import CancellationScopeOpenReceipt, scope_identity
@@ -133,6 +134,7 @@ from .prepared_payload import (
 from .retry_policy import TransportRetryPolicy, response_retry_after
 from .telemetry import ExecutionTelemetry, current_execution_telemetry
 from .telemetry_carrier import supported as observability_supported
+from .version_usage import VersionUsageState, WorkflowVersionUsagePage
 from .worker_session import WorkerSessionOptions
 
 PROTOCOL_VERSION = "1.20"
@@ -4498,6 +4500,75 @@ class Client:
                 for item in items
                 if isinstance(item, dict)
             ],
+        )
+
+    async def workflow_version_usage(
+        self,
+        workflow_type: str,
+        change_id: str,
+        min_version: int,
+        *,
+        state: VersionUsageState | None = None,
+        limit: int = _version_usage.DEFAULT_LIMIT,
+        cursor: str | None = None,
+    ) -> WorkflowVersionUsagePage:
+        """Read one page of open-run version decisions for a proposed minimum version.
+
+        For ``workflow_type`` and the change ID passed to
+        :meth:`~durable_workflow.workflow.WorkflowContext.get_version` or
+        ``patched``, the page counts the open runs that recorded a version
+        below ``min_version`` (``legacy``: they still need an older branch),
+        at or above it (``current``), or no usable decision (``unknown``,
+        with ``unknown_reason`` ``marker_absent``, ``history_unavailable``
+        or ``history_invalid``). Keep a branch while any run is legacy or
+        unknown. ``counts`` cover every state; ``state`` filters only
+        ``runs``, which come in run-ID order, at most ``limit`` (1 to 200,
+        default 50) per page. While ``has_more`` is true, pass
+        ``next_cursor`` back as ``cursor`` with the same filters.
+
+        Each page is a live observation, not a snapshot or a deployment
+        fence: runs that start, close or record a decision between pages
+        change the counts. It needs a Server that advertises
+        ``workflow_version_usage`` (native Server) and an operator or admin
+        token. The PHP and Go clients have the same read.
+
+        Raises :class:`ValueError` for a blank or oversized type or change
+        ID, a minimum outside 32 bits, an unknown state, a limit outside 1 to
+        200 or an empty cursor, before any request;
+        :class:`~durable_workflow.errors.RuntimeCapabilityUnsupported` when
+        the Server doesn't advertise the capability; and
+        :class:`~durable_workflow.errors.InvalidVersionUsageResponse` when the
+        answer doesn't match the query or doesn't hold together. A cursor the
+        Server doesn't accept for this query is its HTTP 422.
+        """
+        _version_usage.validate_query(workflow_type, change_id, min_version, state, limit, cursor)
+        operation = "Client.workflow_version_usage"
+        required_path = f"capabilities.{_version_usage.CAPABILITY}"
+        info = await self._runtime_discovery(operation=operation, required_path=required_path)
+        capabilities = info.get("capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get(_version_usage.CAPABILITY) is not True:
+            raise RuntimeCapabilityUnsupported(
+                operation,
+                required_path,
+                (
+                    f"{operation} is unsupported by this runtime because GET /api/cluster/info "
+                    f"does not advertise {required_path}=true. Use a native Server that serves "
+                    "workflow version usage."
+                ),
+            )
+        query: dict[str, Any] = {
+            "workflow_type": workflow_type, "change_id": change_id, "min_version": min_version, "limit": limit,
+        }
+        if state is not None:
+            query["state"] = state
+        if cursor is not None:
+            query["cursor"] = cursor
+        data = await self._request(
+            "GET", f"/workflow-version-usage?{urlencode(query, quote_via=quote)}",
+        )
+        return _version_usage.read_page(
+            data, namespace=self.namespace, workflow_type=workflow_type, change_id=change_id,
+            min_version=min_version, state=state, limit=limit, cursor=cursor,
         )
 
     async def describe_task_queue(self, name: str) -> TaskQueueDescription:

@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Client.workflow_version_usage(workflow_type, change_id, min_version, *,
+  state=None, limit=50, cursor=None)` (async and sync) reads Native's
+  open-run version usage, `GET /api/workflow-version-usage`
+  ([#599](https://github.com/durable-workflow/sdk-python/issues/599)). The
+  new `WorkflowVersionUsagePage` holds `counts` of open runs that recorded a
+  version below the minimum (`legacy`), at or above it (`current`) or no
+  usable decision (`unknown`, with `unknown_reason`), one page of
+  `WorkflowVersionUsageRun`s in run-ID order, and `next_cursor`. Options
+  outside Native's limits raise `ValueError` before any request, a Server
+  without the `workflow_version_usage` capability raises
+  `RuntimeCapabilityUnsupported`, and an answer that doesn't match the query
+  or doesn't hold together raises the new `InvalidVersionUsageResponse`. It
+  matches the PHP SDK's `workflowVersionUsage()` and the Go client's
+  `WorkflowVersionUsage`.
+
 ## [2.55.0]
 
 A parent can give a child workflow an explicit workflow ID
