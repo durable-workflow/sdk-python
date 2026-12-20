@@ -13,3 +13,17 @@
     {{ config.repo_name }}
   </div>
 </a>
+{# The narrow-screen header keeps only the brand, search, theme and Get started;
+   the drawer carries the rest of the global navigation and the release channel. #}
+<div class="dw-drawer-global" data-dw-component="drawer-global">
+  <p class="dw-drawer-global__channel">{{ 'Published ' ~ config.extra.published_sdk_version if config.extra.docs_channel == 'stable' else 'Source preview' }}</p>
+  <a class="dw-drawer-global__link" href="https://durable-workflow.com/docs/introduction/">Docs</a>
+  <p class="dw-drawer-global__heading" id="dw-drawer-sdks">SDKs</p>
+  <ul class="dw-drawer-global__sdks" aria-labelledby="dw-drawer-sdks">
+    <li><a class="dw-drawer-global__link" href="https://go.durable-workflow.com/">Go</a></li>
+    <li><a class="dw-drawer-global__link" href="https://php.durable-workflow.com/">PHP</a></li>
+    <li><a class="dw-drawer-global__link" href="https://python.durable-workflow.com/" aria-current="location">Python <span aria-hidden="true">✓</span></a></li>
+    <li><a class="dw-drawer-global__link" href="https://rust.durable-workflow.com/">Rust</a></li>
+    <li><a class="dw-drawer-global__link" href="https://typescript.durable-workflow.com/">TypeScript</a></li>
+  </ul>
+</div>

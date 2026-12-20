@@ -10,6 +10,7 @@ import http.server
 import importlib.metadata
 import json
 import platform
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,92 @@ def assert_rendered_health(page: Page, label: str, errors: list[str]) -> None:
     assert errors == [], f"{label} emitted browser errors: {errors}"
 
 
+def assert_single_header(page: Page, label: str) -> None:
+    """The header is one bar: no second toolbar, no wrapped labels, no overlapping controls."""
+    header: dict[str, Any] = page.evaluate(
+        """
+        () => {
+          const header = document.querySelector('header.md-header');
+          const shown = (element) => {
+            const style = getComputedStyle(element);
+            const box = element.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && box.width > 0 && box.height > 0;
+          };
+          const items = [...header.querySelectorAll(
+            '.dw-global-start > *, .dw-global-nav > *, .dw-global-actions > label, .dw-global-actions > .md-search,'
+            + ' .md-header__option > label, .dw-global-actions > a',
+          )].filter((element) => shown(element) && !element.matches('.dw-global-nav'));
+          const boxes = items.map((element) => {
+            const box = element.getBoundingClientRect();
+            return {
+              label: (element.getAttribute('aria-label') || element.textContent).trim().slice(0, 40),
+              left: box.left, right: box.right, top: box.top, bottom: box.bottom,
+            };
+          });
+          const overlaps = [];
+          for (let i = 0; i < boxes.length; i++) {
+            for (let j = i + 1; j < boxes.length; j++) {
+              if (boxes[i].left < boxes[j].right - 1 && boxes[j].left < boxes[i].right - 1) {
+                overlaps.push(`${boxes[i].label} / ${boxes[j].label}`);
+              }
+            }
+          }
+          const wrapped = [];
+          const walker = document.createTreeWalker(header.querySelector('.dw-global-bar'), NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (!node.textContent.trim() || !shown(node.parentElement) || node.parentElement.closest('.md-search__inner, details ul')) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            if (new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1) {
+              wrapped.push(node.textContent.trim());
+            }
+          }
+          const bar = header.getBoundingClientRect();
+          return {
+            bars: header.children.length,
+            toolbars: document.querySelectorAll('.dw-docs-toolbar').length,
+            height: bar.height,
+            outside: boxes.filter((box) => box.top < bar.top - 1 || box.bottom > bar.bottom + 1).map((box) => box.label),
+            overlaps,
+            wrapped,
+            channel: header.querySelector('.dw-channel-label')?.textContent.replace('·', '').trim() || '',
+            drawerChannel: document.querySelector('.dw-drawer-global__channel')?.textContent.trim() || '',
+          };
+        }
+        """
+    )
+    assert header["bars"] == 1 and header["toolbars"] == 0, f"{label} renders more than one header bar: {header}"
+    assert header["height"] <= 72, f"{label} header is taller than one bar: {header}"
+    assert header["outside"] == [], f"{label} header controls leave the bar: {header['outside']}"
+    assert header["overlaps"] == [], f"{label} header controls overlap: {header['overlaps']}"
+    assert header["wrapped"] == [], f"{label} header labels wrap: {header['wrapped']}"
+    assert header["channel"] == header["drawerChannel"], f"{label} channel labels differ: {header}"
+    assert header["channel"] == "Source preview" or re.fullmatch(r"Published \d+\.\d+\.\d+", header["channel"]), header
+
+
+def assert_anchor_below_header(page: Page, base_url: str, path: str, label: str) -> None:
+    target = page.evaluate("document.querySelector('.md-content h2[id]')?.id")
+    assert target, f"{path} has no linked section heading"
+    # Load the anchor as a new document, as a followed link would.
+    page.goto(f"{base_url}{path}?anchor#{target}", wait_until="networkidle")
+    page.wait_for_timeout(250)
+    offsets = page.evaluate(
+        """
+        (id) => ({
+          heading: document.getElementById(id).getBoundingClientRect().top,
+          header: document.querySelector('header.md-header').getBoundingClientRect().bottom,
+          sidebars: [...document.querySelectorAll('.md-sidebar')]
+            .filter((sidebar) => getComputedStyle(sidebar).display !== 'none' && sidebar.getBoundingClientRect().height > 0)
+            .filter((sidebar) => innerWidth >= 1220 || !sidebar.matches('.md-sidebar--primary'))
+            .map((sidebar) => sidebar.getBoundingClientRect().top),
+        })
+        """,
+        target,
+    )
+    assert offsets["header"] <= offsets["heading"] <= offsets["header"] + 40, f"{label} anchor lands under the header: {offsets}"
+    assert all(top >= offsets["header"] - 1 for top in offsets["sidebars"]), f"{label} sidebar sits under the header: {offsets}"
+
+
 def assert_landing_contract(page: Page) -> None:
     contract = page.evaluate(
         """
@@ -178,6 +265,19 @@ def exercise_mobile_controls(page: Page) -> None:
     assert search.evaluate(FOCUSED), "search focus was not restored"
 
 
+def exercise_desktop_search(page: Page) -> None:
+    search_input = page.locator(".md-search__input")
+    search_input.click()
+    page.wait_for_function("document.querySelector('#__search').checked")
+    page.keyboard.type("workflow")
+    page.locator(".md-search-result__item").first.wait_for()
+    width = page.viewport_size["width"] if page.viewport_size else 1440
+    search_box = page.locator(".md-search__inner").bounding_box()
+    assert search_box is not None and search_box["x"] >= 0 and search_box["x"] + search_box["width"] <= width + 1
+    page.keyboard.press("Escape")
+    page.wait_for_function("!document.querySelector('#__search').checked")
+
+
 def exercise_identity(page: Page, theme: str) -> None:
     page.wait_for_function("document.body.dataset.mdColorScheme === 'default'")
     if theme == "dark":
@@ -196,13 +296,6 @@ def exercise_identity(page: Page, theme: str) -> None:
     assert page.locator(".highlight pre").first.evaluate(
         "element => getComputedStyle(element).backgroundColor",
     ) == "rgb(15, 21, 19)"
-    switcher = page.locator("[data-sdk-switcher]")
-    trigger = switcher.locator("summary")
-    trigger.focus()
-    trigger.press("Enter")
-    page.wait_for_function("document.querySelector('[data-sdk-switcher]').open")
-    assert switcher.get_by_role("link", name="Rust", exact=True).get_attribute("href") == "https://rust.durable-workflow.com/"
-    footer_sdks = page.get_by_role("navigation", name="SDKs", exact=True)
     sdk_links = [
         "https://go.durable-workflow.com/",
         "https://php.durable-workflow.com/",
@@ -210,14 +303,36 @@ def exercise_identity(page: Page, theme: str) -> None:
         "https://rust.durable-workflow.com/",
         "https://typescript.durable-workflow.com/",
     ]
-    for navigation in (switcher, footer_sdks):
+    footer_sdks = page.get_by_role("navigation", name="SDKs", exact=True)
+    switcher = page.locator("[data-sdk-switcher]")
+    if switcher.is_visible():
+        assert not page.locator(".dw-drawer-global").is_visible()
+        trigger = switcher.locator("summary")
+        trigger.focus()
+        trigger.press("Enter")
+        page.wait_for_function("document.querySelector('[data-sdk-switcher]').open")
+        assert switcher.get_by_role("link", name="Rust", exact=True).get_attribute("href") == "https://rust.durable-workflow.com/"
+        navigations = (switcher, footer_sdks)
+    else:
+        # Narrow headers leave Docs and the SDK list to the drawer.
+        page.locator(".md-header__button[for='__drawer']").click()
+        page.wait_for_function("document.querySelector('#__drawer').checked")
+        page.wait_for_timeout(350)
+        drawer_links = page.locator(".dw-drawer-global")
+        assert drawer_links.get_by_role("link", name="Docs", exact=True).is_visible()
+        navigations = (drawer_links.locator(".dw-drawer-global__sdks"), footer_sdks)
+    for navigation in navigations:
         assert navigation.locator("a").evaluate_all("links => links.map(link => link.href)") == sdk_links
         go_link = navigation.get_by_role("link", name="Go", exact=True)
         assert go_link.is_visible()
         assert go_link.get_attribute("href") == "https://go.durable-workflow.com/"
-    trigger.press("Escape")
-    assert not switcher.evaluate("element => element.open")
-    assert trigger.evaluate(FOCUSED)
+    if switcher.is_visible():
+        trigger.press("Escape")
+        assert not switcher.evaluate("element => element.open")
+        assert trigger.evaluate(FOCUSED)
+    else:
+        page.locator(".dw-navigation__close").click()
+        page.wait_for_function("!document.querySelector('#__drawer').checked")
     assert page.locator("[data-status-label]").count() == 0
     assert page.locator(".dw-global-actions .dw-button").is_visible()
 
@@ -251,10 +366,11 @@ def exercise_copy_and_steps(page: Page) -> None:
 
 
 def check_landing_views(browser: Browser, base_url: str, screenshots: Path | None) -> None:
-    for width in (1440, 1024, 390, 320):
+    for width in (1440, 1024, 1000, 390, 360, 320):
         for theme in ("light", "dark"):
             page, errors = open_page(browser, base_url, "/", {"width": width, "height": 920})
             exercise_identity(page, theme)
+            assert_single_header(page, f"{width} {theme} landing")
             assert_landing_contract(page)
             assert_rendered_health(page, f"{width} {theme} landing", errors)
             exercise_copy_and_steps(page)
@@ -268,13 +384,17 @@ def check_landing_views(browser: Browser, base_url: str, screenshots: Path | Non
 
 def check_api_views(browser: Browser, base_url: str) -> None:
     for path in ("/sdk-reference/", "/reference/client/"):
-        for width in (1440, 390):
+        for width in (1440, 1000, 390, 320):
             for theme in ("light", "dark"):
                 page, errors = open_page(browser, base_url, path, {"width": width, "height": 920})
                 exercise_identity(page, theme)
+                assert_single_header(page, f"{width} {theme} {path}")
                 assert_rendered_health(page, f"{width} {theme} {path}", errors)
                 if width < 960:
                     exercise_mobile_controls(page)
+                else:
+                    exercise_desktop_search(page)
+                assert_anchor_below_header(page, base_url, path, f"{width} {theme} {path}")
                 page.close()
 
 
