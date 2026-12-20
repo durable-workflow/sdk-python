@@ -791,6 +791,16 @@ class ScheduleAlreadyExists(DurableWorkflowError):
         self.schedule_id = schedule_id
 
 
+class InvalidVersionUsageResponse(DurableWorkflowError):
+    """A workflow version-usage answer doesn't hold together or doesn't match the query.
+
+    Raised by :meth:`durable_workflow.Client.workflow_version_usage` when the
+    Server's v1 answer is for another namespace or query, its counts don't add
+    up, its runs are out of order or outside the filter, or its continuation
+    doesn't advance. The page is discarded rather than trusted.
+    """
+
+
 class ScheduleListError(ServerError):
     """A schedule visibility filter or continuation cursor was refused.
 

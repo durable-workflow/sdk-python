@@ -104,6 +104,7 @@ from .errors import (
     FailureReportTooLarge,
     InvalidArgument,
     InvalidSignalName,
+    InvalidVersionUsageResponse,
     InvalidWorkflowDefinition,
     NamespaceNotFound,
     NexusOperationFailed,
@@ -263,6 +264,13 @@ from .serializer import (
     to_avro_payload_value,
     to_avro_payload_values,
 )
+from .version_usage import (
+    VersionUsageState,
+    VersionUsageUnknownReason,
+    WorkflowVersionUsageCounts,
+    WorkflowVersionUsagePage,
+    WorkflowVersionUsageRun,
+)
 from .worker import Worker
 from .worker_session import WorkerSession, WorkerSessionOptions
 from .worker_status import WorkerRoleStatus, WorkerState, WorkerStatus
@@ -388,6 +396,11 @@ __all__ = [
     "WorkerInterceptor",
     "WorkflowCommandResult",
     "WorkflowExecution",
+    "VersionUsageState",
+    "VersionUsageUnknownReason",
+    "WorkflowVersionUsageCounts",
+    "WorkflowVersionUsagePage",
+    "WorkflowVersionUsageRun",
     "WorkflowTaskHandler",
     "WorkflowTaskInterceptorContext",
     "WorkflowHandle",
@@ -442,6 +455,7 @@ __all__ = [
     "ExternalTaskResultError",
     "parse_external_task_result_artifact",
     "InvalidArgument",
+    "InvalidVersionUsageResponse",
     "InMemoryMetrics",
     "InvocableActivityHandler",
     "InvocableHttpResponse",

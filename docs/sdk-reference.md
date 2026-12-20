@@ -1382,6 +1382,35 @@ After retiring the legacy branch, use `yield ctx.deprecate_patch("require-review
 at the same code boundary. It retains the marker without returning a branch
 decision. Keep it while retained histories still need that boundary.
 
+### Check open runs before removing a branch
+
+`Client.workflow_version_usage()` reports which open runs of a workflow type
+recorded a version of one change ID below a proposed minimum:
+
+```python
+page = await client.workflow_version_usage("orders.checkout", "require-review", 1)
+print(page.counts.legacy, page.counts.unknown, page.counts.total)
+while page.has_more:
+    page = await client.workflow_version_usage(
+        "orders.checkout", "require-review", 1, cursor=page.next_cursor,
+    )
+```
+
+Each run is `legacy` (it still needs an older branch), `current`, or
+`unknown`, with an `unknown_reason` of `marker_absent`,
+`history_unavailable` or `history_invalid`. Keep a branch while any run is
+legacy or unknown. `counts` cover every state, and `state="legacy"` filters
+only `runs`, at most `limit` (1 to 200, default 50) per page in run-ID order.
+Pass `next_cursor` back with the same filters.
+
+It needs a Server that advertises `workflow_version_usage` (native Server)
+and an operator or admin token; otherwise it raises
+`RuntimeCapabilityUnsupported`. Each page is a live observation, not a
+deployment fence: runs that start, close or record a decision between pages
+change the counts. An answer that doesn't match the query or doesn't hold
+together raises `InvalidVersionUsageResponse`. The Go and PHP clients have
+the same read.
+
 ### Stage a patch on a Native task queue
 
 Declare the changes the worker can replay when registering it:

@@ -41,6 +41,7 @@ from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .metrics import MetricsRecorder
 from .prepared_payload import PreparedPayloadCommand
 from .retry_policy import TransportRetryPolicy
+from .version_usage import VersionUsageState, WorkflowVersionUsagePage
 
 _T = TypeVar("_T")
 
@@ -468,6 +469,25 @@ class Client:
 
     def list_task_queues(self) -> TaskQueueList:
         result: TaskQueueList = self._runner.run(self._async.list_task_queues())
+        return result
+
+    def workflow_version_usage(
+        self,
+        workflow_type: str,
+        change_id: str,
+        min_version: int,
+        *,
+        state: VersionUsageState | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> WorkflowVersionUsagePage:
+        """Read one page of open-run version usage.
+
+        See the async :meth:`durable_workflow.client.Client.workflow_version_usage`.
+        """
+        result: WorkflowVersionUsagePage = self._runner.run(self._async.workflow_version_usage(
+            workflow_type, change_id, min_version, state=state, limit=limit, cursor=cursor,
+        ))
         return result
 
     def describe_task_queue(self, name: str) -> TaskQueueDescription:
