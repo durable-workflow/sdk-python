@@ -97,6 +97,71 @@ async def test_a_garbled_answer_to_a_completion_is_kept_and_not_resent() -> None
     assert after["server_capabilities"] == CAPS
 
 
+async def test_fallback_prefers_answer_capabilities_and_holds_matching_digest() -> None:
+    answer_caps = {"activity_lease_renewal": False, "v": "answer"}
+    full_caps = {**answer_caps, "workflow_task_turns": {"supported": True}}
+    sent: list[tuple[str, str | None]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/cluster/info"):
+            return httpx.Response(200, json={
+                "worker_protocol": {
+                    "answer_capabilities": answer_caps,
+                    "answer_capabilities_digest": GARBLED,
+                    "server_capabilities": full_caps,
+                }
+            })
+        header = request.headers.get(HEADER)
+        sent.append((request.url.path, header))
+        if request.url.path.endswith("/complete"):
+            return httpx.Response(200, json={"recorded": True, "server_capabilities": GARBLED})
+        return httpx.Response(200, json={"ok": True, "server_capabilities": GARBLED})
+
+    async with Client("http://digest.invalid", worker_token="w",
+                      retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        client._http = httpx.AsyncClient(base_url="http://digest.invalid", transport=httpx.MockTransport(respond))
+        client._capabilities_digest.restore({"server_capabilities": tagged(D1)}, (None, None))
+        answer = await client._request("POST", "/worker/activity-tasks/t/complete", worker=True, json={})
+        after = await client._request("POST", "/worker/b", worker=True, json={})
+    assert answer["server_capabilities"] == answer_caps
+    assert "workflow_task_turns" not in answer["server_capabilities"]
+    assert sent == [("/api/worker/activity-tasks/t/complete", D1), ("/api/worker/b", GARBLED)]
+    assert after["server_capabilities"] == answer_caps
+
+
+@pytest.mark.parametrize("bad_digest", [D2, "sha256:short", "not-a-digest", None])
+async def test_fallback_prefers_answer_capabilities_without_holding_mismatched_or_malformed_digest(
+    bad_digest: Any,
+) -> None:
+    answer_caps = {"activity_lease_renewal": False, "v": "answer"}
+    full_caps = {**answer_caps, "workflow_task_turns": {"supported": True}}
+    sent: list[tuple[str, str | None]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/cluster/info"):
+            protocol: dict[str, Any] = {
+                "answer_capabilities": answer_caps,
+                "server_capabilities": full_caps,
+            }
+            if bad_digest is not None:
+                protocol["answer_capabilities_digest"] = bad_digest
+            return httpx.Response(200, json={"worker_protocol": protocol})
+        header = request.headers.get(HEADER)
+        sent.append((request.url.path, header))
+        if request.url.path.endswith("/complete"):
+            return httpx.Response(200, json={"recorded": True, "server_capabilities": GARBLED})
+        return httpx.Response(200, json={"ok": True, "server_capabilities": tagged(D2)})
+
+    async with Client("http://digest.invalid", worker_token="w",
+                      retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        client._http = httpx.AsyncClient(base_url="http://digest.invalid", transport=httpx.MockTransport(respond))
+        client._capabilities_digest.restore({"server_capabilities": tagged(D1)}, (None, None))
+        answer = await client._request("POST", "/worker/activity-tasks/t/complete", worker=True, json={})
+        await client._request("POST", "/worker/b", worker=True, json={})
+    assert answer["server_capabilities"] == answer_caps
+    assert sent == [("/api/worker/activity-tasks/t/complete", D1), ("/api/worker/b", "none")]
+
+
 async def test_without_discovery_the_answer_is_kept_without_its_capabilities() -> None:
     async def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/cluster/info"):

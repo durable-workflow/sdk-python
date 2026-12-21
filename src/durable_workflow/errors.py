@@ -136,6 +136,10 @@ class ServerCapabilitiesDigestError(DurableWorkflowError):
     this is a protocol failure, never a transient condition.
     """
 
+    def __init__(self, message: str, *, digest: str | None = None) -> None:
+        super().__init__(message)
+        self.digest = digest
+
 
 class ActivityWorkerLost(DurableWorkflowError):
     """An activity delivery lost its original live execution authority.

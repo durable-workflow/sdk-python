@@ -17,6 +17,7 @@ rolling deploy) each restore their own object. Contract:
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 from .errors import ServerCapabilitiesDigestError
@@ -24,10 +25,16 @@ from .errors import ServerCapabilitiesDigestError
 HEADER = "X-Durable-Workflow-Server-Capabilities-Digest"
 _KEY = "server_capabilities"
 _PREFIX = "sha256:"
+_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 # The Server elides copies at the top level and up to two objects deep.
 _MAX_DEPTH = 3
 
 Captured = tuple[str | None, dict[str, Any] | None]
+
+
+def well_formed_digest(value: Any) -> bool:
+    """Return whether ``value`` is ``sha256:`` followed by 64 lowercase hex digits."""
+    return isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
 
 
 class ServerCapabilitiesDigest:
@@ -44,6 +51,11 @@ class ServerCapabilitiesDigest:
     @staticmethod
     def header(captured: Captured) -> str:
         return captured[0] if captured[0] is not None and captured[1] is not None else "none"
+
+    def hold(self, digest: str, capabilities: dict[str, Any]) -> None:
+        """Hold a pair read separately (for example from cluster info) for later requests."""
+        self._digest = digest
+        self._capabilities = copy.deepcopy(capabilities)
 
     def forget(self) -> None:
         """Drop the held pair, so the next request sends ``none`` and gets full capabilities."""
@@ -97,7 +109,8 @@ class ServerCapabilitiesDigest:
                     else:
                         raise ServerCapabilitiesDigestError(
                             "the Server elided server_capabilities this worker does not hold "
-                            f"({value}; sent {self.header(captured)})"
+                            f"({value}; sent {self.header(captured)})",
+                            digest=value,
                         )
             elif isinstance(value, dict) and depth < _MAX_DEPTH:
                 dropped = self._resolve(value, captured, learned, depth + 1, drop_unknown, substitute) or dropped

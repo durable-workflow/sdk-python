@@ -55,7 +55,7 @@ from ._cancellation_scope_history import (
     scope_timestamp,
 )
 from ._capabilities_digest import HEADER as CAPABILITIES_DIGEST_HEADER
-from ._capabilities_digest import ServerCapabilitiesDigest
+from ._capabilities_digest import ServerCapabilitiesDigest, well_formed_digest
 from ._cooperative_cancellation import CancellationDelivery, CancellationRequest
 from ._failure_reporting import (
     DETAIL_BYTES,
@@ -2823,7 +2823,9 @@ class Client:
                         # resend can answer a duplicate without what the first
                         # answer carried. Keep this answer and read the
                         # capabilities from discovery instead.
-                        result = await self._substitute_unknown_capabilities(result, capabilities_digest, path)
+                        result = await self._substitute_unknown_capabilities(
+                            result, capabilities_digest, path, unknown.digest
+                        )
                     else:
                         # A task poll is safe to repeat: ask again for the full object.
                         log.warning("worker poll answer from %s named unknown capabilities (%s); resending once "
@@ -3702,19 +3704,38 @@ class Client:
             self.metrics.increment(CLIENT_REQUESTS, tags=tags)
             self.metrics.record(CLIENT_REQUEST_DURATION_SECONDS, time.perf_counter() - start, tags=tags)
 
-    async def _substitute_unknown_capabilities(self, result: Any, captured: Any, path: str) -> Any:
+    async def _substitute_unknown_capabilities(
+        self, result: Any, captured: Any, path: str, unknown_digest: str | None = None
+    ) -> Any:
         """Replace an answer's unknown capabilities digest with discovery's object.
 
-        ``worker_protocol.server_capabilities`` from ``GET /api/cluster/info``
-        is the object the worker plane elides. If discovery is unavailable the
-        field is dropped: no caller reads capabilities from a non-poll answer.
+        Prefers ``worker_protocol.answer_capabilities`` from ``GET /api/cluster/info``,
+        the object a digest string names (Native 3.72.0 and later), and holds its
+        pair when ``answer_capabilities_digest`` matches the unresolved digest.
+        Falls back to ``worker_protocol.server_capabilities`` on older Servers.
+        If discovery is unavailable the field is dropped: no caller reads
+        capabilities from a non-poll answer.
         """
+        answer_digest: str | None = None
+        capabilities: dict[str, Any] | None = None
         try:
             info = await self.get_cluster_info()
             protocol = info.get("worker_protocol")
-            capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-            if not isinstance(capabilities, dict):
-                raise ServerCapabilitiesDigestError("discovery returned no worker_protocol.server_capabilities")
+            if isinstance(protocol, dict):
+                answer = protocol.get("answer_capabilities")
+                if isinstance(answer, dict):
+                    capabilities = answer
+                    candidate_digest = protocol.get("answer_capabilities_digest")
+                    if well_formed_digest(candidate_digest):
+                        answer_digest = candidate_digest
+                else:
+                    fallback = protocol.get("server_capabilities")
+                    if isinstance(fallback, dict):
+                        capabilities = fallback
+            if capabilities is None:
+                raise ServerCapabilitiesDigestError(
+                    "discovery returned neither worker_protocol.answer_capabilities nor server_capabilities"
+                )
         except Exception as error:
             log.warning("worker answer from %s named unknown capabilities and discovery failed (%r); "
                         "keeping the answer without them", path, error)
@@ -3723,6 +3744,8 @@ class Client:
         log.warning("worker answer from %s named unknown capabilities; kept the answer and read the "
                     "capabilities from cluster discovery", path)
         self._capabilities_digest.restore(result, captured, substitute=capabilities)
+        if answer_digest is not None and answer_digest == unknown_digest:
+            self._capabilities_digest.hold(answer_digest, capabilities)
         return result
 
     async def get_cluster_info(self) -> dict[str, Any]:

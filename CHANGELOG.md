@@ -6,6 +6,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When a worker answer names a capabilities digest the client cannot resolve,
+  the client now puts `worker_protocol.answer_capabilities` from
+  `GET /api/cluster/info` in its place, the object a digest names (Native
+  3.72.0 and later; [#609](https://github.com/durable-workflow/sdk-python/issues/609)).
+  It used `worker_protocol.server_capabilities`, the full set, which can also
+  hold members a worker only gets by negotiating them, such as workflow task
+  turns. On a Server that does not publish `answer_capabilities`, the client
+  still uses `server_capabilities`. When `answer_capabilities_digest` equals
+  the digest that could not be resolved, the client holds that pair, so the
+  next request sends that digest instead of `none`.
+
 ## [2.56.0]
 
 A start or child can reserve time for cleanup before its timeout, workflow
