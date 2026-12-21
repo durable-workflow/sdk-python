@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.1]
+
+A Python worker that receives a capabilities digest it cannot resolve now reads
+the object that digest names from cluster info, instead of the Server's full
+capabilities set
+([sdk-python#609](https://github.com/durable-workflow/sdk-python/issues/609)).
+
 ### Fixed
 
 - When a worker answer names a capabilities digest the client cannot resolve,
