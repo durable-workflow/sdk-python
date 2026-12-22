@@ -43,6 +43,7 @@ from . import (
     _condition_reading,
     _condition_resolution_clock,
     _timeout_cleanup,
+    _unyielded,
     replay_clock,
     serializer,
 )
@@ -1875,6 +1876,9 @@ class RecordVersionMarker:
     max_supported: int
     result_kind: str = "version"
 
+    def __bool__(self) -> bool:
+        return _unyielded.used_as_truth_value(self, _ACTIVE_WORKFLOW_REPLAY.get())
+
     def to_server_command(
         self,
         task_queue: str,
@@ -2162,6 +2166,9 @@ class WaitCondition:
         repr=False,
         compare=False,
     )
+
+    def __bool__(self) -> bool:
+        return _unyielded.used_as_truth_value(self, _ACTIVE_WORKFLOW_REPLAY.get())
 
     def to_server_command(
         self,
@@ -2984,6 +2991,9 @@ class WorkflowContext:
         self._workflow_stream_command_counter = 0
         self._schedule_origin: ScheduleOrigin | None = None
         self.logger = _ReplayLogger(_REPLAY_LOGGER)
+        # Set by replay while the workflow's code runs past its recorded steps.
+        self._beyond_history = False
+        self._unyielded_steps: list[_unyielded.StepOrigin] = []
 
     @property
     def workflow_id(self) -> str:
@@ -3332,6 +3342,7 @@ class WorkflowContext:
         """Create a deterministic reverse-order compensation scope."""
         return Saga(self)
 
+    @_unyielded.step
     def schedule_activity(
         self,
         activity_type: str,
@@ -3375,6 +3386,7 @@ class WorkflowContext:
             result_type=result_type,
         )
 
+    @_unyielded.step
     def local_activity(
         self,
         activity_type: str,
@@ -3398,10 +3410,12 @@ class WorkflowContext:
             cancellation_policy=cancellation_policy,
         )
 
+    @_unyielded.step
     def start_timer(self, seconds: int) -> StartTimer:
         """Yield a durable timer that resolves after ``seconds`` seconds."""
         return StartTimer(delay_seconds=seconds)
 
+    @_unyielded.step
     def sleep(self, seconds: float) -> StartTimer:
         """Sleep for ``seconds`` seconds of durable wall time.
 
@@ -3413,6 +3427,7 @@ class WorkflowContext:
         """
         return StartTimer(delay_seconds=max(0, math.ceil(seconds)))
 
+    @_unyielded.step
     def wait_condition(
         self,
         predicate: Callable[[], bool],
@@ -3453,6 +3468,7 @@ class WorkflowContext:
             condition_wait_occurrence_id=occurrence_id,
         )
 
+    @_unyielded.step
     def parallel(
         self,
         operations: Sequence[Any],
@@ -3473,6 +3489,7 @@ class WorkflowContext:
             raise ValueError("explicit parallel groups require at least one operation")
         return _ParallelGroup(members, on_failure)
 
+    @_unyielded.step
     def select(
         self,
         operations: Mapping[int | str, Any] | Sequence[Any],
@@ -3497,6 +3514,7 @@ class WorkflowContext:
             raise ValueError("durable selection member keys must be unique")
         return SelectGroup(entries)
 
+    @_unyielded.step
     def side_effect(self, fn: Callable[[], Any]) -> RecordSideEffect:
         return RecordSideEffect(result=None, _effect=fn)
 
@@ -3635,6 +3653,7 @@ class WorkflowContext:
             directive["retention_seconds"] = retention_seconds
         return RecordSideEffect(result=None, workflow_stream=directive)
 
+    @_unyielded.step
     def start_child_workflow(
         self,
         workflow_type: str,
@@ -3705,6 +3724,7 @@ class WorkflowContext:
             timeout_cleanup_seconds=timeout_cleanup_seconds,
         )
 
+    @_unyielded.step
     def call_nexus_service(
         self,
         endpoint_name: str,
@@ -3783,6 +3803,7 @@ class WorkflowContext:
             duplicate_start_policy=duplicate_start_policy,
         )
 
+    @_unyielded.step
     def start_nexus_operation(
         self,
         endpoint_name: str,
@@ -3802,6 +3823,7 @@ class WorkflowContext:
             **kwargs,
         )
 
+    @_unyielded.step
     def signal_external_workflow(
         self,
         workflow_id: str,
@@ -3838,6 +3860,7 @@ class WorkflowContext:
             run_id=run_id,
         )
 
+    @_unyielded.step
     def get_version(
         self, change_id: str, min_supported: int, max_supported: int
     ) -> RecordVersionMarker:
@@ -3848,6 +3871,7 @@ class WorkflowContext:
             max_supported=max_supported,
         )
 
+    @_unyielded.step
     def patched(self, change_id: str) -> RecordVersionMarker:
         """Record or read a patch marker and resolve to ``True`` for patched runs.
 
@@ -3863,6 +3887,7 @@ class WorkflowContext:
             result_kind="patched",
         )
 
+    @_unyielded.step
     def deprecate_patch(self, change_id: str) -> RecordVersionMarker:
         """Keep a patch marker alive after the old branch has been removed."""
         return RecordVersionMarker(
@@ -3873,13 +3898,16 @@ class WorkflowContext:
             result_kind="deprecate_patch",
         )
 
+    @_unyielded.step
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
         return UpsertSearchAttributes(attributes=dict(attributes))
 
+    @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
         """Return a replayable memo merge command with structural validation."""
         return UpsertMemo(entries=dict(entries))
 
+    @_unyielded.step
     def continue_as_new(
         self,
         *args: Any,
@@ -8699,8 +8727,25 @@ def _replay_state(
 
     lifetime.generator = gen
 
+    refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
     def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
-        return ctx._business_clock.resume(ctx, function, value)
+        # A run that already passed a step without `yield` goes on as it did.
+        ctx._beyond_history = not ctx.logger._replaying and all(
+            sequence in consumed_selection_sequences for sequence in selection_steps
+        )
+        command = ctx._business_clock.resume(ctx, function, value)
+        _refuse_unyielded_steps(None)
+        return command
+
+    def _refuse_unyielded_steps(value: Any) -> None:
+        """Fail the task when a step was dropped, or stands where a plain value belongs."""
+        nonlocal refused_step
+        if not ctx._beyond_history:
+            return
+        origin = ctx._unyielded_steps[0] if ctx._unyielded_steps else _unyielded.step_origin(value)
+        if origin is not None:
+            refused_step = origin.error()
+            raise refused_step
 
     _set_replaying(True)
 
@@ -9888,6 +9933,7 @@ def _replay_state(
         return next(iter(memberships))
 
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
+        _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
         _validate_workflow_result(value, workflow_cls)
         _apply_due_receivers()
         _consume_terminal_condition_reopens()
@@ -10366,7 +10412,6 @@ def _replay_state(
         _observe_replay_outcomes(indexes)
 
     cancelled_scope_steps, cancelled_scope_steps_at = 0, -1
-    refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
     replay_token = _ACTIVE_WORKFLOW_REPLAY.set(ctx)
     matching_yield = False
     try:
@@ -11419,7 +11464,7 @@ def _replay_state(
         try:
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
-            if isinstance(exc, (
+            if exc is refused_step or isinstance(exc, (
                 NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
@@ -11443,6 +11488,7 @@ def _replay_state(
     except Exception as exc:
         if exc is refused_step:
             raise
+        _refuse_unyielded_steps(None)  # the workflow's code can stumble over the missing result
         return _state(pending + [_fail_workflow_from_exception(exc)])
     finally:
         _ACTIVE_WORKFLOW_REPLAY.reset(replay_token)

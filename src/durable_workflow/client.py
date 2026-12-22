@@ -37,6 +37,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from enum import Enum
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any, Literal, cast
@@ -84,7 +85,7 @@ from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
-from ._waiting import WaitingRun, result_poll_delays
+from ._waiting import WaitingReads, WaitingRun, result_poll_delays
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .env_config import client_options_from_env
 from .errors import (
@@ -5783,11 +5784,13 @@ class Client:
         :class:`~durable_workflow.errors.WorkflowCancelled` /
         :class:`~durable_workflow.errors.WorkflowTerminated` for the
         respective lifecycle outcomes, or :class:`TimeoutError` if the
-        activity is still running after ``timeout`` seconds.
+        activity is still running after ``timeout`` seconds. Like
+        :meth:`get_result`, it outlasts an outage of the Server.
         """
         deadline = asyncio.get_running_loop().time() + timeout
+        read = WaitingReads(self, f'standalone activity "{handle.activity_id}"', timeout)
         while True:
-            desc = await self.describe_activity(handle.activity_id)
+            desc = await read(partial(self.describe_activity, handle.activity_id))
             status = desc.status
             if status in ("completed", "failed", "terminated", "canceled", "cancelled"):
                 if status == "completed":
@@ -6811,6 +6814,10 @@ class Client:
         ones follow each other faster. When no worker can take the run's next
         task, a warning says so after 5 and 30 seconds, and the
         :class:`TimeoutError` repeats it.
+
+        The wait outlasts an outage of the Server: a read without an answer, or
+        with status 429, 502, 503 or 504, is repeated until ``timeout``. The
+        :class:`TimeoutError` then says how long the Server was away.
         """
         if result_type is not None:
             validate_annotation(result_type, "result_type")
@@ -6818,12 +6825,13 @@ class Client:
         selected_run_id = handle.run_id or None
         visited: set[str] = set()
         waiting = WaitingRun(self, handle.workflow_id, timeout)
+        read = WaitingReads(self, f'workflow "{handle.workflow_id}"', timeout)
         delays = result_poll_delays(poll_interval)
         while True:
             if selected_run_id is None:
-                desc = await self.describe_workflow(handle.workflow_id)
+                desc = await read(partial(self.describe_workflow, handle.workflow_id))
             else:
-                desc = await self._describe_workflow_execution(handle.workflow_id, selected_run_id)
+                desc = await read(partial(self._describe_workflow_execution, handle.workflow_id, selected_run_id))
                 if desc.run_id is not None and desc.run_id != selected_run_id:
                     raise WorkflowFailed("the server returned a different run from the selected workflow run")
             status = desc.status
@@ -6841,7 +6849,9 @@ class Client:
                     return decode_payload_value(desc.output, result_type, "workflow result")
                 if run_id is None:
                     raise WorkflowFailed("no run_id available to fetch history")
-                kind, value = await self._run_terminal_outcome(handle.workflow_id, run_id, desc, result_type)
+                kind, value = await read(partial(
+                    self._run_terminal_outcome, handle.workflow_id, run_id, desc, result_type,
+                ))
                 if kind == "result":
                     return value
                 if kind == "no_terminal_event":
@@ -6850,7 +6860,7 @@ class Client:
                     return None
                 visited.add(run_id)
                 successor = value if isinstance(value, str) and value else (
-                    await self.describe_workflow(handle.workflow_id)
+                    await read(partial(self.describe_workflow, handle.workflow_id))
                 ).run_id
                 if successor is None or successor in visited:
                     raise WorkflowFailed(

@@ -115,8 +115,10 @@ from ._payload_protection import (
 from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
+from ._stop_signals import stop_signals
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
-from ._waiting import WaitingRun
+from ._unyielded import StepNeverYielded
+from ._waiting import WaitingReads, WaitingRun
 from ._workflow_task_history import (
     TURN_CAPABILITIES,
     TURN_PROTOCOL,
@@ -4208,7 +4210,7 @@ class Worker:
             except UnsupportedSdkBehaviorFlag as error:
                 await self._release_behavior_flag(task, task_id, attempt, error)
                 return None
-            except (CancellationScopeNotSupported, CancelledScopeLoop) as error:
+            except (CancellationScopeNotSupported, CancelledScopeLoop, StepNeverYielded) as error:
                 await self._fail_refused_step(task_id, attempt, error)
                 return None
             except (
@@ -4336,7 +4338,7 @@ class Worker:
             except Exception as fe:
                 log.warning("failed to report an unanswered workflow task request: %s", fe)
             return None
-        except (CancellationScopeNotSupported, CancelledScopeLoop) as e:
+        except (CancellationScopeNotSupported, CancelledScopeLoop, StepNeverYielded) as e:
             await self._fail_refused_step(task_id, attempt, e)
             return None
         except AvroNotInstalledError as e:
@@ -6897,9 +6899,27 @@ class Worker:
 
     @_with_storage_admission_retries
     async def run(self) -> None:
-        """Register the worker and poll until `stop()` is called or the task is cancelled."""
-        self._begin_run()
-        await self._register_for_run()
+        """Register the worker and poll until `stop()` is called or the task is cancelled.
+
+        SIGTERM and SIGINT (Ctrl+C) stop the worker as `stop()` does: it
+        finishes its running tasks for up to `shutdown_timeout` seconds and
+        then returns. A second signal ends the process at once. This holds for
+        a worker on the main thread, unless the application handles the
+        signal itself.
+        """
+        with stop_signals.watch(self) as stopped_by_signal:
+            self._begin_run()
+            try:
+                await self._register_for_run()
+            except Exception as error:
+                if not stopped_by_signal():
+                    raise
+                log.debug("worker %s stopped before it was registered: %s", self.worker_id, error)
+                await self.stop()
+                return
+            await self._run_registered()
+
+    async def _run_registered(self) -> None:
 
         try:
             if self._stop.is_set():
@@ -7309,8 +7329,10 @@ class Worker:
             async with rounds:
                 await rounds.wait_for(lambda: state["reported"] > state["described"])
 
+        read = WaitingReads(self.client, f'workflow "{workflow_id}"', deadline - time.monotonic())
+
         async def terminal_description() -> WorkflowExecution | None:
-            desc = await self.client.describe_workflow(workflow_id)
+            desc = await read(functools.partial(self.client.describe_workflow, workflow_id))
             if self._stop.is_set():
                 raise asyncio.CancelledError
             if (desc.status or "").lower() in _TERMINAL_WORKFLOW_STATUSES:
@@ -7466,7 +7488,9 @@ class Worker:
             error, kind, self.task_queue, getattr(self.client, "namespace", None),
         )
         if delay is None:
-            return False
+            if not _transient_runtime_error(error):
+                return False
+            delay = 0
         self._record_poll_metrics(kind, "error", time.perf_counter() - poll_start)
         backoff = failures.retry_delay(error, kind, minimum_delay=delay)
         remaining = deadline - time.monotonic()
