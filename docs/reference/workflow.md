@@ -20,11 +20,15 @@ recorded results of its steps. So the code must take the same way each time:
 
 | Instead of | Use |
 | --- | --- |
-| `time.time()`, `datetime.now()` | `yield ctx.side_effect(time.time)`, or `ctx.now()` for the time the run started |
+| `time.time()`, `datetime.now()` | `ctx.replay_now()` |
 | `uuid.uuid4()` | `ctx.uuid4()` |
 | `random.random()` | `ctx.random().random()` |
 | `time.sleep(5)`, `asyncio.sleep(5)` | `yield ctx.sleep(5)` |
 | a request, a query, a file, an environment variable | an activity |
+
+`ctx.replay_now()` is the time of the latest recorded step. Inside a cancellation
+scope it isn't available: use `yield ctx.side_effect(time.time)` there, which
+records the worker's clock. `ctx.now()` stays at the time the run started.
 
 Nothing warns about these calls. If a replay takes another way than the recorded
 run, its workflow task fails with `NonDeterministicReplayError`.
