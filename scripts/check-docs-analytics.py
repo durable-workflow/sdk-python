@@ -68,6 +68,7 @@ for html_file in html_files:
     if not re.search(
         r'<script(?=[^>]*\bsrc="[^"]*javascripts/analytics\.js(\?v=[0-9a-f]{10})?")(?=[^>]*\btype="module")[^>]*>',
         html,
+        re.IGNORECASE,
     ):
         raise SystemExit(f"{html_file} must use module semantics for analytics")
     if "stylesheets/analytics.css" in html:
