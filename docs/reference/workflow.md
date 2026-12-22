@@ -13,6 +13,26 @@ run. To inspect status from outside workflow code, use
 [`Client.describe_workflow()`](client.md) or a workflow query instead of an
 activity that repeatedly polls its own run.
 
+## Code that gives the same answer twice
+
+A worker rebuilds an open run by running its code again from the start, with the
+recorded results of its steps. So the code must take the same way each time:
+
+| Instead of | Use |
+| --- | --- |
+| `time.time()`, `datetime.now()` | `ctx.replay_now()` |
+| `uuid.uuid4()` | `ctx.uuid4()` |
+| `random.random()` | `ctx.random().random()` |
+| `time.sleep(5)`, `asyncio.sleep(5)` | `yield ctx.sleep(5)` |
+| a request, a query, a file, an environment variable | an activity |
+
+`ctx.replay_now()` is the time of the latest recorded step. Inside a cancellation
+scope it isn't available: use `yield ctx.side_effect(time.time)` there, which
+records the worker's clock. `ctx.now()` stays at the time the run started.
+
+Nothing warns about these calls. If a replay takes another way than the recorded
+run, its workflow task fails with `NonDeterministicReplayError`.
+
 ## Signal, update and query handlers
 
 Handlers decorated with `@workflow.signal` or `@workflow.update` must be
@@ -28,6 +48,36 @@ authority. The local synchronous `query_state()` and `validate_update()` helpers
 refuse asynchronous results with `QueryFailed` and `UpdateRejected` respectively
 and close returned coroutines. Generator and async-generator query or validator
 handlers are rejected at definition or registration.
+
+A `ctx` method such as `ctx.schedule_activity(...)` only describes a step. `yield`
+runs it and returns its result. Without `yield` nothing runs, so the worker fails
+the workflow task and names the call and its line, and the run waits for a
+corrected worker:
+
+- a step whose value is dropped, as in a line with only `ctx.sleep(5)`;
+- a step inside a result or inside another step's arguments;
+- `if ctx.patched("..."):` or `if ctx.wait_condition(...):`, which would always be
+  true.
+
+A step that the code keeps and never uses isn't an error. A forgotten
+`yield from` for a helper generator isn't found.
+
+For a type checker, `run` is a generator that returns the workflow's result:
+
+```python
+from collections.abc import Generator
+from typing import Any
+
+from durable_workflow import workflow
+from durable_workflow.workflow import WorkflowContext
+
+
+@workflow.defn(name="greeter")
+class GreeterWorkflow:
+    def run(self, ctx: WorkflowContext, name: str) -> Generator[Any, Any, str]:
+        greeting: str = yield ctx.schedule_activity("greet", [name])
+        return greeting
+```
 
 Each replay constructs the workflow instance before executing `run()`. Signals
 already present at workflow start are applied after `run()` reaches its first

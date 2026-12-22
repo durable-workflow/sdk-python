@@ -37,6 +37,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from enum import Enum
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any, Literal, cast
@@ -84,7 +85,7 @@ from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
-from ._waiting import WaitingRun, result_poll_delays
+from ._waiting import LONGEST_OUTAGE_SECONDS, WaitingReads, WaitingRun, result_poll_delays
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .env_config import client_options_from_env
 from .errors import (
@@ -300,6 +301,28 @@ def _supports_cooperative_cancellation_protocol(version: Any) -> bool:
         return False
     match = re.fullmatch(r"1\.([0-9]{1,4})", version)
     return match is not None and int(match.group(1)) >= 20
+
+
+def _workflow_failed(
+    workflow_id: str, run_id: str, payload: dict[str, Any], events: Sequence[dict[str, Any]],
+) -> WorkflowFailed:
+    """A run's failure, which names the run and the last activity that failed."""
+    error = WorkflowFailed(
+        payload.get("message", "workflow failed"),
+        payload.get("exception_class"),
+        workflow_id=workflow_id,
+        run_id=run_id,
+    )
+    note = f'Workflow "{workflow_id}", run {run_id}.'
+    failed = next((ev.get("payload") or {} for ev in reversed(events) if ev.get("event_type") == "ActivityFailed"), {})
+    if isinstance(failed.get("activity_type"), str):
+        note += f' Its last failed activity: "{failed["activity_type"]}"'
+        activity = failed.get("activity")
+        attempts = activity.get("attempt_count") if isinstance(activity, dict) else None
+        note += f", after {attempts} attempt{'' if attempts == 1 else 's'}." if isinstance(attempts, int) else "."
+    if hasattr(error, "add_note"):  # Python 3.11
+        error.add_note(note)
+    return error
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -5783,11 +5806,13 @@ class Client:
         :class:`~durable_workflow.errors.WorkflowCancelled` /
         :class:`~durable_workflow.errors.WorkflowTerminated` for the
         respective lifecycle outcomes, or :class:`TimeoutError` if the
-        activity is still running after ``timeout`` seconds.
+        activity is still running after ``timeout`` seconds. Like
+        :meth:`get_result`, it outlasts an outage of the Server.
         """
         deadline = asyncio.get_running_loop().time() + timeout
+        read = WaitingReads(self, f'standalone activity "{handle.activity_id}"', timeout)
         while True:
-            desc = await self.describe_activity(handle.activity_id)
+            desc = await read(partial(self.describe_activity, handle.activity_id))
             status = desc.status
             if status in ("completed", "failed", "terminated", "canceled", "cancelled"):
                 if status == "completed":
@@ -6631,7 +6656,9 @@ class Client:
         ``wait_for`` or a non-positive ``wait_timeout_seconds`` raises
         :class:`ValueError` before any request. With ``wait_timeout_seconds``
         the HTTP timeout becomes that wait plus 30 seconds when that exceeds
-        the client's ``timeout``, so a long wait is not cut off.
+        the client's ``timeout``, so a long wait is not cut off. The wait
+        outlasts an outage of the Server for as long, or for 5 minutes without
+        ``wait_timeout_seconds``.
 
         The read follows the update across continue-as-new; the receipt's
         ``run_id`` names the run that owns it now. It needs a Server that
@@ -6697,21 +6724,31 @@ class Client:
             raise ValueError(
                 f"{operation} wait_timeout_seconds must be a positive integer, not {wait_timeout_seconds!r}"
             )
-        await self._require_update_outcome_reads(operation)
         path = f"/workflows/{_path_segment(workflow_id)}/updates/{_path_segment(update_id)}"
-        query: dict[str, Any] = {}
+        clock = asyncio.get_running_loop().time
+        started = clock()
+
+        async def read() -> Any:
+            await self._require_update_outcome_reads(operation)
+            query: dict[str, Any] = {}
+            timeout = None
+            if wait_for == "completed":
+                query["wait_for"] = wait_for
+            if wait_timeout_seconds is not None:
+                # A read after an outage waits only for the rest of the time.
+                left = max(1, wait_timeout_seconds - int(clock() - started))
+                query["wait_timeout_seconds"] = left
+                timeout = max(self.timeout, left + _UPDATE_OUTCOME_WAIT_HEADROOM_SECONDS)
+            return await self._request(
+                "GET", f"{path}?{urlencode(query)}" if query else path, context=workflow_id, timeout=timeout,
+                raise_for_status=_raise_for_update_outcome_read,
+            )
+
         if wait_for == "completed":
-            query["wait_for"] = wait_for
-        if wait_timeout_seconds is not None:
-            query["wait_timeout_seconds"] = wait_timeout_seconds
-        if query:
-            path += "?" + urlencode(query)
-        timeout = None
-        if wait_timeout_seconds is not None:
-            timeout = max(self.timeout, wait_timeout_seconds + _UPDATE_OUTCOME_WAIT_HEADROOM_SECONDS)
-        data = await self._request(
-            "GET", path, context=workflow_id, timeout=timeout, raise_for_status=_raise_for_update_outcome_read,
-        )
+            waiting = WaitingReads(self, f"update {update_id}", wait_timeout_seconds or LONGEST_OUTAGE_SECONDS)
+            data = await waiting(read)
+        else:
+            data = await read()
         problem = None
         if not isinstance(data, dict):
             problem = f"is not a JSON object but {type(data).__name__}"
@@ -6765,10 +6802,7 @@ class Client:
                         return "result", output
                     return "result", decode_payload_value(output, result_type, "workflow result")
                 if etype == "WorkflowFailed":
-                    raise WorkflowFailed(
-                        payload.get("message", "workflow failed"),
-                        payload.get("exception_class"),
-                    )
+                    raise _workflow_failed(workflow_id, run_id, payload, events)
                 if etype == "WorkflowTerminated":
                     raise WorkflowTerminated(payload.get("reason", "workflow was terminated"))
                 if etype == "WorkflowCancelled":
@@ -6811,6 +6845,10 @@ class Client:
         ones follow each other faster. When no worker can take the run's next
         task, a warning says so after 5 and 30 seconds, and the
         :class:`TimeoutError` repeats it.
+
+        The wait outlasts an outage of the Server: a read without an answer, or
+        with status 429, 502, 503 or 504, is repeated until ``timeout``. The
+        :class:`TimeoutError` then says how long the Server was away.
         """
         if result_type is not None:
             validate_annotation(result_type, "result_type")
@@ -6818,12 +6856,13 @@ class Client:
         selected_run_id = handle.run_id or None
         visited: set[str] = set()
         waiting = WaitingRun(self, handle.workflow_id, timeout)
+        read = WaitingReads(self, f'workflow "{handle.workflow_id}"', timeout)
         delays = result_poll_delays(poll_interval)
         while True:
             if selected_run_id is None:
-                desc = await self.describe_workflow(handle.workflow_id)
+                desc = await read(partial(self.describe_workflow, handle.workflow_id))
             else:
-                desc = await self._describe_workflow_execution(handle.workflow_id, selected_run_id)
+                desc = await read(partial(self._describe_workflow_execution, handle.workflow_id, selected_run_id))
                 if desc.run_id is not None and desc.run_id != selected_run_id:
                     raise WorkflowFailed("the server returned a different run from the selected workflow run")
             status = desc.status
@@ -6841,7 +6880,9 @@ class Client:
                     return decode_payload_value(desc.output, result_type, "workflow result")
                 if run_id is None:
                     raise WorkflowFailed("no run_id available to fetch history")
-                kind, value = await self._run_terminal_outcome(handle.workflow_id, run_id, desc, result_type)
+                kind, value = await read(partial(
+                    self._run_terminal_outcome, handle.workflow_id, run_id, desc, result_type,
+                ))
                 if kind == "result":
                     return value
                 if kind == "no_terminal_event":
@@ -6850,7 +6891,7 @@ class Client:
                     return None
                 visited.add(run_id)
                 successor = value if isinstance(value, str) and value else (
-                    await self.describe_workflow(handle.workflow_id)
+                    await read(partial(self.describe_workflow, handle.workflow_id))
                 ).run_id
                 if successor is None or successor in visited:
                     raise WorkflowFailed(

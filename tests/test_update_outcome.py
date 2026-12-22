@@ -14,10 +14,11 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from durable_workflow import serializer
+from durable_workflow import _waiting, serializer
 from durable_workflow.client import Client, WorkflowHandle
 from durable_workflow.errors import (
     RuntimeCapabilityUnsupported,
+    ServerError,
     TypedValueError,
     UnrecognizedUpdateOutcome,
     UpdateFailed,
@@ -87,6 +88,21 @@ async def connect() -> AsyncIterator[Any]:
     yield make
     for client in clients:
         await client.aclose()
+
+
+async def test_waiting_for_the_outcome_outlasts_an_outage(connect: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_waiting, "_FIRST_OUTAGE_DELAY_SECONDS", 0.01)
+    server = Server(
+        (503, {"reason": "storage_unavailable"}), (200, CLUSTER),
+        (503, {"reason": "storage_unavailable"}), (502, None),
+        (200, _receipt(result_envelope=_envelope("renamed"))),
+        (503, {"reason": "storage_unavailable"}),
+    )
+    client = await connect(server)
+    assert await client.update_outcome("order 1", "upd-1", wait_timeout_seconds=10) == "renamed"
+    assert [request.method for request in server.reads] == ["GET"] * 3
+    with pytest.raises(ServerError):  # it asks for the receipt and doesn't wait
+        await client.update_outcome_receipt("order 1", "upd-1")
 
 
 async def test_completed_reads_return_the_decoded_result_including_none(connect: Any) -> None:

@@ -2,16 +2,21 @@
 
 A mistyped workflow type, activity type or task queue otherwise looks like a
 slow run (durable-workflow/.github#921 holds the rule and the texts that all
-SDKs share).
+SDKs share). A wait also outlasts an outage of the Server
+(durable-workflow/.github#928).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from typing import Any, TypeVar
 from urllib.parse import quote
+
+import httpx
+
+from .errors import RuntimeDiscoveryUnavailable, ServerError, connection_problem
 
 log = logging.getLogger("durable_workflow.client")
 
@@ -19,6 +24,12 @@ log = logging.getLogger("durable_workflow.client")
 WARN_AFTER_SECONDS = (5.0, 30.0)
 _REQUEST_TIMEOUT_SECONDS = 5.0
 _MOST_TYPES = 10
+_FIRST_OUTAGE_DELAY_SECONDS = 0.5
+_LONGEST_OUTAGE_DELAY_SECONDS = 5.0
+LONGEST_OUTAGE_SECONDS = 300
+_UNANSWERED_STATUSES = (429, 502, 503, 504)
+
+T = TypeVar("T")
 
 
 def result_poll_delays(most: float) -> Iterator[float]:
@@ -101,3 +112,49 @@ class WaitingRun:
 
     async def _read(self, path: str, context: str) -> Any:
         return await self._client._request("GET", path, context=context, timeout=_REQUEST_TIMEOUT_SECONDS, retry=False)
+
+
+def _unanswered(error: BaseException | None) -> bool:
+    """Whether the Server didn't answer, or answered that it can't right now."""
+    if isinstance(error, ServerError):
+        return error.status in _UNANSWERED_STATUSES
+    return isinstance(error, httpx.TransportError) and not isinstance(
+        error, httpx.UnsupportedProtocol | httpx.LocalProtocolError,
+    )
+
+
+class WaitingReads:
+    """Repeats the reads of one waiting call through an outage, until the caller's timeout."""
+
+    def __init__(self, client: Any, waits: str, timeout: float) -> None:
+        self._client = client
+        self._waits = waits
+        self._answered = asyncio.get_running_loop().time()
+        self._deadline = self._answered + timeout
+
+    async def __call__(self, read: Callable[[], Awaitable[T]]) -> T:
+        loop = asyncio.get_running_loop()
+        delay = 0.0
+        while True:
+            try:
+                value = await read()
+            except (httpx.TransportError, ServerError, RuntimeDiscoveryUnavailable) as error:
+                if not _unanswered(error.cause if isinstance(error, RuntimeDiscoveryUnavailable) else error):
+                    self._answered = loop.time()
+                    raise
+                problem = connection_problem(error, getattr(self._client, "base_url", None)) or str(error)
+                if not delay:
+                    log.warning("%s: the Server doesn't answer, the client keeps asking: %s", self._waits, problem)
+                delay = max(_FIRST_OUTAGE_DELAY_SECONDS, min(delay * 2, _LONGEST_OUTAGE_DELAY_SECONDS))
+                left = self._deadline - loop.time()
+                if left <= 0:
+                    raise TimeoutError(
+                        f"{self._waits}: the Server hasn't answered for {loop.time() - self._answered:.0f} s: {problem}"
+                    ) from error
+                body = error.body if isinstance(error, ServerError) else None
+                named = body.get("retry_after_seconds") if isinstance(body, dict) else None
+                wait = max(delay, named) if type(named) is int else delay
+                await asyncio.sleep(min(wait, left))
+            else:
+                self._answered = loop.time()
+                return value

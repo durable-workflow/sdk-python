@@ -1,6 +1,7 @@
 """result() on a handle bound to an earlier run follows continue-as-new to the run that ended."""
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import httpx
@@ -58,9 +59,25 @@ async def test_completed_after_continue_as_new_returns_the_final_result(run_id: 
 
 async def test_failed_after_continue_as_new_raises_the_final_failure() -> None:
     server = ChainServer("run-2", "failed", {"run-1": [continued("run-2")], "run-2": [FAILED]})
-    with pytest.raises(WorkflowFailed, match="final run failed"):
+    with pytest.raises(WorkflowFailed, match="final run failed") as failure:
         await result_of(server, "run-1")
     assert history_reads(server) == ["run-1", "run-2"]
+    assert (failure.value.workflow_id, failure.value.run_id) == ("wf", "run-2")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exceptions have notes from Python 3.11")
+async def test_a_failure_shows_its_run_and_the_last_failed_activity() -> None:
+    activities = [
+        {"event_type": "ActivityFailed", "payload": {"activity_type": name, "activity": {"attempt_count": attempts}}}
+        for name, attempts in [("reserve", 1), ("charge", 3)]
+    ]
+    server = ChainServer("run-1", "failed", {"run-1": [*activities, FAILED]})
+    with pytest.raises(WorkflowFailed) as failure:
+        await result_of(server, "run-1")
+    assert str(failure.value) == "final run failed"
+    assert failure.value.__notes__ == [
+        'Workflow "wf", run run-1. Its last failed activity: "charge", after 3 attempts.',
+    ]
 
 
 async def test_a_longer_chain_is_followed_run_by_run() -> None:

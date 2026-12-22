@@ -152,11 +152,12 @@ class ActivityWorkerLost(DurableWorkflowError):
     kept failing. When the worker releases such a claim through the Server it
     reports the cross-SDK failure type :data:`WORKER_LOST_FAILURE_TYPE`
     (``"worker_lost"``) with class ``ActivityWorkerLost`` and this cause in
-    the message and details.
+    the message and details. ``hint`` says what to do about it, and is part of
+    the message.
     """
 
-    def __init__(self, task_id: str, reason: str) -> None:
-        super().__init__(f"activity task {task_id!r} cannot continue: {reason}")
+    def __init__(self, task_id: str, reason: str, hint: str | None = None) -> None:
+        super().__init__(f"activity task {task_id!r} cannot continue: {reason}" + (f". {hint}" if hint else ""))
         self.task_id = task_id
         self.reason = reason
 
@@ -716,12 +717,23 @@ class WorkflowFailed(DurableWorkflowError):
     """A workflow finished in the ``failed`` state.
 
     :attr:`exception_class` carries the fully qualified name of the exception
-    class the workflow raised, when the server recorded one.
+    class the workflow raised, when the server recorded one. :attr:`workflow_id`
+    and :attr:`run_id` name the failed run. On Python 3.11 and later, a
+    traceback also shows them, with the last activity that failed.
     """
 
-    def __init__(self, message: str, exception_class: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        exception_class: str | None = None,
+        *,
+        workflow_id: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.exception_class = exception_class
+        self.workflow_id = workflow_id
+        self.run_id = run_id
 
 
 class WorkflowNotFound(DurableWorkflowError):
@@ -1135,8 +1147,8 @@ class NonDeterministicReplayError(DurableWorkflowError):
         if detail:
             message = f"{message} {detail}"
         message = (
-            f"{message} Keep yielded workflow steps stable across deployments or "
-            "run this workflow on a compatible build."
+            f"{message} Keep yielded workflow steps stable across deployments, put a change behind "
+            "`yield ctx.patched(...)`, or run this workflow on a compatible build."
         )
         super().__init__(message)
         self.workflow_sequence = workflow_sequence

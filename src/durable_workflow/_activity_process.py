@@ -9,12 +9,14 @@ files carry payloads. This module does not grant or report Server authority.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 import multiprocessing
 import pickle
 import selectors
 import shutil
+import signal
 import socket
 import tempfile
 import threading
@@ -152,6 +154,7 @@ def _read_payload(directory: str, name: str) -> Any:
 
 
 def _callback(directory: str, channel: socket.socket) -> None:
+    _outlast_stop_signals(directory)
     # Deserialize only in the process that is permitted to run application code.
     heartbeat_lock = threading.Lock()
 
@@ -221,8 +224,25 @@ def _callback(directory: str, channel: socket.socket) -> None:
         channel.close()
 
 
-def _stop_owned_callback(callback: BaseProcess) -> None:
+def _outlast_stop_signals(directory: str) -> None:
+    """Leave the end of this process to its worker.
+
+    Ctrl+C and systemd send their signal to every process of the worker, which
+    drains first. The supervisor's own SIGTERM still ends the callback.
+    """
+    def terminated(number: int, _frame: Any) -> None:
+        if Path(directory, "stopping").exists():
+            signal.signal(number, signal.SIG_DFL)
+            signal.raise_signal(number)
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, terminated)
+
+
+def _stop_owned_callback(callback: BaseProcess, directory: str) -> None:
     if callback.is_alive():
+        with contextlib.suppress(OSError):
+            Path(directory, "stopping").touch()
         callback.terminate()
         callback.join(timeout=0.5)
     if callback.is_alive():
@@ -233,6 +253,7 @@ def _stop_owned_callback(callback: BaseProcess) -> None:
 
 
 def _supervise(directory: str, owner: socket.socket) -> None:
+    _outlast_stop_signals(directory)
     context = multiprocessing.get_context("spawn")
     supervisor_channel, callback_channel = socket.socketpair()
     callback = context.Process(target=_callback, args=(directory, callback_channel))
@@ -252,7 +273,7 @@ def _supervise(directory: str, owner: socket.socket) -> None:
                         if message in (b"", b"F"):
                             return
                         if message == b"S":
-                            _stop_owned_callback(callback)
+                            _stop_owned_callback(callback, directory)
                             stopped = True
                             owner.sendall(b"X")
                         elif message in (b"Y", b"N") and not stopped:
@@ -269,7 +290,7 @@ def _supervise(directory: str, owner: socket.socket) -> None:
         pass  # Owner disappeared. The finally block still owns and reaps its callback.
     finally:
         if callback_started:
-            _stop_owned_callback(callback)
+            _stop_owned_callback(callback, directory)
             callback.close()
         callback_channel.close()
         supervisor_channel.close()

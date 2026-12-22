@@ -17,6 +17,8 @@ POLL_PATHS = frozenset(
 )
 _HEADERS = frozenset(("retry-after", "x-durable-workflow-protocol-version"))
 log = logging.getLogger(__name__)
+_WARN_AGAIN_SECONDS = 60.0
+_warned: dict[tuple[str, str], float] = {}
 
 
 def unwrap_response(response: httpx.Response) -> httpx.Response:
@@ -48,6 +50,13 @@ def warn_early_cutoff(path: str, body: Any, started: float, error: Exception) ->
         return
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (502, 504):
         return
+    if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
+        return  # nothing cut off a poll: there was no Server to poll
+    now = time.monotonic()
+    kind = (path, type(error).__name__)
+    if now - _warned.get(kind, float("-inf")) < _WARN_AGAIN_SECONDS:
+        return
+    _warned[kind] = now
     log.warning(
         "Worker long poll %s ended after %.3fs before its configured wait of %.3fs (%s). "
         "Check proxy and HTTP timeout budgets.",
