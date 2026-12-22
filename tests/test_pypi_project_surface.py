@@ -35,8 +35,9 @@ def source_metadata(*, stable: bool = False) -> SourceMetadata:
         readme=(
             "# Durable Workflow\n\n"
             "Build replay-safe Python workflows.\n\n"
-            "## Install\n\n"
-            "```bash\n"
+            "## Run your first workflow\n\n"
+            "```sh\n"
+            "python3 -m venv .venv && . .venv/bin/activate\n"
             f"{SUPPORTED_INSTALL_COMMAND}\n"
             "```\n"
         ),
@@ -474,6 +475,12 @@ def test_documented_install_command_is_machine_checked() -> None:
     changed = SourceMetadata(**{**source.__dict__, "readme": source.readme.replace("durable-workflow", "other-sdk")})
     with pytest.raises(ProjectSurfaceError, match="supported stable package command"):
         documented_install_command(changed)
+
+    # A release checks its published README after the upload, so a change of the
+    # README has to fail here first.
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    current = SourceMetadata(**{**source.__dict__, "readme": readme})
+    assert documented_install_command(current) == SUPPORTED_INSTALL_COMMAND
 
 
 def test_pip_report_must_select_expected_version() -> None:
