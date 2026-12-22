@@ -251,7 +251,7 @@ def test_unqualified_scope_paths_refuse_before_constructing_application(failure:
     assert entered == []
 
 
-@pytest.mark.parametrize("changed", ["position", "kind", "membership", "shield"])
+@pytest.mark.parametrize("changed", ["position", "kind", "membership"])
 def test_committed_scope_delivery_cannot_move_or_replace_the_authored_boundary(changed: str) -> None:
     value = fixture("committed-scope-delivery.json", "unshielded")
 
@@ -267,11 +267,7 @@ def test_committed_scope_delivery_cannot_move_or_replace_the_authored_boundary(c
                     operation = ctx.schedule_activity("different", [])
                 else:
                     operation = ctx.start_timer(10)
-                if changed == "shield":
-                    with ctx.cancellation_shield():
-                        yield operation
-                else:
-                    yield operation
+                yield operation
 
             return (yield from ctx.cancellation_scope(lambda: ctx.cancellation_scope(inner)))
 

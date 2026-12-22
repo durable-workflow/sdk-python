@@ -135,7 +135,7 @@ def test_pending_group_preserves_original_range_without_executing_cleanup(layout
 
 @pytest.mark.parametrize("change", [
     "activity-type", "activity-policy", "child-type", "child-policy", "parent-policy", "timer",
-    "condition-key", "condition-timeout", "condition-predicate", "layout", "size", "shield", "prefix",
+    "condition-key", "condition-timeout", "condition-predicate", "layout", "size", "prefix",
 ])
 def test_changed_group_refuses_before_cleanup(change: str) -> None:
     value = fixture("populated-scope-groups.json", "nested")
@@ -143,6 +143,15 @@ def test_changed_group_refuses_before_cleanup(change: str) -> None:
     with pytest.raises(NonDeterministicReplayError):
         run(probe(value, contexts, change=change), value)
     assert contexts == []
+
+
+def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:
+    # sdk-python#652: 2.56.5 let the Server record this delivery and then refused to replay it.
+    value = fixture("populated-scope-groups.json", "nested")
+    contexts: list[ScopedCancellationContext] = []
+    result = run(probe(value, contexts, change="shield"), value)
+    assert [type(command) for command in result.commands] == [workflow.ScheduleActivity]
+    assert len(contexts) == 1
 
 
 @pytest.mark.parametrize("layout", [

@@ -31,6 +31,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, ParamSpec, TypeVar, cast
 
+from ._cooperative_cancellation import DELIVERY_EVENT, CancellationDelivery, after_local_activity
 from .errors import NonDeterministicReplayError
 
 OCCURRENCE_PREFIX = "python:condition-wait:"
@@ -160,5 +161,47 @@ def choose_reading(replay_once: Callable[_P, _R]) -> Callable[_P, _R]:
                 if isinstance(contradiction, RecordedArgumentsDiffer):
                     contradiction = error
         raise contradiction
+
+    return run
+
+
+def _delivered_after_local_activity(events: Sequence[Mapping[str, Any]]) -> bool:
+    for index, event in enumerate(events):
+        if (event.get("event_type") or event.get("type")) != DELIVERY_EVENT:
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping) or payload.get("call_kind") != "local_activity":
+            return False
+        return after_local_activity(events, CancellationDelivery.from_payload(payload), index) is not None
+    return False
+
+
+def choose_delivery(replay_once: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Move a delivery that was recorded at a local activity the workflow had left (sdk-python#651).
+
+    A cleanup that starts with the same step as the open wait can replay as
+    recorded, so that comes first. A contradiction is raised before anything
+    new runs.
+    """
+
+    @functools.wraps(replay_once)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        workflow_cls, history_events, *rest = args
+        events = list(cast(Any, history_events))
+        call = cast(Any, replay_once)
+        if not _delivered_after_local_activity(events):
+            return cast(_R, call(workflow_cls, events, *rest, **kwargs))
+        moved = {**kwargs, "passed_local_activity": True, "tracked_turns": deepcopy(kwargs.get("tracked_turns"))}
+        try:
+            return cast(_R, call(workflow_cls, events, *rest, **kwargs))
+        except NonDeterministicReplayError as error:
+            try:
+                state = call(workflow_cls, events, *rest, **moved)
+            except NonDeterministicReplayError:
+                raise error from None
+        turns = kwargs.get("tracked_turns")
+        if turns is not None:
+            vars(turns).update(vars(moved["tracked_turns"]))
+        return cast(_R, state)
 
     return run
