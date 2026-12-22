@@ -124,6 +124,18 @@ def test_only_confirmed_progress_with_the_original_interval_moves_heartbeat_budg
     assert authority.business_until == 103
 
 
+@pytest.mark.parametrize(("deadlines", "hint"), [
+    ({"heartbeat": timestamp(2), "run": timestamp(3)}, "No heartbeat for 2 seconds, its heartbeat_timeout"),
+    ({"heartbeat": timestamp(2), "start_to_close": timestamp(1)}, "The timeout of the activity or of its run is over"),
+])
+def test_an_expired_budget_says_which_timeout_it_was(clock: list[float], deadlines: dict[str, Any], hint: str) -> None:
+    authority = delivery(task(deadlines=deadlines, retry_policy={"heartbeat_timeout": 2}))
+    clock[0] = 102.5
+    with pytest.raises(ActivityWorkerLost, match=f"budget_expired. {hint}") as lost:
+        authority.remaining()
+    assert lost.value.reason == "activity_execution_budget_expired"
+
+
 @pytest.mark.parametrize(("progress", "deadline"), [(1.1, 3.1), (0.8, 3.8), (0, 2), (None, None)])
 def test_runtime_renewal_cannot_fabricate_application_progress(
     clock: list[float], progress: float | None, deadline: float | None,

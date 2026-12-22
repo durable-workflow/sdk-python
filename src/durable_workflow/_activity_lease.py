@@ -362,8 +362,16 @@ class ActivityLeaseAuthority:
         remaining = min(bounds) - time.monotonic()
         if remaining <= 0:
             self.lost_reason = "activity_execution_budget_expired"
-            raise ActivityWorkerLost(self.task_id, self.lost_reason)
+            raise ActivityWorkerLost(self.task_id, self.lost_reason, self._expired_hint(min(bounds)))
         return remaining
+
+    def _expired_hint(self, bound: float) -> str | None:
+        if bound == self.heartbeat_until and self.heartbeat_timeout is not None:
+            return (f"No heartbeat for {self.heartbeat_timeout:g} seconds, its heartbeat_timeout: "
+                    "send heartbeats more often, or raise the timeout")
+        if bound == self.business_until:
+            return "The timeout of the activity or of its run is over: raise it, or do less in one activity"
+        return None
 
     def report_reserve(self) -> float:
         """Lease time kept back to fail the attempt if renewal keeps failing."""

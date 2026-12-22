@@ -303,6 +303,28 @@ def _supports_cooperative_cancellation_protocol(version: Any) -> bool:
     return match is not None and int(match.group(1)) >= 20
 
 
+def _workflow_failed(
+    workflow_id: str, run_id: str, payload: dict[str, Any], events: Sequence[dict[str, Any]],
+) -> WorkflowFailed:
+    """A run's failure, which names the run and the last activity that failed."""
+    error = WorkflowFailed(
+        payload.get("message", "workflow failed"),
+        payload.get("exception_class"),
+        workflow_id=workflow_id,
+        run_id=run_id,
+    )
+    note = f'Workflow "{workflow_id}", run {run_id}.'
+    failed = next((ev.get("payload") or {} for ev in reversed(events) if ev.get("event_type") == "ActivityFailed"), {})
+    if isinstance(failed.get("activity_type"), str):
+        note += f' Its last failed activity: "{failed["activity_type"]}"'
+        activity = failed.get("activity")
+        attempts = activity.get("attempt_count") if isinstance(activity, dict) else None
+        note += f", after {attempts} attempt{'' if attempts == 1 else 's'}." if isinstance(attempts, int) else "."
+    if hasattr(error, "add_note"):  # Python 3.11
+        error.add_note(note)
+    return error
+
+
 def _normalize_base_url(base_url: str) -> str:
     parsed = urlsplit(base_url)
     if parsed.query or parsed.fragment:
@@ -6780,10 +6802,7 @@ class Client:
                         return "result", output
                     return "result", decode_payload_value(output, result_type, "workflow result")
                 if etype == "WorkflowFailed":
-                    raise WorkflowFailed(
-                        payload.get("message", "workflow failed"),
-                        payload.get("exception_class"),
-                    )
+                    raise _workflow_failed(workflow_id, run_id, payload, events)
                 if etype == "WorkflowTerminated":
                     raise WorkflowTerminated(payload.get("reason", "workflow was terminated"))
                 if etype == "WorkflowCancelled":

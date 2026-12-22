@@ -38,9 +38,9 @@ the call and its line, and the run waits.
   `ctx.wait_condition`). The run completed without the step, with an internal
   object as its result, or always took the new branch.
 - `client.get_result()`, `get_activity_result()`, `update_outcome()` and
-  `worker.run_until()` outlast an outage of the Server: a read that gets no answer, or 429, 502, 503 or 504, is
-  repeated until the caller's timeout. It was tried for about a second. The
-  `TimeoutError` then says how long the Server was away
+  `worker.run_until()` outlast an outage of the Server: a read that gets no
+  answer, or 429, 502, 503 or 504, is repeated until the caller's timeout. It was
+  tried for about a second. The `TimeoutError` then says how long the Server was away
   ([.github#928](https://github.com/durable-workflow/.github/issues/928)).
 - A worker whose Server restarts no longer logs a warning about proxies for every
   poll.
@@ -50,6 +50,10 @@ the call and its line, and the run waits.
 - `asyncio.gather()` with workflow steps says to yield a list instead.
 - The replay error names `ctx.patched()`. A second `run()` on one worker says to
   create a new one.
+- `WorkflowFailed` has the `workflow_id` and `run_id` of the failed run. On Python
+  3.11 and later, its traceback also shows them, with the last activity that failed.
+- The worker's `activity_execution_budget_expired` says which timeout ended, for
+  example that no heartbeat came in time.
 
 ## [2.57.2]
 
