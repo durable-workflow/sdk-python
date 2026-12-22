@@ -66,6 +66,7 @@ from tests.business_clock_workflows import (
     TolerantEntryWorkflow,
 )
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
+from tests.cancelled_local_activity_workflow import CancelledLocalActivityWorkflow
 from tests.cancelled_race_workflow import CancelledRaceWorkflow
 from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
@@ -631,6 +632,7 @@ WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
 WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
 WORKFLOW_TYPES["tests.cancelled-group"] = CancelledGroupWorkflow
 WORKFLOW_TYPES["tests.ended"] = EndedWorkflow
+WORKFLOW_TYPES["tests.cancelled-local-activity"] = CancelledLocalActivityWorkflow
 WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow

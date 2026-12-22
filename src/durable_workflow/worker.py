@@ -2753,7 +2753,9 @@ class Worker:
         observation = response.get("cancellation_request")
         if observation is not None:
             self._observe_workflow_cancellation(task, observation)
-            if task.get("_delivered_cancellation_request_id") != task["cancellation_request"]["request_id"]:
+            # A replay that knew of the request runs a local activity only where the cancellation
+            # doesn't reach: in a shield, or in a cleanup after a scope took it.
+            if task.get("_replayed_cancellation_request_id") != task["cancellation_request"]["request_id"]:
                 raise _CooperativeCancellationObserved("cooperative request observed on the actual task heartbeat")
 
     def _observe_workflow_cancellation(self, task: dict[str, Any], observation: Any) -> CancellationRequest:
@@ -3035,6 +3037,8 @@ class Worker:
                 raise LocalActivityExecutionAborted("canonical cancellation requires a negotiated capable worker")
             if state.delivery is not None:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
+            if state.request is not None:
+                task["_replayed_cancellation_request_id"] = state.request.request_id
             inline_local = task.get(_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES) is True
             try:
                 outcome = await asyncio.to_thread(

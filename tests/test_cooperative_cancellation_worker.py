@@ -59,6 +59,14 @@ class LocalCleanupWorkflow:
             return error.request_id
 
 
+@workflow.defn(name="worker-cancellation-shielded-local")
+class ShieldedLocalWorkflow:
+    def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+        with ctx.cancellation_shield():
+            yield ctx.local_activity("cleanup", ["shielded"])
+        yield ctx.start_timer(30)
+
+
 def claimed_task(kind: str = "timer", *, observed: bool = True) -> dict[str, Any]:
     return {
         "task_id": "task-1", "workflow_id": "workflow-1", "run_id": "run-1",
@@ -518,6 +526,30 @@ async def test_shielded_local_cleanup_can_heartbeat_the_delivered_request(monkey
     assert commands is not None
     assert [command["type"] for command in commands] == ["record_local_activity", "complete_workflow"]
     assert server.client.deliver_workflow_cancellation.await_count == 1
+
+
+async def test_a_shielded_local_call_runs_before_the_delivery_of_a_known_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # sdk-python#654: the replay knows of the request, and the shield holds it back. A cleanup
+    # after a scope took the cancellation is the same case.
+    server = ClaimServer()
+    cleanup: list[str] = []
+
+    @activity.defn(name="cleanup")
+    async def compensate(value: str) -> str:
+        cleanup.append(value)
+        await activity.context().heartbeat()
+        return value
+
+    server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
+    worker = await server.worker(monkeypatch, workflows=[ShieldedLocalWorkflow], activities=[compensate])
+    task = claimed_task()
+    task.update(workflow_type="worker-cancellation-shielded-local", arguments=serializer.envelope([], codec="avro"))
+    commands = await worker._run_workflow_task(task)
+    assert cleanup == ["shielded"]
+    assert commands is not None
+    assert commands[0]["type"] == "record_local_activity"
 
 
 async def test_worker_stop_drains_shielded_local_cleanup_within_its_grace_period(

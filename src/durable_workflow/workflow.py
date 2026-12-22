@@ -6682,6 +6682,7 @@ def _assert_cancellation_scope_replay_supported(
 
 
 @replay_clock.isolated
+@_condition_reading.choose_delivery
 @_condition_reading.choose_reading
 def _replay_state(
     workflow_cls: type,
@@ -6720,6 +6721,7 @@ def _replay_state(
     service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
     condition_reading: _condition_reading.ConditionReading | None = None,
+    passed_local_activity: bool = False,
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -6784,7 +6786,9 @@ def _replay_state(
         )
     except ValueError as error:
         raise LocalActivityExecutionAborted(str(error)) from error
-    cancellation = read_cancellation_history(events, run_id=run_id, observation=cancellation_request)
+    cancellation = read_cancellation_history(
+        events, run_id=run_id, observation=cancellation_request, passed_local_activity=passed_local_activity,
+    )
     if (allow_cancellation_scope_authoring and cancellation.request is not None
         and not allow_cancellation_scope_delivery):
         raise LocalActivityExecutionAborted(
@@ -9863,6 +9867,20 @@ def _replay_state(
         if winner is not None and boundary.interrupts(winner):
             selection_marker_cursor += 1
 
+    def _passed_local_activity(command: Any) -> bool:
+        """Whether the workflow already went on past the local activity *command*.
+
+        An inline outcome is recorded with the task's completion. It can stand
+        after a cancellation request although the workflow has already used it
+        and waits for a later call (sdk-python#651).
+        """
+        if not isinstance(command, RecordLocalActivity) or current_call_sequence not in resolved_sequences:
+            return False
+        # A prepared outcome is recorded before the workflow reads it.
+        return not prepare_local_activities or any(
+            sequence > current_call_sequence for sequence in event_types_by_sequence
+        )
+
     def _consume_cancellation(command: Any, boundary: CancellationDelivery) -> _ReplayState | None:
         ctx._business_clock.unavailable()
         nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd
@@ -10433,7 +10451,7 @@ def _replay_state(
                     boundary.operation_sequence_span
                     if boundary.operation_sequence is not None else boundary.sequence_span
                 )
-                if cancellation.eligible(eligible_sequence, eligible_span):
+                if cancellation.eligible(eligible_sequence, eligible_span) and not _passed_local_activity(cmd):
                     _assert_cancellation_call_matches(cmd, boundary)
                     cancellation_intent = boundary
                     return _state(pending)
