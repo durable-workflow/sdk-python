@@ -765,8 +765,10 @@ if first.key == "approved":
   first, over the signals received before the fire: it wins if they satisfy
   it, and the timer wins otherwise. Replay makes the same decision.
 - Native lists the pairs it accepts in
-  `server_capabilities.selection_member_pairs` and refuses other shapes. The
-  SDK leaves that check to the Server.
+  `server_capabilities.selection_member_pairs` and refuses other shapes, such
+  as two activities or two timers. The SDK leaves that check to the Server:
+  the workflow task fails with `development_selection_shape_unqualified`, and
+  the run waits until the workflow races an accepted pair.
 
 ## Saga compensation
 

@@ -86,7 +86,11 @@ from ._activity_process import (
 )
 from ._cancellation_scope import CancellationScopeCapability
 from ._cancellation_scope import read_capability as read_cancellation_scope_capability
-from ._cancellation_scope_history import CancellationScopeBudget, CancellationScopeDeliveryReceipt
+from ._cancellation_scope_history import (
+    CancellationScopeBudget,
+    CancellationScopeBudgetExceeded,
+    CancellationScopeDeliveryReceipt,
+)
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import (
     CAUSE_READER_CAPABILITY,
@@ -436,6 +440,32 @@ class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
     """Server released this claim until cancellation acknowledgments resolve."""
 
 
+class _WorkflowClaimRequestFailed(Exception):
+    """A request for this workflow task got no usable answer; the run's code is not at fault."""
+
+
+def _refusal_hint(error: Exception) -> str:
+    """What to change in the workflow, when the Server's reason alone doesn't say it."""
+    if isinstance(error, ServerError) and error.reason() == "development_selection_shape_unqualified":
+        return (
+            ". ctx.select() can only race the pairs of steps that the Server lists in selection_member_pairs. "
+            "Two activities or two timers aren't among them."
+        )
+    return ""
+
+
+async def _claim_request(request: Awaitable[_R]) -> _R:
+    """Await a request of a claimed task, and tell a lost connection from a replay failure (sdk-python#635)."""
+    try:
+        return await request
+    except Exception as error:
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)) or _transient_runtime_error(error):
+            raise _WorkflowClaimRequestFailed(
+                "a request of this workflow task got no usable answer; the Server gives the task out again",
+            ) from error
+        raise
+
+
 class _InvalidLocalActivityReport(NonRetryableError):
     pass
 
@@ -475,6 +505,11 @@ _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS = 60.0
 _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "durable_workflow_activity_claim", default=None,
 )
+# Commands that only a workflow task's completion can carry.
+_COMPLETION_ONLY_COMMANDS = frozenset({
+    "record_local_activity", "open_condition_wait", "open_signal_wait", "complete_workflow", "fail_workflow",
+    "continue_as_new", "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
+})
 _TRANSIENT_UNAVAILABLE_REASONS = ("storage_unavailable", "backend_unavailable")
 
 
@@ -3033,9 +3068,19 @@ class Worker:
                     # Later passes on this claim keep the decision after it commits work.
                     confirmed = outcome.condition_wait_resolution_clock_wait_id
                     task[_condition_resolution_clock.CONFIRMED_ON_CLAIM] = confirmed
-                if outcome.cancellation_scope_delivery is not None:
-                    if outcome.commands:
+                scope_boundary = (
+                    outcome.cancellation_scope_delivery.boundary if outcome.cancellation_scope_delivery is not None
+                    else outcome.cancellation_scope_opening
+                )
+                if outcome.commands and scope_boundary is not None:
+                    committed_prefix = await self._checkpoint_scope_prefix(
+                        task, outcome, scope_boundary.sequence, payload_codec, payload_protection,
+                    )
+                    if committed_prefix is None:
                         return outcome, history
+                    history = committed_prefix
+                    continue
+                if outcome.cancellation_scope_delivery is not None:
                     if not self._cooperative_cancellation_supported:
                         raise LocalActivityExecutionAborted("scope delivery requires a negotiated original 1.20 claim")
                     scope_intent = outcome.cancellation_scope_delivery
@@ -3060,13 +3105,13 @@ class Worker:
                         )
                         replayed_receipt.assert_original_preparation(prepared)
                     try:
-                        receipt = await self.client.cancellation_scope_boundary_on_claim(
+                        receipt = await _claim_request(self.client.cancellation_scope_boundary_on_claim(
                             task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
                             lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
                             scope_id=key, boundary=scope_intent.boundary,
                             phase="prepare" if prepared is None else "deliver", preparation=prepared,
                             budget=budget, enforce_authority_deadline=True,
-                        )
+                        ))
                     except ServerError as error:
                         if prepared is None or error.status != 409 or error.reason() not in _SCOPE_DELIVERY_WAITS:
                             raise
@@ -3084,19 +3129,17 @@ class Worker:
                     scope_claims[key] = (budget, receipt, prepared is not None)
                     continue
                 if outcome.cancellation_scope_opening is not None:
-                    if outcome.commands:
-                        return outcome, history
                     if not self._cooperative_cancellation_supported:
                         raise LocalActivityExecutionAborted(
                             "candidate scope opening requires an original protocol 1.20 claim",
                         )
                     opening = outcome.cancellation_scope_opening
                     try:
-                        opening_receipt = await self.client.open_cancellation_scope_on_claim(
+                        opening_receipt = await _claim_request(self.client.open_cancellation_scope_on_claim(
                             task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
                             workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
                             parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                        )
+                        ))
                     except Exception as error:
                         if (not _requires_completion(error)
                                 or outcome.condition_wait_resolution_clock_wait_id is None):
@@ -3302,6 +3345,58 @@ class Worker:
             raise LocalActivityExecutionAborted(
                 "prepared operation could not validate its original authority",
             ) from error
+
+    async def _checkpoint_scope_prefix(
+        self, task: dict[str, Any], outcome: ReplayOutcome, next_sequence: int, payload_codec: str | None,
+        payload_protection: NamespacePayloadProtection | None,
+    ) -> list[dict[str, Any]] | None:
+        """Commit the steps before a scope opening or delivery, and return the history with them.
+
+        Without this the task would complete with the steps alone. Steps that
+        start no work, such as a side effect, bring the run no new task, so it
+        would wait forever (sdk-python#638). ``None`` means that these commands
+        belong to a completion, whose own follow-up task goes on.
+        """
+        commands = list(outcome.commands)[:100]
+        if (outcome.condition_wait_resolution_clock_wait_id is not None
+                or any(isinstance(command, UpsertMemo) for command in commands)
+                and not self._workflow_memo_updates_supported
+                or any(isinstance(command, StartChildWorkflow) and command.workflow_id is not None
+                       for command in commands) and not self._child_workflow_explicit_id_supported
+                or any(isinstance(command, RecordSideEffect) and command.workflow_stream is not None
+                       for command in commands) and not self._workflow_stream_directives_supported):
+            return None
+        wire = commands_to_server_commands(
+            commands, self.task_queue,
+            payload_codec=_command_payload_codec(_validate_payload_codec(payload_codec) or serializer.AVRO_CODEC),
+            size_warning=self._payload_size_warning_config(),
+            warning_context=self._workflow_payload_warning_context(task, kind="workflow_command"),
+            external_storage=self.external_storage,
+            external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+            payload_protection=payload_protection,
+        )
+        start = next_sequence - len(outcome.commands)
+        if start < 1 or any(
+            command["type"] in _COMPLETION_ONLY_COMMANDS
+            or command["type"] == "start_child_workflow" and command.get("await") == "started"
+            for command in wire
+        ):
+            return None
+        receipt = await _claim_request(self.client.checkpoint_cancellation_scope_prefix_on_claim(
+            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+            workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
+            _protected_completion=(
+                _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+            ),
+        ))
+        token = receipt.get("history_refresh_page_token")
+        history = await _claim_request(self._load_workflow_claim_history(
+            task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
+        ))
+        recorded = {event.get("payload", {}).get("sequence") for event in history}
+        if any(sequence not in recorded for sequence in range(start, start + len(wire))):
+            raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
+        return history
 
     async def _checkpoint_prepared_prefix(
         self, task: dict[str, Any], commands: list[Command], next_sequence: int, codec: str,
@@ -4172,6 +4267,19 @@ class Worker:
         except LocalActivityExecutionAborted as e:
             log.warning("abandoning workflow task %s before local activity commit: %s", task_id, e)
             return None
+        except (_WorkflowClaimRequestFailed, CancellationScopeBudgetExceeded) as e:
+            # Not a replay failure, which would block the run until a repair.
+            # If this report is lost too, the task's lease ends into a retry.
+            log.warning("workflow task %s will be retried: %s: %r", task_id, e, e.__cause__)
+            try:
+                await self._fail_workflow_task(
+                    task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                    message=str(e), failure_type="WorkflowTaskRequestFailed",
+                    failure_reason="workflow_task_request_failed",
+                )
+            except Exception as fe:
+                log.warning("failed to report an unanswered workflow task request: %s", fe)
+            return None
         except AvroNotInstalledError as e:
             log.exception("replay failed: Avro dependency unavailable")
             try:
@@ -4684,7 +4792,7 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=(
                     "The promoted build is unavailable for the successor workflow." if promoted_unavailable
-                    else f"workflow task completion failed after commands were produced: {error}"
+                    else f"workflow task completion failed after commands were produced: {error}{_refusal_hint(error)}"
                 ),
                 failure_type="PromotedBuildUnavailable" if promoted_unavailable else type(error).__name__,
                 stack_trace=None if promoted_unavailable else traceback.format_exc(),

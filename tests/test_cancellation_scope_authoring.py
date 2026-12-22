@@ -306,15 +306,18 @@ async def test_worker_commits_prefix_before_opening_and_does_not_fabricate_body_
             return (yield from ctx.cancellation_scope(lambda: calls.append("body")))
 
     client = AsyncMock(spec=Client)
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = RuntimeError("stop at the checkpoint")
     worker = Worker(client, task_queue="queue", worker_id="original")
     worker._allow_cancellation_scope_authoring = True
     worker._cooperative_cancellation_supported = True
-    outcome, _ = await worker._replay_workflow_claim(
-        Probe, {"task_id": "task-one", "run_id": "run-one", "workflow_task_attempt": 4}, [started()], [],
-        payload_codec="avro", execute_local=lambda _: pytest.fail("no local callback"),
-    )
-    assert len(outcome.commands) == 1
-    assert outcome.cancellation_scope_opening.sequence == 2
+    with pytest.raises(RuntimeError, match="stop at the checkpoint"):
+        await worker._replay_workflow_claim(
+            Probe, {"task_id": "task-one", "run_id": "run-one", "workflow_task_attempt": 4}, [started()], [],
+            payload_codec="avro", execute_local=lambda _: pytest.fail("no local callback"),
+        )
+    checkpoint = client.checkpoint_cancellation_scope_prefix_on_claim.await_args.kwargs
+    assert checkpoint["start_sequence"] == 1 and len(checkpoint["commands"]) == 1
+    assert checkpoint["workflow_task_attempt"] == 4 and checkpoint["lease_owner"] == "original"
     assert calls == []
     client.open_cancellation_scope_on_claim.assert_not_awaited()
 

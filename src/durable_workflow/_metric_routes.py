@@ -64,6 +64,7 @@ ROUTES: tuple[str, ...] = (
     "/worker/update-validation-tasks/{task_id}/approve",
     "/worker/update-validation-tasks/{task_id}/reject",
     "/worker/workflow-tasks/{task_id}/cancellation-scopes/open",
+    "/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint",
     "/worker/workflow-tasks/{task_id}/cancellation-scopes/prepare",
     "/worker/workflow-tasks/{task_id}/cancellation-scopes/deliver",
     "/worker/workflow-tasks/{task_id}/local-activities/checkpoint",
