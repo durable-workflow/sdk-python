@@ -98,7 +98,8 @@ Each start is a new run, so you can run the program as often as you like. Open
 
 **Next:** [retry a failing activity, wait for a signal and call other
 workflows](https://durable-workflow.com/docs/polyglot/python/). A worker that runs
-for good calls `await worker.run()` in a process of its own. For production, use a
+for good calls `await worker.run()` in a process of its own. It finishes its running
+tasks on SIGTERM and Ctrl+C. For production, use a
 [Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
 
 ## Connect to your Server

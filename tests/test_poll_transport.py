@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from durable_workflow import _poll_transport
 from durable_workflow._poll_transport import MEDIA_TYPE, unwrap_response
 from durable_workflow.client import Client
 from durable_workflow.errors import InvalidArgument, ServerError
@@ -206,6 +207,18 @@ async def test_public_poll_keeps_its_retry_budget_and_logical_identity() -> None
         assert 1.8 < time.monotonic() - started < 3
         assert len(requests) == 2
         assert len({request["poll_request_id"] for request in requests}) == 1
+
+
+@pytest.fixture(autouse=True)
+def _no_earlier_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_poll_transport, "_warned", {})
+
+
+def test_a_restarting_server_is_one_warning_a_minute(caplog: pytest.LogCaptureFixture) -> None:
+    started = time.monotonic()
+    for error in (httpx.ReadError("reset"), httpx.ReadError("reset"), httpx.ConnectError("refused")):
+        _poll_transport.warn_early_cutoff("/worker/activity-tasks/poll", {"timeout_seconds": 30}, started, error)
+    assert len(caplog.records) == 1
 
 
 @pytest.mark.asyncio

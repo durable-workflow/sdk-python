@@ -550,7 +550,17 @@ class CompletedByAnotherWorkerWorkflow(RestartedWorkerWorkflow):
     """run_until() of a second worker on the queue got none of its tasks."""
 
 
+@workflow.defn(name="tests.forgotten.yield.passed")
+class ForgottenYieldWorkflow(RestartedWorkerWorkflow):
+    """An earlier release ran it past an activity that it created without yield."""
+
+    def run(self, ctx: WorkflowContext, order: str) -> Any:
+        ctx.schedule_activity("repro.mail", [order])
+        return (yield from super().run(ctx, order))
+
+
 WORKFLOWS = [
+    ForgottenYieldWorkflow,
     CompletedByAnotherWorkerWorkflow,
     ActivityDuringOutageWorkflow,
     LateActivityWorkerWorkflow,

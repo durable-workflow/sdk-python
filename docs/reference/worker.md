@@ -360,7 +360,7 @@ removing that worker-plane registration. Work still running at the deadline is
 cancelled. Calling `stop()` more than once shares the same shutdown operation
 and result. No deregistration is sent if registration failed.
 
-**Unreleased source behavior, prepared for SDK 2.10.1:** the final HTTP call and any recovery use the
+The final HTTP call and any recovery use the
 original remaining shutdown budget. If Server advertises
 `worker_deregistration_fencing`, Worker retains its registration token and uses
 the fenced receipt endpoint. Matching transient responses and transport losses
@@ -376,8 +376,7 @@ If drain consumes the deadline, no late deregistration request is sent. A final
 HTTP timeout or exhausted recovery raises `RuntimeError` and leaves removal
 unconfirmed. The Server might have committed a request whose response was lost;
 an exception is not proof that the registration still exists. Inspect the
-runtime before taking an operator recovery action. These changes are not in a
-published package yet.
+runtime before taking an operator recovery action.
 
 Cancelling an await cannot stop a running synchronous activity thread. Its
 physical slot remains occupied until the callback returns, and a late return
@@ -395,20 +394,20 @@ or accepted work cannot be stopped, `stop()` raises `RuntimeError` and leaves
 the registration active. Treat that as an incomplete shutdown requiring
 operator attention rather than continuing as though the worker stopped cleanly.
 
-For a long-running process, coordinate shutdown with the same worker instance
-and await both `stop()` and the run task:
+A long-running process only needs `await worker.run()`. SIGTERM, which `docker
+stop`, systemd and Kubernetes send, and Ctrl+C then do what `stop()` does: the
+worker takes no new tasks, finishes the running ones for up to
+`shutdown_timeout` seconds (30 by default), and `run()` returns.
 
-```python
-run_task = asyncio.create_task(worker.run())
-
-try:
-    await shutdown_requested.wait()
-finally:
-    try:
-        await worker.stop()
-    finally:
-        await run_task
-```
+- **A second signal** ends the process at once.
+- **Several workers** in one event loop all stop at the first signal.
+- **A program that goes on** after `run()` has returned gets the signal again 10
+  seconds later, with its usual effect.
+- **Your own handler** for a signal, set before `run()`, stays in place. Call
+  `worker.stop()` from it. The same holds for a worker on another thread, where
+  Python delivers no signals.
+- **Processes of cooperative activities** ignore the two signals, which Ctrl+C and
+  systemd send to every process, and end with their worker.
 
 Deregistration authentication, protocol, and HTTP failures are raised from
 `stop()` and `run()`; a process must not treat those failures as a clean

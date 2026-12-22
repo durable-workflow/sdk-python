@@ -4,6 +4,53 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.58.0]
+
+**A forgotten `yield` is now an error with its line, and a worker finishes its
+running tasks on SIGTERM and Ctrl+C.** Both were silent: the step never ran, and
+the running activity was lost.
+
+**Search your workflows for steps without `yield` before you upgrade**, such as a
+line with only `ctx.schedule_activity(...)`, or `if ctx.patched("..."):`. An open
+run that reaches one after the upgrade stops there: its workflow task fails with
+the call and its line, and the run waits.
+
+- **To let it go on**, deploy workers with the added `yield`, or without the line.
+- **An open run that already passed the place** goes on as it did, also on this
+  release, as long as the line stays as it is. With an added `yield` its replay
+  fails, because its history has no such step. Finish those runs first, or put the
+  corrected line behind a new `yield ctx.patched(...)` and keep the old one for them.
+- **Completed runs** replay as before.
+
+### Added
+
+- `await worker.run()` drains on SIGTERM and Ctrl+C: the worker takes no new tasks,
+  finishes the running ones for up to `shutdown_timeout` seconds and returns. A
+  second signal ends the process at once. A signal that your program handles itself
+  is left alone. The processes of cooperative activities no longer end at a signal
+  that systemd or the terminal sends to the whole group.
+
+### Fixed
+
+- A step that is never yielded fails the workflow task and names the call and its
+  line, when its value is dropped, stands in a result or in another step's
+  arguments, or is used as a condition (`ctx.patched`, `ctx.get_version`,
+  `ctx.wait_condition`). The run completed without the step, with an internal
+  object as its result, or always took the new branch.
+- `client.get_result()`, `get_activity_result()` and `worker.run_until()` outlast an
+  outage of the Server: a read that gets no answer, or 429, 502, 503 or 504, is
+  repeated until the caller's timeout. It was tried for about a second. The
+  `TimeoutError` then says how long the Server was away
+  ([.github#928](https://github.com/durable-workflow/.github/issues/928)).
+- A worker whose Server restarts no longer logs a warning about proxies for every
+  poll.
+
+### Changed
+
+- `asyncio.gather()` with workflow steps says to yield a list instead.
+- The replay error names `ctx.patched()`. A second `run()` on one worker says to
+  create a new one.
+
 ## [2.57.2]
 
 **A short outage of the Server no longer costs running activities or a run's

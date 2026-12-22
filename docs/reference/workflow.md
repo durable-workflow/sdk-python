@@ -29,6 +29,19 @@ refuse asynchronous results with `QueryFailed` and `UpdateRejected` respectively
 and close returned coroutines. Generator and async-generator query or validator
 handlers are rejected at definition or registration.
 
+A `ctx` method such as `ctx.schedule_activity(...)` only describes a step. `yield`
+runs it and returns its result. Without `yield` nothing runs, so the worker fails
+the workflow task and names the call and its line, and the run waits for a
+corrected worker:
+
+- a step whose value is dropped, as in a line with only `ctx.sleep(5)`;
+- a step inside a result or inside another step's arguments;
+- `if ctx.patched("..."):` or `if ctx.wait_condition(...):`, which would always be
+  true.
+
+A step that the code keeps and never uses isn't an error. A forgotten
+`yield from` for a helper generator isn't found.
+
 Each replay constructs the workflow instance before executing `run()`. Signals
 already present at workflow start are applied after `run()` reaches its first
 yield, so constructor and pre-yield initialization happen before those handlers.

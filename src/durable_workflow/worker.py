@@ -5342,7 +5342,7 @@ class Worker:
         log.error(
             "activity %s failed in attempt %s (%s)", claim.get("activity_type", task_id),
             claim.get("attempt_number", "?"),
-            "non-retryable" if non_retryable else "its retry policy decides whether it runs again",
+            "non-retryable" if non_retryable else "it runs again if its retry policy allows it",
             exc_info=(type(error), error, error.__traceback__),
         )
         failure: dict[str, Any] = {}
@@ -6086,8 +6086,8 @@ class Worker:
         if report.fault is not None:
             delay = self._task_fault_backoff.record_fault(run_id, report.fault)
             log.warning(
-                "workflow task %s for run %s failed (%s, fault %d in a row); this worker holds the run's "
-                "next workflow task for up to %.2f s before running it",
+                "workflow task %s for run %s failed (%s, fault %d in a row); if the Server sends the run's "
+                "next workflow task, this worker waits for up to %.2f s before running it",
                 task.get("task_id"), run_id, report.fault[0], self._task_fault_backoff.faults(run_id), delay,
             )
         elif report.completed:
@@ -7544,7 +7544,7 @@ class Worker:
 
     def _begin_run(self) -> None:
         if self._run_started:
-            raise RuntimeError("worker is already running or has already run")
+            raise RuntimeError("worker is already running or has already run: create a new Worker")
         if self._stop.is_set():
             raise RuntimeError("worker cannot run after stop() has been called")
         # Refuse a malformed environment setting before claiming any work.

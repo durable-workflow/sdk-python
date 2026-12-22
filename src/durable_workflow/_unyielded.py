@@ -102,3 +102,11 @@ def step_origin(value: Any) -> StepOrigin | None:
         return None
     return next((found for item in items if (found := step_origin(item)) is not None), None)
 
+
+
+def refuse_hash(_command: Any) -> int:
+    """``asyncio.gather()`` and sets hash their members before anything else."""
+    raise TypeError(
+        "a workflow step can't be hashed. To run steps in parallel, yield them as a list, "
+        "`yield [a, b]`, not with asyncio.gather()"
+    )

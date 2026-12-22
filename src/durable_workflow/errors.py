@@ -1135,8 +1135,8 @@ class NonDeterministicReplayError(DurableWorkflowError):
         if detail:
             message = f"{message} {detail}"
         message = (
-            f"{message} Keep yielded workflow steps stable across deployments or "
-            "run this workflow on a compatible build."
+            f"{message} Keep yielded workflow steps stable across deployments, put a change behind "
+            "`yield ctx.patched(...)`, or run this workflow on a compatible build."
         )
         super().__init__(message)
         self.workflow_sequence = workflow_sequence

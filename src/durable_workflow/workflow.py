@@ -792,6 +792,8 @@ class ScheduleActivity:
         ):
             raise ValueError("remote activity Abandon requires a finite positive schedule_to_close_timeout")
 
+    __hash__ = _unyielded.refuse_hash
+
     def to_server_command(
         self,
         task_queue: str,
@@ -948,6 +950,8 @@ class RecordLocalActivity:
         if self.retry_policy is not None:
             self.retry_policy = _canonical_local_retry_policy(self.retry_policy)
 
+    __hash__ = _unyielded.refuse_hash
+
     def to_server_command(
         self,
         task_queue: str,
@@ -1093,6 +1097,8 @@ class StartTimer:
         repr=False,
         compare=False,
     )
+
+    __hash__ = _unyielded.refuse_hash
 
     def to_server_command(
         self,
@@ -1538,6 +1544,8 @@ class StartChildWorkflow:
             run_timeout_seconds=self.run_timeout_seconds,
             subject="child timeout_cleanup_seconds",
         )
+
+    __hash__ = _unyielded.refuse_hash
 
     def to_server_command(
         self,

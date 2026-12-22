@@ -121,7 +121,7 @@ Three different timers apply. Keep them distinct:
   running synchronous activity thread; if one is still running at the
   deadline, `stop()` raises and the status becomes `failed:shutdown`.
 
-On SIGTERM, call `worker.stop()` and await the run task. While draining, the
+`await worker.run()` drains by itself on SIGTERM and Ctrl+C. While draining, the
 worker reports `draining` (not ready, still live), so traffic moves away
 without a liveness restart interrupting the drain. See
 [Lifecycle and shutdown](../reference/worker.md#lifecycle-and-shutdown).

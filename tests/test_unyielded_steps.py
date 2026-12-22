@@ -136,6 +136,25 @@ def test_a_run_that_already_took_the_branch_keeps_it() -> None:
     assert replay(_workflow(passed_patch), TIMER_FIRED, []).commands == [CompleteWorkflow(result="new")]
 
 
+def corrected(self: Any, ctx: WorkflowContext) -> Any:
+    if (yield ctx.patched("greet-with-yield")):
+        yield ctx.schedule_activity("greet", ["Ada"])
+    else:
+        ctx.schedule_activity("greet", ["Ada"])
+    yield ctx.sleep(5)
+    return "done"
+
+
+def test_the_corrected_line_behind_a_patch_serves_both() -> None:
+    assert replay(_workflow(corrected), TIMER_FIRED, []).commands == [CompleteWorkflow(result="done")]
+    assert isinstance(replay(_workflow(corrected), STARTED, []).commands[-1], ScheduleActivity)
+
+
+def test_gather_names_the_list() -> None:
+    with pytest.raises(TypeError, match=r"yield \[a, b\]"):
+        {ScheduleActivity("greet", [])}
+
+
 def test_a_closed_run_replays_as_before() -> None:
     closed = [*TIMER_FIRED, {"event_type": "WorkflowCompleted", "payload": {}}]
     assert replay(_workflow(dropped_at_the_end), closed, []).commands == [CompleteWorkflow(result="done")]
