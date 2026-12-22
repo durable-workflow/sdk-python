@@ -1173,6 +1173,22 @@ class NonDeterministicReplayError(DurableWorkflowError):
         return f"{message} Authored at {source['function']} ({source['file']}:{source['line']})."
 
 
+class ChangedArgumentsError(NonDeterministicReplayError):
+    """The workflow now gives a recorded step other arguments than history has.
+
+    A replay test raises this for an activity, a local activity or a signal to
+    another workflow. The message shows the recorded and the current values.
+    Accept an intended change with ``Replayer(..., accept_changed_arguments=[...])``.
+    """
+
+    def __init__(
+        self, workflow_sequence: int, step: str, recorded_event_types: list[str], *, text: str,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(workflow_sequence, step, recorded_event_types, reason=reason)
+        self.args = (text,)
+
+
 class UpdateFailed(InvalidArgument):
     """An accepted workflow update failed, or its command key was refused.
 

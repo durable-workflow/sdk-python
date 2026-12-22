@@ -234,7 +234,7 @@ class SelectionLoserAtCloseWorkflow:
             return "continued"
         selected: SelectionResult = yield ctx.select(
             {
-                "work": ctx.schedule_activity("Tests\\Fixtures\\V2\\TestGreetingActivity", [mode]),
+                "work": ctx.schedule_activity("Tests\\Fixtures\\V2\\TestGreetingActivity", []),
                 "deadline": ctx.start_timer(0),
             }
         )

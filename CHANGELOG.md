@@ -4,6 +4,30 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Replay tests now find a step whose arguments changed.** After a field of a
+workflow's input is renamed, an open run reads the field as empty and gives its
+next activity an empty value. No replay test noticed.
+
+**A replay test that passed can now fail** with `ChangedArgumentsError`. The
+message shows the step, the recorded value and the new one. If you changed the
+arguments on purpose, accept it with
+`Replayer(..., accept_changed_arguments=["charge"])`. Running workers behave as
+before.
+
+### Added
+
+- `Replayer`, `verify_replay()` and `verify_golden_history()` compare the
+  arguments of activities, local activities and signals to other workflows with
+  the recorded ones, by the same rules as the other SDKs. `accept_changed_arguments`,
+  or `--accept-changed-arguments` on the command line, names activities and signals
+  whose arguments may change. `ReplayOutcome.arguments_not_compared` names the
+  steps whose recorded arguments can't be read
+  ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
+- `Worker(..., changed_arguments="warn")` logs such a step of a running workflow,
+  and `"block"` holds the run. The default is `"off"`.
+
 ## [2.58.0]
 
 **A forgotten `yield` is now an error with its line, and a worker finishes its
