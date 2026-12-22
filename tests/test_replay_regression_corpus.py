@@ -64,6 +64,7 @@ from tests.business_clock_workflows import (
     SelectionThenWait,
     TolerantEntryWorkflow,
 )
+from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
@@ -624,6 +625,7 @@ WORKFLOWS = [
 WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__)): workflow for workflow in WORKFLOWS}
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
 WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
+WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
