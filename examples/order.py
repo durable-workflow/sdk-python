@@ -20,10 +20,12 @@ from durable_workflow import Client, Worker, activity, workflow
 class Order:
     def run(self, ctx, order):
         # The Server records each finished step.
-        # After a crash, the workflow goes on from there.
+        # After a crash, the workflow goes on
+        # from there.
         yield ctx.schedule_activity("charge", [order])
 
-        # 30 seconds or three days: no process has to stay up.
+        # 30 seconds or three days:
+        # no process has to stay up.
         yield ctx.sleep(30)
 
         tracking = yield ctx.schedule_activity("ship", [order])

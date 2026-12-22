@@ -1101,7 +1101,7 @@ body:has(.dw-landing) .md-content__inner {
     align-items: stretch;
   }
   .dw-landing .dw-example .highlight pre code {
-    font-size: 11px;
+    font-size: 10.5px;
     padding: 14px 12px;
   }
   .dw-hero__actions .dw-button, .dw-hero__actions .dw-text-link {
