@@ -540,7 +540,13 @@ class LateActivityWorkerWorkflow(RestartedWorkerWorkflow):
     """Its activity waited until a worker with the activity's type started."""
 
 
+@workflow.defn(name="tests.activity.during.outage")
+class ActivityDuringOutageWorkflow(RestartedWorkerWorkflow):
+    """The Server didn't answer the checks of its running activity for a while."""
+
+
 WORKFLOWS = [
+    ActivityDuringOutageWorkflow,
     LateActivityWorkerWorkflow,
     RestartedWorkerWorkflow,
     ReorderedWorkflow,
