@@ -545,7 +545,13 @@ class ActivityDuringOutageWorkflow(RestartedWorkerWorkflow):
     """The Server didn't answer the checks of its running activity for a while."""
 
 
+@workflow.defn(name="tests.completed.by.another.worker")
+class CompletedByAnotherWorkerWorkflow(RestartedWorkerWorkflow):
+    """run_until() of a second worker on the queue got none of its tasks."""
+
+
 WORKFLOWS = [
+    CompletedByAnotherWorkerWorkflow,
     ActivityDuringOutageWorkflow,
     LateActivityWorkerWorkflow,
     RestartedWorkerWorkflow,
