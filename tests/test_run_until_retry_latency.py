@@ -137,6 +137,24 @@ async def test_run_until_delivers_activity_retry_within_one_poll_window(mock_cli
     assert worker._workflow_reserved == 0
 
 
+@pytest.mark.asyncio
+async def test_a_workflow_that_another_worker_completes_ends_the_wait(mock_client: AsyncMock) -> None:  # noqa: F811
+    async def held(**kwargs: Any) -> None:
+        await asyncio.sleep(kwargs["timeout"])
+
+    mock_client.poll_workflow_task.side_effect = held
+    mock_client.poll_activity_task.side_effect = held
+    mock_client.describe_workflow.side_effect = [
+        WorkflowExecution("wf-1", "run", "test-wf", status) for status in ("running", "completed")
+    ]
+    worker = Worker(
+        mock_client, task_queue="q1", workflows=[RecoveredWorkflow], activities=[charge_after_one_retry],
+        poll_timeout=30.0,
+    )
+    execution = await worker.run_until(workflow_id="wf-1", timeout=10.0)
+    assert execution.status == "completed"
+
+
 async def _settle() -> None:
     # Let every ready task run to its next suspension point. No wall-clock wait.
     for _ in range(50):

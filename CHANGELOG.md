@@ -4,19 +4,40 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.57.2]
+
+**A short outage of the Server no longer costs running activities or a run's
+cleanup.** This is for workers with `cooperative_cancellation`. Upgrade the
+workers. Nothing changes for running workflows.
+
+- **You were affected** if the worker's log says `claim abandoned` for an activity
+  that was running, or `stopped but its cancellation receipt failed`.
+- **You were also affected** if `run_until()` raised `TimeoutError` for a workflow
+  that had completed, while another worker ran on the same task queue.
 
 ### Fixed
 
-- A short outage of the Server no longer ends the activities that a worker with
-  `cooperative_cancellation` is running. The worker checks once a second whether
-  it still owns an activity, and one failed check stopped the activity, which
-  then ran again from the start. It now goes on while its claim lasts: until the
-  lease or a deadline ends that the Server last confirmed.
+- One failed check whether the worker still owns an activity stopped the activity,
+  which then ran again from the start. The worker checks once a second. The
+  activity now goes on while its claim lasts: until the lease or a deadline ends
+  that the Server last confirmed.
 - A cancelled activity repeats the confirmation that it has stopped. It was tried
-  once, and without it a run that waits for the stop
-  (`wait_cancellation_completed`) waited until its cleanup time was over
+  once. Without it, a run that waits for the stop (`wait_cancellation_completed`)
+  closed at the end of its cleanup time without having cleaned up
   ([.github#924](https://github.com/durable-workflow/.github/issues/924)).
+- `Worker.run_until()` returns when another worker on the same task queue completed
+  the workflow. It asked for the run's status only after one of its own polls
+  returned, so it could wait until its timeout and raise `TimeoutError` although
+  the workflow had completed.
+
+### Changed
+
+- [python.durable-workflow.com](https://python.durable-workflow.com/) starts with
+  the README's first workflow. It started the previous major version of the
+  Server, in several steps.
+- The guides for [separate processes](https://python.durable-workflow.com/guides/separate-workers/)
+  and [payload protection](https://python.durable-workflow.com/guides/payload-protection/)
+  start the Server with one command.
 
 ## [2.57.1]
 

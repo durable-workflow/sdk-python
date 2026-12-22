@@ -21,12 +21,19 @@ python -m venv .venv
 python -m pip install durable-workflow
 export SERVER_URL=http://localhost:8080
 export WORKFLOW_NAMESPACE=default
-export WORKFLOW_TOKEN=your-local-development-token
+export WORKFLOW_TOKEN=dev-token
 ```
 
-Start Server using its [self-hosted installation guide](https://github.com/durable-workflow/server#run-server)
-and wait for `/api/ready` to report ready. The Python processes reach Server
-over HTTP. Set `SERVER_URL` to the Server origin, excluding `/api`.
+Start a Server on your machine, unless one is already running:
+
+```bash
+docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true durableworkflow/server:3
+until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
+```
+
+The Python processes reach Server over HTTP. Set `SERVER_URL` to the Server
+origin, excluding `/api`.
 
 The local example uses one development token. In a deployed application, set
 `WORKFLOW_TOKEN` separately for each process: a worker credential for worker

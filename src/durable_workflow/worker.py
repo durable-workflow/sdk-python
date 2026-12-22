@@ -7278,7 +7278,9 @@ class Worker:
         workflow poll window (sdk-python#416). The workflow is described before
         the first poll and again after each poll returns. A lane polls again
         only after a description that started after its own poll result, so no
-        lane polls past a terminal workflow.
+        lane polls past a terminal workflow. It is also described about once a
+        second while both polls are open, because another worker on the queue
+        can take the workflow's tasks and complete it.
         """
         deadline = time.monotonic() + timeout
         failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
@@ -7423,7 +7425,9 @@ class Worker:
                 if lanes:
                     waiter = asyncio.create_task(wait_for_report())
                     try:
-                        done, _ = await asyncio.wait([waiter, *lanes], return_when=asyncio.FIRST_COMPLETED)
+                        done, _ = await asyncio.wait(
+                            [waiter, *lanes], timeout=max(poll_interval, 1.0), return_when=asyncio.FIRST_COMPLETED,
+                        )
                     finally:
                         waiter.cancel()
                     for lane in lanes:
