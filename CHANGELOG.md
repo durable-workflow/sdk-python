@@ -37,7 +37,8 @@ those failed the workflow.
 
 **What to do:** upgrade every worker.
 
-- Failed runs stay failed. Start them again if you still need their work.
+- Workflows that failed in the first case can't be recovered. Start them again if
+  you still need their work.
 - Open runs whose workflow tasks are still retried continue on their own.
   Repair the runs that the Server has blocked. If it refuses the repair, send
   the run a signal that it handles.
@@ -48,6 +49,17 @@ those failed the workflow.
 - A scope can only be cancelled within its cleanup time, which is 30 seconds
   unless you set it. After that the scope can't be cancelled any more. Terminate
   the run.
+
+**Until you can upgrade:** the first case can't happen if the code checks the
+condition itself and only waits when it is false:
+
+```python
+if not self.ready:
+    yield ctx.wait_condition(lambda: self.ready, key="ready")
+```
+
+This changes the workflow's code, so deploy it as you deploy any other change
+that open runs have to replay.
 
 A run that an earlier release cancelled at the already-true wait keeps the
 cleanup that it started there.
