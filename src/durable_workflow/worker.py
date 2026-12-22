@@ -321,7 +321,12 @@ _UPDATE_VALIDATION_FINAL_REJECTION_REASONS = {
     "update_validation_task_not_leased",
     "update_validator_worker_lost",
 }
+# The Server reads this reason first. It names no replay failure, so the run is
+# never blocked: the task is retried with a growing delay. Without a reason the
+# Server searches the type and the message for words such as "InvalidArgument".
+WORKFLOW_TASK_COMPLETION_REFUSED = "workflow_task_completion_refused"
 _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS = {
+    "conflicting_completion",
     "lease_expired",
     "lease_owner_mismatch",
     "run_already_closed",
@@ -4792,11 +4797,11 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=(
                     "The promoted build is unavailable for the successor workflow." if promoted_unavailable
-                    else f"workflow task completion failed after commands were produced: {error}{_refusal_hint(error)}"
+                    else f"The Server refused the workflow task's completion: {error}{_refusal_hint(error)}"
                 ),
-                failure_type="PromotedBuildUnavailable" if promoted_unavailable else type(error).__name__,
+                failure_type="PromotedBuildUnavailable" if promoted_unavailable else "WorkflowTaskCompletionRefused",
                 stack_trace=None if promoted_unavailable else traceback.format_exc(),
-                failure_reason=failure_reason,
+                failure_reason=failure_reason or WORKFLOW_TASK_COMPLETION_REFUSED,
             )
         except Exception as fail_error:
             log.warning(

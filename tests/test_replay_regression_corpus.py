@@ -69,6 +69,7 @@ from tests.cancelled_race_workflow import CancelledRaceWorkflow
 from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
+from tests.ended_workflow import EndedWorkflow
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.integration.test_cancellation_scope_abandon import ABANDON as SCOPE_ABANDON
 from tests.integration.test_cancellation_scope_abandon import ScopeAbandonWorkflow
@@ -628,6 +629,7 @@ WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__))
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
 WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
 WORKFLOW_TYPES["tests.cancelled-group"] = CancelledGroupWorkflow
+WORKFLOW_TYPES["tests.ended"] = EndedWorkflow
 WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow

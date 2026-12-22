@@ -6,6 +6,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.5]
+
+A cancelled run can lose its cleanup, whatever its cleanup time.
+
+**Who is affected:** every release from 2.4.0 to 2.56.4, in a worker that uses
+the capability `cooperative_cancellation`. It happens when a run's cancellation
+is requested while one of its workflow tasks is running, and that task ends in a
+child workflow, a group, a `select()`, a condition or a signal wait. The Server
+refuses the task's result, the worker reports that as an `InvalidArgument`
+error, and the Server takes the report for a replay error and blocks the run.
+
+Measured on Server 3.74.0, for a child workflow, a condition and a signal wait:
+
+| Cleanup time of the cancellation | 2.56.4 | 2.56.5 |
+| --- | --- | --- |
+| 30 seconds | the run closes without its cleanup | the cleanup runs within 5 seconds |
+| 600 seconds, the default | the run is blocked, and its cleanup doesn't run | the cleanup runs within 5 seconds |
+
+The same happens at the work deadline of a run with `timeout_cleanup_seconds`:
+2.56.4 loses the cleanup, and 2.56.5 runs it.
+
+An activity or a timer isn't affected. **For a group or a `select()` you also
+need Server 3.75.0:** on 3.74.0 the cleanup still stops after its first step.
+
+**How to recognize an affected run:** its cancellation is requested, nothing
+new appears in its history, and the worker has logged `failed to complete
+workflow task` with `cancellation_cleanup_command_not_available` or
+`development_selection_cancellation_unqualified`.
+
+**What to do:** upgrade every worker. A run that is already blocked stays
+blocked until it is repaired. Server 3.74.0 refuses that repair while a
+cancellation is requested, so on 3.74.0 the run closes without its cleanup when
+its cleanup time is over
+([server#2057](https://github.com/durable-workflow/server/issues/2057)).
+
+Histories that replay on an earlier release replay the same way on this one.
+
+### Fixed
+
+- A workflow task whose result the Server refuses is reported as
+  `WorkflowTaskCompletionRefused`, with the reason
+  `workflow_task_completion_refused`. The Server retries the task with a growing
+  delay. This is the same for every refused result, for example a queue name
+  that is too long: before, such a run was blocked until a repair, and now it
+  continues once the cause is gone
+  ([sdk-python#645](https://github.com/durable-workflow/sdk-python/issues/645)).
+- A query on a run that ended with an exception returns the workflow's last
+  state. Before, it was refused with `query_workflow_state_unavailable`. This
+  covers a cancellation that the workflow raises again, an error in the cleanup,
+  and a workflow that failed
+  ([sdk-python#643](https://github.com/durable-workflow/sdk-python/issues/643)).
+
 ## [2.56.4]
 
 Four faults in workflows that use `ctx.cancellation_scope()`. In each of them

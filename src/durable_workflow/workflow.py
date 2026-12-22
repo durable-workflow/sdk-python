@@ -4922,6 +4922,24 @@ _UNATTESTED_ENTRY = (
 )
 
 
+def _is_recorded_end(failure: FailWorkflow, events: list[dict[str, Any]], *, cancelled: bool) -> bool:
+    """Whether the exception that ended the replay is how history says the run ended."""
+    for event in reversed(events):
+        event_type = _history_event_type(event)
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if event_type == "WorkflowCancelled":
+            # A cancelled run closes as cancelled whatever its workflow raises.
+            cleanup = payload.get("cancellation_cleanup")
+            return cancelled and isinstance(cleanup, Mapping) and cleanup.get("outcome") == "completed"
+        if event_type == "WorkflowTimedOut":
+            return failure.interruption is not None
+        if event_type == "WorkflowFailed":
+            return payload.get("message") == failure.message
+    return False
+
+
 def _prepare_query_state(
     workflow_cls: type,
     history_events: Iterable[dict[str, Any]],
@@ -4981,8 +4999,10 @@ def _prepare_query_state(
         raise QueryFailed(f"workflow replay failed before query: {_UNATTESTED_ENTRY}")
     if state.outcome.commands and isinstance(state.outcome.commands[0], FailWorkflow):
         failure = state.outcome.commands[0]
-        state.outcome.close()
-        raise QueryFailed(f"workflow replay failed before query: {failure.message}") from None
+        cancelled = state.context.cancellation_context is not None
+        if not _is_recorded_end(failure, history_events, cancelled=cancelled):
+            state.outcome.close()
+            raise QueryFailed(f"workflow replay failed before query: {failure.message}") from None
 
     query_registry: dict[str, str] = getattr(workflow_cls, "__workflow_queries__", {}) or {}
     method_name = query_registry.get(query_name)

@@ -1833,14 +1833,16 @@ class TestWorkflowTaskExecution:
         assert call_kwargs["task_id"] == "t-complete-invalid"
         assert call_kwargs["workflow_task_attempt"] == 2
         assert call_kwargs["lease_owner"] == worker.worker_id
-        assert call_kwargs["failure_type"] == "ServerError"
+        assert call_kwargs["failure_type"] == "WorkflowTaskCompletionRefused"
+        assert call_kwargs["failure_reason"] == "workflow_task_completion_refused"
         assert "invalid_commands" in call_kwargs["message"]
 
     @pytest.mark.parametrize(
-        ("completion_error", "failure_type", "message_fragment"),
+        ("completion_error", "message_fragment"),
         [
-            (Unauthorized("missing bearer token"), "Unauthorized", "missing bearer token"),
-            (WorkflowNotFound("wf-typed-missing"), "WorkflowNotFound", "wf-typed-missing"),
+            (Unauthorized("missing bearer token"), "missing bearer token"),
+            (WorkflowNotFound("wf-typed-missing"), "wf-typed-missing"),
+            (InvalidArgument("cleanup_command_not_available"), "cleanup_command_not_available"),
         ],
     )
     @pytest.mark.asyncio
@@ -1848,7 +1850,6 @@ class TestWorkflowTaskExecution:
         self,
         mock_client: AsyncMock,
         completion_error: Exception,
-        failure_type: str,
         message_fragment: str,
     ) -> None:
         mock_client.complete_workflow_task.side_effect = completion_error
@@ -1871,7 +1872,10 @@ class TestWorkflowTaskExecution:
         assert call_kwargs["task_id"] == "t-complete-typed-rejection"
         assert call_kwargs["workflow_task_attempt"] == 2
         assert call_kwargs["lease_owner"] == worker.worker_id
-        assert call_kwargs["failure_type"] == failure_type
+        # The Server blocks a run whose failure looks like a replay error. The
+        # reason keeps a refused completion an ordinary failure that it retries.
+        assert call_kwargs["failure_type"] == "WorkflowTaskCompletionRefused"
+        assert call_kwargs["failure_reason"] == "workflow_task_completion_refused"
         assert message_fragment in call_kwargs["message"]
 
     @pytest.mark.asyncio
