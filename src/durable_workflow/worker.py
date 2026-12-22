@@ -331,6 +331,8 @@ _UPDATE_VALIDATION_FINAL_REJECTION_REASONS = {
 # never blocked: the task is retried with a growing delay. Without a reason the
 # Server searches the type and the message for words such as "InvalidArgument".
 WORKFLOW_TASK_COMPLETION_REFUSED = "workflow_task_completion_refused"
+# A run whose cleanup time is unknown gets this long for a stop confirmation: the default cleanup time.
+_STOP_CONFIRMATION_SECONDS = 600.0
 _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS = {
     "conflicting_completion",
     "lease_expired",
@@ -351,6 +353,10 @@ _R = TypeVar("_R")
 
 class _RemoteActivityExecutionAborted(Exception):
     """Ownership cannot authorize another remote callback boundary."""
+
+
+class _RemoteActivityClaimUnanswered(_RemoteActivityExecutionAborted):
+    """The Server didn't say whether the claim still holds, for example during an outage."""
 
 
 # Not Avro-encodable, so Client.fail_activity_task reports these details as
@@ -562,6 +568,11 @@ def _outlasted_by_the_lease(error: BaseException) -> bool:
     so a short refusal doesn't lose the outcome of finished work.
     """
     return _transient_runtime_error(error) or _auth_refusal(error)
+
+
+def _unanswered(error: BaseException) -> bool:
+    """Whether a request about a claimed activity got no answer about the claim itself."""
+    return isinstance(error, (asyncio.TimeoutError, TimeoutError)) or _outlasted_by_the_lease(error)
 
 
 def _transient_discovery_error(error: BaseException) -> bool:
@@ -4885,9 +4896,9 @@ class Worker:
         task_id = task["task_id"]
         attempt_id = task.get("activity_attempt_id") or task.get("attempt_id", "")
         try:
-            status = await asyncio.wait_for(self.client.activity_task_status(
+            status = await self._until_answered(lambda: asyncio.wait_for(self.client.activity_task_status(
                 task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id,
-            ), timeout=5.0)
+            ), timeout=5.0), _STOP_CONFIRMATION_SECONDS)
             receipt = status.get("cancellation_acknowledgement") if isinstance(status, Mapping) else None
             if (not isinstance(status, Mapping) or status.get("task_id") != task_id
                     or status.get("activity_attempt_id") != attempt_id or status.get("lease_owner") != self.worker_id
@@ -4898,10 +4909,12 @@ class Worker:
             for field in ("request_id", "root_request_id", "cleanup_deadline_at", "cancellation_history_event_id"):
                 if not isinstance(receipt.get(field), str) or not receipt[field].strip():
                     return
-            reply = await asyncio.wait_for(self.client.acknowledge_activity_cancellation(
+            # The run waits for this confirmation until its cleanup time is over.
+            cleanup = datetime.fromisoformat(receipt["cleanup_deadline_at"].replace("Z", "+00:00"))
+            reply = await self._until_answered(lambda: asyncio.wait_for(self.client.acknowledge_activity_cancellation(
                 task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id,
                 request_id=receipt["request_id"],
-            ), timeout=5.0)
+            ), timeout=5.0), (cleanup - datetime.now(timezone.utc)).total_seconds())
             if (not isinstance(reply, Mapping) or reply.get("task_id") != task_id
                     or reply.get("activity_attempt_id") != attempt_id or reply.get("lease_owner") != self.worker_id
                     or reply.get("request_id") != receipt["request_id"] or reply.get("acknowledged") is not True
@@ -4914,7 +4927,25 @@ class Worker:
         except Exception as error:
             log.warning("remote activity %s stopped but its cancellation receipt failed: %s", task_id, error)
 
-    async def _assert_remote_activity_claim(self, task: dict[str, Any]) -> None:
+    async def _until_answered(self, request: Callable[[], Awaitable[Any]], seconds: float) -> Any:
+        """Repeat ``request`` for ``seconds`` while the Server gives no usable answer.
+
+        A worker that stops asks once.
+        """
+        deadline, delay = time.monotonic() + seconds, 0.5
+        while True:
+            try:
+                return await request()
+            except Exception as error:
+                if (not _unanswered(error) or self._local_activity_shutdown.is_set()
+                        or time.monotonic() + delay >= deadline):
+                    raise
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._local_activity_shutdown.wait(), timeout=delay)
+            delay = min(delay * 2, 5.0)
+
+    async def _assert_remote_activity_claim(self, task: dict[str, Any]) -> datetime:
+        """Confirm the claim, and return when it ends if nothing renews it."""
         try:
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
@@ -4946,24 +4977,55 @@ class Worker:
                         or session.get("lease_owner") != self.worker_id):
                     raise _RemoteActivityExecutionAborted("remote activity observation lost its worker session")
                 bounds.extend([session.get("lease_expires_at"), session.get("ttl_expires_at")])
+            deadlines_at = []
             for bound in bounds:
                 if not isinstance(bound, str) or "T" not in bound:
                     raise _RemoteActivityExecutionAborted("remote activity observation returned an invalid deadline")
                 deadline = datetime.fromisoformat(bound.replace("Z", "+00:00"))
                 if deadline.tzinfo is None or deadline <= datetime.now(timezone.utc):
                     raise _RemoteActivityExecutionAborted("remote activity ownership or execution deadline elapsed")
+                deadlines_at.append(deadline)
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
+            return min(deadlines_at)
         except _RemoteActivityExecutionAborted:
             raise
         except Exception as error:
+            if _unanswered(error):
+                raise _RemoteActivityClaimUnanswered("the Server didn't confirm the claim before it ended") from error
             raise _RemoteActivityExecutionAborted("remote activity ownership observation failed") from error
 
     async def _execute_cooperative_remote_callable(
         self, task: dict[str, Any], handler: Callable[..., Any], args: tuple[Any, ...], info: ActivityInfo,
     ) -> Any:
+        claimed_until: datetime | None = None
+        with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+            granted = datetime.fromisoformat(task["lease_expires_at"].replace("Z", "+00:00"))
+            claimed_until = granted if granted.tzinfo is not None else None
+        unanswered_since: float | None = None
+
+        async def confirm_claim() -> None:
+            # An outage of the Server says nothing about the claim, which holds
+            # until the last confirmed lease or deadline ends.
+            nonlocal claimed_until, unanswered_since
+            try:
+                claimed_until = await self._assert_remote_activity_claim(task)
+            except _RemoteActivityClaimUnanswered as error:
+                if (self._local_activity_shutdown.is_set() or claimed_until is None
+                        or claimed_until <= datetime.now(timezone.utc)):
+                    raise
+                if unanswered_since is None:
+                    unanswered_since = time.monotonic()
+                    log.warning("the Server doesn't answer for remote activity %s, which goes on while its claim "
+                                "lasts, until %s: %s", info.task_id, claimed_until.isoformat(), error.__cause__)
+            else:
+                if unanswered_since is not None:
+                    log.info("the Server answers for remote activity %s again after %.0f s",
+                             info.task_id, time.monotonic() - unanswered_since)
+                    unanswered_since = None
+
         async def send_heartbeat(details: dict[str, Any] | None) -> None:
-            await self._assert_remote_activity_claim(task)
+            await confirm_claim()
             try:
                 reply = await asyncio.wait_for(self.client.heartbeat_activity_task(
                     task_id=info.task_id, activity_attempt_id=info.activity_attempt_id,
@@ -4975,15 +5037,17 @@ class Worker:
                         or reply.get("cancel_requested") is not False):
                     raise _RemoteActivityExecutionAborted("remote activity heartbeat lost its ownership fence")
             except Exception as error:
-                raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
-            await self._assert_remote_activity_claim(task)
+                if not _unanswered(error):
+                    raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
+                log.warning("a heartbeat of remote activity %s was lost: %s", info.task_id, error)
+            await confirm_claim()
 
         async def observe_ownership() -> None:
             while True:
                 await asyncio.sleep(1.0)
-                await self._assert_remote_activity_claim(task)
+                await confirm_claim()
 
-        await self._assert_remote_activity_claim(task)
+        await confirm_claim()
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
             observability_supported=self._observability_claim(task, "activity"), remote=True,
@@ -5020,7 +5084,7 @@ class Worker:
                 outcome = await invocation
             except CallbackProcessLost as error:
                 raise _RemoteActivityExecutionAborted("remote callback supervisor lost stop authority") from error
-            await self._assert_remote_activity_claim(task)
+            await confirm_claim()
             if outcome.failure is not None:
                 raise _RemoteActivityApplicationFailure(outcome.failure)
             return outcome.value

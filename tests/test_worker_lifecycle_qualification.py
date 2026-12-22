@@ -52,7 +52,7 @@ def test_declared_budgets_are_the_sdk_defaults() -> None:
     observe = inspect.getsource(Worker._execute_cooperative_remote_callable)
     loop = observe[observe.index("async def observe_ownership"):]
     interval = harness.BUDGET_MS["observation_interval_ms"] / 1000
-    assert f"await asyncio.sleep({interval})" in loop.split("await self._assert_remote_activity_claim")[0]
+    assert f"await asyncio.sleep({interval})" in loop.split("await confirm_claim")[0]
     status = inspect.getsource(Client.activity_task_status)
     timeout = harness.BUDGET_MS["observation_request_timeout_ms"] / 1000
     assert status.count(f"timeout={timeout}") == 2

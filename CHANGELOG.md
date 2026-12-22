@@ -4,6 +4,20 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A short outage of the Server no longer ends the activities that a worker with
+  `cooperative_cancellation` is running. The worker checks once a second whether
+  it still owns an activity, and one failed check stopped the activity, which
+  then ran again from the start. It now goes on while its claim lasts: until the
+  lease or a deadline ends that the Server last confirmed.
+- A cancelled activity repeats the confirmation that it has stopped. It was tried
+  once, and without it a run that waits for the stop
+  (`wait_cancellation_completed`) waited until its cleanup time was over
+  ([.github#924](https://github.com/durable-workflow/.github/issues/924)).
+
 ## [2.57.1]
 
 **The first start is easier.** The README's first workflow starts a Server with
