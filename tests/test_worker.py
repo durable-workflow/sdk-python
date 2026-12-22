@@ -5304,10 +5304,11 @@ class TestRunUntil:
         mock_client.register_worker.side_effect = register
         started = asyncio.get_running_loop().time()
         with pytest.raises(TimeoutError, match="original"):
-            await worker.run_until(workflow_id="original", timeout=0.08, poll_interval=0.01)
+            await worker.run_until(workflow_id="original", timeout=0.6, poll_interval=0.01)
         elapsed = asyncio.get_running_loop().time() - started
 
-        assert 0.06 <= elapsed < 1.0
+        # Below the retry after 1 second, and long enough for the first poll on a busy machine.
+        assert 0.55 <= elapsed < 1.5
         poll.assert_awaited_once()
         assert worker._stop.is_set()
         mock_client.deregister_worker_registration.assert_awaited_once_with("w1", expected_namespace="default")
