@@ -52,6 +52,11 @@ Histories that replay on an earlier release replay the same way on this one.
   that is too long: before, such a run was blocked until a repair, and now it
   continues once the cause is gone
   ([sdk-python#645](https://github.com/durable-workflow/sdk-python/issues/645)).
+- The same holds when the Server refuses another request of a workflow task. For
+  example, Server 3.74.0 refuses to open a cancellation scope once the run's
+  cancellation is requested. That blocked the run until a repair. Now the Server
+  retries the task, and the run continues once the Server is upgraded to 3.75.0,
+  which opens such a scope, if its cleanup time isn't over by then.
 - A query on a run that ended with an exception returns the workflow's last
   state. Before, it was refused with `query_workflow_state_unavailable`. This
   covers a cancellation that the workflow raises again, an error in the cleanup,

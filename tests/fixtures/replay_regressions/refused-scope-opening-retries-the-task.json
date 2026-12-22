@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "refused-scope-opening-retries-the-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.refused-workflow-task-request",
+    "input": [
+      {
+        "status": 409,
+        "refusal": {
+          "opened": false,
+          "reason": "cancellation_scope_run_not_active"
+        }
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "workflow_task_failure",
+      "failure_type": "WorkflowTaskRequestFailed",
+      "failure_reason": "workflow_task_request_failed"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "workflow_task_failure",
+        "failure_type": "WorkflowTaskRequestFailed",
+        "failure_reason": "workflow_task_request_failed"
+      }
+    ]
+  }
+}

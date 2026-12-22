@@ -16,7 +16,7 @@ from durable_workflow._cancellation_scope_history import (
     CancellationScopeDeliveryReceipt,
 )
 from durable_workflow.client import Client
-from durable_workflow.errors import ServerError
+from durable_workflow.errors import InvalidArgument, ServerError
 from durable_workflow.worker import Worker
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 from tests.test_cancellation_scope_authoring import event, started
@@ -107,6 +107,20 @@ async def test_an_unanswered_request_before_the_scope_retries_the_task(
     worker, client = scope_worker(ScopeAfterASideEffect)
     client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = lost
     client.open_cancellation_scope_on_claim.side_effect = lost
+    await worker._run_workflow_task(task([started()] if request_name == "checkpoint" else [started(), side_effect()]))
+    assert client.open_cancellation_scope_on_claim.called is (request_name == "open")
+    assert_retried(client)
+
+
+@pytest.mark.parametrize("refusal", [
+    ServerError(409, {"opened": False, "reason": "cancellation_scope_run_not_active"}),
+    InvalidArgument("The request is invalid."),
+], ids=["conflict", "invalid"])
+@pytest.mark.parametrize("request_name", ["checkpoint", "open"])
+async def test_a_refused_request_before_the_scope_retries_the_task(request_name: str, refusal: Exception) -> None:
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = refusal
+    client.open_cancellation_scope_on_claim.side_effect = refusal
     await worker._run_workflow_task(task([started()] if request_name == "checkpoint" else [started(), side_effect()]))
     assert client.open_cancellation_scope_on_claim.called is (request_name == "open")
     assert_retried(client)
