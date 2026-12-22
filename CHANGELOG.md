@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A cancelled run lost its cleanup when an activity with the policy
+  `wait_cancellation_completed` ended in the moment before its worker noticed
+  the cancellation. The Server refused the activity's outcome, and the worker
+  never said that the activity had stopped, so the run waited until its cleanup
+  time was over. The worker now acknowledges the stop (#661).
+
 ## [2.56.6]
 
 Three cases in which a cancelled run loses its cleanup: with a cancellation

@@ -151,6 +151,7 @@ from tests.test_worker import compatible_cluster_info
 from tests.test_worker_status import RecoveryWorkflow as StatusRecoveryWorkflow
 from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
 from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueAsNew
+from tests.unnoticed_stop_workflow import UnnoticedStopWorkflow
 
 FIXTURE_SCHEMA = "durable-workflow.replay-regression/v1"
 # A workflow task's condition wait resolution clock lease fields (server#1424).
@@ -634,6 +635,7 @@ WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
 WORKFLOW_TYPES["tests.cancelled-group"] = CancelledGroupWorkflow
 WORKFLOW_TYPES["tests.ended"] = EndedWorkflow
 WORKFLOW_TYPES["tests.cancelled-local-activity"] = CancelledLocalActivityWorkflow
+WORKFLOW_TYPES["tests.unnoticed-stop"] = UnnoticedStopWorkflow
 WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.shielded-scope"] = ShieldedScopeWorkflow

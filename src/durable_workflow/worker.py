@@ -2037,6 +2037,9 @@ class Worker:
         self._remote_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_threads: set[Future[Any]] = set()
         self._remote_activity_processes: set[SupervisedCallback] = set()
+        # Attempts whose supervised callback has returned and stopped, until
+        # their outcome is settled: whether the Server refused the outcome.
+        self._returned_remote_callbacks: dict[str, bool] = {}
         self._prepared_local_activity_processes: set[SupervisedCallback] = set()
         self._abandoned_prepared_local_claims: set[str] = set()
         self._remote_activity_thread_slots = asyncio.Semaphore(max_concurrent_activity_tasks)
@@ -5004,11 +5007,26 @@ class Worker:
                 self._remote_activity_processes.discard(callback)
                 if abandoned:
                     await self._acknowledge_stopped_remote_activity(task)
+                else:
+                    self._returned_remote_callbacks[info.activity_attempt_id] = False
             # An unconfirmed callback retains its capacity and never emits a
             # stop receipt, result or failure. Owner shutdown closes its channel.
 
     @_protected_diagnostics_scope
     async def _run_activity_task(self, task: dict[str, Any]) -> str:
+        attempt_id = task.get("activity_attempt_id") or task.get("attempt_id", "")
+        try:
+            status = await self._run_claimed_activity_task(task)
+        finally:
+            refused = self._returned_remote_callbacks.pop(attempt_id, None)
+        if refused or (refused is False and status == "claim_aborted"):
+            # The callback returned without having noticed the cancellation of
+            # its attempt. The Server drops its outcome and holds the run's
+            # cancellation until it knows that the callback has stopped.
+            await self._acknowledge_stopped_remote_activity(task)
+        return status
+
+    async def _run_claimed_activity_task(self, task: dict[str, Any]) -> str:
         authority = current_activity_authority.get()
         if authority is None and not activity_lease_renewal_supported(self.client):
             return await self._run_activity_task_body(task)
@@ -5364,6 +5382,8 @@ class Worker:
                     return
                 if _closed_activity_attempt(error, attempt_id):
                     # Not provably this worker's outcome: report the closed attempt as it is.
+                    if attempt_id in self._returned_remote_callbacks:
+                        self._returned_remote_callbacks[attempt_id] = True
                     log.warning("activity task %s %s outcome resend found the attempt already closed: %s",
                                 task_id, outcome, _poll_error_summary(error))
                     raise
