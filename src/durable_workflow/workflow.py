@@ -2819,6 +2819,8 @@ class CancellationScopeOpening:
 class _OpenCancellationScope:
     parent_scope_id: str
     shield_parent: bool
+    # Whether the workflow left the flag out and a shield set it.
+    opened_in_shield: bool = False
 
 
 @dataclass
@@ -2939,6 +2941,8 @@ class WorkflowContext:
         self._cancellation_replay_time: datetime | None = None
         self._cancellation_replay_time_available = False
         self._cancellation_shield_depth = 0
+        # The depth at which the current scope opened. Shields above it are the scope's own.
+        self._cancellation_scope_shield_depth = 0
         self._allow_cancellation_scope_authoring = allow_cancellation_scope_authoring
         # Native's discovered scope contract; None in candidate replay tests.
         self._cancellation_scope_capability: CancellationScopeCapability | None = None
@@ -2996,7 +3000,8 @@ class WorkflowContext:
         Catch it to continue after the scope.
 
         Scopes nest. ``shield_parent=True`` opens a scope that a cancellation
-        of its parent (or of the run) does not reach, for cleanup work.
+        of its parent (or of the run) does not reach, for cleanup work. A scope
+        opened inside ``cancellation_shield()`` is always opened like that.
 
         A condition wait joins the scope when the Server lists
         ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
@@ -3028,9 +3033,14 @@ class WorkflowContext:
         takes_scope = _body_takes_scope(body)
         parent = self._cancellation_scope_id
         prior = (self._cancel_requested, self._cancellation_request_id, self._cancellation_context)
-        scope_id = yield _OpenCancellationScope(parent, shield_parent)
+        # A shield holds back what comes from outside it, so the Server mustn't pass the
+        # cancellation of the parent or of the run on to a scope opened inside it.
+        shielded = self._cancellation_shield_depth > self._cancellation_scope_shield_depth
+        scope_id = yield _OpenCancellationScope(parent, shield_parent or shielded, shielded and not shield_parent)
         if not scope_identity(scope_id) or scope_id == "root":
             raise LocalActivityExecutionAborted("scope body requires its original canonical opening identity")
+        outer_shield_depth = self._cancellation_scope_shield_depth
+        self._cancellation_scope_shield_depth = self._cancellation_shield_depth
         self._cancellation_scope_id = scope_id
         scoped_context = self._scope_cancellation_states.get(scope_id)
         self._cancel_requested = scoped_context is not None
@@ -3042,6 +3052,7 @@ class WorkflowContext:
                 return (yield from result)
             return result
         finally:
+            self._cancellation_scope_shield_depth = outer_shield_depth
             self._cancellation_scope_id = parent
             parent_context = self._scope_cancellation_states.get(parent)
             if parent_context is None:
@@ -3264,7 +3275,12 @@ class WorkflowContext:
 
     @contextlib.contextmanager
     def cancellation_shield(self) -> Generator[None, None, None]:
-        """Permit cleanup calls without delivering the same request again.
+        """Hold back the run's cancellation while its body runs, for cleanup work.
+
+        The cancellation arrives at the first call after the shield. A scope
+        opened inside the shield isn't reached by it either, but takes its own
+        cancellation at once. The cancellation of a scope *around* the shield
+        still arrives inside it.
 
         The Server still enforces the original cleanup deadline, task lease
         and termination fence. This scope does not extend any of them.
@@ -6376,7 +6392,9 @@ def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
         return "cancellation_scope_request_changed: workflow requested a different scope's cancellation"
     if isinstance(command, _OpenCancellationScope) and (
         step.details.get("parent_scope_id") != command.parent_scope_id
+        # Before 2.56.6 a scope opened inside a shield didn't say so. The recorded opening counts.
         or step.details.get("shield_parent") is not command.shield_parent
+        and not (command.opened_in_shield and step.details.get("shield_parent") is False)
     ):
         return "cancellation_scope_opening_changed: original parent or shielding changed"
     if isinstance(command, (
@@ -10105,10 +10123,10 @@ def _replay_state(
         _assert_cancellation_call_matches(command, boundary)
         membership = _scope_call_membership(command)
         states = scope_states[delivery.context.scope_id]
-        if (membership not in states or membership != ctx._cancellation_scope_id
-            or ctx._cancellation_shield_depth > 0):
+        # A shield doesn't matter here: the Server recorded this delivery, so replay follows it (sdk-python#652).
+        if membership not in states or membership != ctx._cancellation_scope_id:
             raise NonDeterministicReplayError(
-                boundary.sequence, "original unshielded scoped operation", ["CancellationScopeDelivered"],
+                boundary.sequence, "original scoped operation", ["CancellationScopeDelivered"],
                 detail="scoped cancellation changed its original operation membership",
             )
         if boundary.call_kind == "condition":

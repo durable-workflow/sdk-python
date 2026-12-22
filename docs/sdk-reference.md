@@ -830,7 +830,10 @@ class FulfilOrder:
 - `ctx.cancellation_scope(body, shield_parent=False)` runs `body` with
   `yield from`. A body that takes one positional parameter receives the
   `CancellationScope`. Scopes nest. A scope opened with `shield_parent=True`
-  is not reached by its parent's cancellation or by run cancellation.
+  is not reached by its parent's cancellation or by run cancellation. A scope
+  opened inside `ctx.cancellation_shield()` always works like that, and still
+  takes its own cancellation at once. The cancellation of a scope around the
+  shield arrives inside the shield.
 - `yield scope.cancel(reason=None, cleanup_timeout_seconds=None)` records a
   `request_scope_cancellation` command. It returns `None` and raises nothing.
   Server then fences the scope's activities and timers and asks its child
