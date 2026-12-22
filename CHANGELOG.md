@@ -24,6 +24,9 @@ Measured on Server 3.74.0, for a child workflow, a condition and a signal wait:
 | 30 seconds | the run closes without its cleanup | the cleanup runs within 5 seconds |
 | 600 seconds, the default | the run is blocked, and its cleanup doesn't run | the cleanup runs within 5 seconds |
 
+The same happens at the work deadline of a run with `timeout_cleanup_seconds`:
+2.56.4 loses the cleanup, and 2.56.5 runs it.
+
 An activity or a timer isn't affected. **For a group or a `select()` you also
 need Server 3.75.0:** on 3.74.0 the cleanup still stops after its first step.
 
