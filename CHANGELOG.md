@@ -6,6 +6,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.4]
+
+Four faults in workflows that use `ctx.cancellation_scope()`. In each of them
+the run stays open and stops moving.
+
+**Who is affected:** every release that can open a cancellation scope, 2.50.0 to
+2.56.3. A run stops when
+
+1. a side effect, `patched()`, `get_version()`, a memo, a search attribute or a
+   signal to another workflow comes directly before the scope, with no activity,
+   timer or child workflow between them. No error is needed for this: it happens
+   on every such run
+   ([sdk-python#638](https://github.com/durable-workflow/sdk-python/issues/638));
+2. its scope is cancelled while the workflow waits at a `select()`, just before
+   it reaches a `select()` or a group, or after a group in the scope has failed
+   ([sdk-python#633](https://github.com/durable-workflow/sdk-python/issues/633));
+3. an update handler cancels the scope, and the next step of the workflow is
+   `patched()`, `get_version()` or the run's first group
+   ([sdk-python#639](https://github.com/durable-workflow/sdk-python/issues/639)); or
+4. the Server's answer to a request for a scope is late or gets lost
+   ([sdk-python#635](https://github.com/durable-workflow/sdk-python/issues/635)).
+
+**How to recognize an affected run:** it is open, and nothing new appears in its
+history. In the first case the last event is the step before the scope, such as
+`SideEffectRecorded`, and the worker logs nothing. In the others the worker has
+logged `replay failed` or a refused completion for the run.
+
+**What to do:** upgrade every worker. New runs are then fine. Runs that have
+already stopped don't continue on their own:
+
+1. Send the run a signal that it handles. A repair answers `repair_not_needed`
+   and changes nothing. A workflow without a signal handler can only be
+   terminated and started again.
+2. A scope can only be cancelled within its cleanup time, which is 30 seconds
+   unless you set it. After that, terminate the run and start it again.
+3. Repair the run.
+4. Repair the run. If the scope was being cancelled, the cleanup time applies as
+   in the second case.
+
+**Until you can upgrade:** put a timer or an activity between the step and the
+scope. That avoids the first case:
+
+```python
+order_id = yield ctx.side_effect(new_order_id)
+yield ctx.start_timer(1)
+result = yield from ctx.cancellation_scope(ship)
+```
+
+This changes the workflow's code, so deploy it as you deploy any other change
+that open runs have to replay.
+
+Histories that replay on an earlier release replay the same way on this one.
+
+### Fixed
+
+- The worker commits the steps before a scope first and then opens or cancels the
+  scope in the same workflow task.
+- A scope is cancelled at an open `select()`, before a `select()` or a group that
+  was not scheduled yet, and at the step after a failed group.
+- Version markers skip the place in history that an update handler's
+  cancellation request takes.
+- A late or lost answer to a scope request makes the Server retry the workflow
+  task. It no longer counts as a replay failure, which blocks the run.
+
+### Changed
+
+- A `select()` of two activities or two timers is still refused by the Server.
+  The task's error now says which pairs are possible.
+
 ## [2.56.3]
 
 Four faults around cancellation. Three concern `wait_condition()`, and one of

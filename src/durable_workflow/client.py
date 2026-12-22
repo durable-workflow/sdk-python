@@ -8040,6 +8040,66 @@ class Client:
 
         return await asyncio.wait_for(prove(), timeout=timeout_seconds)
 
+    async def checkpoint_cancellation_scope_prefix_on_claim(
+        self,
+        *,
+        task_id: str,
+        run_id: str,
+        lease_owner: str,
+        workflow_task_attempt: int,
+        start_sequence: int,
+        commands: list[dict[str, Any]],
+        timeout_seconds: float = 5.0,
+        _protected_completion: _ProtectedWorkerCompletion | None = None,
+    ) -> dict[str, Any]:
+        """Commit a workflow task's earlier steps before it opens or cancels a scope.
+
+        Worker-plane endpoint, called by :class:`~durable_workflow.Worker`. The
+        task keeps its lease. Repeating the same request returns the original
+        receipt, so a lost answer never records a step twice.
+        """
+        if not all(scope_identity(value) for value in (task_id, run_id, lease_owner)):
+            raise ValueError("a scope checkpoint requires the original task, run and worker identities")
+        if any(type(value) is not int or value < 1 for value in (workflow_task_attempt, start_sequence)):
+            raise ValueError("a scope checkpoint requires a positive attempt and sequence")
+        slots: tuple[tuple[str | int, ...], ...] = ()
+        expected_namespace = None
+        if self._payload_protection is not None:
+            slots = _protected_workflow_payload_slots(commands)
+            expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
+            if self.namespace != expected_namespace:
+                raise PayloadProtectionError("payload_authentication_failed")
+        checkpoint_id = f"python-scope-prefix-{start_sequence}"
+        receipt = await asyncio.wait_for(
+            self._request(
+                "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/cancellation-scopes/checkpoint",
+                worker=True, timeout=timeout_seconds,
+                json={
+                    "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
+                    "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
+                    "commands": [
+                        self._with_observability_context(command)
+                        if command.get("type") == "start_child_workflow" else command
+                        for command in commands
+                    ] if self._observability_capability else commands,
+                },
+                protected_payload_slots=slots, protected_completion=_protected_completion,
+                expected_namespace=expected_namespace,
+            ),
+            timeout=timeout_seconds,
+        )
+        expected = {
+            "checkpointed": True, "reason": None, "task_id": task_id, "workflow_run_id": run_id,
+            "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
+            "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
+            "next_sequence": start_sequence + len(commands),
+        }
+        if not isinstance(receipt, dict) or any(
+            key not in receipt or receipt[key] != value for key, value in expected.items()
+        ):
+            raise ServerError(200, {"reason": "invalid_cancellation_scope_checkpoint_receipt"})
+        return receipt
+
     async def cancellation_scope_boundary_on_claim(
         self, *, task_id: str, run_id: str, workflow_id: str, lease_owner: str,
         workflow_task_attempt: int, scope_id: str, boundary: CancellationDelivery, phase: str,

@@ -1,0 +1,183 @@
+"""The requests a worker makes for a cancellation scope while it holds a workflow task (sdk-python#635, #638)."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from durable_workflow import serializer, workflow
+from durable_workflow._cancellation_scope import CAPABILITY_V1_WAITS
+from durable_workflow._cancellation_scope_history import (
+    CancellationScopeBudgetExceeded,
+    CancellationScopeDeliveryReceipt,
+)
+from durable_workflow.client import Client
+from durable_workflow.errors import ServerError
+from durable_workflow.worker import Worker
+from tests.cancelled_group_workflow import CancelledGroupWorkflow
+from tests.test_cancellation_scope_authoring import event, started
+from tests.test_cancelled_groups import recorded, replay
+
+LOST = [TimeoutError(), httpx.ReadTimeout("late"), httpx.ConnectError("refused"), ServerError(503, {})]
+
+
+@workflow.defn(name="tests.scope-after-a-side-effect")
+class ScopeAfterASideEffect:
+    def run(self, ctx: Any) -> Any:
+        yield ctx.side_effect(lambda: 7)
+
+        def body() -> Any:
+            return (yield ctx.start_timer(60))
+
+        return (yield from ctx.cancellation_scope(body))
+
+
+def scope_worker(*workflows: type) -> tuple[Worker, AsyncMock]:
+    client = AsyncMock(spec=Client)
+    client.namespace = "tenant"
+    client.complete_workflow_task = AsyncMock(return_value={"outcome": "completed"})
+    client.fail_workflow_task = AsyncMock(return_value={"outcome": "failed"})
+    worker = Worker(client, task_queue="queue", workflows=list(workflows), activities=[], worker_id="worker")
+    worker._cooperative_cancellation_supported = True
+    worker._allow_cancellation_scope_authoring = True
+    worker._allow_cancellation_scope_delivery = True
+    worker._cancellation_scope_capability = CAPABILITY_V1_WAITS
+    return worker, client
+
+
+def task(history: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "task_id": "task-one", "workflow_type": "tests.scope-after-a-side-effect", "workflow_id": "workflow-one",
+        "run_id": "run-one", "workflow_task_attempt": 1, "history_events": history,
+        "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
+    }
+
+
+def side_effect(index: int = 2) -> dict[str, Any]:
+    return event("SideEffectRecorded", {"sequence": 1, "result": serializer.envelope(7, codec="avro")}, index)
+
+
+def histories(worker: Worker, monkeypatch: pytest.MonkeyPatch, *pages: list[dict[str, Any]]) -> None:
+    monkeypatch.setattr(worker, "_load_workflow_claim_history", AsyncMock(side_effect=pages))
+
+
+async def test_the_steps_before_a_scope_are_committed_on_the_same_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    recorded_step = [started(), side_effect()]
+    histories(worker, monkeypatch, [started()], recorded_step)
+    client.checkpoint_cancellation_scope_prefix_on_claim.return_value = {"history_refresh_page_token": "MA=="}
+    client.open_cancellation_scope_on_claim.side_effect = TimeoutError
+    await worker._run_workflow_task(task([started()]))
+    # A completion with only the side effect would bring the run no next task.
+    client.complete_workflow_task.assert_not_called()
+    checkpoint = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+    assert checkpoint["start_sequence"] == 1
+    assert [command["type"] for command in checkpoint["commands"]] == ["record_side_effect"]
+    assert client.open_cancellation_scope_on_claim.call_args.kwargs["sequence"] == 2
+
+
+async def test_a_checkpoint_that_its_history_does_not_show_goes_no_further(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    histories(worker, monkeypatch, [started()], [started()])
+    client.checkpoint_cancellation_scope_prefix_on_claim.return_value = {}
+    await worker._run_workflow_task(task([started()]))
+    client.open_cancellation_scope_on_claim.assert_not_called()
+    client.complete_workflow_task.assert_not_called()
+    client.fail_workflow_task.assert_not_called()
+
+
+def assert_retried(client: AsyncMock) -> None:
+    client.complete_workflow_task.assert_not_called()
+    report = client.fail_workflow_task.call_args.kwargs
+    # The Server blocks a run whose failure looks like a replay failure.
+    assert report["failure_reason"] == "workflow_task_request_failed"
+    assert report["failure_type"] == "WorkflowTaskRequestFailed"
+    assert "replay" not in report["message"]
+
+
+@pytest.mark.parametrize("lost", LOST, ids=lambda error: type(error).__name__)
+@pytest.mark.parametrize("request_name", ["checkpoint", "open"])
+async def test_an_unanswered_request_before_the_scope_retries_the_task(
+    request_name: str, lost: Exception,
+) -> None:
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = lost
+    client.open_cancellation_scope_on_claim.side_effect = lost
+    await worker._run_workflow_task(task([started()] if request_name == "checkpoint" else [started(), side_effect()]))
+    assert client.open_cancellation_scope_on_claim.called is (request_name == "open")
+    assert_retried(client)
+
+
+@pytest.mark.parametrize("lost", [*LOST, CancellationScopeBudgetExceeded("over")], ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("phase", ["prepare", "deliver"])
+async def test_an_unanswered_delivery_retries_the_task(
+    phase: str, lost: Exception, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = recorded("open")
+    history = value["history"]
+    prepared = next(index for index, item in enumerate(history)
+                    if item["event_type"] == "CancellationScopeDeliveryPrepared")
+    worker, client = scope_worker(CancelledGroupWorkflow)
+    client.namespace = "default"
+    answers: list[Any] = [lost]
+    if phase == "deliver":
+        after = history[:prepared + 1]
+        intent = replay(value, after).cancellation_scope_delivery
+        assert intent is not None and intent.preparation is not None
+        answers.insert(0, CancellationScopeDeliveryReceipt(intent.preparation, None, tuple(after)))
+    client.cancellation_scope_boundary_on_claim.side_effect = answers
+    # The recorded cleanup time is over by now.
+    monkeypatch.setattr("durable_workflow._cancellation_scope_history.CancellationScopeBudget.restrict",
+                        lambda self, authority_deadline: None)
+    run = value["workflow"]
+    await worker._run_workflow_task({
+        **task(history[:prepared]), "workflow_type": run["type"], "workflow_id": run["workflow_id"],
+        "run_id": run["run_id"], "arguments": serializer.encode(run["input"], codec="avro"),
+    })
+    phases = [call.kwargs["phase"] for call in client.cancellation_scope_boundary_on_claim.await_args_list]
+    assert phases == (["prepare"] if phase == "prepare" else ["prepare", "deliver"])
+    assert_retried(client)
+
+
+def respond(change: dict[str, Any]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def _request(method: str, path: str, **options: Any) -> dict[str, Any]:
+        body = options["json"]
+        assert (method, path) == ("POST", "/worker/workflow-tasks/task-one/cancellation-scopes/checkpoint")
+        return {
+            "checkpointed": True, "reason": None, "task_id": "task-one", "workflow_run_id": "run-one",
+            "lease_owner": body["lease_owner"], "workflow_task_attempt": body["workflow_task_attempt"],
+            "checkpoint_id": body["checkpoint_id"], "start_sequence": body["start_sequence"],
+            "next_sequence": body["start_sequence"] + len(body["commands"]), **change,
+        }
+    return _request
+
+
+@pytest.mark.parametrize("change", [{}, {"next_sequence": 9}, {"task_id": "other"}, {"checkpointed": False}])
+async def test_a_checkpoint_receipt_must_match_its_request(
+    change: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Client("http://server")
+    monkeypatch.setattr(client, "_request", respond(change))
+    call = client.checkpoint_cancellation_scope_prefix_on_claim(
+        task_id="task-one", run_id="run-one", lease_owner="worker", workflow_task_attempt=1, start_sequence=4,
+        commands=[{"type": "record_side_effect"}, {"type": "upsert_memo"}],
+    )
+    if change:
+        with pytest.raises(ServerError):
+            await call
+    else:
+        assert (await call)["next_sequence"] == 6
+
+
+@pytest.mark.parametrize("change", [{"run_id": ""}, {"workflow_task_attempt": 0}, {"start_sequence": True}])
+async def test_a_checkpoint_needs_its_original_identity(change: dict[str, Any]) -> None:
+    arguments: dict[str, Any] = {
+        "task_id": "task-one", "run_id": "run-one", "lease_owner": "worker", "workflow_task_attempt": 1,
+        "start_sequence": 4, "commands": [], **change,
+    }
+    with pytest.raises(ValueError):
+        await Client("http://server").checkpoint_cancellation_scope_prefix_on_claim(**arguments)

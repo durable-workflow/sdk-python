@@ -107,6 +107,8 @@ SDK_REQUEST_PATHS = [
     ("/worker/update-validation-tasks/task-alpha/reject", "/worker/update-validation-tasks/{task_id}/reject"),
     ("/worker/workflow-tasks/task-alpha/cancellation-scopes/open",
      "/worker/workflow-tasks/{task_id}/cancellation-scopes/open"),
+    ("/worker/workflow-tasks/task-alpha/cancellation-scopes/checkpoint",
+     "/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint"),
     ("/worker/workflow-tasks/task-alpha/cancellation-scopes/prepare",
      "/worker/workflow-tasks/{task_id}/cancellation-scopes/prepare"),
     ("/worker/workflow-tasks/task-alpha/cancellation-scopes/deliver",

@@ -8705,6 +8705,7 @@ def _replay_state(
             if record:
                 _set_replaying(False)
                 pending.append(replace(command, version=version))
+                _skip_update_requests()
                 authored_sequence += 1
         elif (
             tracked_turns is None and command.result_kind in ("patched", "deprecate_patch")
@@ -8737,6 +8738,7 @@ def _replay_state(
                 raise _version_error(f"Invalid version for change ID {change_id!r}.")
             _set_replaying(False)
             pending.append(command)
+            _skip_update_requests()
             authored_sequence += 1
         if not command.min_supported <= version <= command.max_supported:
             raise _version_error(
@@ -8799,6 +8801,7 @@ def _replay_state(
         )
         if record_parallel_failure_order and step is None and not closed and not interrupting:
             pending.append(marker)
+            _skip_update_requests()
             authored_sequence += 1
             return True
         # Keep the earlier rule when the group was recorded without a marker,
@@ -10011,6 +10014,17 @@ def _replay_state(
                  }) or _selection_operation_cancelled(event, member_sequence)
                 for event in events[:request.history_index]
             ) for member_sequence in range(range_start, range_start + range_span))
+            if isinstance(cmd, list) and requested_parallel_policy != "settle":
+                # A failed member ends an ordinary group for the workflow. Its
+                # other members stay open in the scope, and the cancellation
+                # is delivered at the call the workflow waits for now.
+                resolved_before_request = resolved_before_request or any(
+                    _history_event_type(event) in {
+                        "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
+                        "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+                    } and boundary.interrupts(_workflow_sequence(event.get("payload") or {}) or 0)
+                    for event in events[:request.history_index]
+                )
             if not resolved_before_request:
                 capability = ctx._cancellation_scope_capability
                 delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
@@ -10607,6 +10621,7 @@ def _replay_state(
                                 "parallel_group_size": needed,
                                 "member_sequence": failed_step.workflow_sequence,
                             }}))
+                            _skip_update_requests()
                             authored_sequence += 1
                         try:
                             _refresh_replay_logging()

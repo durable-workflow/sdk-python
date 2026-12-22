@@ -146,7 +146,7 @@ def test_changed_group_refuses_before_cleanup(change: str) -> None:
 
 
 @pytest.mark.parametrize("layout", [
-    "flat-local", "flat-selection", "flat-incomplete", "flat-signal", "flat-other-scope",
+    "flat-local", "flat-incomplete", "flat-signal", "flat-other-scope",
 ])
 def test_unqualified_or_changed_group_refuses_before_factory(layout: str) -> None:
     value = fixture("populated-scope-groups.json", layout)

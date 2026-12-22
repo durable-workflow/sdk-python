@@ -579,6 +579,10 @@ class CancellationScopeDeliveryIntent:
     preparation: ScopeBoundary | None = None
 
 
+class CancellationScopeBudgetExceeded(TimeoutError):
+    """The time for a scope's delivery has run out: a slow Server, or the scope's cleanup time is over."""
+
+
 @dataclass
 class CancellationScopeBudget:
     expires_at: float
@@ -592,7 +596,7 @@ class CancellationScopeBudget:
     def remaining(self) -> float:
         remaining = self.expires_at - asyncio.get_running_loop().time()
         if remaining <= 0:
-            raise TimeoutError("scope boundary exceeded its original request budget")
+            raise CancellationScopeBudgetExceeded("scope boundary exceeded its original request budget")
         return remaining
 
     def restrict(self, authority_deadline: datetime) -> None:
@@ -930,14 +934,11 @@ def _assert_complete_group(
         path = payload.get("parallel_group_path", [payload])
         if not isinstance(path, list) or not path or any(not isinstance(entry, dict) for entry in path):
             raise _invalid("scope group requires its original admitted path")
-        if any(entry.get("parallel_group_mode", "all") != "all" or str(
-            entry.get("parallel_group_id", ""),
-        ).startswith("select-calls:") for entry in path):
-            raise _invalid("scoped selection groups require their original selection proof")
         if (path[0].get("parallel_group_base_sequence") != boundary.sequence
             or path[0].get("parallel_group_size") != boundary.sequence_span
             or path[0].get("parallel_group_index") != sequence - boundary.sequence):
             raise _invalid("scope group changes its original range or member index")
         members.add(sequence)
-    if len(members) != boundary.sequence_span:
+    # The cancellation can also reach a group that was never scheduled.
+    if members and len(members) != boundary.sequence_span:
         raise _invalid("scope group omits an original admitted member")

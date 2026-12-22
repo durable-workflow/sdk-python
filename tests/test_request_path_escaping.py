@@ -118,6 +118,9 @@ FAMILIES: list[tuple[str, Call]] = [
          task_id=i, request_id="r", sequence=1, call_kind="activity", **WORKFLOW_TASK)),
     ("/worker/workflow-tasks/{task_id}/cancellation-scopes/open",
      lambda c, i: c.open_cancellation_scope_on_claim(task_id=i, run_id="run", sequence=1, **WORKFLOW_TASK)),
+    ("/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint",
+     lambda c, i: c.checkpoint_cancellation_scope_prefix_on_claim(
+         task_id=i, run_id="run", start_sequence=1, commands=[{"type": "record_side_effect"}], **WORKFLOW_TASK)),
     ("/worker/workflow-tasks/{task_id}/cancellation-scopes/prepare", _scope_boundary),
     ("/worker/workflow-tasks/{task_id}/cancellation-scopes/deliver", _scope_delivery),
     *[(f"/worker/workflow-tasks/{{task_id}}/local-activities/{operation}", _local_activity(operation, body))
