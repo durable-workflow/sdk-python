@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.56.3]
 
-Three faults around `wait_condition()` in a cancellation scope, or right before
-a cancellation. One of them failed the workflow.
+Four faults around cancellation. Three concern `wait_condition()`, and one of
+those failed the workflow.
 
 **Who is affected:** workflows that
 
@@ -19,9 +19,11 @@ a cancellation. One of them failed the workflow.
    ([sdk-python#629](https://github.com/durable-workflow/sdk-python/issues/629));
 2. are cancelled, as a run or as a scope, at the step after a wait that was
    already true ([sdk-python#626](https://github.com/durable-workflow/sdk-python/issues/626));
-   or
 3. cancel a scope at a wait that a signal has woken before without making its
-   condition true ([sdk-python#627](https://github.com/durable-workflow/sdk-python/issues/627)).
+   condition true ([sdk-python#627](https://github.com/durable-workflow/sdk-python/issues/627));
+   or
+4. are cancelled at a `select()` when one of its members finishes at that very
+   moment ([sdk-python#632](https://github.com/durable-workflow/sdk-python/issues/632)).
 
 **How to recognize an affected run:**
 
@@ -30,6 +32,8 @@ a cancellation. One of them failed the workflow.
 2. It stays open after the cancellation, and its workflow tasks fail with
    `NonDeterministicReplayError`.
 3. It stays open after the cancellation, and the worker logs nothing.
+4. Its cleanup ran, but it stays open. Its last workflow task fails with
+   `NonDeterministicReplayError` and names `SelectionResolved`.
 
 **What to do:** upgrade every worker.
 
@@ -38,6 +42,9 @@ a cancellation. One of them failed the workflow.
   Repair the runs that the Server has blocked. If it refuses the repair, send
   the run a signal that it handles.
 - Runs in the third case have no task waiting. A signal continues them.
+- The Server refuses to repair a cancelled run. In the fourth case it closes the
+  run when the cleanup time ends, 10 minutes after the cancellation unless you
+  set it.
 - A scope can only be cancelled within its cleanup time, which is 30 seconds
   unless you set it. After that the scope can't be cancelled any more. Terminate
   the run.
@@ -51,6 +58,8 @@ cleanup that it started there.
   scope, to that step.
 - A wait that a signal has woken takes its scope's cancellation at its latest
   opening. Before, only the first one was checked, which is closed by then.
+- A run that is cancelled at a `select()` ignores a winner that was recorded
+  while the cancellation was being delivered.
 
 ## [2.56.2]
 
