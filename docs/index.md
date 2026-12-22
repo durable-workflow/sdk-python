@@ -11,38 +11,31 @@ hide:
 
 <div class="dw-hero__copy" markdown="1">
 
-<p class="dw-eyebrow">Python SDK · 2.14.1 published</p>
+<p class="dw-eyebrow">Python SDK 2.14.1 · Python 3.10 or newer</p>
 
 # Durable workflows in Python.
 
-Define workflows and activities, run an async worker, and start durable work
-from Python with self-hosted Server.
+Write a process with many steps as an ordinary Python function. After a crash, a
+deploy or a three-day wait, it carries on where it stopped.
 
 <div class="dw-hero__actions">
-  <a class="dw-button dw-button--primary" data-docs-destination="local-self-hosted" data-access="no-account-required" href="#first-workflow">Run with Server <span aria-hidden="true">→</span></a>
-  <a class="dw-text-link" data-docs-destination="api-reference" href="reference/client/">API reference</a>
+  <a class="dw-button dw-button--primary" data-docs-destination="local-self-hosted" data-access="no-account-required" href="#first-workflow">Run your first workflow <span aria-hidden="true">→</span></a>
+  <a class="dw-button dw-button--secondary" data-docs-destination="api-reference" href="sdk-reference/">API reference</a>
 </div>
 
-<p class="dw-hero__facts"><span>Python 3.10+</span><span>Async-first</span><span>Fully typed</span></p>
-
 </div>
 
-<div class="dw-install-card" data-docs-action="install" markdown="1">
+<div class="dw-example" markdown="1">
 
-## Install
+<div class="highlight dw-example__code"><pre><code id="dw-example-code"></code></pre></div>
 
-<div id="install-package-code" markdown="1">
+<div class="dw-example__install" data-docs-action="install" markdown="1">
 
 ```bash
 pip install durable-workflow
 ```
 
 </div>
-
-Use a virtual environment and lock the resolved package version with the rest
-of your application dependencies.
-
-<p class="dw-install-card__links"><a data-docs-destination="pypi" href="https://pypi.org/project/durable-workflow/">View on PyPI</a><a data-docs-destination="github" href="https://github.com/durable-workflow/sdk-python">Source on GitHub</a></p>
 
 </div>
 

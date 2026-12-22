@@ -342,7 +342,7 @@ def exercise_copy_and_steps(page: Page) -> None:
         "buttons => buttons.map(button => button.dataset.clipboardTarget)",
     )
     assert len(set(targets)) == len(targets), "Code blocks share a copy target"
-    for selector in (".dw-install-card", ".dw-quickstart-code"):
+    for selector in (".dw-example__code", ".dw-example__install", ".dw-quickstart-code"):
         block = page.locator(selector)
         expected = block.locator("pre code").text_content()
         # Never inspect a shared host's previous clipboard contents.

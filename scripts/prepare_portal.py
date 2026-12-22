@@ -72,14 +72,14 @@ def published_landing(root: Path, sdk: Path, project: dict[str, Any], tag: str) 
     published = re.sub(r'<section\b[^>]*\bid="managed-cloud"[^>]*>.*?</section>', "", published, flags=re.DOTALL)
     if CODE_BLOCKS.findall(landing) != CODE_BLOCKS.findall(published):
         raise ValueError("Landing examples differ from the selected published SDK documentation")
-    floors = re.findall(r"<span>Python (\d+\.\d+)\+</span>", landing)
+    floors = re.findall(r"Python (\d+\.\d+) or newer", landing)
     if len(floors) != 1 or project.get("requires-python") != f">={floors[0]}":
         raise ValueError("Landing Python support floor differs from the published SDK")
     installed_python = importlib.metadata.distribution("durable-workflow").metadata.get("Requires-Python")
     if installed_python != project["requires-python"]:
         raise ValueError("Installed Python support metadata differs from the selected SDK source")
     landing, matches = re.subn(
-        r"Python SDK · \d+\.\d+\.\d+ published", f"Python SDK · {tag} published", landing,
+        r"Python SDK \d+\.\d+\.\d+ ·", f"Python SDK {tag} ·", landing,
     )
     if matches != 1:
         raise ValueError("Published package label is missing or ambiguous")

@@ -14,14 +14,15 @@ authors = [
     { name = "Durable Workflow Contributors" },
 ]
 keywords = [
-    "cloud",
     "durable-execution",
     "workflow",
+    "workflow-engine",
     "durable",
     "orchestration",
     "python",
     "sdk",
     "saga",
+    "background-jobs",
 ]
 classifiers = [
     "Intended Audience :: Developers",

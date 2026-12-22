@@ -11,6 +11,8 @@ on:
       - 'pyproject.toml'
       - 'requirements-docs.txt'
       - 'scripts/prepare_portal.py'
+      - 'scripts/portal_example.py'
+      - 'examples/order.py'
       - 'scripts/check-docs-analytics.py'
       - 'scripts/check-docs-layout.py'
       - 'scripts/docstring_cross_references.py'

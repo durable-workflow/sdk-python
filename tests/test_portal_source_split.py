@@ -71,7 +71,7 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict
         '# Reference\nCorrected explanation\n```python\nprint("published API")\n```\n',
     )
     (root / "docs/index.md").write_text(
-        '# Redesigned\nPython SDK · 2.14.1 published\n<span>Python 3.10+</span>\n'
+        '# Redesigned\nPython SDK 2.14.1 · Python 3.10 or newer\n'
         '```python\nprint("complete example")\n```\n',
     )
     (root / "docs/stylesheets/layout.css").write_text("redesigned-style")
@@ -192,7 +192,7 @@ def test_changed_identity_or_examples_refuse_and_remove_stale_audit(
         env["DOCS_WHEEL_SHA256"] = ""
     elif fault == "support-floor":
         page = root / "docs/index.md"
-        page.write_text(page.read_text().replace("Python 3.10+", "Python 3.11+"))
+        page.write_text(page.read_text().replace("Python 3.10 or newer", "Python 3.11 or newer"))
     else:
         env["GITHUB_SHA"] = "0" * 40
     with pytest.raises(ValueError):
