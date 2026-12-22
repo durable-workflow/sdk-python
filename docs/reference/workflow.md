@@ -13,6 +13,22 @@ run. To inspect status from outside workflow code, use
 [`Client.describe_workflow()`](client.md) or a workflow query instead of an
 activity that repeatedly polls its own run.
 
+## Code that gives the same answer twice
+
+A worker rebuilds an open run by running its code again from the start, with the
+recorded results of its steps. So the code must take the same way each time:
+
+| Instead of | Use |
+| --- | --- |
+| `time.time()`, `datetime.now()` | `yield ctx.side_effect(time.time)`, or `ctx.now()` for the time the run started |
+| `uuid.uuid4()` | `ctx.uuid4()` |
+| `random.random()` | `ctx.random().random()` |
+| `time.sleep(5)`, `asyncio.sleep(5)` | `yield ctx.sleep(5)` |
+| a request, a query, a file, an environment variable | an activity |
+
+Nothing warns about these calls. If a replay takes another way than the recorded
+run, its workflow task fails with `NonDeterministicReplayError`.
+
 ## Signal, update and query handlers
 
 Handlers decorated with `@workflow.signal` or `@workflow.update` must be
@@ -41,6 +57,23 @@ corrected worker:
 
 A step that the code keeps and never uses isn't an error. A forgotten
 `yield from` for a helper generator isn't found.
+
+For a type checker, `run` is a generator that returns the workflow's result:
+
+```python
+from collections.abc import Generator
+from typing import Any
+
+from durable_workflow import workflow
+from durable_workflow.workflow import WorkflowContext
+
+
+@workflow.defn(name="greeter")
+class GreeterWorkflow:
+    def run(self, ctx: WorkflowContext, name: str) -> Generator[Any, Any, str]:
+        greeting: str = yield ctx.schedule_activity("greet", [name])
+        return greeting
+```
 
 Each replay constructs the workflow instance before executing `run()`. Signals
 already present at workflow start are applied after `run()` reaches its first
