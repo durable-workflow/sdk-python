@@ -219,16 +219,34 @@ async def test_an_ambiguous_admission_is_resent_once_with_the_same_fence() -> No
     assert answer["lease_expires_at"] == at(301)
 
 
-async def test_two_ambiguous_admissions_leave_the_reservation_to_expire() -> None:
+async def test_a_slow_server_does_not_cost_the_attempt() -> None:
     server = DeliveryServer()
     server.answers[POLL] = reserved()
+    server.answers[ADMIT] = admitted()
+    outages = [httpx.Response(503, json={"reason": "backend_unavailable"}) for _ in range(3)]
+    server.refuse = lambda path, body: outages.pop() if path == ADMIT and outages else None
+    client, _ = await registered(server)
+    async with client:
+        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1)
+    assert answer["lease_expires_at"] == at(301)
+    assert len(server.bodies(ADMIT)) == 4
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+async def test_ambiguous_admissions_end_with_the_reservation_or_the_worker(stopping: bool) -> None:
+    server = DeliveryServer()
+    server.answers[POLL] = reserved(lease=300 if stopping else 1)
     server.refuse = lambda path, body: (
         httpx.Response(503, json={"reason": "backend_unavailable"}) if path == ADMIT else None)
     client, _ = await registered(server)
     async with client:
-        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1)
+        answer = await client.poll_activity_task(
+            worker_id="worker", task_queue="queue", timeout=1,
+            # The worker starts to stop while its first admission is on the way.
+            release_provisional=lambda: stopping and bool(server.bodies(ADMIT)),
+        )
     assert answer is None
-    assert len(server.bodies(ADMIT)) == 2
+    assert len(server.bodies(ADMIT)) == 2 if stopping else len(server.bodies(ADMIT)) > 2
 
 
 async def test_an_expired_reservation_is_abandoned_without_a_request() -> None:

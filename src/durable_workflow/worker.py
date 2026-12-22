@@ -181,6 +181,7 @@ from .errors import (
     WorkerTokenRefused,
     WorkflowEntryArgumentsMismatchError,
     WorkflowTaskCompletionTooLarge,
+    connection_problem,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver, store_external_payload
 from .interceptors import (
@@ -1977,6 +1978,7 @@ class Worker:
         self.require_query_task_authority = require_query_task_authority
         self._query_authority_supported = False
         self.task_queue = task_queue
+        self._run_until_type: str | None = None
         self.workflows: dict[str, type] = {}
         for definition in workflows:
             _validate_workflow_entrypoint(definition)
@@ -2230,7 +2232,10 @@ class Worker:
         try:
             info = await self.client.get_cluster_info()
         except Exception as e:
-            raise RuntimeError(f"Server compatibility error: unable to read /api/cluster/info: {e}") from e
+            problem = connection_problem(e, getattr(self.client, "base_url", None))
+            raise RuntimeError(
+                problem or f"Server compatibility error: unable to read /api/cluster/info: {e}"
+            ) from e
 
         _validate_server_compatibility(info)
         self._workflow_stream_directives_supported = _supports_workflow_stream_directives(info)
@@ -5267,8 +5272,11 @@ class Worker:
             raise error
         classification = classify_activity_failure(error)
         non_retryable = classification.non_retryable
+        claim = _current_activity_claim.get() or {}
         log.error(
-            "activity failed%s", " (non-retryable)" if non_retryable else "",
+            "activity %s failed in attempt %s (%s)", claim.get("activity_type", task_id),
+            claim.get("attempt_number", "?"),
+            "non-retryable" if non_retryable else "its retry policy decides whether it runs again",
             exc_info=(type(error), error, error.__traceback__),
         )
         failure: dict[str, Any] = {}
@@ -6896,7 +6904,9 @@ class Worker:
         last_error_at: float | None = None
         while True:
             try:
-                return await self._register()
+                await self._register()
+                self._say_started()
+                return
             except Exception as error:
                 # Discovery failures arrive wrapped as a compatibility error;
                 # a cluster-info read is transient on any 5xx or connection error.
@@ -6907,7 +6917,9 @@ class Worker:
                     raise
                 failures += 1
                 delay = _transient_backoff(failures, cause if cause is not None else error)
-                summary = _poll_error_summary(cause if cause is not None else error)
+                failed = cause if cause is not None else error
+                summary = (connection_problem(failed, getattr(self.client, "base_url", None))
+                           or _poll_error_summary(failed))
                 now = time.monotonic()
                 if now - started >= _POLL_OUTAGE_ERROR_AFTER_SECONDS:
                     # The same escalation as a poll outage: an error once the
@@ -6941,6 +6953,17 @@ class Worker:
             raise
         finally:
             self._registration_done.set()
+
+    def _say_started(self) -> None:
+        """Tell the person who starts this worker that it runs, and for what."""
+        message = (
+            f"worker {self.worker_id} started and waits for tasks: task queue {self.task_queue}, "
+            f"workflows {sorted(self.workflows)}, activities {sorted(self.activities)}"
+        )
+        log.info(message)
+        if not log.hasHandlers():
+            # Python shows only warnings until the application configures logging.
+            print(message, file=sys.stderr, flush=True)
 
     def _start_run_pollers(self) -> list[asyncio.Task[None]]:
         roles: list[tuple[str, Coroutine[Any, Any, None] | None]] = [("heartbeat", self._heartbeat_loop())]
@@ -7134,7 +7157,12 @@ class Worker:
                     f"worker {self.worker_id} startup did not finish within the "
                     f"{timeout}s workflow wait budget for {workflow_id}"
                 ) from error
-            raise TimeoutError(f"workflow {workflow_id} not terminal after {timeout}s") from error
+            message = f"workflow {workflow_id} not terminal after {timeout}s"
+            waiting_for = self._run_until_type
+            if waiting_for is not None and waiting_for not in self.workflows:
+                message += (f"; it has the type {waiting_for!r}, but this worker runs only "
+                            f"{sorted(self.workflows)}")
+            raise TimeoutError(message) from error
         finally:
             primary_error = sys.exc_info()[1]
             primary_traceback = primary_error.__traceback__ if primary_error is not None else None
@@ -7211,6 +7239,7 @@ class Worker:
 
         async def terminal_description() -> WorkflowExecution | None:
             desc = await self.client.describe_workflow(workflow_id)
+            self._run_until_type = desc.workflow_type
             if self._stop.is_set():
                 raise asyncio.CancelledError
             if (desc.status or "").lower() in _TERMINAL_WORKFLOW_STATUSES:
@@ -7386,9 +7415,11 @@ class Worker:
         task_start = time.perf_counter()
         outcome = "error"
         self._activity_inflight += 1
+        claim = _current_activity_claim.set(task)
         try:
             outcome = await self._run_activity_task(task)
         finally:
+            _current_activity_claim.reset(claim)
             self._activity_inflight = max(0, self._activity_inflight - 1)
             self._record_task_metrics("activity", outcome, time.perf_counter() - task_start)
 

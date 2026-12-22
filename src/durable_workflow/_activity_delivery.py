@@ -28,7 +28,7 @@ CAPABILITY_VERSION = 1
 
 _TOKEN = re.compile(r"[a-f0-9]{32}")
 # Each admit or release attempt is bounded, and never outlives the reservation.
-ADMIT_TIMEOUT_SECONDS = 3.0
+ADMIT_TIMEOUT_SECONDS = 10.0
 
 
 def advertised(server_capabilities: Any) -> bool:

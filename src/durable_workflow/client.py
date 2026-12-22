@@ -113,6 +113,7 @@ from .errors import (
     WorkflowTimedOut,
     _raise_for_status,
     _raise_for_update_outcome_read,
+    connection_problem,
 )
 from .external_storage import (
     RUNTIME_EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,
@@ -3794,10 +3795,11 @@ class Client:
             try:
                 return await self.get_cluster_info()
             except Exception as error:
+                problem = connection_problem(error, self.base_url)
                 raise RuntimeDiscoveryUnavailable(
                     operation,
                     required_path,
-                    (
+                    problem or (
                         f"{operation} requires runtime discovery from GET /api/cluster/info, "
                         f"but discovery failed: {error}. Check discovery authorization and "
                         "Server availability before retrying."
@@ -8638,8 +8640,22 @@ class Client:
         def refused(status: int, body: object, **_: Any) -> None:
             raise ServerError(status, body)
 
+        # The Server may have started the attempt already, so giving up early
+        # would cost the attempt: an ambiguous answer is repeated until the
+        # reservation ends. A stopping worker asks twice.
         receipt: Any = None
-        resent = False
+        tries = 0
+
+        async def again() -> bool:
+            nonlocal tries
+            tries += 1
+            stopping = release_provisional is not None and release_provisional()
+            if tries > 1 and stopping:
+                return False
+            left = delivery.seconds_left(requested, time.monotonic())
+            await asyncio.sleep(max(0.0, min(left, 4.0, 0.25 * 2 ** min(tries - 1, 4))))
+            return True
+
         while True:
             remaining = delivery.seconds_left(requested, time.monotonic())
             if remaining <= 0:
@@ -8657,8 +8673,7 @@ class Client:
                 )
                 break
             except ServerError as error:
-                if not resent and (error.status >= 500 or error.status == 429):
-                    resent = True
+                if (error.status >= 500 or error.status == 429) and await again():
                     continue
                 # 409: the reservation expired, was replaced, or the activity's
                 # deadline or cancellation won. Nothing ran.
@@ -8666,8 +8681,7 @@ class Client:
                          error.reason() or error.status)
                 return None
             except (httpx.TransportError, asyncio.TimeoutError) as error:
-                if not resent:
-                    resent = True
+                if await again():
                     continue
                 log.warning("activity delivery %s %s outcome is unknown (%r); its reservation expires",
                             delivery.task_id, operation, error)

@@ -20,6 +20,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
+from urllib.parse import urlsplit
+
+import httpx
 
 from .cancellation import CancellationContext, ScopedCancellationContext
 
@@ -739,7 +742,10 @@ class WorkflowAlreadyStarted(DurableWorkflowError):
     """
 
     def __init__(self, workflow_id: str) -> None:
-        super().__init__(f"workflow already started: {workflow_id}")
+        super().__init__(
+            f"workflow already started: {workflow_id}. A run with this workflow ID exists: use another ID, "
+            'or duplicate_policy="use-existing" to join an open run'
+        )
         self.workflow_id = workflow_id
 
 
@@ -777,6 +783,24 @@ class Unauthorized(DurableWorkflowError):
 
     def __init__(self, message: str = "unauthorized") -> None:
         super().__init__(message)
+
+
+def connection_problem(error: BaseException, base_url: object) -> str | None:
+    """What to do about a Server that can't be reached or refuses the token.
+
+    ``None`` for any other error. User information in ``base_url`` stays out.
+    """
+    server = "the Server"
+    if isinstance(base_url, str):
+        parsed = urlsplit(base_url)
+        server = f"the Server at {parsed.scheme}://{parsed.netloc.rpartition('@')[2]}{parsed.path}"
+    if isinstance(error, Unauthorized) or isinstance(error, ServerError) and error.status == 401:
+        return f"{server} refused the token: it is missing or wrong"
+    if isinstance(error, httpx.TimeoutException):
+        return f"{server} didn't answer in time ({type(error).__name__})"
+    if isinstance(error, httpx.TransportError):
+        return f"can't reach {server} ({error or type(error).__name__}); is it running there?"
+    return None
 
 
 class WorkerTokenRefused(DurableWorkflowError):
