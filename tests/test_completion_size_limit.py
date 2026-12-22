@@ -186,8 +186,9 @@ async def test_untyped_413_keeps_the_existing_task_failure() -> None:
         "/api/worker/workflow-tasks/task-413/fail",
     ]
     failure = body(requests[1])["failure"]
-    assert failure["type"] == "ServerError"
-    assert failure["message"].startswith("workflow task completion failed after commands were produced")
+    assert failure["type"] == "WorkflowTaskCompletionRefused"
+    assert failure["reason"] == "workflow_task_completion_refused"
+    assert failure["message"].startswith("The Server refused the workflow task's completion")
 
 
 @pytest.mark.asyncio
