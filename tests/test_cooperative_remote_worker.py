@@ -441,6 +441,45 @@ async def test_missed_spawn_readiness_releases_the_claim_as_retryable_worker_los
         await worker.stop()
 
 
+@pytest.mark.parametrize("ends", ["result", "failure"])
+@pytest.mark.parametrize("refusal", ["cancelled", "run_closed"])
+async def test_a_callback_that_ends_without_noticing_its_cancellation_is_acknowledged(
+    owner: Any, ends: str, refusal: str,
+) -> None:
+    worker, client = owner
+    worker.activities["remote"] = typed_async if ends == "result" else application_failure
+    send = client.complete_activity_task if ends == "result" else client.fail_activity_task
+
+    async def refuse(**_: Any) -> None:
+        # The run was cancelled after the last look at the claim.
+        closed = {**status(), "can_continue": False, "cancel_requested": False, "reason": "run_closed"}
+        client.activity_task_status.return_value = cancellation_status() if refusal == "cancelled" else closed
+        raise ServerError(409, {"reason": "stale_attempt", "recorded": False, "task_id": "remote-task",
+                                "activity_attempt_id": "attempt", "activity_status": "cancelled"})
+
+    send.side_effect = refuse
+    await worker._run_activity_task(task() if ends == "result" else task("ValueError"))
+
+    assert send.await_count == 1
+    assert not worker._returned_remote_callbacks
+    if refusal == "cancelled":
+        client.acknowledge_activity_cancellation.assert_awaited_once_with(
+            task_id="remote-task", activity_attempt_id="attempt", lease_owner="owner", request_id="original-request",
+        )
+    else:
+        client.acknowledge_activity_cancellation.assert_not_awaited()
+
+
+async def test_an_accepted_outcome_needs_no_acknowledgement(owner: Any) -> None:
+    worker, client = owner
+    worker.activities["remote"] = typed_async
+    client.complete_activity_task.return_value = {"recorded": True}
+
+    assert await worker._run_activity_task(task()) == "completed"
+    assert not worker._returned_remote_callbacks
+    client.acknowledge_activity_cancellation.assert_not_awaited()
+
+
 async def test_shutdown_during_a_slow_start_aborts_without_waiting_for_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
