@@ -45,6 +45,7 @@ from durable_workflow.workflow import (
     query_state,
     replay,
 )
+from tests.already_true_wait_workflow import AlreadyTrueWaitWorkflow
 from tests.business_clock_workflows import (
     ChildBusinessClockWorkflow,
     ConditionBusinessClockWorkflow,
@@ -622,6 +623,7 @@ WORKFLOWS = [
 ]
 WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__)): workflow for workflow in WORKFLOWS}
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
+WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
