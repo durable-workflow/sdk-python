@@ -116,6 +116,7 @@ from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObser
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
+from ._waiting import WaitingRun
 from ._workflow_task_history import (
     TURN_CAPABILITIES,
     TURN_PROTOCOL,
@@ -1978,7 +1979,6 @@ class Worker:
         self.require_query_task_authority = require_query_task_authority
         self._query_authority_supported = False
         self.task_queue = task_queue
-        self._run_until_type: str | None = None
         self.workflows: dict[str, type] = {}
         for definition in workflows:
             _validate_workflow_entrypoint(definition)
@@ -7130,6 +7130,7 @@ class Worker:
         background_tasks: list[asyncio.Task[Any]] = []
         deadline = asyncio.get_running_loop().time() + timeout
         startup_completed = False
+        waiting = WaitingRun(self.client, workflow_id, timeout)
 
         self._begin_run()
         try:
@@ -7148,6 +7149,8 @@ class Worker:
                 )
             )
             self._poller_tasks.add(run_until_loop)
+            background_tasks.append(asyncio.create_task(self._explain_wait(waiting)))
+            self._poller_tasks.add(background_tasks[-1])
             return await asyncio.wait_for(
                 run_until_loop, timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
             )
@@ -7157,12 +7160,9 @@ class Worker:
                     f"worker {self.worker_id} startup did not finish within the "
                     f"{timeout}s workflow wait budget for {workflow_id}"
                 ) from error
-            message = f"workflow {workflow_id} not terminal after {timeout}s"
-            waiting_for = self._run_until_type
-            if waiting_for is not None and waiting_for not in self.workflows:
-                message += (f"; it has the type {waiting_for!r}, but this worker runs only "
-                            f"{sorted(self.workflows)}")
-            raise TimeoutError(message) from error
+            raise TimeoutError(
+                waiting.explained(f"workflow {workflow_id} not terminal after {timeout}s")
+            ) from error
         finally:
             primary_error = sys.exc_info()[1]
             primary_traceback = primary_error.__traceback__ if primary_error is not None else None
@@ -7192,6 +7192,12 @@ class Worker:
         elif query_tasks:
             tasks.append(self._start_status_role("query_poll", self._poll_query_tasks()))
         return tasks
+
+    @staticmethod
+    async def _explain_wait(waiting: WaitingRun) -> None:
+        while (delay := waiting.next_check()) != float("inf"):
+            await asyncio.sleep(delay)
+            await waiting.check()
 
     async def _run_until_loop(
         self,
@@ -7239,7 +7245,6 @@ class Worker:
 
         async def terminal_description() -> WorkflowExecution | None:
             desc = await self.client.describe_workflow(workflow_id)
-            self._run_until_type = desc.workflow_type
             if self._stop.is_set():
                 raise asyncio.CancelledError
             if (desc.status or "").lower() in _TERMINAL_WORKFLOW_STATUSES:

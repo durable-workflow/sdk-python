@@ -535,7 +535,13 @@ class RestartedWorkerWorkflow:
         return {"order": order, "charged": charged}
 
 
+@workflow.defn(name="tests.late.activity.worker")
+class LateActivityWorkerWorkflow(RestartedWorkerWorkflow):
+    """Its activity waited until a worker with the activity's type started."""
+
+
 WORKFLOWS = [
+    LateActivityWorkerWorkflow,
     RestartedWorkerWorkflow,
     ReorderedWorkflow,
     ChildTimeoutCleanupWorkflow,
