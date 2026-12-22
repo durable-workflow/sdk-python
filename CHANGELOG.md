@@ -6,6 +6,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.3]
+
+Three faults around `wait_condition()` in a cancellation scope, or right before
+a cancellation. One of them failed the workflow.
+
+**Who is affected:** workflows that
+
+1. have two waits in one cancellation scope, where the first is already true
+   when the code reaches it. The next signal or update that arrives during the
+   second wait fails the workflow or the update
+   ([sdk-python#629](https://github.com/durable-workflow/sdk-python/issues/629));
+2. are cancelled, as a run or as a scope, at the step after a wait that was
+   already true ([sdk-python#626](https://github.com/durable-workflow/sdk-python/issues/626));
+   or
+3. cancel a scope at a wait that a signal has woken before without making its
+   condition true ([sdk-python#627](https://github.com/durable-workflow/sdk-python/issues/627)).
+
+**How to recognize an affected run:**
+
+1. It failed with `cancellation_scope_member_not_supported`, although the Server
+   is 3.63.0 or later.
+2. It stays open after the cancellation, and its workflow tasks fail with
+   `NonDeterministicReplayError`.
+3. It stays open after the cancellation, and the worker logs nothing.
+
+**What to do:** upgrade every worker.
+
+- Failed runs stay failed. Start them again if you still need their work.
+- Open runs whose workflow tasks are still retried continue on their own.
+  Repair the runs that the Server has blocked. If it refuses the repair, send
+  the run a signal that it handles.
+- Runs in the third case have no task waiting. A signal continues them.
+- A scope can only be cancelled within its cleanup time, which is 30 seconds
+  unless you set it. After that the scope can't be cancelled any more. Terminate
+  the run.
+
+A run that an earlier release cancelled at the already-true wait keeps the
+cleanup that it started there.
+
+### Fixed
+
+- An already-true wait leaves the next step's cancellation, and its place in the
+  scope, to that step.
+- A wait that a signal has woken takes its scope's cancellation at its latest
+  opening. Before, only the first one was checked, which is closed by then.
+
 ## [2.56.2]
 
 `wait_condition()` could return `False` for a condition that was already true,

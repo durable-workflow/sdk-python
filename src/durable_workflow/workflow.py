@@ -7473,8 +7473,20 @@ def _replay_state(
                 return False
         return False
 
+    already_true_call: tuple[WaitCondition, int, bool] | None = None
+
     def _already_true_and_unrecorded(command: WaitCondition) -> bool:
-        """Whether this wait holds and the next recorded wait belongs to a later call."""
+        """Whether this wait holds and the next recorded wait belongs to a later call.
+
+        The answer is kept for the call, so that the cancellation boundary and
+        the wait itself read the history the same way.
+        """
+        nonlocal already_true_call
+        if already_true_call is None or already_true_call[0] is not command or already_true_call[1] != wait_yield_count:
+            already_true_call = command, wait_yield_count, _reads_as_already_true(command)
+        return already_true_call[2]
+
+    def _reads_as_already_true(command: WaitCondition) -> bool:
         if wait_yield_count >= len(wait_opened):
             return False
         opened = wait_opened[wait_yield_count]
@@ -7487,12 +7499,25 @@ def _replay_state(
             # The ordinary path reports it.
             return False
         if _condition_wait_mismatch(opened, command) is not None:
-            return True
+            # Before 2.56.3 an already-true wait took a cancellation delivered
+            # at the next wait, whatever its key. The steps after it decide.
+            return not _wait_cancelled_at(current_call_sequence) or _read_as_corrected()
         if _condition_reading.reopened_after_timeout(
             wait_yield_count, wait_opened, wait_opened_event_indexes, wait_resolutions, condition_wait_terminal_indexes,
         ):
             return False
+        return _read_as_corrected()
+
+    def _read_as_corrected() -> bool:
         return condition_reading is None or not condition_reading.read_earlier()
+
+    def _wait_cancelled_at(sequence: int) -> bool:
+        """Whether history delivers a cancellation at a condition wait with this sequence."""
+        scoped = committed_scopes.deliveries.get(sequence)
+        return any(
+            boundary is not None and boundary.sequence == sequence and boundary.call_kind == "condition"
+            for boundary in (cancellation.delivery, scoped.boundary if scoped is not None else None)
+        )
 
     def _assert_next_step_matches(command: Any, offset: int = 0) -> None:
         step_index = result_cursor + offset
@@ -9397,9 +9422,12 @@ def _replay_state(
                 and _workflow_sequence(event.get("payload") or {}) == current_call_sequence
                 for event in events
             )
-            if has_recorded_open or (
+            # A wait that already held recorded nothing. The opening or the
+            # cancellation at this sequence then belongs to the next call.
+            if not _already_true_and_unrecorded(command) and (has_recorded_open or (
                 cancellation.delivery is not None and cancellation.delivery.sequence == current_call_sequence
-            ) or not command.predicate():
+                and cancellation.delivery.call_kind == "condition"
+            ) or not command.predicate()):
                 kind = "condition"
         elif isinstance(command, list):
             kind = "parallel"
@@ -9934,6 +9962,73 @@ def _replay_state(
             if observes_cancellation:
                 ctx._observe_cancellation_replay_time(events[index])
 
+    def _assert_scope_delivery_matches(boundary: CancellationDelivery | None, delivery: ScopeBoundary) -> None:
+        recorded = delivery.boundary
+        if boundary is None or (
+            boundary.call_kind != recorded.call_kind
+            or boundary.sequence_span != recorded.sequence_span
+            or boundary.operation_sequence != recorded.operation_sequence
+            or boundary.operation_sequence_span != recorded.operation_sequence_span
+        ):
+            raise NonDeterministicReplayError(
+                recorded.sequence, "original scoped authored call", ["CancellationScopeDelivered"],
+                detail="scoped delivery changes its original call kind or range",
+            )
+
+    def _pending_scope_delivery(cmd: Any, boundary: CancellationDelivery) -> bool:
+        """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
+        nonlocal scope_intent
+        if not allow_cancellation_scope_delivery:
+            return False
+        request = committed_scopes.pending_request_for_scope(
+            _scope_call_membership(cmd), scope_history,
+        )
+        if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
+            # A selection resolves with its first winner; its losers
+            # stay open in the scope and are fenced at a later call.
+            settled = any if isinstance(cmd, SelectGroup) else all
+            # A selection handle names its member's range below the
+            # next sequence (Server #1808).
+            range_start = boundary.operation_sequence or boundary.sequence
+            range_span = (
+                boundary.operation_sequence_span if boundary.operation_sequence is not None
+                else boundary.sequence_span
+            )
+            resolved_before_request = settled(any(
+                (_workflow_sequence(event.get("payload") or {}) == member_sequence
+                 and _history_event_type(event) in {
+                     "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
+                     "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
+                     "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+                 }) or _selection_operation_cancelled(event, member_sequence)
+                for event in events[:request.history_index]
+            ) for member_sequence in range(range_start, range_start + range_span))
+            if not resolved_before_request:
+                capability = ctx._cancellation_scope_capability
+                delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
+                    capability.delivery_call_kinds if capability is not None
+                    else _SCOPE_DELIVERY_CALL_KINDS
+                )
+                if boundary.call_kind not in delivers:
+                    raise LocalActivityExecutionAborted(
+                        "cancellation_scope_execution_not_supported: this boundary needs its scope consumer",
+                    )
+                scope_boundary = CancellationDelivery(
+                    request.context.request_id, boundary.sequence, boundary.call_kind,
+                    boundary.sequence_span, boundary.operation_sequence, boundary.operation_sequence_span,
+                )
+                preparation = committed_scopes.preparations.get(request.context.scope_id)
+                if preparation is not None and preparation.boundary != scope_boundary:
+                    raise NonDeterministicReplayError(
+                        boundary.sequence, "original scope preparation",
+                        ["CancellationScopeDeliveryPrepared"],
+                        detail="prepared scope boundary changed its authored position or operation",
+                    )
+                _assert_cancellation_call_matches(cmd, scope_boundary)
+                scope_intent = CancellationScopeDeliveryIntent(request.context, scope_boundary, preparation)
+                return True
+        return False
+
     def _consume_scope_delivery(command: Any, delivery: ScopeBoundary) -> _ReplayState | None:
         ctx._business_clock.unavailable()
         nonlocal advanced_cmd, wait_yield_count, authored_sequence
@@ -10210,7 +10305,8 @@ def _replay_state(
                 )
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
-            if (cancellation.delivery is not None and not cancellation_consumed
+            already_held = isinstance(cmd, WaitCondition) and boundary is None
+            if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
                 and (isinstance(cmd, _OpenCancellationScope) or ctx._cancellation_scope_id != "root"
                      or _scope_call_membership(cmd) != "root")):
@@ -10250,69 +10346,15 @@ def _replay_state(
                         detail="workflow skipped or crossed its original scoped cancellation boundary",
                     )
             scoped_delivery = committed_scopes.deliveries.get(current_call_sequence)
-            if scoped_delivery is not None and current_call_sequence not in consumed_scope_deliveries:
-                if boundary is None or (
-                    boundary.call_kind != scoped_delivery.boundary.call_kind
-                    or boundary.sequence_span != scoped_delivery.boundary.sequence_span
-                    or boundary.operation_sequence != scoped_delivery.boundary.operation_sequence
-                    or boundary.operation_sequence_span != scoped_delivery.boundary.operation_sequence_span
-                ):
-                    raise NonDeterministicReplayError(
-                        current_call_sequence, "original scoped authored call", ["CancellationScopeDelivered"],
-                        detail="scoped delivery changes its original call kind or range",
-                    )
+            if (scoped_delivery is not None and current_call_sequence not in consumed_scope_deliveries
+                    and not already_held):
+                _assert_scope_delivery_matches(boundary, scoped_delivery)
                 terminal = _consume_scope_delivery(cmd, scoped_delivery)
                 if terminal is not None:
                     return terminal
                 continue
-            if allow_cancellation_scope_delivery and boundary is not None:
-                request = committed_scopes.pending_request_for_scope(
-                    _scope_call_membership(cmd), scope_history,
-                )
-                if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
-                    # A selection resolves with its first winner; its losers
-                    # stay open in the scope and are fenced at a later call.
-                    settled = any if isinstance(cmd, SelectGroup) else all
-                    # A selection handle names its member's range below the
-                    # next sequence (Server #1808).
-                    range_start = boundary.operation_sequence or current_call_sequence
-                    range_span = (
-                        boundary.operation_sequence_span if boundary.operation_sequence is not None
-                        else boundary.sequence_span
-                    )
-                    resolved_before_request = settled(any(
-                        (_workflow_sequence(event.get("payload") or {}) == member_sequence
-                         and _history_event_type(event) in {
-                             "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
-                             "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
-                             "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
-                         }) or _selection_operation_cancelled(event, member_sequence)
-                        for event in events[:request.history_index]
-                    ) for member_sequence in range(range_start, range_start + range_span))
-                    if not resolved_before_request:
-                        capability = ctx._cancellation_scope_capability
-                        delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
-                            capability.delivery_call_kinds if capability is not None
-                            else _SCOPE_DELIVERY_CALL_KINDS
-                        )
-                        if boundary.call_kind not in delivers:
-                            raise LocalActivityExecutionAborted(
-                                "cancellation_scope_execution_not_supported: this boundary needs its scope consumer",
-                            )
-                        scope_boundary = CancellationDelivery(
-                            request.context.request_id, current_call_sequence, boundary.call_kind,
-                            boundary.sequence_span, boundary.operation_sequence, boundary.operation_sequence_span,
-                        )
-                        preparation = committed_scopes.preparations.get(request.context.scope_id)
-                        if preparation is not None and preparation.boundary != scope_boundary:
-                            raise NonDeterministicReplayError(
-                                current_call_sequence, "original scope preparation",
-                                ["CancellationScopeDeliveryPrepared"],
-                                detail="prepared scope boundary changed its authored position or operation",
-                            )
-                        _assert_cancellation_call_matches(cmd, scope_boundary)
-                        scope_intent = CancellationScopeDeliveryIntent(request.context, scope_boundary, preparation)
-                        return _state(pending)
+            if boundary is not None and _pending_scope_delivery(cmd, boundary):
+                return _state(pending)
             if cancellation.delivery is not None and not cancellation_consumed:
                 cancellation_marker = cancellation.delivery
                 if cancellation_marker.sequence < current_call_sequence:
@@ -10321,7 +10363,7 @@ def _replay_state(
                         ["CooperativeCancellationDelivered"],
                         detail="workflow passed the committed authored call",
                     )
-                if cancellation_marker.sequence == current_call_sequence:
+                if cancellation_marker.sequence == current_call_sequence and not already_held:
                     if boundary != cancellation_marker or ctx._cancellation_shield_depth > 0:
                         raise NonDeterministicReplayError(
                             cancellation_marker.sequence, "matching unshielded authored call",
@@ -10954,14 +10996,32 @@ def _replay_state(
                     resolution: str | None = None
                     opened: dict[str, Any] | None = None
                     if wait_yield_count < len(wait_opened):
+                        previous_sequence = current_call_sequence
                         if allow_cancellation_scope_authoring:
                             scope_wait_step = recorded_wait_steps[wait_yield_count]
                             _assert_step_matches(cmd, scope_wait_step)
                             current_call_sequence = max(current_call_sequence, scope_wait_step.workflow_sequence)
                             authored_sequence = max(authored_sequence, current_call_sequence + 1)
+                            if current_call_sequence > previous_sequence:
+                                # The wait opened again here. The first opening
+                                # is closed and can't take the scope's
+                                # cancellation (sdk-python#627).
+                                reopened = CancellationDelivery(
+                                    "candidate-scope-boundary", current_call_sequence, "condition",
+                                )
+                                scoped_delivery = committed_scopes.deliveries.get(current_call_sequence)
+                                if (scoped_delivery is not None
+                                        and current_call_sequence not in consumed_scope_deliveries):
+                                    _assert_scope_delivery_matches(reopened, scoped_delivery)
+                                    terminal = _consume_scope_delivery(cmd, scoped_delivery)
+                                    if terminal is not None:
+                                        return terminal
+                                    break
+                                if _pending_scope_delivery(cmd, reopened):
+                                    return _state(pending)
                         if cancellation.request is not None and wait_yield_count < len(recorded_wait_steps):
                             physical_sequence = recorded_wait_steps[wait_yield_count].workflow_sequence
-                            if physical_sequence > current_call_sequence:
+                            if physical_sequence > previous_sequence:
                                 current_call_sequence = physical_sequence
                                 authored_sequence = max(authored_sequence, physical_sequence + 1)
                                 physical_boundary = CancellationDelivery(
@@ -10982,7 +11042,9 @@ def _replay_state(
                                     break
                                 if (
                                     cancellation.delivery is None and not cancellation_consumed
-                                    and ctx._cancellation_shield_depth == 0 and cancellation.eligible(physical_sequence)
+                                    and ctx._cancellation_shield_depth == 0
+                                    and ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
+                                    and cancellation.eligible(physical_sequence)
                                 ):
                                     _assert_cancellation_call_matches(cmd, physical_boundary)
                                     cancellation_intent = physical_boundary

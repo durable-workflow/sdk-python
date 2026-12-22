@@ -15,6 +15,10 @@ down the wrong path must still replay, so their recorded steps decide:
   more each time, because only the oldest part of a history can come from an
   earlier release. The reading that agrees with the history longest is kept.
 
+Before 2.56.3, an already-true wait also took a cancellation that was delivered
+at the next wait. Such a wait is uncertain in the same way, and the recorded
+cleanup decides (sdk-python#626).
+
 A contradiction is raised before anything new runs, so trying another reading
 never repeats a side effect or a local activity.
 """
