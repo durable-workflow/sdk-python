@@ -295,6 +295,11 @@ jobs:
           scripts/ci/verify_activity_install.py scripts/ci/published-activity-acceptance.py
           scripts/release/ scripts/conformance/worker_lifecycle/ scripts/conformance/decode_recovery/
       - run: mypy src/durable_workflow/
+      - name: Compare replay with the Server's current list of event types
+        run: |
+          curl -fsS --proto '=https' --retry 5 --max-time 30 -o "$RUNNER_TEMP/server-history-events.json" \
+            https://raw.githubusercontent.com/durable-workflow/server/main/resources/platform-protocol-specs/history-event-payloads.schema.json
+          SERVER_HISTORY_EVENTS="$RUNNER_TEMP/server-history-events.json" pytest -q tests/test_server_history_events.py
       - name: Enforce load-calibrated Avro Value regression budget
         run: python benchmarks/avro_value.py --enforce
 
