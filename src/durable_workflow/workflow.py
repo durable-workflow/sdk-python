@@ -40,6 +40,7 @@ from typing import Any, TypeVar, cast
 from . import (
     _behavior_flags,
     _condition_input_order,
+    _condition_reading,
     _condition_resolution_clock,
     _timeout_cleanup,
     replay_clock,
@@ -3368,6 +3369,9 @@ class WorkflowContext:
     ) -> WaitCondition:
         """Yield execution until ``predicate()`` returns truthy.
 
+        A wait whose predicate already holds returns ``True`` at once and
+        records nothing in history.
+
         The predicate is evaluated against the workflow's in-memory state on
         every replay tick — typically mutated by ``@signal`` / ``@update``
         handlers as external events arrive. If ``timeout`` is provided and
@@ -6658,6 +6662,7 @@ def _assert_cancellation_scope_replay_supported(
 
 
 @replay_clock.isolated
+@_condition_reading.choose_reading
 def _replay_state(
     workflow_cls: type,
     history_events: Iterable[dict[str, Any]],
@@ -6694,6 +6699,7 @@ def _replay_state(
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
+    condition_reading: _condition_reading.ConditionReading | None = None,
 ) -> _ReplayState:
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
@@ -7437,6 +7443,56 @@ def _replay_state(
                 step.event_types,
                 detail=mismatch,
             )
+        if condition_reading is not None:
+            if (condition_reading.compare_arguments and condition_reading.uncertain
+                    and isinstance(command, ScheduleActivity | RecordLocalActivity)
+                    and _recorded_arguments_differ(command, step.workflow_sequence)):
+                raise _condition_reading.RecordedArgumentsDiffer(
+                    step.workflow_sequence, _command_diagnostic_shape(command), step.event_types,
+                )
+            condition_reading.agreed_through = max(condition_reading.agreed_through, step.workflow_sequence)
+
+    def _recorded_arguments_differ(command: ScheduleActivity | RecordLocalActivity, sequence: int) -> bool:
+        """Whether history shows other arguments for this activity. Unreadable ones don't count."""
+        for event in events:
+            payload = event.get("payload")
+            if (_history_event_type(event) != "ActivityScheduled" or not isinstance(payload, Mapping)
+                    or _workflow_sequence(payload) != sequence):
+                continue
+            activity = payload.get("activity")
+            recorded = activity.get("arguments") if isinstance(activity, Mapping) else None
+            if not isinstance(recorded, Mapping):
+                return False
+            try:
+                current = serializer.encode(command.arguments, codec=serializer.AVRO_CODEC, size_warning=None)
+                return bool(
+                    serializer.decode_envelope(recorded, codec=serializer.AVRO_CODEC)
+                    != serializer.decode(current, codec=serializer.AVRO_CODEC)
+                )
+            except Exception:
+                return False
+        return False
+
+    def _already_true_and_unrecorded(command: WaitCondition) -> bool:
+        """Whether this wait holds and the next recorded wait belongs to a later call."""
+        if wait_yield_count >= len(wait_opened):
+            return False
+        opened = wait_opened[wait_yield_count]
+        if not _condition_reading.belongs_to_later_call(opened, command.condition_wait_occurrence_id):
+            return False
+        try:
+            if not command.predicate():
+                return False
+        except Exception:
+            # The ordinary path reports it.
+            return False
+        if _condition_wait_mismatch(opened, command) is not None:
+            return True
+        if _condition_reading.reopened_after_timeout(
+            wait_yield_count, wait_opened, wait_opened_event_indexes, wait_resolutions, condition_wait_terminal_indexes,
+        ):
+            return False
+        return condition_reading is None or not condition_reading.read_earlier()
 
     def _assert_next_step_matches(command: Any, offset: int = 0) -> None:
         step_index = result_cursor + offset
@@ -10840,6 +10896,11 @@ def _replay_state(
                 # next durable row belongs to this wait; otherwise a later
                 # activity or condition can be mistaken for the transient
                 # satisfied wait during cold replay.
+                if _already_true_and_unrecorded(cmd):
+                    terminal_condition_reopen_cmd = None
+                    ctx._business_clock.keep_condition_prior()
+                    next_value = True
+                    continue
                 next_opened = wait_opened[wait_yield_count] if wait_yield_count < len(wait_opened) else None
                 if next_opened is not None and allow_cancellation_scope_authoring:
                     scope_wait_step = recorded_wait_steps[wait_yield_count]

@@ -6,6 +6,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.2]
+
+`wait_condition()` could return `False` for a condition that was already true,
+and the run then finished with a wrong result and no error
+([sdk-python#622](https://github.com/durable-workflow/sdk-python/issues/622)).
+
+**Who is affected:** workflows where a wait is already true when the code
+reaches it, and a later wait has the same key (or no key) and the same
+predicate source, for example two waits written in one loop. Waits with
+different keys, or with differently written predicates, are not affected.
+
+**How to recognize an affected run:** its history has a `ConditionWaitOpened`
+event whose `condition_wait_occurrence_id` skips a number, such as
+`python:condition-wait:1` with no `:0` before it, and that wait timed out. If the
+same ID opens again after the timeout, the run did use the wrong result. A run
+can also show it by the branch it took.
+
+**What to do:** upgrade every worker. Open runs then continue without a repair,
+unless the Server has already blocked them:
+
+- A run that hasn't used the wrong result yet gets the correct one.
+- A run whose history shows that it used the wrong result keeps it, so it
+  replays and finishes as it would have before. For example, a refund it
+  scheduled because of the false timeout stays part of the run.
+- If nothing in the history depends on the result, the run continues with the
+  correct one.
+
+Check runs that finished on an earlier release yourself: a completed run is
+not changed.
+
+### Fixed
+
+- Replay no longer gives an already-true wait the record of a later wait. It
+  now compares the recorded `condition_wait_occurrence_id`, not only the key and
+  the predicate. Histories from before 2.15.0 have no such ID and replay as
+  they did.
+- Some runs stopped with a nondeterminism error for the same reason. They
+  replay again on this release; repair a run that the Server has blocked.
+
 ## [2.56.1]
 
 A Python worker that receives a capabilities digest it cannot resolve now reads
