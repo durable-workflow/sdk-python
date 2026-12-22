@@ -12,6 +12,8 @@ workers. Nothing changes for running workflows.
 
 - **You were affected** if the worker's log says `claim abandoned` for an activity
   that was running, or `stopped but its cancellation receipt failed`.
+- **You were also affected** if `run_until()` raised `TimeoutError` for a workflow
+  that had completed, while another worker ran on the same task queue.
 
 ### Fixed
 
@@ -23,6 +25,10 @@ workers. Nothing changes for running workflows.
   once. Without it, a run that waits for the stop (`wait_cancellation_completed`)
   closed at the end of its cleanup time without having cleaned up
   ([.github#924](https://github.com/durable-workflow/.github/issues/924)).
+- `Worker.run_until()` returns when another worker on the same task queue completed
+  the workflow. It asked for the run's status only after one of its own polls
+  returned, so it could wait until its timeout and raise `TimeoutError` although
+  the workflow had completed.
 
 ### Changed
 

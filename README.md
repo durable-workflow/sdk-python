@@ -86,14 +86,14 @@ Run it.
 python hello.py
 ```
 
-The worker says that it started, and the last line is the result:
+The program prints the result of the workflow:
 
 ```text
 hello, world
 ```
 
 Each start is a new run, so you can run the program as often as you like. Open
-<http://localhost:8080/waterline> to see your runs and their history.
+<http://localhost:8080/waterline> and enter `dev-token` to see your runs and their history.
 `docker rm -f durable-workflow-server` removes the Server and its data.
 
 **Next:** [retry a failing activity, wait for a signal and call other

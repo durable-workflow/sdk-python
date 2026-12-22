@@ -178,7 +178,7 @@ python hello.py
 
 <div class="dw-checkpoint" markdown="1">
 
-The worker says that it started, and the last line is the result:
+The program prints the result of the workflow:
 
 <div id="workflow-output-code" markdown="1">
 
@@ -191,7 +191,7 @@ hello, world
 </div>
 
 Each start is a new run, so you can run the program as often as you like. Open
-<http://localhost:8080/waterline> to see your runs and their history.
+<http://localhost:8080/waterline> and enter `dev-token` to see your runs and their history.
 `docker rm -f durable-workflow-server` removes the Server and its data.
 
 **Next:** [retry a failing activity, wait for a signal and call other
@@ -209,7 +209,7 @@ for good calls `await worker.run()` in a process of its own. For production, use
   <article class="dw-runtime-card dw-runtime-card--primary" data-runtime="self-hosted" data-access="no-account-required">
     <span class="dw-tag">Available without an account</span>
     <h3>Self-hosted Server</h3>
-    <p>Run the published Server image locally, then execute the complete Python journey below.</p>
+    <p>Run the published Server image locally, then follow the complete Python journey above.</p>
     <a class="dw-text-link" data-docs-destination="self-hosted-quickstart" href="#first-workflow">Start locally <span aria-hidden="true">→</span></a>
   </article>
 </div>

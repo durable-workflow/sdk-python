@@ -5367,11 +5367,9 @@ class TestRunUntil:
             "version": PROTOCOL_VERSION,
             "server_capabilities": {"query_tasks": False, "long_poll_timeout": 30},
         })
-        mock_client.describe_workflow.side_effect = [
-            WorkflowExecution("original", "original-run", "test-wf", "running"),
-            WorkflowExecution("original", "original-run", "test-wf", "running"),
-            WorkflowExecution("original", "original-run", "test-wf", "completed"),
-        ]
+        mock_client.describe_workflow.side_effect = lambda _id: WorkflowExecution(
+            "original", "original-run", "test-wf", "completed" if poll.await_count == 2 else "running",
+        )
         refusal = ServerError(503, {
             "task": None, "poll_status": "backend_lock_pressure", "reason": "backend_lock_pressure",
             "namespace": "default", "task_queue": "orders", "task_kind": kind + "_task",
