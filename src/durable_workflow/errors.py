@@ -1537,7 +1537,7 @@ class CancellationScopeCancelled(WorkflowCancelled):
 
 
 class CancellationScopeNotSupported(DurableWorkflowError):
-    """Workflow code used a cancellation scope in a way the run cannot support.
+    """Workflow code used a cancellation scope in a way this worker cannot support.
 
     ``reason`` is the portable refusal code:
 
@@ -1554,8 +1554,9 @@ class CancellationScopeNotSupported(DurableWorkflowError):
     - ``cancellation_scope_policy_not_supported``: a scoped activity or child
       uses another cancellation policy the Server does not list.
 
-    It is raised into workflow code at the call that needs the scope, so the
-    workflow can catch it. Uncaught, it fails the run with this message.
+    This worker can't run the step, so the workflow task fails with this error,
+    and the workflow's code doesn't get it. The Server retries the task, and a
+    worker that can run the step goes on with the run.
     """
 
     def __init__(self, reason: str, message: str) -> None:

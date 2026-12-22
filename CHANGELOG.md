@@ -4,10 +4,31 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.57.0]
+
+**A step that the worker can't run is no longer an error in your workflow.** This
+is for workflows that use cancellation scopes.
+
+- **Before,** the workflow got a `CancellationScopeNotSupported`, for example when
+  it opened a scope on a worker without the capability `cooperative_cancellation`,
+  or called a local activity in a scope. Code that handles errors took that for a
+  failure: a saga compensated steps that had succeeded.
+- **Now,** the workflow task fails, the worker logs the reason, and the Server
+  retries the task. A worker that can run the step goes on with the run.
+- **If you caught the error on purpose,** for example to go on without a scope,
+  remove that code. The run now waits at this step until a suitable worker or
+  changed workflow code takes over.
+
+**Before you upgrade,** finish or terminate the open runs that use cancellation
+scopes. Workflows without scopes need nothing: their histories replay the same
+way.
 
 ### Changed
 
+- A step that the worker refuses in a cancellation scope, or a scope that it can't
+  open, fails the workflow task instead of raising
+  `CancellationScopeNotSupported` in the workflow or the update handler
+  (durable-workflow/.github#917).
 - A running worker stops when the Server has refused one kind of its requests
   with 401 or 403 for 5 minutes. `Worker.run()` then raises the new
   `WorkerTokenRefused`, which names the route and the status. Until now the
@@ -16,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A new step in a cancelled scope raises the scope's cancellation at once. Before,
+  the Server refused the step when the code went on in the scope, for example
+  because an activity had completed just before the cancellation, and the run got
+  stuck without its cleanup. Shielded cleanup that starts after the cancellation
+  works for every kind of step, and in a new scope too. A workflow that tries more
+  than 1,000 steps in a cancelled scope fails its task with an error that names
+  the scope (durable-workflow/.github#916).
 - A cancelled run lost its cleanup when an activity with the policy
   `wait_cancellation_completed` ended in the moment before its worker noticed
   the cancellation. The Server refused the activity's outcome, and the worker

@@ -73,12 +73,9 @@ def test_native_3_67_lists_abandon_for_scoped_activities() -> None:
 class ScopedAbandon:
     def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
         def body():  # type: ignore[no-untyped-def]
-            try:
-                return (yield ctx.schedule_activity(
-                    "remote", [], cancellation_policy="abandon", schedule_to_close_timeout=60,
-                ))
-            except CancellationScopeNotSupported as error:
-                return error.reason
+            return (yield ctx.schedule_activity(
+                "remote", [], cancellation_policy="abandon", schedule_to_close_timeout=60,
+            ))
         return (yield from ctx.cancellation_scope(body))
 
 
@@ -93,8 +90,9 @@ def test_a_scoped_abandon_activity_joins_its_scope_when_the_server_lists_abandon
 
 @pytest.mark.parametrize("capability", [CAPABILITY_V1, CAPABILITY_V1_WAITS])
 def test_a_scoped_abandon_activity_is_still_refused_without_abandon(capability: Any) -> None:
-    outcome = author(ScopedAbandon, [started(), opening()], capability)
-    assert outcome.commands == [workflow.CompleteWorkflow(result="cancellation_scope_activity_abandon_not_supported")]
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        author(ScopedAbandon, [started(), opening()], capability)
+    assert refused.value.reason == "cancellation_scope_activity_abandon_not_supported"
 
 
 def test_a_scoped_abandon_activity_needs_a_finite_schedule_to_close_timeout() -> None:
@@ -112,36 +110,6 @@ def test_a_scoped_abandon_activity_needs_a_finite_schedule_to_close_timeout() ->
     assert outcome.commands == [workflow.CompleteWorkflow(
         result="remote activity Abandon requires a finite positive schedule_to_close_timeout",
     )]
-
-
-@pytest.mark.parametrize("selected", [False, True])
-def test_a_refusal_recorded_on_an_older_server_still_replays(selected: bool) -> None:
-    class Refused:
-        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-            def body():  # type: ignore[no-untyped-def]
-                work = ctx.schedule_activity("remote", [], cancellation_policy="abandon", schedule_to_close_timeout=60)
-                refusal = None
-                try:
-                    yield ctx.select({"delay": ctx.start_timer(1), "work": work}) if selected else work
-                except CancellationScopeNotSupported as error:  # recorded on an older Server
-                    refusal = error.reason
-                yield ctx.start_timer(5)
-                return refusal
-            return (yield from ctx.cancellation_scope(body))
-
-    timer = {"id": "event-3", "sequence": 3, "namespace": "tenant", "event_type": "TimerScheduled",
-             "payload": {"sequence": 2, "delay_seconds": 5, "timer_id": "timer-one",
-                         "cancellation_scope_id": "scope-one"}}
-    # History goes on past the call with no scoped abandon activity in its range: it was refused.
-    recorded = author(Refused, [started(), opening(), timer], CAPABILITY_V1_ABANDON)
-    assert recorded.commands == []
-    # At the frontier the same call schedules the activity.
-    fresh = author(Refused, [started(), opening()], CAPABILITY_V1_ABANDON)
-    wire = workflow.commands_to_server_commands(fresh.commands, "queue", size_warning=None)
-    assert [command["type"] for command in wire] == (
-        ["start_timer", "schedule_activity"] if selected else ["schedule_activity"]
-    )
-    assert wire[-1]["cancellation_policy"] == "abandon"
 
 
 def test_offline_replay_lists_abandon_only_for_a_history_that_records_a_scoped_abandon_activity() -> None:

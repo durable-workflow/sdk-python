@@ -899,10 +899,20 @@ class FulfilOrder:
   handlers. Local activities cannot join a scope. A local activity in a scope,
   a condition wait in a scope on a Server that does not list
   `condition_wait`, and a scoped `abandon` activity on a Server that does not
-  list `abandon` raise `CancellationScopeNotSupported` with reason
-  `cancellation_scope_member_not_supported` or
-  `cancellation_scope_activity_abandon_not_supported`. Start them outside the
-  scope. Replay keeps a refusal that a run recorded on an older Server.
+  list `abandon` fail the workflow task with `CancellationScopeNotSupported`.
+  Start them outside the scope.
+- **A step that the worker can't run isn't an error in your workflow.** The
+  workflow task fails, the worker logs the reason, and the Server retries the
+  task. The run goes on when a worker that can run the step takes it, or when you
+  deploy workflow code without it. No `except` block and no saga compensation
+  runs meanwhile.
+- After a scope's cancellation arrived, no new step starts in the scope. Each one
+  raises the same `CancellationScopeCancelled` at once. Run cleanup after the
+  scope, or inside `ctx.cancellation_shield()`. A step that starts in such a
+  shield belongs to the nearest scope that isn't cancelled, or to the run. Timers
+  and prepared local activities stay in the cancelled scope as its cleanup. A
+  workflow that tries more than 1,000 steps in a cancelled scope without other
+  progress fails its task.
 - Native selections have two members: an activity and a timer; a child
   workflow, or an all-group of children, and a signal or condition wait; and,
   on Native 3.67.0 and later, a child workflow, a group of children or a
@@ -920,9 +930,8 @@ class FulfilOrder:
       ...
   ```
 - Against a Server that does not advertise the capability, or from a worker
-  without `cooperative_cancellation`, `ctx.cancellation_scope(...)` raises
-  `CancellationScopeNotSupported` with reason
-  `cancellation_scope_execution_not_supported`.
+  without `cooperative_cancellation`, `ctx.cancellation_scope(...)` fails the
+  workflow task with `CancellationScopeNotSupported`.
 - Scopes belong to one run: a continued run starts with none. Run
   cancellation still reaches every unshielded scope. An update handler can
   cancel a scope too; a query handler cannot. See below.
@@ -971,9 +980,9 @@ class FulfilOrder:
   `RuntimeError`, because queries are read-only. So do `run()` and signal
   handlers: workflow code yields `scope.cancel(...)` instead. Without a Server
   that advertises `cancellation_scopes` version 1 to a worker registered with
-  `cooperative_cancellation`, the call raises `CancellationScopeNotSupported`
-  with reason `cancellation_scope_execution_not_supported`, and the update
-  fails.
+  `cooperative_cancellation`, the workflow task fails with
+  `CancellationScopeNotSupported`, and the Server retries it. The update is
+  handled when a worker that supports scopes takes the task.
 
 ## Nexus service calls
 
