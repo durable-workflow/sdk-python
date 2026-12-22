@@ -4309,6 +4309,20 @@ class Worker:
                 log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
                             "refusal: %s", task_id, e)
                 return None
+            if isinstance(e, (ServerError, InvalidArgument)):
+                # The Server refused a request of this task, for example to open
+                # a scope. The run's code is not at fault, so the task is retried.
+                log.warning("workflow task %s will be retried: the Server refused a request: %s", task_id, e)
+                try:
+                    await self._fail_workflow_task(
+                        task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                        message=f"The Server refused a request of this workflow task: {e}",
+                        failure_type="WorkflowTaskRequestFailed", stack_trace=traceback.format_exc(),
+                        failure_reason="workflow_task_request_failed",
+                    )
+                except Exception as fe:
+                    log.warning("failed to report a refused workflow task request: %s", fe)
+                return None
             log.exception("replay failed")
             failure_details: dict[str, Any] = (
                 {"failure_reason": e.reason}
