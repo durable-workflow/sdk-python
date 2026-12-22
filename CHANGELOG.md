@@ -35,6 +35,13 @@ before.
   class. A history that has only the class name is still recognized
   ([server#2114](https://github.com/durable-workflow/server/issues/2114)).
 
+### Fixed
+
+- An activity never ran if its worker had `capabilities=["cooperative_cancellation"]`
+  and the script started it without `if __name__ == "__main__":`. The activity's
+  process ran the script again and started a second worker. That process now ends at
+  once and prints the missing line.
+
 ## [2.58.0]
 
 **A forgotten `yield` is now an error with its line, and a worker finishes its

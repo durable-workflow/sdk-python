@@ -84,6 +84,7 @@ from ._activity_process import (
     CallbackProcessLost,
     CallbackSpawnTimeout,
     SupervisedCallback,
+    refuse_in_starting_process,
     validate_spawn_readiness_timeout,
 )
 from ._cancellation_scope import CancellationScopeCapability
@@ -7563,6 +7564,7 @@ class Worker:
         self._activity_spawn_timeout = validate_spawn_readiness_timeout(value)
 
     def _begin_run(self) -> None:
+        refuse_in_starting_process()
         if self._run_started:
             raise RuntimeError("worker is already running or has already run: create a new Worker")
         if self._stop.is_set():

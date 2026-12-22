@@ -13,11 +13,13 @@ import contextlib
 import inspect
 import math
 import multiprocessing
+import os
 import pickle
 import selectors
 import shutil
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import traceback
@@ -71,10 +73,29 @@ class CallbackSpawnTimeout(CallbackProcessLost):
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
         super().__init__(
-            f"cooperative activity callback did not report spawn readiness within {timeout:g}s; the host may "
-            "be overloaded. Raise Worker.activity_spawn_timeout (DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT) or lower "
-            "max_concurrent_activity_tasks"
+            f"cooperative activity callback did not report spawn readiness within {timeout:g}s. If your script "
+            'starts without `if __name__ == "__main__":`, add it: each activity process runs the script again. '
+            "Otherwise the host may be overloaded: raise Worker.activity_spawn_timeout "
+            "(DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT) or lower max_concurrent_activity_tasks"
         )
+
+
+def refuse_in_starting_process() -> None:
+    """End an activity process whose script starts a worker of its own.
+
+    A spawned process imports the main script before it calls the activity. A
+    script without a ``__main__`` guard starts its worker there, which never
+    returns, so the activity would never run. An exception could go unnoticed,
+    for example in a background task of the script, so the process ends here.
+    """
+    if getattr(multiprocessing.current_process(), "_inheriting", False):
+        print(
+            "durable_workflow: an activity can't start, because its process runs your script again from the "
+            'top. Start your program under `if __name__ == "__main__":`, for example '
+            '`if __name__ == "__main__": asyncio.run(main())`.',
+            file=sys.stderr, flush=True,
+        )
+        os._exit(1)
 
 
 @dataclass(frozen=True)
