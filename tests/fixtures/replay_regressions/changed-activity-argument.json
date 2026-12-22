@@ -1,0 +1,60 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "changed-activity-argument",
+  "protocol_version": "1.19",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "golden.single-activity",
+    "input": [
+      "Grace"
+    ],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "golden.greet",
+        "activity": {
+          "id": "activity-1",
+          "type": "golden.greet",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCgZBZGEA"
+          }
+        }
+      }
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "golden.greet",
+        "activity": {
+          "id": "activity-1",
+          "type": "golden.greet",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCgZBZGEA"
+          }
+        },
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoUSGVsbG8sIEFkYQ=="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": []
+  },
+  "expected_replay_error": {
+    "type": "NonDeterministicReplayError",
+    "message_contains": "\\[0\\]: 'Ada' -> 'Grace'",
+    "workflow_sequence": 1
+  }
+}

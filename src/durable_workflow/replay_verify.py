@@ -355,6 +355,7 @@ def verify_replay(
     expected: Mapping[str, Any] | None = None,
     case_id: str = "verify_replay",
     workflow_type: str | None = None,
+    accept_changed_arguments: Iterable[str] = (),
 ) -> CaseReport:
     """Replay one history against a workflow class and produce a CaseReport.
 
@@ -362,9 +363,13 @@ def verify_replay(
     code under test would produce — the same shape used by
     ``durable-workflow.golden-history.v1`` fixtures
     (``{"command_type": ..., "result": ...}``).
+
+    A step whose arguments differ from the recorded ones is a drift.
+    ``accept_changed_arguments`` names the activity types and signal names
+    whose arguments you changed on purpose.
     """
 
-    replayer = Replayer(workflows=[workflow_cls])
+    replayer = Replayer(workflows=[workflow_cls], accept_changed_arguments=accept_changed_arguments)
     return _replay_case(
         replayer,
         case={
@@ -385,13 +390,16 @@ def verify_golden_history(
     workflows: Sequence[type],
     *,
     required_families: Iterable[str] = REQUIRED_FAMILIES,
+    accept_changed_arguments: Iterable[str] = (),
 ) -> GoldenHistoryReport:
     """Replay every fixture under ``fixture_dir`` and emit a structured report.
 
     ``workflows`` is the closed registry of workflow classes used to
     resolve each case's ``workflow_type``. Missing families and replay
     drifts are surfaced in the returned report rather than raised — the
-    caller decides whether to gate promotion on them.
+    caller decides whether to gate promotion on them. A step whose arguments
+    differ from the recorded ones is a drift, unless
+    ``accept_changed_arguments`` names its activity type or signal.
     """
 
     required = sorted(set(required_families))
@@ -426,7 +434,7 @@ def verify_golden_history(
         )
         return report
 
-    replayer = Replayer(workflows=list(workflows))
+    replayer = Replayer(workflows=list(workflows), accept_changed_arguments=accept_changed_arguments)
     cases: list[CaseReport] = []
     covered_families: set[str] = set()
 
@@ -921,6 +929,16 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         help="Treat missing required families as a failure exit.",
     )
     parser.add_argument(
+        "--accept-changed-arguments",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "Activity type or signal name whose arguments you changed on "
+            "purpose. Can be given more than once."
+        ),
+    )
+    parser.add_argument(
         "--simulate-bundles",
         action="store_true",
         help=(
@@ -958,6 +976,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         args.fixture_dir,
         workflows,
         required_families=required_families,
+        accept_changed_arguments=args.accept_changed_arguments,
     )
 
     payload = report.to_dict()

@@ -57,6 +57,7 @@ import httpx
 
 from . import (
     _activity_delivery,
+    _argument_comparison,
     _behavior_flags,
     _condition_input_order,
     _condition_resolution_clock,
@@ -1952,6 +1953,7 @@ class Worker:
         parallel_group_policies: Iterable[_parallel_group_policy.ParallelFailurePolicy] = (),
         supported_patch_ids: Iterable[str] | None = None,
         refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
+        changed_arguments: str = "off",
     ) -> None:
         """Create a worker.
 
@@ -1977,8 +1979,15 @@ class Worker:
         trying while the Server refuses one kind of its requests with 401 or
         403. After that, :meth:`run` raises ``WorkerTokenRefused``. ``0`` stops
         at the first refusal.
+
+        ``changed_arguments`` says what a replay does when the workflow gives
+        a recorded activity other arguments than history has: ``"off"``
+        doesn't compare them, ``"warn"`` logs a warning for the step and goes
+        on, and ``"block"`` fails the workflow task, so the Server holds the
+        run until it is repaired.
         """
         self.client = client
+        self._changed_arguments = _argument_comparison.ChangedArgumentsSetting(changed_arguments)
         self._refused_token = _refused_token.RefusedToken(_refused_token.refused_token_timeout(refused_token_timeout))
         self._refused_token_error: WorkerTokenRefused | None = None
         self._refused_token_seen = asyncio.Event()
@@ -3118,6 +3127,7 @@ class Worker:
                     staged_patch_ids=self._staged_patch_ids,
                     service_operations_supported=self._service_operations_supported,
                     history_budget_task=task,
+                    argument_check=self._argument_check(task, payload_protection),
                 )
                 if outcome.condition_wait_resolution_clock_wait_id is not None:
                     # Later passes on this claim keep the decision after it commits work.
@@ -4046,6 +4056,15 @@ class Worker:
         except (AttributeError, TypeError, ValueError):
             return False
 
+    def _argument_check(
+        self, task: Mapping[str, Any], payload_protection: NamespacePayloadProtection | None,
+    ) -> _argument_comparison.ArgumentCheck | None:
+        return self._changed_arguments.check(
+            str(task.get("workflow_id") or ""), str(task.get("run_id") or ""),
+            external_storage=self.external_storage, external_storage_cache=self.external_storage_cache,
+            payload_protection=payload_protection,
+        )
+
     async def _run_workflow_task_core(self, task: dict[str, Any]) -> list[dict[str, Any]] | None:
         try:
             history = await self._load_workflow_claim_history(task)
@@ -4203,6 +4222,7 @@ class Worker:
                     staged_patch_ids=self._staged_patch_ids,
                     service_operations_supported=self._service_operations_supported,
                     cancellation_scope_capability=self._cancellation_scope_capability,
+                    argument_check=self._argument_check(task, payload_protection),
                 )
             except UnsupportedStagedWorkflowPatch as error:
                 await self._release_workflow_patch("workflow", task, task_id, attempt, error)

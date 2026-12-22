@@ -29,7 +29,7 @@ import random
 import re
 import uuid
 import weakref
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
@@ -38,6 +38,7 @@ from pathlib import PureWindowsPath
 from typing import Any, TypeVar, cast
 
 from . import (
+    _argument_comparison,
     _behavior_flags,
     _condition_input_order,
     _condition_reading,
@@ -1839,7 +1840,10 @@ class SignalExternalWorkflow:
             ),
         }
 
-    def _recorded_mismatch(self, recorded: Mapping[str, Any] | None) -> str | None:
+    def _recorded_mismatch(
+        self, recorded: Mapping[str, Any] | None, sequence: int = 0,
+        argument_check: _argument_comparison.ArgumentCheck | None = None,
+    ) -> str | None:
         """Compare this command with its recorded ``ExternalSignalRequested``."""
         if recorded is None:
             return "external_signal_request_missing: the outcome has no ExternalSignalRequested event"
@@ -1863,14 +1867,18 @@ class SignalExternalWorkflow:
             recorded_arguments = [] if raw is None else serializer.decode_envelope(
                 raw, codec=_optional_str(recorded.get("payload_codec")) or serializer.AVRO_CODEC,
             )
-            current = serializer.decode(
-                serializer.encode(self.arguments, codec=serializer.AVRO_CODEC, size_warning=None),
-                codec=serializer.AVRO_CODEC,
-            )
+            found = tuple(_argument_comparison.differences(
+                recorded_arguments, _argument_comparison.as_recorded(self.arguments),
+            ))
         except Exception as error:
             return f"external_signal_arguments_changed: recorded arguments cannot be compared: {error}"
-        if recorded_arguments != current:
-            return "external_signal_arguments_changed: recorded arguments differ from the workflow command"
+        if argument_check is not None and argument_check.signals:
+            argument_check.compared("signal", self.signal_name, sequence, found)
+        elif found:
+            return (
+                "external_signal_arguments_changed: recorded arguments differ from the workflow command at "
+                + _argument_comparison.paths(found)
+            )
         return None
 
 
@@ -4071,6 +4079,9 @@ class ReplayOutcome:
     cancellation_scope_opening: CancellationScopeOpening | None = None
     cancellation_scope_delivery: CancellationScopeDeliveryIntent | None = None
     condition_wait_resolution_clock_wait_id: str | None = None
+    #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
+    #: example without the key of a protected payload. They count as unchanged.
+    arguments_not_compared: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # This ownership is not a dataclass/wire field.
@@ -4143,6 +4154,12 @@ class Replayer:
     To open protected history, supply the process-local ``payload_protection``
     and the workflow's authoritative ``namespace``. Replay reads recorded
     envelopes with their original keys and does not encrypt payloads.
+
+    Replay also compares the arguments of activities, local activities and
+    signals to other workflows with the recorded ones, and raises
+    :class:`~durable_workflow.errors.ChangedArgumentsError` when they differ.
+    ``accept_changed_arguments`` names the activity types and signal names
+    whose arguments you changed on purpose.
     """
 
     def __init__(
@@ -4151,7 +4168,11 @@ class Replayer:
         workflows: Iterable[type],
         payload_protection: PayloadProtection | None = None,
         namespace: str | None = None,
+        accept_changed_arguments: Iterable[str] = (),
     ) -> None:
+        if isinstance(accept_changed_arguments, str):
+            raise TypeError("accept_changed_arguments must be a list of activity types and signal names")
+        self._accepted_arguments = frozenset(accept_changed_arguments)
         if payload_protection is not None and namespace is None:
             raise ValueError("protected replay requires the workflow namespace")
         self._payload_protection = (
@@ -4253,10 +4274,16 @@ class Replayer:
                     )
                     if exported is not None:
                         replay_input = exported
+        argument_check = _argument_comparison.ArgumentCheck(
+            _argument_comparison.fail_test, signals=True, accepted=self._accepted_arguments,
+            external_storage=external_storage, external_storage_cache=external_storage_cache,
+            payload_protection=self._payload_protection,
+        )
         outcome = replay(
             workflow_cls,
             events,
             replay_input,
+            argument_check=argument_check,
             workflow_id=workflow_id,
             run_id=run_id,
             payload_codec=payload_codec,
@@ -4280,6 +4307,7 @@ class Replayer:
             except NonDeterministicReplayError:
                 outcome.close()
                 raise
+        outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
         return outcome
 
     def _workflow_cls(self, workflow_type: str | None) -> type:
@@ -4934,6 +4962,7 @@ def replay(
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
+    argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> ReplayOutcome:
     """Replay ``history_events`` and return the next commands.
 
@@ -5002,6 +5031,7 @@ def replay(
         staged_patch_ids=staged_patch_ids,
         service_operations_supported=service_operations_supported,
         history_budget_task=history_budget_task,
+        argument_check=argument_check,
     ).outcome
 
 
@@ -5186,6 +5216,7 @@ def apply_update(
     staged_patch_ids: frozenset[str] = frozenset(),
     service_operations_supported: bool = True,
     cancellation_scope_capability: CancellationScopeCapability | None = None,
+    argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
 
@@ -5219,6 +5250,7 @@ def apply_update(
             allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
             allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
             cancellation_scope_capability=cancellation_scope_capability,
+            argument_check=argument_check,
         )
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
@@ -6438,10 +6470,14 @@ def _recorded_signal_mismatch(signal: _ReceivedSignal) -> NonDeterministicReplay
     )
 
 
-def _recorded_detail_mismatch(command: Any, step: _RecordedStep) -> str | None:
+def _recorded_detail_mismatch(
+    command: Any, step: _RecordedStep, argument_check: _argument_comparison.ArgumentCheck | None = None,
+) -> str | None:
     if isinstance(command, SignalExternalWorkflow):
         recorded = step.details.get("external_signal")
-        return command._recorded_mismatch(recorded if isinstance(recorded, Mapping) else None)
+        return command._recorded_mismatch(
+            recorded if isinstance(recorded, Mapping) else None, step.workflow_sequence, argument_check,
+        )
     if isinstance(command, NexusServiceCall):
         for key in ("endpoint_name", "service_name", "operation_name", "idempotency_key"):
             recorded = step.details.get(key)
@@ -6817,7 +6853,10 @@ def _replay_state(
     history_budget_task: Mapping[str, Any] | None = None,
     condition_reading: _condition_reading.ConditionReading | None = None,
     passed_local_activity: bool = False,
+    argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> _ReplayState:
+    if argument_check is not None:
+        argument_check.start()
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
     if allow_cancellation_scope_delivery and not allow_cancellation_scope_authoring:
@@ -7554,7 +7593,7 @@ def _replay_state(
                 step.event_types,
             )
 
-        mismatch = _recorded_detail_mismatch(command, step)
+        mismatch = _recorded_detail_mismatch(command, step, argument_check)
         if mismatch is not None:
             raise NonDeterministicReplayError(
                 step.workflow_sequence,
@@ -7570,6 +7609,20 @@ def _replay_state(
                     step.workflow_sequence, _command_diagnostic_shape(command), step.event_types,
                 )
             condition_reading.agreed_through = max(condition_reading.agreed_through, step.workflow_sequence)
+        if argument_check is not None and isinstance(command, ScheduleActivity | RecordLocalActivity):
+            argument_check.activity(
+                "activity" if isinstance(command, ScheduleActivity) else "local activity",
+                command.activity_type, step.workflow_sequence, command.arguments, _recorded_activity_arguments,
+            )
+
+    def _recorded_activity_arguments() -> Iterator[tuple[int, Any]]:
+        for event in events:
+            payload = event.get("payload")
+            if _history_event_type(event) != "ActivityScheduled" or not isinstance(payload, Mapping):
+                continue
+            sequence, activity = _workflow_sequence(payload), payload.get("activity")
+            if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
+                yield sequence, activity["arguments"]
 
     def _recorded_arguments_differ(command: ScheduleActivity | RecordLocalActivity, sequence: int) -> bool:
         """Whether history shows other arguments for this activity. Unreadable ones don't count."""

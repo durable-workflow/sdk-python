@@ -351,6 +351,28 @@ With cooperative cancellation enabled, a remote activity runs in a supervised
 callback process. There a failed heartbeat abandons the claim instead, and the
 error does not reach activity code.
 
+## Changed arguments
+
+`Worker(..., changed_arguments=...)` says what the worker does when a replay
+gives a recorded activity or local activity other arguments than history has,
+for example because a field of the workflow's input was renamed:
+
+- `"off"` (the default) doesn't compare them.
+- `"warn"` logs a warning once for each step of a run and goes on with the
+  recorded result.
+- `"block"` fails the workflow task with the reason `activity_identity_mismatch`.
+  The Server then holds the run. Deploy workflow code that passes the recorded
+  arguments, and repair the run.
+
+The messages name the places that differ, such as `[0].amount`, and never the
+values. Comparing needs the recorded arguments of each step, so a replay takes a
+little longer and may fetch external payloads. Arguments that the worker can't
+read are not compared. A changed signal to another workflow always fails the
+task.
+
+[Replay tests](testing.md#find-changed-arguments) compare arguments by default.
+Use them to find a change before you deploy it.
+
 ## Lifecycle and shutdown
 
 `Worker.run()` and `Worker.run_until()` register through the worker protocol

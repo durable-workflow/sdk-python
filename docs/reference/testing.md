@@ -20,6 +20,40 @@ and recorded event types to confirm which command changed. The location may
 be absent when there is no suspended yield, such as when the current workflow
 returns before a recorded step.
 
+## Find changed arguments
+
+A replay test also compares the arguments of each activity, local activity and
+signal to another workflow with the recorded ones. If you rename a field of the
+workflow's input, an open run reads the field as empty and would give its next
+activity an empty value:
+
+```text
+The arguments of activity "charge" (step 1) differ from the recorded ones (recorded -> now):
+  [0].amount: 4200 -> 0
+```
+
+`Replayer.replay()` raises this as `ChangedArgumentsError`, and `verify_replay()`
+reports it as drift. A replay uses the recorded result of a completed step, so a
+change that you made on purpose does no harm there. Accept it by naming the
+activity or the signal:
+
+```python
+Replayer(workflows=[OrderWorkflow], accept_changed_arguments=["charge"])
+verify_replay(OrderWorkflow, history, accept_changed_arguments=["charge"])
+```
+
+`python -m durable_workflow.replay_verify` takes `--accept-changed-arguments charge`.
+
+- The order of a map's keys doesn't matter, a field with `None` equals a missing
+  one, and `2` equals `2.0`.
+- Arguments that the test can't read, for example because it has no key for
+  them, are not compared. `ReplayOutcome.arguments_not_compared` names those steps.
+- A value that differs in every replay, such as `uuid.uuid4()` in workflow code,
+  is reported too. Make it with `yield ctx.side_effect(...)` or in an activity.
+
+A running worker can compare them as well, see
+[Changed arguments](worker.md#changed-arguments).
+
 ## Test failures, retries and compensation
 
 This failure/retry behavior and callable child mocks require Python SDK
