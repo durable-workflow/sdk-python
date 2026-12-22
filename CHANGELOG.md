@@ -6,6 +6,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.56.6]
+
+Three cases in which a cancelled run loses its cleanup: with a cancellation
+scope and a shield, right after a local activity, and with a local activity in
+the cleanup after a scope.
+
+**Who is affected:** workers with the capability `cooperative_cancellation`, up
+to 2.56.5 (the first and the last case since 2.50.0), whose workflows do one of
+these:
+
+| The workflow | What happens when it's cancelled |
+| --- | --- |
+| opens a `cancellation_scope()` inside a `cancellation_shield()`, or a shield inside a scope | the scope's cancellation is delivered while the shield runs, and the run can't be replayed any more ([#652](https://github.com/durable-workflow/sdk-python/issues/652)) |
+| calls `local_activity()` and then waits for a timer or an activity | if the request comes right after the local activity, before its task is complete, the run can't be replayed any more ([#651](https://github.com/durable-workflow/sdk-python/issues/651)) |
+| catches a scope's cancellation outside the scope, and cleans up with `local_activity()` | the local activity never runs ([#654](https://github.com/durable-workflow/sdk-python/issues/654)) |
+
+The last two only affect workers with the capability `local_activities` and
+without `prepared_local_activities`.
+
+**How to recognize an affected run:** it stays `waiting` or `pending` after the
+cancellation, and its cleanup doesn't run. The worker logs a
+`NonDeterministicReplayError`. In the last case it logs `workflow exceeded the
+prepared local replay admission limit` instead.
+
+**What to do:** upgrade every worker. That prevents all three cases. In the last
+case, runs that are stuck go on by themselves.
+
+In the first two cases the Server has blocked the stuck runs, so they also need
+a repair. **For a cancelled run that needs Server 3.75.0**, because 3.74.0
+refuses the repair with `422`. Upgrade the workers, then the Server, and then
+repair each run before its cleanup time is over (10 minutes by default). After
+that the Server closes the run without its cleanup:
+
+```sh
+dw workflow:repair WORKFLOW_ID
+```
+
+or `await client.repair_workflow("WORKFLOW_ID")`. If only a scope was cancelled,
+and not the run, the repair works on Server 3.74.0 too.
+
+**Don't mix releases, or go back to 2.56.5, while a run has a scope that 2.56.6
+opened inside a shield.** Older workers can't replay such a run, because its
+history says `shield_parent=True`. In the other direction, a scope that an older
+worker opened inside a shield replays on 2.56.6, but the run's cancellation still
+arrives in it.
+
+### Fixed
+
+- A scope that is opened inside a shield is opened with `shield_parent=True`,
+  so the run's cancellation waits until the shield ends. The scope still takes
+  its own cancellation at once. A delivery that history already has inside a
+  shield is replayed as recorded.
+- A cancellation that was requested right after a local activity is delivered at
+  the wait that follows it. Runs that an earlier release cancelled at the local
+  activity get it there too, except if the workflow opened a scope right after
+  the local activity.
+- A local activity runs in a shield, or in a cleanup after a scope, although the
+  run's cancellation is already requested.
+
+### Not covered
+
+- The cancellation of a scope *around* a shield still arrives inside the shield.
+- With the capability `prepared_local_activities`, a local activity can't clean up
+  after a scope took the cancellation, and the run stays open until its cleanup
+  time is over. Use an ordinary activity for that step
+  ([#655](https://github.com/durable-workflow/sdk-python/issues/655)).
+
 ## [2.56.5]
 
 A cancelled run can lose its cleanup, whatever its cleanup time.
