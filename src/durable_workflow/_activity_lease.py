@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 import httpx
 
 from ._request_path import path_segment
-from .errors import WORKER_LOST_FAILURE_TYPE, ActivityWorkerLost, ServerError
+from .errors import WORKER_LOST_FAILURE_TYPE, ActivityWorkerLost, ServerError, Unauthorized
 
 _T = TypeVar("_T")
 _UTC6 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
@@ -124,8 +124,9 @@ def _execution_stopped(execution: Any) -> bool:
 
 def _transient(error: BaseException) -> bool:
     """A failed exchange that grants nothing but does not revoke the claim."""
-    return (isinstance(error, (httpx.TransportError, asyncio.TimeoutError))
-            or isinstance(error, ServerError) and (error.status >= 500 or error.status == 429))
+    # A running worker rides out a refused token too.
+    return (isinstance(error, (httpx.TransportError, asyncio.TimeoutError, Unauthorized))
+            or isinstance(error, ServerError) and (error.status >= 500 or error.status in (403, 429)))
 
 
 def _timestamp(value: Any) -> datetime:

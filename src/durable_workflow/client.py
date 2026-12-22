@@ -2298,6 +2298,8 @@ class Client:
         ) = None
         self._runtime_external_payload_transport_resolved = False
         self._workflow_payload_observers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
+        # Running workers follow the answers to worker requests, by route and status.
+        self._worker_answer_observers: dict[str, Callable[[str, int], None]] = {}
         # Registration tokens, by worker id, that this client attaches to the
         # worker's lease requests. A worker sets its entry only when the
         # server advertises lease_registration_token.
@@ -2906,6 +2908,9 @@ class Client:
             }
             self.metrics.increment(CLIENT_REQUESTS, tags=tags)
             self.metrics.record(CLIENT_REQUEST_DURATION_SECONDS, time.perf_counter() - start, tags=tags)
+            if worker and status_code != "none":
+                for observe in tuple(self._worker_answer_observers.values()):
+                    observe(route, int(status_code))
 
     async def _avro_json_request(
         self, method: str, path: str, body: Any, *, discovery: bool,
@@ -3992,6 +3997,7 @@ class Client:
         scoped._runtime_external_payload_transport_cache = None
         scoped._runtime_external_payload_transport_resolved = False
         scoped._workflow_payload_observers = {}
+        scoped._worker_answer_observers = {}
         scoped.external_storage = None
         scoped.external_storage_threshold_bytes = None
         scoped.external_storage_cache = ExternalPayloadCache()

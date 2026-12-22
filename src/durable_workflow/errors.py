@@ -779,6 +779,25 @@ class Unauthorized(DurableWorkflowError):
         super().__init__(message)
 
 
+class WorkerTokenRefused(DurableWorkflowError):
+    """The Server refused one kind of a running worker's requests for too long.
+
+    ``route`` is the kind of request, ``status`` the last answer (401 or 403)
+    and ``seconds`` how long the refusals have lasted. The worker stops with
+    this error once they last longer than its ``refused_token_timeout``.
+    """
+
+    def __init__(self, route: str, status: int, seconds: float) -> None:
+        reason = "authentication failed" if status == 401 else "authorization failed"
+        super().__init__(
+            f"the Server has refused this worker's requests to {route} with HTTP {status} ({reason}) "
+            f"for {seconds:.0f} s; check the worker's token and its permissions"
+        )
+        self.route = route
+        self.status = status
+        self.seconds = seconds
+
+
 class ScheduleNotFound(DurableWorkflowError):
     """The addressed schedule does not exist on the server."""
 

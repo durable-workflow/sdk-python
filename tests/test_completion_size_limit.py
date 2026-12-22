@@ -138,7 +138,6 @@ async def test_typed_413_fails_the_run_once_without_resending_the_completion() -
     (409, {"reason": "invalid_commands"}),
     (409, {}),
     (422, {"reason": "validation_failed"}),
-    (401, {"reason": "unauthorized"}),
 ])
 @pytest.mark.asyncio
 async def test_rejected_structural_limit_completion_never_calls_fail(status: int, payload: Any) -> None:

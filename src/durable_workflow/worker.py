@@ -63,6 +63,7 @@ from . import (
     _continue_as_new,
     _late_signal_sequence,
     _parallel_group_policy,
+    _refused_token,
     _timeout_cleanup,
     serializer,
 )
@@ -176,6 +177,7 @@ from .errors import (
     UpdateHandlerUnavailable,
     UpdateRejected,
     UpdateValidationFailed,
+    WorkerTokenRefused,
     WorkflowEntryArgumentsMismatchError,
     WorkflowTaskCompletionTooLarge,
 )
@@ -464,7 +466,7 @@ async def _claim_request(request: Awaitable[_R]) -> _R:
     try:
         return await request
     except Exception as error:
-        if isinstance(error, (TimeoutError, asyncio.TimeoutError)) or _transient_runtime_error(error):
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)) or _outlasted_by_the_lease(error):
             raise _WorkflowClaimRequestFailed(
                 "a request of this workflow task got no usable answer; the Server gives the task out again",
             ) from error
@@ -547,6 +549,15 @@ def _transient_runtime_error(error: BaseException) -> bool:
     return error.status in _UPSTREAM_UNAVAILABLE_STATUSES and (
         body is None or body.get("reason") in (None, "server_error")
     )
+
+
+def _outlasted_by_the_lease(error: BaseException) -> bool:
+    """Whether a claimed task's request is worth repeating while the lease lasts.
+
+    A running worker also rides out a refused token (see ``_refused_token``),
+    so a short refusal doesn't lose the outcome of finished work.
+    """
+    return _transient_runtime_error(error) or _auth_refusal(error)
 
 
 def _transient_discovery_error(error: BaseException) -> bool:
@@ -811,7 +822,8 @@ class _PollFailureBackoff:
         outage = now - self._outage_started_at
         if _auth_refusal(error):
             # Every refusal is loud. The poller still retries so rotated
-            # credentials recover without a restart; PHP and Rust stop instead.
+            # credentials recover without a restart, until the worker's
+            # refused_token_timeout.
             log.error(
                 "%s poll error: %s; route=/worker/%s-tasks/poll; retrying in %.2f s so rotated credentials "
                 "can recover", task_kind, summary, task_kind, delay,
@@ -1002,6 +1014,8 @@ def _should_retry_workflow_task_completion_error(error: BaseException) -> bool:
         return False
     if isinstance(error, ExternalPayloadError):
         return error.retryable
+    if _auth_refusal(error):
+        return True
     if isinstance(error, ServerError):
         return error.status >= 500 or error.status == 429
 
@@ -1920,6 +1934,7 @@ class Worker:
         record_parallel_failure_order: bool | None = None,
         parallel_group_policies: Iterable[_parallel_group_policy.ParallelFailurePolicy] = (),
         supported_patch_ids: Iterable[str] | None = None,
+        refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
     ) -> None:
         """Create a worker.
 
@@ -1940,8 +1955,16 @@ class Worker:
         Supply staged patch IDs through ``supported_patch_ids`` to register
         support for those decisions on servers that negotiate logical turns
         and staged patches at protocol 1.24.
+
+        ``refused_token_timeout`` is how many seconds the running worker keeps
+        trying while the Server refuses one kind of its requests with 401 or
+        403. After that, :meth:`run` raises ``WorkerTokenRefused``. ``0`` stops
+        at the first refusal.
         """
         self.client = client
+        self._refused_token = _refused_token.RefusedToken(_refused_token.refused_token_timeout(refused_token_timeout))
+        self._refused_token_error: WorkerTokenRefused | None = None
+        self._refused_token_seen = asyncio.Event()
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
         self._staged_turns_registered = False
@@ -4769,7 +4792,7 @@ class Worker:
             except Exception as error:
                 if not _should_retry_workflow_task_completion_error(error):
                     raise
-                if _transient_runtime_error(error):
+                if _outlasted_by_the_lease(error):
                     transient_failures += 1
                     delay = _transient_backoff(transient_failures, error)
                     window = _lease_seconds_left(lease_expires_at)
@@ -5387,7 +5410,7 @@ class Worker:
                     log.warning("activity task %s %s outcome resend found the attempt already closed: %s",
                                 task_id, outcome, _poll_error_summary(error))
                     raise
-                if not _transient_runtime_error(error):
+                if not _outlasted_by_the_lease(error):
                     raise
                 failures += 1
                 delay = _transient_backoff(failures, error)
@@ -6702,6 +6725,7 @@ class Worker:
             telemetry=self.client.telemetry,
             avro_json=self.client.avro_json,
         )
+        client._worker_answer_observers = self.client._worker_answer_observers
         client._cluster_info = self.client._cluster_info
         client._observability_capability = self.client._observability_capability
         # Query completions prove the lease with the worker's registration
@@ -6783,7 +6807,7 @@ class Worker:
         try:
             if self._stop.is_set():
                 return
-            loops = self._start_run_pollers()
+            loops = [*self._start_run_pollers(), self._follow_worker_answers()]
             self._poller_tasks.update(loops)
 
             try:
@@ -6802,6 +6826,36 @@ class Worker:
                 if primary_error is not None:
                     raise primary_error.with_traceback(primary_traceback) from shutdown_error
                 raise
+
+    def _follow_worker_answers(self) -> asyncio.Task[None]:
+        loop = asyncio.get_running_loop()
+
+        def answered(route: str, status: int) -> None:
+            error = self._refused_token.answered(route, status)
+            if error is not None and self._refused_token_error is None:
+                self._refused_token_error = error
+                # The query thread's loop answers here too, also while this one closes.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._refused_token_seen.set)
+
+        observers = getattr(self.client, "_worker_answer_observers", None)
+        if not isinstance(observers, dict):
+            observers = {}
+        observers[self.worker_id] = answered
+        return asyncio.create_task(self._stop_at_refused_token(observers))
+
+    async def _stop_at_refused_token(self, observers: dict[str, Callable[[str, int], None]]) -> None:
+        waits = [asyncio.create_task(self._stop.wait()), asyncio.create_task(self._refused_token_seen.wait())]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            observers.pop(self.worker_id, None)
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+        if self._refused_token_error is not None and not self._stop.is_set():
+            log.error("worker %s stopping: %s", self.worker_id, self._refused_token_error)
+            raise self._refused_token_error
 
     async def _register_through_transients(self) -> None:
         """Register, repeating through transient runtime failures (sdk-php#448).
@@ -6925,7 +6979,7 @@ class Worker:
                 self._status.request_failed("heartbeat", e)
             if _is_storage_admission_error(e) and not self._stop.is_set():
                 raise
-            log.warning("worker heartbeat failed: %s", e)
+            log.log(logging.ERROR if _auth_refusal(e) else logging.WARNING, "worker heartbeat failed: %s", e)
             return None
         self._status.request_succeeded("heartbeat")
         return ack

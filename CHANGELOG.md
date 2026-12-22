@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A running worker stops when the Server has refused one kind of its requests
+  with 401 or 403 for 5 minutes. `Worker.run()` then raises the new
+  `WorkerTokenRefused`, which names the route and the status. Until now the
+  worker tried again for good, so it looked alive and did nothing. The new
+  option `refused_token_timeout` changes the time (durable-workflow/.github#911).
+
 ### Fixed
 
 - A cancelled run lost its cleanup when an activity with the policy

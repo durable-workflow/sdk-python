@@ -1,0 +1,344 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "refused-token-recovery",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from a build of Server 3.75.0 (.github#911). The Server refused the worker's token for 5 seconds after the activity. The same worker then went on",
+  "workflow": {
+    "type": "tests.poll.failure.recovery",
+    "input": [
+      "order-911"
+    ],
+    "payload_codec": "avro",
+    "workflow_id": "refused-token-recovery-1797956574",
+    "run_id": "01MAF9080WFT30GWPXEEXCPMSS"
+  },
+  "history": [
+    {
+      "id": "01MAF9080XHX3KK7WD315NR1E2",
+      "sequence": 1,
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAF9080WFT30GWPXEEXCPMST",
+      "recorded_at": "2026-12-22T16:22:55.261000Z",
+      "payload": {
+        "workflow_instance_id": "refused-token-recovery-1797956574",
+        "workflow_run_id": "01MAF9080WFT30GWPXEEXCPMSS",
+        "workflow_type": "tests.poll.failure.recovery",
+        "workflow_class": "tests.poll.failure.recovery",
+        "workflow_command_id": "01MAF9080WFT30GWPXEEXCPMST",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAF9080WFT30GWPXEEXCPMST",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAF9080WFT30GWPXEEXCPMSS",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCChJvcmRlci05MTEA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:0674cba5ba066b64b4581e293228939c73e166205ae7d55bee4638757c81a921",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-22T16:22:55.260000Z",
+          "applied_at": "2026-12-22T16:22:55.260000Z"
+        }
+      },
+      "event_type": "StartAccepted",
+      "namespace": "default"
+    },
+    {
+      "id": "01MAF9080XHX3KK7WD315NR1E3",
+      "sequence": 2,
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAF9080WFT30GWPXEEXCPMST",
+      "recorded_at": "2026-12-22T16:22:55.261000Z",
+      "payload": {
+        "workflow_instance_id": "refused-token-recovery-1797956574",
+        "workflow_run_id": "01MAF9080WFT30GWPXEEXCPMSS",
+        "workflow_type": "tests.poll.failure.recovery",
+        "workflow_class": "tests.poll.failure.recovery",
+        "workflow_command_id": "01MAF9080WFT30GWPXEEXCPMST",
+        "workflow_definition_fingerprint": "sha256:b800982148569e78e134e3fa1e3ca54675ab7c2511e2efead8316548da460bf5",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:tests.poll.failure.recovery",
+        "command": {
+          "id": "01MAF9080WFT30GWPXEEXCPMST",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAF9080WFT30GWPXEEXCPMSS",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCChJvcmRlci05MTEA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:0674cba5ba066b64b4581e293228939c73e166205ae7d55bee4638757c81a921",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-22T16:22:55.260000Z",
+          "applied_at": "2026-12-22T16:22:55.260000Z"
+        }
+      },
+      "event_type": "WorkflowStarted",
+      "namespace": "default"
+    },
+    {
+      "id": "01MAF9081YKRPY0MPBCZ98T6DC",
+      "sequence": 3,
+      "workflow_task_id": "01MAF9080XHX3KK7WD315NR1E4",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-22T16:22:55.294000Z",
+      "payload": {
+        "activity_execution_id": "01MAF9081YKRPY0MPBCZ98T6DB",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "idempotency_key": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCChJvcmRlci05MTEA"
+          },
+          "queue": "q-refused-token-recovery-1797956574",
+          "status": "pending",
+          "attempt_count": 0,
+          "closed_at": null,
+          "attempt_id": null,
+          "exception": null,
+          "payload_codec": "avro",
+          "namespace_start_to_close_timeout_seconds": 3600
+        },
+        "task": {
+          "id": "01MAF9080XHX3KK7WD315NR1E4",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "q-refused-token-recovery-1797956574",
+          "connection": "sqlite",
+          "available_at": "2026-12-22T16:22:55.261000Z",
+          "leased_at": "2026-12-22T16:22:55.266000Z",
+          "lease_expires_at": "2026-12-22T16:23:55.266000Z",
+          "last_dispatch_attempt_at": "2026-12-22T16:22:55.261000Z",
+          "last_dispatched_at": "2026-12-22T16:22:55.261000Z",
+          "lease_owner": "fixture-worker-956574"
+        }
+      },
+      "event_type": "ActivityScheduled",
+      "namespace": "default"
+    },
+    {
+      "id": "01MAF90826BC61RFETT9T3C4Z3",
+      "sequence": 4,
+      "workflow_task_id": "01MAF9081YKRPY0MPBCZ98T6DD",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-22T16:22:55.302000Z",
+      "payload": {
+        "activity_execution_id": "01MAF9081YKRPY0MPBCZ98T6DB",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "idempotency_key": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCChJvcmRlci05MTEA"
+          },
+          "started_at": "2026-12-22T16:22:55.302Z",
+          "status": "running",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01MAF90822T0Y4T9H86P6Y8KTE",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "q-refused-token-recovery-1797956574"
+        },
+        "activity_attempt_id": "01MAF90822T0Y4T9H86P6Y8KTE",
+        "attempt_number": 1,
+        "task": {
+          "id": "01MAF9081YKRPY0MPBCZ98T6DD",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-22T16:22:55.294Z",
+          "leased_at": "2026-12-22T16:22:55.298Z",
+          "lease_owner": "fixture-worker-956574",
+          "lease_expires_at": "2026-12-22T16:27:55.302Z",
+          "attempt_count": 1,
+          "queue": "q-refused-token-recovery-1797956574",
+          "connection": "sqlite"
+        }
+      },
+      "event_type": "ActivityStarted",
+      "namespace": "default"
+    },
+    {
+      "id": "01MAF9082E96NBAMF6KHX49PZG",
+      "sequence": 5,
+      "workflow_task_id": "01MAF9081YKRPY0MPBCZ98T6DD",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-22T16:22:55.310000Z",
+      "payload": {
+        "activity_execution_id": "01MAF9081YKRPY0MPBCZ98T6DB",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "idempotency_key": "01MAF9081YKRPY0MPBCZ98T6DB",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCChJvcmRlci05MTEA"
+          },
+          "started_at": "2026-12-22T16:22:55.302Z",
+          "status": "completed",
+          "attempt_count": 1,
+          "closed_at": "2026-12-22T16:22:55.310Z",
+          "attempt_id": "01MAF90822T0Y4T9H86P6Y8KTE",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "q-refused-token-recovery-1797956574"
+        },
+        "activity_attempt_id": "01MAF90822T0Y4T9H86P6Y8KTE",
+        "attempt_number": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoib3JkZXItOTExIGNoYXJnZWQ="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAF9081YKRPY0MPBCZ98T6DD",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-22T16:22:55.294Z",
+          "leased_at": "2026-12-22T16:22:55.298Z",
+          "lease_owner": "fixture-worker-956574",
+          "lease_expires_at": "2026-12-22T16:27:55.305Z",
+          "attempt_count": 1,
+          "queue": "q-refused-token-recovery-1797956574",
+          "connection": "sqlite"
+        }
+      },
+      "event_type": "ActivityCompleted",
+      "namespace": "default"
+    },
+    {
+      "id": "01MAF90ECQ8M7D2CES2MCV6W0J",
+      "sequence": 6,
+      "workflow_task_id": "01MAF9082FX20F94HNXF7A4DMH",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-22T16:23:01.783000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4GCm9yZGVyChJvcmRlci05MTEOY2hhcmdlZAoib3JkZXItOTExIGNoYXJnZWQGcnVuCjQwMU1BRjkwODBXRlQzMEdXUFhFRVhDUE1TUwA="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAF9082FX20F94HNXF7A4DMH",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "q-refused-token-recovery-1797956574",
+          "connection": "sqlite",
+          "available_at": "2026-12-22T16:22:55.311000Z",
+          "leased_at": "2026-12-22T16:22:55.312000Z",
+          "lease_expires_at": "2026-12-22T16:23:55.312000Z",
+          "last_dispatch_attempt_at": "2026-12-22T16:22:55.311000Z",
+          "last_dispatched_at": "2026-12-22T16:22:55.311000Z",
+          "lease_owner": "fixture-worker-956574"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      },
+      "event_type": "WorkflowCompleted",
+      "namespace": "default"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "charged": "order-911 charged",
+          "order": "order-911",
+          "run": "01MAF9080WFT30GWPXEEXCPMSS"
+        }
+      }
+    ]
+  }
+}
