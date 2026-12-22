@@ -155,6 +155,7 @@ from .errors import (
     ActivityFailureCausesRefused,
     ActivityWorkerLost,
     AvroNotInstalledError,
+    CancellationScopeNotSupported,
     ContinueAsNewTargetUnsupported,
     DuplicateRegistrationError,
     DurableWorkflowError,
@@ -208,6 +209,7 @@ from .worker_status import (
     _WorkerStatusTracker,
 )
 from .workflow import (
+    CancelledScopeLoop,
     Command,
     CompleteUpdate,
     FailWorkflow,
@@ -4190,6 +4192,9 @@ class Worker:
             except UnsupportedSdkBehaviorFlag as error:
                 await self._release_behavior_flag(task, task_id, attempt, error)
                 return None
+            except (CancellationScopeNotSupported, CancelledScopeLoop) as error:
+                await self._fail_refused_step(task_id, attempt, error)
+                return None
             except (
                 NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
                 SignalHandlerFailed,
@@ -4314,6 +4319,9 @@ class Worker:
                 )
             except Exception as fe:
                 log.warning("failed to report an unanswered workflow task request: %s", fe)
+            return None
+        except (CancellationScopeNotSupported, CancelledScopeLoop) as e:
+            await self._fail_refused_step(task_id, attempt, e)
             return None
         except AvroNotInstalledError as e:
             log.exception("replay failed: Avro dependency unavailable")
@@ -5965,6 +5973,23 @@ class Worker:
             log.warning("failed to report query task failure %s: %s", query_task_id, e)
         except Exception as e:
             log.warning("failed to report query task failure %s: %s", query_task_id, e)
+
+    async def _fail_refused_step(self, task_id: str, attempt: int, error: Exception) -> None:
+        """Fail a task whose workflow asks for a step that this worker can't run.
+
+        It isn't a replay failure, which would block the run until a repair: the
+        Server retries the task, and a worker that can run the step goes on with
+        the run (durable-workflow/.github#917).
+        """
+        log.error("workflow task %s will be retried: this worker can't run the workflow's next step: %s",
+                  task_id, error)
+        try:
+            await self._fail_workflow_task(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                message=str(error), failure_type=type(error).__name__,
+            )
+        except Exception as failure:
+            log.warning("failed to report a refused workflow step: %s", failure)
 
     async def _fail_workflow_task(self, **report: Any) -> Any:
         """Report a workflow-task failure and note its fence for the run's backoff.

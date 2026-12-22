@@ -20,7 +20,6 @@ import pytest
 
 from durable_workflow import (
     CancellationScopeCancelled,
-    CancellationScopeNotSupported,
     Client,
     Replayer,
     Worker,
@@ -32,7 +31,6 @@ from durable_workflow.errors import ActivityCancelled, WorkflowCancelled, Workfl
 
 PARENT = "tests.python-scope-parent"
 CHILD = "tests.python-scope-child"
-REFUSED = "tests.python-scope-refused"
 SLOW = "tests.python-scope-slow"
 AFTER = "tests.python-scope-after"
 
@@ -104,16 +102,6 @@ class ScopeParentWorkflow:
         return outcome
 
 
-@workflow.defn(name=REFUSED)
-class ScopeRefusedWorkflow:
-    def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-        try:
-            yield from ctx.cancellation_scope(lambda: ctx.start_timer(1))
-        except CancellationScopeNotSupported as error:
-            return error.reason
-        return "scope opened"
-
-
 class RecordingWorker(Worker):
     """Keeps the full worker-format history each workflow claim replayed."""
 
@@ -128,7 +116,7 @@ class RecordingWorker(Worker):
 def scope_worker(client: Client, queue: str) -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=queue + "-worker",
-        workflows=[ScopeParentWorkflow, ScopeChildWorkflow, ScopeRefusedWorkflow],
+        workflows=[ScopeParentWorkflow, ScopeChildWorkflow],
         activities=[slow_activity, after_activity], capabilities=["cooperative_cancellation"],
     )
     worker.histories = {}
@@ -217,28 +205,6 @@ async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_conti
     assert replayed.commands[0].result == result
     keep(f"scope-{child_policy}", claimed, workflow_id=queue, run_id=handle.run_id, input=[child_policy],
          public_history=history, result=result)
-
-
-async def test_server_without_scopes_refuses_in_workflow_code(
-    server_url: str, server_token: str, protocol: None,
-) -> None:
-    queue = f"py-scope-refused-{uuid.uuid4().hex[:8]}"
-    async with Client(server_url, token=server_token, namespace="default") as client:
-        if await advertised(client):
-            pytest.skip("Server advertises cancellation_scopes; the refusal needs one that does not")
-        worker = scope_worker(client, queue)
-        running = asyncio.create_task(worker.run())
-        try:
-            handle = await client.start_workflow(workflow_type=REFUSED, workflow_id=queue, task_queue=queue, input=[])
-            assert await handle.result(timeout=60) == "cancellation_scope_execution_not_supported"
-            history = await history_of(handle)
-        finally:
-            await worker.stop()
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
-    kinds = [event["event_type"] for event in history]
-    assert "CancellationScopeOpened" not in kinds
-    print("refused on a Server without cancellation_scopes:", json.dumps(kinds))
 
 
 __all__ = ["ActivityCancelled", "WorkflowFailed"]

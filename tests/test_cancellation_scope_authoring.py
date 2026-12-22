@@ -9,7 +9,7 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow._cancellation_scope import CancellationScopeHistory, CancellationScopeOpenReceipt
 from durable_workflow.client import Client
-from durable_workflow.errors import NonDeterministicReplayError
+from durable_workflow.errors import CancellationScopeNotSupported, NonDeterministicReplayError
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted
 from tests.test_cooperative_cancellation import request
@@ -46,10 +46,8 @@ def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
                 return "done"
             return (yield from ctx.cancellation_scope(body))
 
-    disabled = workflow.replay(Probe, [started()], [], run_id="run-one")
-    assert isinstance(disabled.commands[0], workflow.FailWorkflow)
-    assert disabled.commands[0].exception_type == "CancellationScopeNotSupported"
-    assert "cancellation_scope_execution_not_supported" in disabled.commands[0].message
+    with pytest.raises(CancellationScopeNotSupported):
+        workflow.replay(Probe, [started()], [], run_id="run-one")
     outcome = run(Probe, [started()])
     assert outcome.commands == []
     assert outcome.cancellation_scope_opening == workflow.CancellationScopeOpening(1, "root", False)

@@ -169,17 +169,18 @@ def test_body_without_a_parameter_still_runs() -> None:
     assert native(Probe, [started(), opening()]).commands[0].result == "plain body"
 
 
-def test_scopes_are_refused_in_workflow_code_without_discovery() -> None:
+def test_workflow_code_cannot_catch_a_refused_scope() -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             try:
                 yield from ctx.cancellation_scope(lambda: ctx.start_timer(1))
-            except CancellationScopeNotSupported as error:
-                return error.reason
+            except Exception:
+                return "took the refusal for a failure"
             return "opened"
 
-    outcome = workflow.replay(Probe, [started()], [], run_id="run-one", payload_codec="avro")
-    assert outcome.commands[0].result == "cancellation_scope_execution_not_supported"
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        workflow.replay(Probe, [started()], [], run_id="run-one", payload_codec="avro")
+    assert refused.value.reason == "cancellation_scope_execution_not_supported"
 
 
 @pytest.mark.parametrize("factory,reason", [
@@ -196,13 +197,14 @@ def test_unsupported_members_are_refused_at_their_call(factory: Any, reason: str
             def body():  # type: ignore[no-untyped-def]
                 try:
                     yield factory(ctx)
-                except CancellationScopeNotSupported as error:
-                    return error.reason
+                except Exception:
+                    return "took the refusal for a failure"
                 return "admitted"
             return (yield from ctx.cancellation_scope(body))
 
-    outcome = native(Probe, [started(), opening()])
-    assert outcome.commands == [workflow.CompleteWorkflow(result=reason)]
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        native(Probe, [started(), opening()])
+    assert refused.value.reason == reason
 
 
 def test_supported_members_and_policies_are_admitted_and_root_calls_are_unchanged() -> None:
@@ -236,21 +238,19 @@ def test_a_policy_the_server_does_not_list_is_refused() -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             def body():  # type: ignore[no-untyped-def]
-                try:
-                    yield ctx.start_child_workflow("child", cancellation_policy="abandon")
-                except CancellationScopeNotSupported as error:
-                    return error.reason
+                yield ctx.start_child_workflow("child", cancellation_policy="abandon")
             return (yield from ctx.cancellation_scope(body))
 
     narrower = CancellationScopeCapability(
         CAPABILITY_V1.member_kinds, CAPABILITY_V1.activity_cancellation_policies, frozenset({"try_cancel"}),
     )
-    outcome = workflow.replay(
-        Probe, [started(), opening()], [], run_id="run-one", payload_codec="avro",
-        allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
-        cancellation_scope_capability=narrower,
-    )
-    assert outcome.commands[0].result == "cancellation_scope_policy_not_supported"
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        workflow.replay(
+            Probe, [started(), opening()], [], run_id="run-one", payload_codec="avro",
+            allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
+            cancellation_scope_capability=narrower,
+        )
+    assert refused.value.reason == "cancellation_scope_policy_not_supported"
 
 
 def test_scope_cancellation_is_a_workflow_cancellation_with_its_scope() -> None:

@@ -179,7 +179,7 @@ def test_requests_keep_their_order() -> None:
     )
 
 
-def test_without_advertised_scopes_the_request_fails_the_update() -> None:
+def test_without_advertised_scopes_the_request_fails_the_task() -> None:
     history = [
         {"event_type": "WorkflowStarted", "payload": {}},
         {"event_type": "TimerScheduled", "payload": {"sequence": 1, "delay_seconds": 3600}},
@@ -188,10 +188,9 @@ def test_without_advertised_scopes_the_request_fails_the_update() -> None:
             "arguments": {"codec": "avro", "blob": serializer.encode(["scope"], codec="avro")},
         }},
     ]
-    outcome = apply(RootWorkflow, history, "update-one", capability=None)
-    assert isinstance(outcome, FailUpdate)
-    assert outcome.exception_type == CancellationScopeNotSupported.__name__
-    assert "cancellation_scope_execution_not_supported" in outcome.message
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        apply(RootWorkflow, history, "update-one", capability=None)
+    assert refused.value.reason == "cancellation_scope_execution_not_supported"
 
 
 @pytest.mark.parametrize("misuse", ["read", "request"])

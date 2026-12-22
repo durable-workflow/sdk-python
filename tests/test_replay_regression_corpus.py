@@ -86,6 +86,7 @@ from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.query_task_helpers import query_task_delivery
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
+from tests.step_after_scope_workflow import StepAfterScopeWorkflow
 from tests.test_coalescing_signal_timer_replay import CoalescingRefresh
 from tests.test_condition_occurrence_id import OccurrenceApproval, SelectionOccurrences
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
@@ -638,6 +639,7 @@ WORKFLOW_TYPES["tests.cancelled-local-activity"] = CancelledLocalActivityWorkflo
 WORKFLOW_TYPES["tests.unnoticed-stop"] = UnnoticedStopWorkflow
 WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
+WORKFLOW_TYPES["tests.step-after-scope-delivery"] = StepAfterScopeWorkflow
 WORKFLOW_TYPES["tests.shielded-scope"] = ShieldedScopeWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow

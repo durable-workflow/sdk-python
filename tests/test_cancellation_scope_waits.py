@@ -104,10 +104,7 @@ class ScopedWait:
 
     def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
         def body():  # type: ignore[no-untyped-def]
-            try:
-                return (yield ctx.wait_condition(lambda: self.ready, key="ready", timeout=60))
-            except CancellationScopeNotSupported as error:
-                return error.reason
+            return (yield ctx.wait_condition(lambda: self.ready, key="ready", timeout=60))
         return (yield from ctx.cancellation_scope(body))
 
 
@@ -130,32 +127,9 @@ def test_a_scoped_condition_wait_joins_its_scope_when_the_server_lists_condition
 
 
 def test_a_scoped_condition_wait_is_still_refused_without_condition_wait() -> None:
-    outcome = author(ScopedWait, [started(), opening()], CAPABILITY_V1)
-    assert outcome.commands == [workflow.CompleteWorkflow(result="cancellation_scope_member_not_supported")]
-
-
-def test_a_refusal_recorded_on_an_older_server_still_replays() -> None:
-    class Refused:
-        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-            def body():  # type: ignore[no-untyped-def]
-                try:
-                    yield ctx.wait_condition(lambda: False, key="never")
-                except CancellationScopeNotSupported:  # recorded on an older Server
-                    self.refused = True
-                yield ctx.start_timer(5)
-                return "after refusal"
-            return (yield from ctx.cancellation_scope(body))
-
-    timer = {"id": "event-3", "sequence": 3, "namespace": "tenant", "event_type": "TimerScheduled",
-             "payload": {"sequence": 2, "delay_seconds": 5, "timer_id": "timer-one",
-                         "cancellation_scope_id": "scope-one"}}
-    # History goes on past the wait with nothing at its sequence: it was refused.
-    recorded = author(Refused, [started(), opening(), timer], CAPABILITY_V1_WAITS)
-    assert [type(command).__name__ for command in recorded.commands] == []
-    # At the frontier the same call opens the wait.
-    fresh = author(Refused, [started(), opening()], CAPABILITY_V1_WAITS)
-    wire = workflow.commands_to_server_commands(fresh.commands, "queue", size_warning=None)
-    assert [command["type"] for command in wire] == ["open_condition_wait"]
+    with pytest.raises(CancellationScopeNotSupported) as refused:
+        author(ScopedWait, [started(), opening()], CAPABILITY_V1)
+    assert refused.value.reason == "cancellation_scope_member_not_supported"
 
 
 def test_offline_replay_lists_waits_only_for_a_history_that_records_them() -> None:
