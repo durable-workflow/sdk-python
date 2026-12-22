@@ -19,8 +19,13 @@ workflows.
 - The log line of a failed activity names the activity and the attempt.
 - An error says what to do when the Server can't be reached, when the token is
   missing or wrong, and when the workflow ID is already used.
-- `Worker.run_until()` says in its timeout error when the worker doesn't run the
-  workflow's type.
+- A client that waits for a result says when no worker can take the run's next
+  task, for example `no worker on the task queue "hello" runs the workflow type
+  "greter" yet; its workers run "greeter"`. A mistyped workflow type, activity
+  type or task queue looked like a slow run. The warning comes after 5 and 30
+  seconds, and the timeout error repeats it. `Worker.run_until()` does the same.
+- A result arrives sooner. The client first reads after 0.05 seconds and slows
+  down to `poll_interval`, instead of waiting 0.5 seconds each time.
 
 ### Fixed
 

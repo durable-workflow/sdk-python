@@ -84,6 +84,7 @@ from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
+from ._waiting import WaitingRun, result_poll_delays
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .env_config import client_options_from_env
 from .errors import (
@@ -6805,12 +6806,19 @@ class Client:
         ended in a non-success state. A persisted execution or run deadline
         raises :class:`~durable_workflow.errors.WorkflowTimedOut`; a caller's
         :class:`TimeoutError` means ``timeout`` seconds elapsed while waiting.
+
+        ``poll_interval`` is the longest delay between two reads; the first
+        ones follow each other faster. When no worker can take the run's next
+        task, a warning says so after 5 and 30 seconds, and the
+        :class:`TimeoutError` repeats it.
         """
         if result_type is not None:
             validate_annotation(result_type, "result_type")
         deadline = asyncio.get_running_loop().time() + timeout
         selected_run_id = handle.run_id or None
         visited: set[str] = set()
+        waiting = WaitingRun(self, handle.workflow_id, timeout)
+        delays = result_poll_delays(poll_interval)
         while True:
             if selected_run_id is None:
                 desc = await self.describe_workflow(handle.workflow_id)
@@ -6851,11 +6859,12 @@ class Client:
                     )
                 selected_run_id = successor
             if asyncio.get_running_loop().time() > deadline:
-                raise TimeoutError(
+                raise TimeoutError(waiting.explained(
                     f"workflow {handle.workflow_id} not terminal after {timeout}s (status={status})"
-                )
+                ))
             if not terminal:
-                await asyncio.sleep(poll_interval)
+                await waiting.check(desc.run_id or selected_run_id)
+                await asyncio.sleep(min(next(delays), waiting.next_check()))
 
     # ── Schedules ─────────────────────────────────────────────────────
     def get_schedule_handle(self, schedule_id: str) -> ScheduleHandle:
