@@ -85,7 +85,7 @@ from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
-from ._waiting import WaitingReads, WaitingRun, result_poll_delays
+from ._waiting import LONGEST_OUTAGE_SECONDS, WaitingReads, WaitingRun, result_poll_delays
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .env_config import client_options_from_env
 from .errors import (
@@ -6634,7 +6634,9 @@ class Client:
         ``wait_for`` or a non-positive ``wait_timeout_seconds`` raises
         :class:`ValueError` before any request. With ``wait_timeout_seconds``
         the HTTP timeout becomes that wait plus 30 seconds when that exceeds
-        the client's ``timeout``, so a long wait is not cut off.
+        the client's ``timeout``, so a long wait is not cut off. The wait
+        outlasts an outage of the Server for as long, or for 5 minutes without
+        ``wait_timeout_seconds``.
 
         The read follows the update across continue-as-new; the receipt's
         ``run_id`` names the run that owns it now. It needs a Server that
@@ -6702,19 +6704,29 @@ class Client:
             )
         await self._require_update_outcome_reads(operation)
         path = f"/workflows/{_path_segment(workflow_id)}/updates/{_path_segment(update_id)}"
-        query: dict[str, Any] = {}
+        clock = asyncio.get_running_loop().time
+        started = clock()
+
+        async def read() -> Any:
+            query: dict[str, Any] = {}
+            timeout = None
+            if wait_for == "completed":
+                query["wait_for"] = wait_for
+            if wait_timeout_seconds is not None:
+                # A read after an outage waits only for the rest of the time.
+                left = max(1, wait_timeout_seconds - int(clock() - started))
+                query["wait_timeout_seconds"] = left
+                timeout = max(self.timeout, left + _UPDATE_OUTCOME_WAIT_HEADROOM_SECONDS)
+            return await self._request(
+                "GET", f"{path}?{urlencode(query)}" if query else path, context=workflow_id, timeout=timeout,
+                raise_for_status=_raise_for_update_outcome_read,
+            )
+
         if wait_for == "completed":
-            query["wait_for"] = wait_for
-        if wait_timeout_seconds is not None:
-            query["wait_timeout_seconds"] = wait_timeout_seconds
-        if query:
-            path += "?" + urlencode(query)
-        timeout = None
-        if wait_timeout_seconds is not None:
-            timeout = max(self.timeout, wait_timeout_seconds + _UPDATE_OUTCOME_WAIT_HEADROOM_SECONDS)
-        data = await self._request(
-            "GET", path, context=workflow_id, timeout=timeout, raise_for_status=_raise_for_update_outcome_read,
-        )
+            waiting = WaitingReads(self, f"update {update_id}", wait_timeout_seconds or LONGEST_OUTAGE_SECONDS)
+            data = await waiting(read)
+        else:
+            data = await read()
         problem = None
         if not isinstance(data, dict):
             problem = f"is not a JSON object but {type(data).__name__}"

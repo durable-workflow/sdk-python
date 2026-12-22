@@ -37,8 +37,8 @@ the call and its line, and the run waits.
   arguments, or is used as a condition (`ctx.patched`, `ctx.get_version`,
   `ctx.wait_condition`). The run completed without the step, with an internal
   object as its result, or always took the new branch.
-- `client.get_result()`, `get_activity_result()` and `worker.run_until()` outlast an
-  outage of the Server: a read that gets no answer, or 429, 502, 503 or 504, is
+- `client.get_result()`, `get_activity_result()`, `update_outcome()` and
+  `worker.run_until()` outlast an outage of the Server: a read that gets no answer, or 429, 502, 503 or 504, is
   repeated until the caller's timeout. It was tried for about a second. The
   `TimeoutError` then says how long the Server was away
   ([.github#928](https://github.com/durable-workflow/.github/issues/928)).
