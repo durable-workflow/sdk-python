@@ -14,9 +14,10 @@ the run stays open and stops moving.
 **Who is affected:** every release that can open a cancellation scope, 2.50.0 to
 2.56.3. A run stops when
 
-1. a side effect, `patched()`, `get_version()`, a memo or a search attribute
-   comes directly before the scope, with no activity, timer or child workflow
-   between them. Nothing has to go wrong for this: it happens on every such run
+1. a side effect, a memo or a search attribute comes directly before the scope,
+   with no activity, timer or child workflow between them. Nothing has to go
+   wrong for this: it happens on every such run. After `patched()` or
+   `get_version()` the run goes on late, or not at all
    ([sdk-python#638](https://github.com/durable-workflow/sdk-python/issues/638));
 2. its scope is cancelled while the workflow waits at a `select()`, just before
    it reaches a `select()` or a group, or after a group in the scope has failed
@@ -63,7 +64,8 @@ Histories that replay on an earlier release replay the same way on this one.
 - The worker commits the steps before a scope first and then opens or cancels the
   scope in the same workflow task.
 - A scope is cancelled at an open `select()`, before a `select()` or a group that
-  was not scheduled yet, and at the step after a failed group.
+  was not scheduled yet, and at the step after a failed group. A `select()` that
+  is won while its scope is being cancelled no longer blocks the run's replay.
 - Version markers skip the place in history that an update handler's
   cancellation request takes.
 - A late or lost answer to a scope request makes the Server retry the workflow

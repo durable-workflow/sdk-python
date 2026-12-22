@@ -9828,9 +9828,24 @@ def _replay_state(
         _assert_continuation_replayed()
         return _state(commands + [CompleteWorkflow(result=value)])
 
+    def _skip_cancelled_winner(boundary: CancellationDelivery) -> None:
+        """Pass over the winner of a selection that takes a cancellation.
+
+        A member can finish after the request and before the delivery. The
+        workflow sees the cancellation, so nothing reads the winner that
+        history names (sdk-python#632).
+        """
+        nonlocal selection_marker_cursor
+        if boundary.call_kind != "parallel" or selection_marker_cursor >= len(selection_markers):
+            return
+        marker, _ = selection_markers[selection_marker_cursor]
+        winner = _parallel_group_integer(marker, "member_base_sequence")
+        if winner is not None and boundary.interrupts(winner):
+            selection_marker_cursor += 1
+
     def _consume_cancellation(command: Any, boundary: CancellationDelivery) -> _ReplayState | None:
         ctx._business_clock.unavailable()
-        nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd, selection_marker_cursor
+        nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd
         if ctx._cancellation_scope_id != "root" or _scope_call_membership(command) != "root":
             raise NonDeterministicReplayError(
                 boundary.sequence, "original root operation", ["CooperativeCancellationDelivered"],
@@ -9850,14 +9865,8 @@ def _replay_state(
                 and recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence
             ):
                 wait_yield_count += 1
-        elif boundary.call_kind == "parallel" and selection_marker_cursor < len(selection_markers):
-            # A selection member can finish while the cancellation is being
-            # delivered at the selection. The delivery comes first, so nothing
-            # reads the winner that history names (sdk-python#632).
-            marker, _ = selection_markers[selection_marker_cursor]
-            winner = _parallel_group_integer(marker, "member_base_sequence")
-            if winner is not None and boundary.interrupts(winner):
-                selection_marker_cursor += 1
+        else:
+            _skip_cancelled_winner(boundary)
         cancellation_consumed = True
         ctx._cancel_requested = True
         ctx._cancellation_request_id = boundary.request_id
@@ -10074,6 +10083,7 @@ def _replay_state(
                 and recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence):
                 wait_yield_count += 1
         consumed_scope_deliveries.add(boundary.sequence)
+        _skip_cancelled_winner(boundary)
         delivery_id = delivery.event.get("id")
         if not isinstance(delivery_id, str) or not delivery_id:
             raise LocalActivityExecutionAborted("scoped cleanup requires its canonical delivery identity")
