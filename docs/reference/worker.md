@@ -129,14 +129,29 @@ Authentication and authorization refusals are the exception to that limit:
 **every** poll answered with HTTP 401 (rejected authentication) or HTTP 403
 (denied authorization) is logged at ERROR level, including refusals that come
 before a later recovery. Check the worker credentials and their permissions.
-The poller keeps retrying with the same backoff, so rotated credentials
-recover without a worker restart.
+The poller keeps retrying with the same backoff, so a worker survives a short
+fault in a proxy or a token that is being changed.
 
-This differs from the PHP and Rust SDKs, which log an error and stop the
-worker on a poll-time 401 or 403. Python retries so that credentials can be
-rotated under a running worker. Registration at startup treats 401 and 403 as
-fatal in every SDK (see below). Poll-error metrics
-still count every failed poll, including failures whose warning is suppressed.
+**A token that stays refused stops the worker.** When the Server has refused one
+kind of request for 5 minutes, `Worker.run()` logs an error and raises
+`WorkerTokenRefused`, so the process ends with a non-zero exit code unless you
+catch it.
+
+- Each kind of request counts by itself: workflow polls, activity polls, query
+  polls, completions, heartbeats and so on. A worker whose heartbeats are
+  refused stops, even if its polls succeed.
+- An answer that shows an accepted token starts the 5 minutes again for that
+  kind. A 5xx answer or a lost connection changes nothing.
+- The error names the request's route and the status. It never contains the
+  token.
+- A result or a completion that is refused meanwhile is sent again while the
+  task's lease lasts.
+- `Worker(..., refused_token_timeout=...)` changes the time, in seconds. `0`
+  stops at the first refusal.
+
+At startup, a 401 or 403 stops the worker at once (see below). Poll-error
+metrics still count every failed poll, including failures whose warning is
+suppressed.
 
 Starting with Python SDK 2.10.0, warnings name the exception class and static
 poll route even when an httpx exception has an empty message. Transport exception

@@ -1840,7 +1840,6 @@ class TestWorkflowTaskExecution:
     @pytest.mark.parametrize(
         ("completion_error", "message_fragment"),
         [
-            (Unauthorized("missing bearer token"), "missing bearer token"),
             (WorkflowNotFound("wf-typed-missing"), "wf-typed-missing"),
             (InvalidArgument("cleanup_command_not_available"), "cleanup_command_not_available"),
         ],
