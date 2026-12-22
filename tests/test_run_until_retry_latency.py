@@ -17,7 +17,8 @@ from durable_workflow.worker import Worker
 from tests.test_poll_failure_backoff import RecoveredWorkflow
 from tests.test_worker import mock_client  # noqa: F401  (shared fixture)
 
-POLL_WINDOW = 2.0
+# Long enough that a pause of the test machine isn't taken for a full window.
+POLL_WINDOW = 10.0
 RETRY_BACKOFF = 0.1
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures/replay_regressions/run-until-activity-retry-cold-history.json").read_text()

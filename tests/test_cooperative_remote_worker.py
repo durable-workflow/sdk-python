@@ -5,6 +5,7 @@ import os
 import shutil
 import time
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -504,3 +505,62 @@ async def test_shutdown_during_a_slow_start_aborts_without_waiting_for_readiness
         client.complete_activity_task.assert_not_awaited()
     finally:
         await worker.stop()
+
+
+def late_result(marker: str) -> str:
+    write_pid_marker(marker)
+    time.sleep(2.5)
+    return "done"
+
+
+NO_ANSWERS = [httpx.ReadTimeout("slow"), TimeoutError(), ServerError(503, {"reason": "storage_unavailable"}),
+              ServerError(401, {"reason": "unauthorized"})]
+
+
+@pytest.mark.parametrize("no_answer", NO_ANSWERS, ids=["timeout", "budget", "storage", "token"])
+async def test_an_activity_outlasts_an_outage_of_the_server(
+    owner: Any, tmp_path: Path, no_answer: Exception, caplog: pytest.LogCaptureFixture,
+) -> None:
+    worker, client = owner
+    marker = tmp_path / "callback"
+    worker.activities["remote"] = late_result
+    client.complete_activity_task.return_value = {"recorded": True}
+    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    await wait_for_file(marker)
+    client.activity_task_status.side_effect = no_answer
+
+    assert await asyncio.wait_for(execution, timeout=20.0) == "completed"
+    client.complete_activity_task.assert_awaited_once()
+    client.acknowledge_activity_cancellation.assert_not_awaited()
+    # One line for the whole outage, however many checks it cost.
+    assert caplog.text.count("which goes on while its claim lasts") == 1
+
+
+async def test_an_outage_longer_than_the_claim_stops_the_activity(owner: Any, tmp_path: Path) -> None:
+    worker, client = owner
+    marker = tmp_path / "callback"
+    worker.activities["remote"] = blocked_async
+    ends = datetime.now(timezone.utc) + timedelta(seconds=4)
+    client.activity_task_status.return_value = {**status(), "lease_expires_at": ends.isoformat()}
+    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    await wait_for_file(marker)
+    client.activity_task_status.side_effect = [httpx.ReadTimeout("slow")] * 20 + [cancellation_status()]
+    with patch("durable_workflow.worker._STOP_CONFIRMATION_SECONDS", 0.0):
+        assert await asyncio.wait_for(execution, timeout=20.0) == "claim_aborted"
+    assert datetime.now(timezone.utc) >= ends
+    await wait_for_exit(int(marker.read_text()))
+    client.complete_activity_task.assert_not_awaited()
+
+
+async def test_the_stop_confirmation_outlasts_an_outage(owner: Any, tmp_path: Path) -> None:
+    worker, client = owner
+    marker = tmp_path / "callback"
+    worker.activities["remote"] = blocked_async
+    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    await wait_for_file(marker)
+    client.activity_task_status.side_effect = [cancellation_status(), httpx.ReadTimeout("slow"), cancellation_status()]
+    client.acknowledge_activity_cancellation.side_effect = [
+        ServerError(503, {"reason": "storage_unavailable"}), TimeoutError(), stop_receipt(),
+    ]
+    assert await asyncio.wait_for(execution, timeout=20.0) == "claim_aborted"
+    assert client.acknowledge_activity_cancellation.await_count == 3
