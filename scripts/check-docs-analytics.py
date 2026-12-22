@@ -63,10 +63,10 @@ retired_service = re.compile(
 
 for html_file in html_files:
     html = html_file.read_text(encoding="utf-8")
-    if len(re.findall(r'src="[^"]*javascripts/analytics\.js"', html)) != 1:
+    if len(re.findall(r'src="[^"]*javascripts/analytics\.js(\?v=[0-9a-f]{10})?"', html)) != 1:
         raise SystemExit(f"{html_file} must load one cookie-free analytics runtime")
     if not re.search(
-        r'<script(?=[^>]*\bsrc="[^"]*javascripts/analytics\.js")(?=[^>]*\btype="module")[^>]*>',
+        r'<script(?=[^>]*\bsrc="[^"]*javascripts/analytics\.js(\?v=[0-9a-f]{10})?")(?=[^>]*\btype="module")[^>]*>',
         html,
     ):
         raise SystemExit(f"{html_file} must use module semantics for analytics")

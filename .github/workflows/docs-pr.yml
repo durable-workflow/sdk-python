@@ -12,6 +12,7 @@ on:
       - 'requirements-docs.txt'
       - 'scripts/prepare_portal.py'
       - 'scripts/portal_example.py'
+      - 'scripts/asset_versions.py'
       - 'examples/order.py'
       - 'scripts/check-docs-analytics.py'
       - 'scripts/check-docs-layout.py'

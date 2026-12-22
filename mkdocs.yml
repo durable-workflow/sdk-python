@@ -33,6 +33,7 @@ theme:
 
 hooks:
   - scripts/portal_example.py
+  - scripts/asset_versions.py
 
 extra_javascript:
   - path: javascripts/identity.js
