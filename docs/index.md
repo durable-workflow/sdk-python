@@ -64,43 +64,25 @@ dispatches them to your workflow and activity code.
 
 </section>
 
-<section class="dw-section dw-first-run" id="first-workflow" data-docs-journey="local-self-hosted" data-workflow-type="python.greeter" data-activity-type="python.greet" data-task-queue="python-workers" aria-labelledby="run-your-first-local-workflow" markdown="1">
+<section class="dw-section dw-first-run" id="first-workflow" data-docs-journey="local-self-hosted" data-workflow-type="greeter" data-activity-type="greet" data-task-queue="python-workers" aria-labelledby="run-your-first-local-workflow" markdown="1">
 
 ## Run your first local workflow
 
-This source-free path runs one Python file containing an activity, workflow,
-worker, and client against the stable Server channel.
+One Python file holds the whole example: a workflow, its activity, a worker that
+runs both, and a client that starts a run. You need Docker, and Python 3.10 or
+later.
 
 ### 1. Start Server { #start-server }
 
-Docker keeps this first run local. Select the stable 2.x Server channel:
-
-<div id="server-image-code" markdown="1">
-
-```bash
-export DW_SERVER_IMAGE='durableworkflow/server:2'
-```
-
-</div>
-
-Then bootstrap and start that qualified image:
+The Server runs on your machine. Clients and workers identify themselves with its
+token, here `dev-token`.
 
 <div id="start-server-code" markdown="1">
 
 ```bash
-export DURABLE_WORKFLOW_RUNTIME_URL='http://127.0.0.1:8080'
-export DURABLE_WORKFLOW_RUNTIME_NAMESPACE='default'
-export DURABLE_WORKFLOW_TOKEN='local-python-example-token'
-docker volume create durable-workflow-python
-docker run --rm -v durable-workflow-python:/app/database \
-  -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN="$DURABLE_WORKFLOW_TOKEN" \
-  "$DW_SERVER_IMAGE" server-bootstrap
-docker rm -f durable-workflow-python-server >/dev/null 2>&1 || true
-docker run -d --name durable-workflow-python-server -p 8080:8080 \
-  -v durable-workflow-python:/app/database \
-  -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN="$DURABLE_WORKFLOW_TOKEN" \
-  "$DW_SERVER_IMAGE"
-until curl -sf http://127.0.0.1:8080/api/ready >/dev/null; do sleep 1; done
+docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true durableworkflow/server:3
+until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
 ```
 
 </div>
@@ -110,15 +92,23 @@ until curl -sf http://127.0.0.1:8080/api/ready >/dev/null; do sleep 1; done
 
 <p class="dw-eyebrow">Step 2 of 3</p>
 
-### Save `greeter.py` { #save-greeter }
+### Save `hello.py` { #save-greeter }
 
-The named constants make the authoring contract visible: the decorator and
-start call share a workflow type, the workflow and decorator share an activity
-type, and the client and worker share one task queue. Values cross those
-boundaries with the supported Avro authoring codec.
+First [start Server](#start-server) and create a project with the SDK:
 
-First [start Server](#start-server), then save this complete program and
-[run it in step 3](#run-greeter). Copy preserves the whole file and its indentation.
+<div id="create-project-code" markdown="1">
+
+```bash
+mkdir hello-workflow && cd hello-workflow
+python3 -m venv .venv && . .venv/bin/activate
+pip install durable-workflow
+```
+
+</div>
+
+Then save this program as `hello.py` and [run it in step 3](#run-greeter). The
+worker runs your workflow and its activity. The client starts a run and waits for
+the result.
 
 </div>
 <div class="dw-quickstart-code" markdown="1">
@@ -127,54 +117,47 @@ First [start Server](#start-server), then save this complete program and
 
 ```python
 import asyncio
-import logging
-import os
 from uuid import uuid4
 
 from durable_workflow import Client, Worker, activity, workflow
 
-WORKFLOW_TYPE = "python.greeter"
-ACTIVITY_TYPE = "python.greet"
-TASK_QUEUE = "python-workers"
 
-
-@activity.defn(name=ACTIVITY_TYPE)
+# An activity does the work that can fail: it calls APIs, databases and so on.
+@activity.defn(name="greet")
 def greet(name: str) -> str:
-    return f"Hello, {name}!"
+    return f"hello, {name}"
 
 
-@workflow.defn(name=WORKFLOW_TYPE)
+# A workflow yields activities. The Server records every result, so a restarted
+# worker goes on where the workflow was.
+@workflow.defn(name="greeter")
 class GreeterWorkflow:
     def run(self, ctx, name):
-        return (yield ctx.schedule_activity(ACTIVITY_TYPE, [name]))
+        result = yield ctx.schedule_activity("greet", [name])
+        return result
 
 
-async def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    async with Client(
-        os.environ["DURABLE_WORKFLOW_RUNTIME_URL"],
-        token=os.getenv("DURABLE_WORKFLOW_TOKEN"),
-        control_token=os.getenv("DURABLE_WORKFLOW_CLIENT_TOKEN"),
-        worker_token=os.getenv("DURABLE_WORKFLOW_WORKER_TOKEN"),
-        namespace=os.environ["DURABLE_WORKFLOW_RUNTIME_NAMESPACE"],
-    ) as client:
+async def main():
+    workflow_id = f"greet-{uuid4().hex}"
+    async with Client("http://localhost:8080", token="dev-token") as client:
         worker = Worker(
             client,
-            task_queue=TASK_QUEUE,
+            task_queue="python-workers",
             workflows=[GreeterWorkflow],
             activities=[greet],
         )
         handle = await client.start_workflow(
-            workflow_type=WORKFLOW_TYPE,
-            workflow_id=f"greeting-{uuid4().hex}",
-            task_queue=TASK_QUEUE,
+            workflow_type="greeter",
+            workflow_id=workflow_id,
+            task_queue="python-workers",
             input=["world"],
         )
-        await worker.run_until(workflow_id=handle.workflow_id, timeout=30.0)
-        print(await handle.result(timeout=10.0))
+        await worker.run_until(workflow_id=workflow_id, timeout=30.0)
+        print(await client.get_result(handle))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
 </div>
@@ -188,26 +171,33 @@ asyncio.run(main())
 <div id="run-program-code" markdown="1">
 
 ```bash
-python greeter.py
+python hello.py
 ```
 
 </div>
 
-<div class="dw-checkpoint" data-worker-ready-output="registered" markdown="1">
+<div class="dw-checkpoint" markdown="1">
 
-The SDK reports registration before it handles the workflow, followed by the
-completed result:
+The worker says that it started, and the last line is the result:
 
 <div id="workflow-output-code" markdown="1">
 
 ```text
-worker py-worker-… registered on python-workers
-Hello, world!
+hello, world
 ```
 
 </div>
 
 </div>
+
+Each start is a new run, so you can run the program as often as you like. Open
+<http://localhost:8080/waterline> to see your runs and their history.
+`docker rm -f durable-workflow-server` removes the Server and its data.
+
+**Next:** [retry a failing activity, wait for a signal and call other
+workflows](https://durable-workflow.com/docs/polyglot/python/). A worker that runs
+for good calls `await worker.run()` in a process of its own. For production, use a
+[Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
 
 </section>
 
@@ -247,7 +237,7 @@ Hello, world!
 
 ## Versioning
 
-Stable 2.x SDK releases follow semantic versioning and negotiate runtime
+SDK releases follow semantic versioning and negotiate runtime
 capabilities with Server at startup. Lock the resolved Python package version
 and Server image digest in production builds.
 

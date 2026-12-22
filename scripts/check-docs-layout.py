@@ -215,7 +215,7 @@ def assert_landing_contract(page: Page) -> None:
     )
     assert contract["surface"] == 1
     assert "pip install durable-workflow" in contract["install"]
-    assert "durableworkflow/server:2" in contract["localJourney"]
+    assert "durableworkflow/server:3" in contract["localJourney"]
     assert contract["primaryServer"] == 1
     assert contract["cloud"] == 0
     assert contract["roles"] == ["activity", "client", "worker", "workflow"]
@@ -362,7 +362,7 @@ def exercise_copy_and_steps(page: Page) -> None:
     assert "asyncio.run(main())" in code
     assert "workflows=[GreeterWorkflow]" in code
     assert "activities=[greet]" in code
-    assert "task_queue=TASK_QUEUE" in code
+    assert 'task_queue="python-workers"' in code
 
 
 def check_landing_views(browser: Browser, base_url: str, screenshots: Path | None) -> None:
