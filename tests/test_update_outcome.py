@@ -93,7 +93,8 @@ async def connect() -> AsyncIterator[Any]:
 async def test_waiting_for_the_outcome_outlasts_an_outage(connect: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_waiting, "_FIRST_OUTAGE_DELAY_SECONDS", 0.01)
     server = Server(
-        (200, CLUSTER), (503, {"reason": "storage_unavailable"}), (502, None),
+        (503, {"reason": "storage_unavailable"}), (200, CLUSTER),
+        (503, {"reason": "storage_unavailable"}), (502, None),
         (200, _receipt(result_envelope=_envelope("renamed"))),
         (503, {"reason": "storage_unavailable"}),
     )

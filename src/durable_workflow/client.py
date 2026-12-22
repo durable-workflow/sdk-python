@@ -6702,12 +6702,12 @@ class Client:
             raise ValueError(
                 f"{operation} wait_timeout_seconds must be a positive integer, not {wait_timeout_seconds!r}"
             )
-        await self._require_update_outcome_reads(operation)
         path = f"/workflows/{_path_segment(workflow_id)}/updates/{_path_segment(update_id)}"
         clock = asyncio.get_running_loop().time
         started = clock()
 
         async def read() -> Any:
+            await self._require_update_outcome_reads(operation)
             query: dict[str, Any] = {}
             timeout = None
             if wait_for == "completed":

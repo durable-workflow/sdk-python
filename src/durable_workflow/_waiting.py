@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .errors import ServerError, connection_problem
+from .errors import RuntimeDiscoveryUnavailable, ServerError, connection_problem
 
 log = logging.getLogger("durable_workflow.client")
 
@@ -114,7 +114,7 @@ class WaitingRun:
         return await self._client._request("GET", path, context=context, timeout=_REQUEST_TIMEOUT_SECONDS, retry=False)
 
 
-def _unanswered(error: Exception) -> bool:
+def _unanswered(error: BaseException | None) -> bool:
     """Whether the Server didn't answer, or answered that it can't right now."""
     if isinstance(error, ServerError):
         return error.status in _UNANSWERED_STATUSES
@@ -138,8 +138,8 @@ class WaitingReads:
         while True:
             try:
                 value = await read()
-            except (httpx.TransportError, ServerError) as error:
-                if not _unanswered(error):
+            except (httpx.TransportError, ServerError, RuntimeDiscoveryUnavailable) as error:
+                if not _unanswered(error.cause if isinstance(error, RuntimeDiscoveryUnavailable) else error):
                     self._answered = loop.time()
                     raise
                 problem = connection_problem(error, getattr(self._client, "base_url", None)) or str(error)
