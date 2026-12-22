@@ -44,5 +44,6 @@ def on_page_content(html: str, page: Any, **_: Any) -> str:
     box = '<code id="dw-example-code"></code>'
     if html.count(box) != 1:
         raise ValueError("The start page needs one empty code box for the example")
-    code = render(excerpt(EXAMPLE.read_text(encoding="utf-8")))
-    return html.replace(box, box.replace("></", f">{code}</"))
+    code = excerpt(EXAMPLE.read_text(encoding="utf-8"))
+    # The theme's copy button would add an empty line after every line without data-copy.
+    return html.replace(box, f'<code id="dw-example-code" data-copy="{escape(code)}">{render(code)}</code>')
