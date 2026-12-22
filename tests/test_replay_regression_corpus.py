@@ -745,6 +745,20 @@ class LostWorkerReason:
         raise AssertionError("the recorded activity failed")
 
 
+@workflow.defn(name="tests.replay.charge-again-after-a-lost-worker")
+class ChargeAgainAfterALostWorker:
+    """A worker stopped and lost the activity's result; the workflow runs it again (.github#933)."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            return (yield ctx.schedule_activity("charge", []))
+        except ActivityFailed as failure:
+            if failure.lease_loss_reason() != "worker_deregistered":
+                raise
+        return (yield ctx.schedule_activity("charge", []))
+
+
+WORKFLOW_TYPES["tests.replay.charge-again-after-a-lost-worker"] = ChargeAgainAfterALostWorker
 WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow

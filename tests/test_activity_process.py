@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -285,6 +286,35 @@ def test_readiness_timeout_must_be_a_positive_finite_number(value: Any) -> None:
 
 def test_default_readiness_timeout_allows_a_busy_host() -> None:
     assert DEFAULT_SPAWN_READINESS_TIMEOUT == 30.0
+
+
+def test_a_process_that_reruns_the_script_ends_with_the_missing_line(tmp_path: Path) -> None:
+    script = tmp_path / "unguarded.py"
+    script.write_text(textwrap.dedent("""
+        import asyncio
+        import multiprocessing
+
+        from durable_workflow import Client, Worker
+
+
+        async def main():
+            async with Client("http://127.0.0.1:9") as client:
+                worker = Worker(client, task_queue="q", workflows=[], activities=[])
+                running = asyncio.create_task(worker.run())
+                await asyncio.sleep(3600)
+
+
+        if multiprocessing.current_process().name == "MainProcess":
+            child = multiprocessing.get_context("spawn").Process(target=int)
+            child.start()
+            child.join()
+            print("exit code", child.exitcode)
+        else:
+            asyncio.run(main())
+    """))
+    run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
+    assert run.stderr.count('Start your program under `if __name__ == "__main__":`') == 1
+    assert "exit code 1" in run.stdout
 
 
 async def test_missed_spawn_readiness_stops_the_callback_and_names_the_setting(tmp_path: Path) -> None:

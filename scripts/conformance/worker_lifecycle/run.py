@@ -36,8 +36,8 @@ VALIDATOR = "conformance/lifecycle/check_receipts.py"
 # release (scripts/release/cross_release_replay/README.md, "After publication");
 # tests/test_worker_lifecycle_qualification.py refuses a release prep that
 # leaves it behind.
-SDK = {"name": "durable-workflow", "version": "2.57.2",
-       "sha256": "36951c5b2e71441c238c59c2a4e028ba6898c1d4809afe07ccc2dffcd13a92e7"}
+SDK = {"name": "durable-workflow", "version": "2.58.0",
+       "sha256": "c1d9d23a336c6ab83bc3683719e9f4aabb74ec68af6c21408615b01c6cf02dfa"}
 NATIVE_INDEX = "fed9099ad2d2afb8c91ba89d6915397df998f946259d12d254dcc7e2c92ee39f"
 RUNTIME = {"name": "ghcr.io/durable-workflow/server", "version": "3.58.0", "sha256": NATIVE_INDEX}
 NATIVE_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{NATIVE_INDEX}"

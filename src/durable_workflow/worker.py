@@ -84,6 +84,7 @@ from ._activity_process import (
     CallbackProcessLost,
     CallbackSpawnTimeout,
     SupervisedCallback,
+    refuse_in_starting_process,
     validate_spawn_readiness_timeout,
 )
 from ._cancellation_scope import CancellationScopeCapability
@@ -521,6 +522,11 @@ _UPSTREAM_UNAVAILABLE_STATUSES = (500, 502, 503, 504)
 _RETRY_AFTER_MAX_SECONDS = 60.0
 # Retry bound for an activity outcome whose lease end is unknown.
 _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS = 60.0
+# How long a stopping worker still sends the report of a finished activity, even
+# if its shutdown time is over, and how long one request may stay unanswered
+# (durable-workflow/.github#933).
+_REPORT_GRACE_SECONDS = 5.0
+_STOPPING_REQUEST_SECONDS = 10.0
 # The claimed activity task this dispatch publishes outcomes for.
 _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "durable_workflow_activity_claim", default=None,
@@ -2096,6 +2102,11 @@ class Worker:
         self._act_semaphore = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._shutdown_timeout = shutdown_timeout
         self._in_flight: set[asyncio.Task[Any]] = set()
+        # What a stopping worker names: running activities, and finished ones
+        # whose outcome the Server has not taken.
+        self._running_activities: dict[str, str] = {}
+        self._pending_reports: dict[str, tuple[float, str]] = {}
+        self._undelivered_reports: list[str] = []
         self._task_fault_backoff = _WorkflowTaskFaultBackoff()
         self._poller_tasks: set[asyncio.Task[Any]] = set()
         self._activity_poller: asyncio.Task[Any] | None = None
@@ -5482,7 +5493,8 @@ class Worker:
         policy_refreshed = False
         while True:
             try:
-                await publish()
+                await self._publish_activity_outcome(attempt_id, started, publish)
+                self._pending_reports.pop(attempt_id, None)
                 return
             except Exception as error:
                 if _payload_too_large(error) and not policy_refreshed:
@@ -5502,17 +5514,20 @@ class Worker:
                 if outcome == "completed" and _committed_own_activity_completion(
                     error, task_id, attempt_id, self.worker_id,
                 ):
+                    self._pending_reports.pop(attempt_id, None)
                     log.info("activity task %s: the Server had already committed this worker's completion "
                              "(resend answered 409 stale_attempt)", task_id)
                     return
                 if _closed_activity_attempt(error, attempt_id):
                     # Not provably this worker's outcome: report the closed attempt as it is.
+                    self._pending_reports.pop(attempt_id, None)
                     if attempt_id in self._returned_remote_callbacks:
                         self._returned_remote_callbacks[attempt_id] = True
                     log.warning("activity task %s %s outcome resend found the attempt already closed: %s",
                                 task_id, outcome, _poll_error_summary(error))
                     raise
                 if not _outlasted_by_the_lease(error):
+                    self._pending_reports.pop(attempt_id, None)
                     raise
                 failures += 1
                 delay = _transient_backoff(failures, error)
@@ -5528,6 +5543,55 @@ class Worker:
                 log.warning("activity task %s %s outcome failed transiently (%s); retrying in %.2f s",
                             task_id, outcome, summary, delay)
                 await self._sleep_before_retry(delay)
+
+    async def _publish_activity_outcome(self, attempt_id: str, started: float,
+                                        publish: Callable[[], Awaitable[Any]]) -> None:
+        """Send one report. A stopping worker gives a finished activity time for it."""
+        _, failure = self._pending_reports.get(attempt_id, (started, "the Server did not answer"))
+        self._pending_reports[attempt_id] = (started, failure)
+        request = asyncio.ensure_future(publish())
+        stopping = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({request, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if not request.done():
+                await asyncio.wait({request}, timeout=_STOPPING_REQUEST_SECONDS)
+            if not request.done():
+                raise httpx.ReadTimeout("the Server did not answer while the worker stops")
+            request.result()
+        except Exception as error:
+            silent = isinstance(error, httpx.TimeoutException)
+            self._pending_reports[attempt_id] = (
+                started, "the Server did not answer" if silent else _poll_error_summary(error))
+            raise
+        finally:
+            for waiting in (request, stopping):
+                if not waiting.done():
+                    waiting.cancel()
+            await asyncio.gather(request, stopping, return_exceptions=True)
+
+    def _report_grace(self) -> float:
+        """Seconds that a stopping worker still waits for the reports of finished activities."""
+        now = time.monotonic()
+        ends = [started + _REPORT_GRACE_SECONDS for started, _ in self._pending_reports.values()]
+        return max(ends, default=now) - now
+
+    def _name_activities_after_drain(self) -> None:
+        for attempt_id, activity in self._running_activities.items():
+            if attempt_id not in self._pending_reports:
+                log.warning("the shutdown time is over and %s still runs; it is stopped, and it runs again if its "
+                            "retry policy allows it", activity)
+
+    def _undelivered(self, attempt_id: str, activity: str) -> None:
+        _, failure = self._pending_reports.pop(attempt_id)
+        message = (f"the worker stopped before the Server took the outcome of {activity}: {failure}. The activity has "
+                   "finished, and it runs again if its retry policy allows it")
+        log.error("%s", message)
+        self._undelivered_reports.append(message)
+
+    def _raise_undelivered(self, cause: Exception | None) -> None:
+        """A lost outcome matters more than what else went wrong while the worker stopped."""
+        if self._undelivered_reports:
+            raise RuntimeError("; ".join(self._undelivered_reports)) from cause
 
     async def _rediscover_cluster_info(self, context: str, window: Callable[[], float | None] | None) -> None:
         """Read cluster info again, raising the discovery error if retries end."""
@@ -6501,11 +6565,19 @@ class Worker:
         task_start = time.perf_counter()
         outcome = "error"
         self._activity_inflight += 1
+        attempt_id = str(task.get("activity_attempt_id") or task.get("attempt_id", ""))
+        activity = (f"activity {task.get('activity_type')} (workflow {task.get('workflow_id')}, "
+                    f"attempt {task.get('attempt_number')}, task {task.get('task_id')})")
+        self._running_activities[attempt_id] = activity
         try:
             outcome = await self._run_activity_task(task)
         except Exception:
             log.exception("unhandled error in activity task execution")
         finally:
+            self._running_activities.pop(attempt_id, None)
+            if attempt_id in self._pending_reports and self._stop.is_set():
+                self._undelivered(attempt_id, activity)
+            self._pending_reports.pop(attempt_id, None)
             self._activity_inflight = max(0, self._activity_inflight - 1)
             self._record_task_metrics("activity", outcome, time.perf_counter() - task_start)
             self._act_semaphore.release()
@@ -7563,6 +7635,7 @@ class Worker:
         self._activity_spawn_timeout = validate_spawn_readiness_timeout(value)
 
     def _begin_run(self) -> None:
+        refuse_in_starting_process()
         if self._run_started:
             raise RuntimeError("worker is already running or has already run: create a new Worker")
         if self._stop.is_set():
@@ -7717,6 +7790,11 @@ class Worker:
     async def _shutdown_and_record_status(self) -> None:
         try:
             await self._shutdown()
+            self._raise_undelivered(None)
+        except Exception as error:
+            self._status.failed("shutdown")
+            self._raise_undelivered(error)
+            raise
         except BaseException:
             self._status.failed("shutdown")
             raise
@@ -7764,13 +7842,21 @@ class Worker:
                 in_flight,
                 timeout=self._remaining_shutdown_time(deadline),
             )
+            if pending and self._pending_reports:
+                while pending and (grace := self._report_grace()) > 0:
+                    await asyncio.wait(pending, timeout=grace, return_when=asyncio.FIRST_COMPLETED)
+                    pending = {task for task in pending if not task.done()}
+                # The Server still has to learn that this worker ends.
+                deadline = max(deadline, asyncio.get_running_loop().time() + _REPORT_GRACE_SECONDS)
             if pending:
+                self._name_activities_after_drain()
                 self._local_activity_shutdown.set()
             for t in pending:
                 t.cancel()
             if pending:
                 log.warning("cancelled %d task(s) after shutdown timeout", len(pending))
-                await asyncio.sleep(0)
+                # A cancelled request needs a moment to close.
+                await asyncio.wait(pending, timeout=1.0)
             still_running = {task for task in pending if not task.done()}
             if still_running and (self._remote_activity_processes or self._prepared_local_activity_processes):
                 # Application drain has ended. Allow bounded process reaping and
