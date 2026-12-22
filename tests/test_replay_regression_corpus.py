@@ -731,6 +731,21 @@ class ObserveFailureCauses:
 
 
 WORKFLOW_TYPES["conformance.failure.causes.workflow"] = ObserveFailureCauses
+
+
+@workflow.defn(name="tests.replay.lost-worker-reason")
+class LostWorkerReason:
+    """Returns why the activity lost its worker (durable-workflow/server#2114)."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            yield ctx.schedule_activity("charge", [])
+        except ActivityFailed as failure:
+            return failure.lease_loss_reason()
+        raise AssertionError("the recorded activity failed")
+
+
+WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow

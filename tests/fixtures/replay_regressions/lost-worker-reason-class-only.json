@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "lost-worker-reason-class-only",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.replay.lost-worker-reason",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "charge"
+      }
+    },
+    {
+      "event_type": "ActivityFailed",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "charge",
+        "activity_execution_id": "activity-1",
+        "failure_category": "internal",
+        "non_retryable": false,
+        "message": "Activity charge lost its original task lease before the attempt settled.",
+        "exception_class": "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "lease_expired"
+  }
+}

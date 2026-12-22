@@ -2612,7 +2612,8 @@ overlap. A claim that never started running is released directly.
 In workflow code, `ActivityFailed.lease_loss_reason()` tells these outcomes
 apart. It returns `"worker_lost"` for a released claim, `"lease_expired"` or
 `"worker_deregistered"` when the Server settled the lease, and `None` for any
-other failure.
+other failure. The last two come from the `failure_reason` that the Server
+records with the failure. Code that an activity runs can't set it.
 
 ### Acknowledged heartbeat checkpoints
 

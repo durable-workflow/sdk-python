@@ -28,6 +28,13 @@ before.
 - `Worker(..., changed_arguments="warn")` logs such a step of a running workflow,
   and `"block"` holds the run. The default is `"off"`.
 
+### Changed
+
+- `ActivityFailed.lease_loss_reason()` recognizes a lost worker by the
+  `failure_reason` that the Server records, no longer by the name of an exception
+  class. A history that has only the class name is still recognized
+  ([server#2114](https://github.com/durable-workflow/server/issues/2114)).
+
 ## [2.58.0]
 
 **A forgotten `yield` is now an error with its line, and a worker finishes its
