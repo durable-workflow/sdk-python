@@ -115,8 +115,8 @@ Three different timers apply. Keep them distinct:
 - `Worker(shutdown_timeout=...)` is how long `stop()` drains in-flight work
   before cancelling it and removing the registration.
 - The orchestrator's stop grace (`terminationGracePeriodSeconds`) is how long
-  the process may run after SIGTERM before it is killed. Make it longer than
-  `shutdown_timeout`, plus time for deregistration.
+  the process may run after SIGTERM before it is killed. Make it at least 15
+  seconds longer than `shutdown_timeout`, for the last reports and deregistration.
 - Handler termination is separate again. Cancelling an await cannot stop a
   running synchronous activity thread; if one is still running at the
   deadline, `stop()` raises and the status becomes `failed:shutdown`.

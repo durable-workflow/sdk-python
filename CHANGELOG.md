@@ -8,16 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.59.0]
 
-**A script without `if __name__ == "__main__":` no longer hangs silently.** An
-activity with `cooperative_cancellation` runs in a process of its own, and that
-process runs your script again from the top.
+**A worker that stops no longer loses the result of a finished activity without
+saying so.**
 
-- **Who is affected:** scripts that start their worker without that line and have
-  such an activity, in every release that supports the option.
-- **How to recognize it:** the activity never runs, and nothing says why.
-- **What to do:** start your program under `if __name__ == "__main__":`, for example
-  `if __name__ == "__main__": asyncio.run(main())`. This release shows that line in
-  the error.
+- **Who is affected:** every release, when a worker is stopped while the Server is
+  slow, away or under storage pressure.
+- **How to recognize it:** the activity finished, but its history says
+  `ActivityFailed` with the reason `worker_deregistered` or `lease_expired`. The
+  worker's log says only `cancelled 1 task(s) after shutdown timeout`.
+- **What to do:** upgrade the workers. An affected activity ran again if its retry
+  policy allowed it. If not, check whether its work is done before you start a new
+  run.
+
+**An activity can't hang silently any more because the script lacks
+`if __name__ == "__main__":`.** This affects only workers with
+`capabilities=["cooperative_cancellation"]`. They run each activity in a process of
+its own, and that process runs your script again from the top. The activity never
+ran, and the log didn't mention the script. Start your program with
+`if __name__ == "__main__": asyncio.run(main())`. The worker now prints that line at
+once.
 
 **Replay tests now find a step whose arguments changed.** After a field of a
 workflow's input is renamed, an open run reads the field as empty and gives its
@@ -50,6 +59,12 @@ before.
 
 ### Fixed
 
+- A stopping worker repeats the report of a finished activity until its shutdown
+  time ends, and for at least 5 seconds. A request without an answer is repeated
+  after 10 seconds. If the Server never takes the report, `run()` and `stop()` log and
+  raise an error that names the activity, its workflow and the last failure. A
+  warning names an activity that is still running when the shutdown time ends
+  ([.github#933](https://github.com/durable-workflow/.github/issues/933)).
 - An activity never ran if its worker had `capabilities=["cooperative_cancellation"]`
   and the script started it without `if __name__ == "__main__":`. The activity's
   process ran the script again and started a second worker. That process now ends at

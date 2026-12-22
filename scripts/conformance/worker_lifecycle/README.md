@@ -111,17 +111,17 @@ The SDK keeps its defaults and renews within the lease.
 The validator accepts the budgets the runner declares. A source candidate's
 receipt cites its own revision for the same values. Each one is a default of
 the published SDK, which was built from source commit
-[`88648cd`](https://github.com/durable-workflow/sdk-python/tree/88648cd02059ac9541fc973e30bb9a6f9f8f32bc).
+[`a386e49`](https://github.com/durable-workflow/sdk-python/tree/a386e49a89a7b0fbfda8b9da9e2e66436cb14a9b).
 The receipt's `run.budgets` repeats these citations, and
 `tests/test_worker_lifecycle_qualification.py` fails if the SDK source stops
 matching them.
 
 | Budget | Value | Source |
 | --- | --- | --- |
-| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/88648cd02059ac9541fc973e30bb9a6f9f8f32bc/src/durable_workflow/worker.py#L1943). This equals the fixture's `exit_limit_ms`. |
-| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/88648cd02059ac9541fc973e30bb9a6f9f8f32bc/src/durable_workflow/worker.py#L5047-L5050) checks the remote claim every 1.0 s. |
-| `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/88648cd02059ac9541fc973e30bb9a6f9f8f32bc/src/durable_workflow/client.py#L8927-L8930) bounds each observation at 5.0 s. |
-| `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/88648cd02059ac9541fc973e30bb9a6f9f8f32bc/src/durable_workflow/_activity_process.py#L391-L401) waits 5.0 s for the stopped callback. |
+| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/a386e49a89a7b0fbfda8b9da9e2e66436cb14a9b/src/durable_workflow/worker.py#L1943). This equals the fixture's `exit_limit_ms`. |
+| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/a386e49a89a7b0fbfda8b9da9e2e66436cb14a9b/src/durable_workflow/worker.py#L5047-L5050) checks the remote claim every 1.0 s. |
+| `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/a386e49a89a7b0fbfda8b9da9e2e66436cb14a9b/src/durable_workflow/client.py#L8927-L8930) bounds each observation at 5.0 s. |
+| `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/a386e49a89a7b0fbfda8b9da9e2e66436cb14a9b/src/durable_workflow/_activity_process.py#L391-L401) waits 5.0 s for the stopped callback. |
 
 The cancellation cell's callback-stop limit is their sum, 11,000 ms, from
 canonical delivery. Request acceptance to delivery is recorded in the same

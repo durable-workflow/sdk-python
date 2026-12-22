@@ -419,7 +419,9 @@ operator attention rather than continuing as though the worker stopped cleanly.
 A long-running process only needs `await worker.run()`. SIGTERM, which `docker
 stop`, systemd and Kubernetes send, and Ctrl+C then do what `stop()` does: the
 worker takes no new tasks, finishes the running ones for up to
-`shutdown_timeout` seconds (30 by default), and `run()` returns.
+`shutdown_timeout` seconds (30 by default), and `run()` returns. It repeats the
+report of a finished activity until that time ends, and for at least 5 seconds. If
+the Server never takes the report, `run()` raises an error that names the activity.
 
 - **A second signal** ends the process at once.
 - **Several workers** in one event loop all stop at the first signal.
