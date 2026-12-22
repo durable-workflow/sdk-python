@@ -19,7 +19,7 @@ from durable_workflow._cancellation_scope import CAPABILITY_V1_WAITS
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 
 FIXTURES = Path(__file__).parent / "fixtures"
-CORPUS = ("open", "finishing", "next-race", "next-group")
+CORPUS = ("open", "finishing", "won-late", "next-race", "next-group")
 AT_THE_NEXT_STEP = ("won", "failed")
 AFTER_AN_UPDATE = ("update", "patched")
 

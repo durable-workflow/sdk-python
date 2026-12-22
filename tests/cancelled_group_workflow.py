@@ -32,6 +32,8 @@ class CancelledGroupWorkflow:
                 yield ctx.select([step(30), timer(600)])
             elif shape == "finishing":
                 yield ctx.select([step(12), timer(600)])
+            elif shape == "won-late":
+                yield ctx.select([step(6), timer(600)])
             elif shape == "won":
                 yield ctx.select([step(1), timer(600)])
                 yield timer(300)
