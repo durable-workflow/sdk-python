@@ -170,8 +170,11 @@ ActivityLeaseAuthorityLost = ActivityWorkerLost
 #: not maintain. Recorded as ``exception_type``; it can be listed in an
 #: activity retry policy's ``non_retryable_error_types``.
 WORKER_LOST_FAILURE_TYPE = "worker_lost"
-#: Exception class the Server records when it settles a lost activity lease.
+#: Exception class in older histories for an activity attempt that lost its lease.
+#: They may lack the ``failure_reason`` that :meth:`ActivityFailed.lease_loss_reason` reads.
 ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"
+#: The reasons the Server records for a lease that it settled.
+_LEASE_LOSS_REASONS = ("lease_expired", "worker_deregistered")
 
 
 class InvalidWorkflowDefinition(DurableWorkflowError, ValueError):
@@ -1487,20 +1490,31 @@ class ActivityFailed(DurableWorkflowError):
         self.exception_payload = exception_payload
         self.activity = activity
         self.causes = causes
+        #: The class the event itself names, without the fallback to its exception.
+        self._event_exception_class = exception_class
+        #: False when the event is not an ``ActivityFailed``, such as a timeout.
+        self._from_failed_event = True
 
     def lease_loss_reason(self) -> str | None:
         """Why this attempt failed because its worker lost the claim, if it did.
 
         ``"worker_lost"`` when a worker released a claim it could not maintain
-        (failure type ``worker_lost``). For a lease the Server settled
-        (``ActivityLeaseExpiredException``), the recorded ``failure_reason``:
-        ``"lease_expired"`` or ``"worker_deregistered"``, defaulting to
-        ``"lease_expired"``. ``None`` for any other failure.
+        (failure type ``worker_lost``). For a lease the Server settled, the
+        ``failure_reason`` the Server recorded: ``"lease_expired"`` or
+        ``"worker_deregistered"``. An older history without that reason names
+        only an exception class, and the result is ``"lease_expired"``.
+        ``None`` for any other failure.
         """
         if self.exception_type == WORKER_LOST_FAILURE_TYPE:
             return WORKER_LOST_FAILURE_TYPE
-        if self.exception_class == ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS:
-            return self.failure_reason or "lease_expired"
+        if not self._from_failed_event:
+            return None
+        if self.failure_reason is not None:
+            # Only the Server writes this field. An activity can choose any
+            # exception type, so the type alone proves nothing.
+            return self.failure_reason if self.failure_reason in _LEASE_LOSS_REASONS else None
+        if self._event_exception_class == ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS:
+            return "lease_expired"
         return None
 
 

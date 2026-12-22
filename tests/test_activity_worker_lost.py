@@ -28,7 +28,10 @@ def test_deprecated_name_is_the_same_class() -> None:
     ({"exception_class": LEASE_EXPIRED}, "lease_expired"),
     ({"exception_type": "ValueError", "exception_class": "builtins.ValueError"}, None),
     ({"exception_type": "ActivityWorkerLost"}, None),
-    ({"failure_reason": "lease_expired"}, None),
+    ({"failure_reason": "lease_expired"}, "lease_expired"),
+    ({"exception_type": "activity_lease_expired", "failure_reason": "worker_deregistered"}, "worker_deregistered"),
+    ({"exception_type": "activity_lease_expired"}, None),
+    ({"exception_class": LEASE_EXPIRED, "failure_reason": "something_else"}, None),
     ({}, None),
 ])
 def test_lease_loss_reason(fields: dict[str, Any], expected: str | None) -> None:
@@ -57,3 +60,30 @@ def test_lease_loss_reason_from_recorded_worker_lost_failure() -> None:
     })
     assert failure.exception_type == "worker_lost"
     assert failure.lease_loss_reason() == "worker_lost"
+
+
+@pytest.mark.parametrize("reason", ["lease_expired", "worker_deregistered"])
+def test_lease_loss_reason_without_an_exception_class(reason: str) -> None:
+    # durable-workflow/server#2114: the Server names no PHP class.
+    failure = _activity_failed_from_payload({
+        "activity_type": "charge", "sequence": 1, "message": "Activity charge lost its original task lease.",
+        "exception_type": "activity_lease_expired", "failure_category": "internal",
+        "failure_reason": reason, "lease_owner": "worker-1",
+    })
+    assert failure.lease_loss_reason() == reason
+
+
+@pytest.mark.parametrize("payload", [
+    {"exception_type": "activity_lease_expired"},
+    {"exception_type": "Custom", "exception": {"failure_reason": "lease_expired"}},
+    {"exception_type": "Custom", "exception": {"properties": {"failure_reason": "lease_expired"}}},
+    {"exception": {"class": LEASE_EXPIRED}},
+])
+def test_an_activity_cannot_imitate_a_lost_worker(payload: dict[str, Any]) -> None:
+    assert _activity_failed_from_payload(payload).lease_loss_reason() is None
+
+
+def test_a_timeout_is_not_a_lost_worker() -> None:
+    failure = _activity_failed_from_payload(
+        {"timeout_kind": "start_to_close", "failure_reason": "lease_expired"}, event_type="ActivityTimedOut")
+    assert failure.lease_loss_reason() is None

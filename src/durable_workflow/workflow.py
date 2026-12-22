@@ -6699,7 +6699,7 @@ def _activity_failed_from_payload(payload: Mapping[str, Any], *, event_type: str
     if exception_class is None and exception is not None:
         exception_class = _optional_str(exception.get("class"))
 
-    return ActivityFailed(
+    failed = ActivityFailed(
         message or "activity failed",
         activity_type=_activity_type_from_payload(payload),
         step_sequence=(
@@ -6720,6 +6720,9 @@ def _activity_failed_from_payload(payload: Mapping[str, Any], *, event_type: str
         failure_reason=_optional_str(payload.get("failure_reason")),
         causes=_activity_failure_causes(exception_payload) if event_type == "ActivityFailed" else (),
     )
+    failed._event_exception_class = _optional_str(payload.get("exception_class"))
+    failed._from_failed_event = event_type == "ActivityFailed"
+    return failed
 
 
 def _child_workflow_failed_from_payload(
