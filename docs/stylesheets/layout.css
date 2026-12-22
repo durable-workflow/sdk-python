@@ -679,9 +679,9 @@ body:has(.dw-landing) .md-content__inner {
   display: grid;
 
   padding: 0;
-  gap: 48px;
+  gap: 32px;
   align-items: center;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 580px);
 }
 
 .dw-eyebrow, .dw-tag {
@@ -692,15 +692,19 @@ body:has(.dw-landing) .md-content__inner {
   margin-bottom: 22px;
 }
 
+.dw-hero .dw-eyebrow {
+  text-transform: uppercase;
+}
+
 .dw-hero h1 {
   margin: 0;
-  font-size: 64px;
+  font-size: 60px;
   line-height: 1;
   letter-spacing: -.03em;
   max-width: none;
 }
 
-.dw-hero__copy > p:not(.dw-eyebrow, .dw-hero__facts) {
+.dw-hero__copy > p:not(.dw-eyebrow) {
   color: var(--dw-ink-2);
   font-size: 19px;
   line-height: 1.55;
@@ -721,6 +725,7 @@ body:has(.dw-landing) .md-content__inner {
 
 .dw-button {
   display: inline-flex;
+  gap: 6px;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--dw-line);
@@ -754,59 +759,6 @@ body:has(.dw-landing) .md-content__inner {
   text-decoration: none;
 
   padding: 10px 8px;
-}
-
-.dw-hero__facts {
-  display: flex;
-  flex-wrap: wrap;
-
-  font: 400 13px var(--dw-font-mono);
-  color: var(--dw-muted);
-  margin-top: 22px;
-  gap: 8px 20px;
-}
-
-.dw-hero__facts span::before {
-  display: none;
-}
-
-.dw-install-card {
-  align-self: center;
-  min-width: 0;
-  background: var(--dw-code-background);
-  color: var(--dw-code-foreground);
-
-  border: none;
-  border-radius: 8px;
-  box-shadow: none;
-  padding: 0;
-  overflow: hidden;
-}
-
-.dw-install-card h2 {
-  display: none;
-}
-
-.dw-install-card > p:not(.dw-install-card__links) {
-  padding: 0 16px 18px;
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--dw-code-muted);
-}
-
-.dw-install-card__links {
-  display: flex;
-  justify-content: space-between;
-
-  padding: 14px 16px;
-  margin: 0;
-  border-top: 1px solid #26302c;
-  font-size: 13px;
-  gap: 20px;
-}
-
-.dw-install-card__links a {
-  color: #5fe0a6;
 }
 
 .dw-section {
@@ -964,9 +916,43 @@ body:has(.dw-landing) .md-content__inner {
   font: 400 12px var(--dw-font-mono);
 }
 
-.dw-install-card .highlight::before {
-  content: "INSTALL";
-  letter-spacing: .08em;
+.dw-example {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.dw-example .highlight {
+  margin: 0;
+}
+
+.dw-landing .dw-example__code::before {
+  content: "order.py";
+}
+
+.dw-landing .dw-example__install .highlight::before {
+  content: "Install";
+}
+
+.dw-landing .dw-example .highlight pre code {
+  font-variant-ligatures: none;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.dw-code-line {
+  display: block;
+  padding-left: calc((var(--indent) + 4) * 1ch);
+  text-indent: calc((var(--indent) + 4) * -1ch);
+}
+
+.dw-code-comment {
+  color: var(--dw-code-muted);
+}
+
+.dw-code-string {
+  color: #9fd8b4;
 }
 
 .dw-quickstart-code .highlight::before {
@@ -1067,8 +1053,7 @@ body:has(.dw-landing) .md-content__inner {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .dw-hero {
-    grid-template-columns: minmax(0, 1fr) minmax(300px, .8fr);
-    gap: 32px;
+    grid-template-columns: minmax(0, 1fr);
   }
   .dw-hero h1 {
     font-size: 56px;
@@ -1105,25 +1090,22 @@ body:has(.dw-landing) .md-content__inner {
     padding: 48px 0 64px;
     gap: 56px;
   }
-  .dw-hero {
-    grid-template-columns: 1fr;
-    gap: 32px;
-  }
   .dw-hero h1 {
     font-size: clamp(40px, 10.7vw, 56px);
     max-width: 12ch;
   }
-  .dw-hero__copy > p:not(.dw-eyebrow, .dw-hero__facts) {
+  .dw-hero__copy > p:not(.dw-eyebrow) {
     font-size: 18px;
   }
   .dw-hero__actions {
     align-items: stretch;
   }
+  .dw-landing .dw-example .highlight pre code {
+    font-size: 11px;
+    padding: 14px 12px;
+  }
   .dw-hero__actions .dw-button, .dw-hero__actions .dw-text-link {
     width: auto;
-  }
-  .dw-install-card {
-    width: 100%;
   }
   .dw-role-grid {
     grid-template-columns: 1fr;
@@ -1199,16 +1181,6 @@ body:has(.dw-landing) .md-content__inner {
   background: #242a43;
 }
 
-.dw-install-card .highlight {
-  border: 0;
-  border-radius: 0;
-  margin: 0;
-}
-
-.dw-install-card .highlight pre code {
-  font-size: 15px;
-}
-
 .dw-landing button[data-clipboard-target]::after {
   content: "Copy";
   display: block;
@@ -1247,7 +1219,7 @@ body:has(.dw-landing) .md-content__inner {
 }
 .dw-landing .md-code__nav {
   position: absolute;
-  top: 8px;
+  top: 0;
   right: 8px;
 }
 .dw-landing button[data-clipboard-target] {

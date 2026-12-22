@@ -13,6 +13,8 @@ on:
       - 'scripts/check-docs-analytics.py'
       - 'scripts/check-docs-layout.py'
       - 'scripts/prepare_portal.py'
+      - 'scripts/portal_example.py'
+      - 'examples/order.py'
       - 'scripts/docstring_cross_references.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
