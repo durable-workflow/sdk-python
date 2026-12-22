@@ -171,18 +171,15 @@ def verify_stable_project_json(
 
 
 def documented_install_command(source: SourceMetadata) -> str:
-    section = re.search(r"(?ms)^## Install\s*$\n(?P<body>.*?)(?=^##\s|\Z)", source.readme)
+    section = re.search(r"(?ms)^## Run your first workflow\s*$\n(?P<body>.*?)(?=^##\s|\Z)", source.readme)
     if section is None:
-        raise ProjectSurfaceError("README has no Install section")
-    block = re.search(r"(?ms)^```(?:bash|shell)\s*$\n(?P<code>.*?)^```\s*$", section.group("body"))
-    if block is None:
-        raise ProjectSurfaceError("README Install section has no shell command")
-    commands = [line.strip() for line in block.group("code").splitlines() if line.strip()]
-    if not commands:
-        raise ProjectSurfaceError("README Install section has an empty shell block")
-    command = commands[0]
-    if shlex.split(command) != shlex.split(SUPPORTED_INSTALL_COMMAND):
-        raise ProjectSurfaceError("README first install command must use the supported stable package command")
+        raise ProjectSurfaceError('README has no "Run your first workflow" section')
+    blocks = re.findall(r"(?ms)^```(?:bash|sh|shell)\s*$\n(.*?)^```\s*$", section.group("body"))
+    installs = [line.strip() for block in blocks for line in block.splitlines() if "pip install" in line]
+    if not installs:
+        raise ProjectSurfaceError("README's first workflow has no pip install command")
+    if any(shlex.split(command) != shlex.split(SUPPORTED_INSTALL_COMMAND) for command in installs):
+        raise ProjectSurfaceError("README's first workflow must use the supported stable package command")
     return SUPPORTED_INSTALL_COMMAND
 
 
