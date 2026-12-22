@@ -29,6 +29,7 @@ from durable_workflow.errors import (
     DurableWorkflowError,
     NonDeterministicReplayError,
     PayloadTypeMismatch,
+    ServerError,
     UnsupportedSdkBehaviorFlag,
     WorkflowCancelled,
     WorkflowPayloadDecodeError,
@@ -985,6 +986,25 @@ class CompletionSizeFanOutWorkflow:
         yield [ctx.schedule_activity("act", ["x" * argument_bytes]) for _ in range(activities)]
 
 
+def _execute_refused_workflow_task_request(inputs: Any) -> list[dict[str, Any]]:
+    """Refuse to open the workflow's scope, and return what the worker reports."""
+    from tests.test_scope_requests_of_a_workflow_task import ScopeAfterASideEffect, scope_worker, side_effect, task
+
+    assert isinstance(inputs, list) and len(inputs) == 1 and isinstance(inputs[0], dict)
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    client.open_cancellation_scope_on_claim.side_effect = ServerError(inputs[0]["status"], inputs[0]["refusal"])
+    asyncio.run(worker._run_workflow_task(
+        task([{"event_type": "WorkflowStarted", "payload": {}, "sequence": 1}, side_effect()]),
+    ))
+    client.open_cancellation_scope_on_claim.assert_awaited_once()
+    client.complete_workflow_task.assert_not_awaited()
+    return [
+        {"type": "workflow_task_failure", "failure_type": call.kwargs["failure_type"],
+         "failure_reason": call.kwargs.get("failure_reason")}
+        for call in client.fail_workflow_task.await_args_list
+    ]
+
+
 def _execute_completion_size_limit(inputs: Any) -> list[dict[str, Any]]:
     """Answer a fan-out completion with Server 3.6.0's typed 413, or with the
     Server's history-transaction budget refusal (409), (.github#228) and report
@@ -1079,6 +1099,11 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         return commands
     if workflow_type == "sdk.completion-size-limit":
         commands = _execute_completion_size_limit(workflow.get("input"))
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
+    if workflow_type == "sdk.refused-workflow-task-request":
+        commands = _execute_refused_workflow_task_request(workflow.get("input"))
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
