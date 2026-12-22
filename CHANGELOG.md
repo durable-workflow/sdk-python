@@ -6,6 +6,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.59.0]
+
+**A script without `if __name__ == "__main__":` no longer hangs silently.** An
+activity with `cooperative_cancellation` runs in a process of its own, and that
+process runs your script again from the top.
+
+- **Who is affected:** scripts that start their worker without that line and have
+  such an activity, in every release that supports the option.
+- **How to recognize it:** the activity never runs, and nothing says why.
+- **What to do:** start your program under `if __name__ == "__main__":`, for example
+  `if __name__ == "__main__": asyncio.run(main())`. This release shows that line in
+  the error.
+
 **Replay tests now find a step whose arguments changed.** After a field of a
 workflow's input is renamed, an open run reads the field as empty and gives its
 next activity an empty value. No replay test noticed.
