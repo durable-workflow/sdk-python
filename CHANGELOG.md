@@ -14,10 +14,9 @@ the run stays open and stops moving.
 **Who is affected:** every release that can open a cancellation scope, 2.50.0 to
 2.56.3. A run stops when
 
-1. a side effect, `patched()`, `get_version()`, a memo, a search attribute or a
-   signal to another workflow comes directly before the scope, with no activity,
-   timer or child workflow between them. No error is needed for this: it happens
-   on every such run
+1. a side effect, `patched()`, `get_version()`, a memo or a search attribute
+   comes directly before the scope, with no activity, timer or child workflow
+   between them. Nothing has to go wrong for this: it happens on every such run
    ([sdk-python#638](https://github.com/durable-workflow/sdk-python/issues/638));
 2. its scope is cancelled while the workflow waits at a `select()`, just before
    it reaches a `select()` or a group, or after a group in the scope has failed
