@@ -4,6 +4,30 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.57.1]
+
+**The first start is easier.** The README's first workflow starts a Server with
+one Docker command, runs as written and works on every further run. Workers and
+clients say what they are doing and what went wrong. Nothing changes for running
+workflows.
+
+### Changed
+
+- A worker says that it started, with its task queue, workflows and activities.
+  The line goes to the log at the level INFO, and to standard error when the
+  application doesn't configure logging.
+- The log line of a failed activity names the activity and the attempt.
+- An error says what to do when the Server can't be reached, when the token is
+  missing or wrong, and when the workflow ID is already used.
+- `Worker.run_until()` says in its timeout error when the worker doesn't run the
+  workflow's type.
+
+### Fixed
+
+- Starting an activity survives a slow Server. The worker gave up after two tries
+  of 3 seconds, and the attempt was lost although the activity never ran. It now
+  waits 10 seconds per try and repeats the request until the reservation ends.
+
 ## [2.57.0]
 
 **A step that the worker can't run is no longer an error in your workflow.** This

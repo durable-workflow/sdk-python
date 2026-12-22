@@ -11,39 +11,55 @@ Build durable Python workflows and activities against a
 the same language-neutral runtime protocol as the first-party Go, PHP, Rust
 and TypeScript SDKs.
 
-## Install
+## Run your first workflow
 
-```bash
+You need Docker, and Python 3.10 or later.
+
+Start a Server on your machine. Clients and workers identify themselves with its
+token, here `dev-token`.
+
+```sh
+docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true durableworkflow/server:3
+until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
+```
+
+Create a project with the SDK.
+
+```sh
+mkdir hello-workflow && cd hello-workflow
+python3 -m venv .venv && . .venv/bin/activate
 pip install durable-workflow
 ```
 
-Python 3.10 or newer is required.
-
-## Quickstart
+Save this program as `hello.py`. It is a worker, which runs your workflow and its
+activity, and a client, which starts a run and waits for the result.
 
 ```python
 import asyncio
 from uuid import uuid4
 
-from durable_workflow import Client, Worker, workflow, activity
+from durable_workflow import Client, Worker, activity, workflow
 
+
+# An activity does the work that can fail: it calls APIs, databases and so on.
 @activity.defn(name="greet")
 def greet(name: str) -> str:
     return f"hello, {name}"
 
+
+# A workflow yields activities. The Server records every result, so a restarted
+# worker goes on where the workflow was.
 @workflow.defn(name="greeter")
 class GreeterWorkflow:
     def run(self, ctx, name):
         result = yield ctx.schedule_activity("greet", [name])
         return result
 
+
 async def main():
     workflow_id = f"greet-{uuid4().hex}"
-    async with Client(
-        "http://server:8080",
-        token="dev-token-123",
-        namespace="default",
-    ) as client:
+    async with Client("http://localhost:8080", token="dev-token") as client:
         worker = Worker(
             client,
             task_queue="python-workers",
@@ -57,12 +73,35 @@ async def main():
             input=["world"],
         )
         await worker.run_until(workflow_id=workflow_id, timeout=30.0)
-        result = await client.get_result(handle)
-        print(result)  # "hello, world"
+        print(await client.get_result(handle))
+
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
+
+Run it.
+
+```sh
+python hello.py
+```
+
+The worker says that it started, and the last line is the result:
+
+```text
+hello, world
+```
+
+Each start is a new run, so you can run the program as often as you like. Open
+<http://localhost:8080/waterline> to see your runs and their history.
+`docker rm -f durable-workflow-server` removes the Server and its data.
+
+**Next:** [retry a failing activity, wait for a signal and call other
+workflows](https://durable-workflow.com/docs/polyglot/python/). A worker that runs
+for good calls `await worker.run()` in a process of its own. For production, use a
+[Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
+
+## Connect to your Server
 
 Pass the Server base URL to `Client`. The SDK appends its own `/api` paths.
 Use scoped runtime credentials for the client and worker processes:

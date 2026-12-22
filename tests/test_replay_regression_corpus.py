@@ -525,7 +525,18 @@ class BlankFailureWorkflow:
         raise AssertionError(message)
 
 
+@workflow.defn(name="tests.restarted.worker")
+class RestartedWorkerWorkflow:
+    """Its worker was killed during the activity and started again with the same ID."""
+
+    def run(self, ctx: WorkflowContext, order: str) -> Any:
+        charged = yield ctx.schedule_activity("repro.act", [])
+        yield ctx.sleep(1)
+        return {"order": order, "charged": charged}
+
+
 WORKFLOWS = [
+    RestartedWorkerWorkflow,
     ReorderedWorkflow,
     ChildTimeoutCleanupWorkflow,
     NativeExportTwoArguments,

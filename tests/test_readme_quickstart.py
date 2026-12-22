@@ -11,7 +11,7 @@ from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, replay
 def _readme_quickstart_code() -> str:
     readme = Path(__file__).resolve().parents[1] / "README.md"
     text = readme.read_text(encoding="utf-8")
-    match = re.search(r"## Quickstart\s+```python\n(?P<code>.*?)\n```", text, flags=re.DOTALL)
+    match = re.search(r"## Run your first workflow\n.*?```python\n(?P<code>.*?)\n```", text, flags=re.DOTALL)
     assert match is not None, "README Quickstart must contain a Python code block"
 
     return match.group("code")

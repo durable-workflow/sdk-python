@@ -124,9 +124,9 @@ for module_name in reference_modules:
 
 readme = Path(os.environ["DW_README"])
 text = readme.read_text(encoding="utf-8")
-match = re.search(r"## Quickstart\s+```python\n(?P<code>.*?)\n```", text, flags=re.DOTALL)
+match = re.search(r"## Run your first workflow\n.*?```python\n(?P<code>.*?)\n```", text, flags=re.DOTALL)
 if match is None:
-    raise AssertionError("README Quickstart must contain a Python code block")
+    raise AssertionError("README's first workflow must contain a Python code block")
 
 namespace = {"__name__": "readme_quickstart_package_smoke"}
 exec(match.group("code"), namespace)
