@@ -8,14 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.59.0]
 
-**A worker that stops no longer loses the result of a finished activity without
-saying so.**
+**A worker that stops during a short outage no longer loses the result of a finished
+activity.**
 
 - **Who is affected:** every release, when a worker is stopped while the Server is
   slow, away or under storage pressure.
 - **How to recognize it:** the activity finished, but its history says
   `ActivityFailed` with the reason `worker_deregistered` or `lease_expired`. The
-  worker's log says only `cancelled 1 task(s) after shutdown timeout`.
+  worker logged `cancelled 1 task(s) after shutdown timeout`, and neither the log nor
+  the error said that a finished result was lost.
 - **What to do:** upgrade the workers. An affected activity ran again if its retry
   policy allowed it. If not, check whether its work is done before you start a new
   run.

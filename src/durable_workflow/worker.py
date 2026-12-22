@@ -5588,6 +5588,11 @@ class Worker:
         log.error("%s", message)
         self._undelivered_reports.append(message)
 
+    def _raise_undelivered(self, cause: Exception | None) -> None:
+        """A lost outcome matters more than what else went wrong while the worker stopped."""
+        if self._undelivered_reports:
+            raise RuntimeError("; ".join(self._undelivered_reports)) from cause
+
     async def _rediscover_cluster_info(self, context: str, window: Callable[[], float | None] | None) -> None:
         """Read cluster info again, raising the discovery error if retries end."""
         failures = 0
@@ -7785,6 +7790,11 @@ class Worker:
     async def _shutdown_and_record_status(self) -> None:
         try:
             await self._shutdown()
+            self._raise_undelivered(None)
+        except Exception as error:
+            self._status.failed("shutdown")
+            self._raise_undelivered(error)
+            raise
         except BaseException:
             self._status.failed("shutdown")
             raise
@@ -7906,8 +7916,6 @@ class Worker:
         if (isinstance(payload_observers, dict)
                 and payload_observers.get(self.worker_id) == self._renew_workflow_payload_lease):
             payload_observers.pop(self.worker_id)
-        if self._undelivered_reports:
-            raise RuntimeError("; ".join(self._undelivered_reports))
 
     @staticmethod
     def _remaining_shutdown_time(deadline: float) -> float:

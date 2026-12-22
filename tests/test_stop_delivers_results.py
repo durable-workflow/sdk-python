@@ -47,11 +47,15 @@ class StoppingRuntime(FlakyRuntime):
         if path.endswith("/activity-tasks/task-1/complete"):
             self.order.append("complete")
             answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            if answer == "away":
+                raise httpx.ConnectError("connection refused", request=request)
             if answer == "silence":
                 await asyncio.sleep(3600)
             return httpx.Response(answer[0], json=answer[1])
         if "/registrations/" in path:
             self.order.append("deregister")
+            if self.answers == ["away"]:
+                raise httpx.ConnectError("connection refused", request=request)
         return await super().respond(request)
 
 
@@ -94,7 +98,7 @@ async def test_the_report_is_repeated_until_the_server_takes_it(first: Any, shut
 
 @pytest.mark.usefixtures("short")
 @pytest.mark.parametrize(("answer", "failure"), [
-    ((503, UNAVAILABLE), "backend_unavailable"), ("silence", "did not answer"),
+    ((503, UNAVAILABLE), "backend_unavailable"), ("silence", "did not answer"), ("away", "ConnectError"),
 ])
 async def test_a_result_that_the_server_never_takes_ends_the_worker_with_its_name(
     answer: Any, failure: str, caplog: pytest.LogCaptureFixture,
