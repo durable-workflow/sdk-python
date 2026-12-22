@@ -7,19 +7,26 @@ Keep a separate client for workloads that use ordinary Avro payloads.
 
 Use Python SDK 2.27.0 or later and Native Server 3.33.0 or later. The example
 uses `protected_signal_validation_v1`, advertised in Native Server's cluster
-info. Start a local [Native Server](https://github.com/durable-workflow/server#run-server)
-and install the SDK with its `protection` extra.
+info. Start a Server on your machine, unless one is already running, and install
+the SDK with its `protection` extra.
 
 ```bash
-python -m pip install 'durable-workflow[protection]==2.27.0'
+docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true durableworkflow/server:3
+until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
+```
+
+```bash
+python -m pip install 'durable-workflow[protection]'
 export SERVER_URL=http://localhost:8080
 export WORKFLOW_NAMESPACE=default
+export WORKFLOW_TOKEN=dev-token
 export WORKFLOW_PROTECTION_KEY_V1="$(python -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export WORKFLOW_PROTECTION_ACTIVE_KEY=v1
 ```
 
-Set `WORKFLOW_TOKEN` in each process to its development credential. In a
-deployment, use a worker credential for the worker and a client credential for
+Set these variables in each terminal. In a deployment, set `WORKFLOW_TOKEN` to
+the process's own token: a worker credential for the worker and a client credential for
 commands and reading results. Distribute the key ring through your secret
 store. Each key below is a base64-encoded random 32-byte value.
 
