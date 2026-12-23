@@ -65,7 +65,7 @@ One Python file holds the whole example: a workflow, its activity, a worker that
 runs both, and a client that starts a run. You need Docker, and Python 3.10 or
 later.
 
-### 1. Start Server { #start-server }
+### 1. Start a Server { #start-server }
 
 The Server runs on your machine. Clients and workers identify themselves with its
 token, here `dev-token`.
@@ -74,7 +74,7 @@ token, here `dev-token`.
 
 ```bash
 docker rm -f durable-workflow-server >/dev/null 2>&1 || true
-docker run -d --name durable-workflow-server \
+docker run -d --pull always --name durable-workflow-server \
   -p 127.0.0.1:8080:8080 \
   -v durable-workflow-quickstart:/app/database \
   -e DW_AUTH_TOKEN=dev-token \
@@ -90,11 +90,9 @@ echo "The Server is ready."
 <div class="dw-quickstart-grid" markdown="1">
 <div class="dw-quickstart-copy" markdown="1">
 
-<p class="dw-eyebrow">Step 2 of 3</p>
+### 2. Save the program { #save-greeter }
 
-### Save `hello.py` { #save-greeter }
-
-First [start Server](#start-server) and create a project with the SDK:
+Create a project with the SDK:
 
 <div id="create-project-code" markdown="1">
 
@@ -106,7 +104,7 @@ pip install durable-workflow
 
 </div>
 
-Then save this program as `hello.py` and [run it in step 3](#run-greeter). The
+Then save this program as `hello.py`. The
 worker runs your workflow and its activity. The client starts a run and waits for
 the result.
 
@@ -192,7 +190,8 @@ hello, world
 
 Each start is a new run, so you can run the program as often as you like. Open
 <http://localhost:8080/waterline> and enter `dev-token` to see your runs and their history.
-`docker rm -f durable-workflow-server` removes the Server and its data.
+This removes the Server and its data:
+`docker rm -f durable-workflow-server && docker volume rm durable-workflow-quickstart`.
 
 **Next:** [retry a failing activity, wait for a signal and call other
 workflows](https://durable-workflow.com/docs/polyglot/python/). A worker that runs
