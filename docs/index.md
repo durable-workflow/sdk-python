@@ -20,7 +20,7 @@ deploy or a three-day wait, it carries on where it stopped.
 
 <div class="dw-hero__actions">
   <a class="dw-button dw-button--primary" data-docs-destination="local-self-hosted" data-access="no-account-required" href="#first-workflow">Run your first workflow <span aria-hidden="true">→</span></a>
-  <a class="dw-button dw-button--secondary" data-docs-destination="api-reference" href="sdk-reference/">API reference</a>
+  <a class="dw-button dw-button--secondary" data-docs-destination="guides" href="#guides">Guides</a>
 </div>
 
 </div>
@@ -45,14 +45,14 @@ pip install durable-workflow
 
 ## How the pieces fit
 
-A client asks the runtime to do durable work. A worker receives tasks and
-dispatches them to your workflow and activity code.
+Your code runs in your own processes. The Server records every step and hands out
+the next one.
 
 <ul class="dw-role-grid" aria-label="SDK concepts">
-  <li><a class="dw-role-card" data-sdk-role="client" href="reference/client/" ><span class="dw-role-card__step">01</span><strong>Client</strong><span>Starts and controls workflow runs from your app.</span><span class="dw-role-card__link">Client API →</span></a></li>
-  <li><a class="dw-role-card" data-sdk-role="worker" href="reference/worker/" ><span class="dw-role-card__step">02</span><strong>Worker</strong><span>Polls a task queue and dispatches registered handlers.</span><span class="dw-role-card__link">Worker API →</span></a></li>
-  <li><a class="dw-role-card" data-sdk-role="workflow" href="reference/workflow/" ><span class="dw-role-card__step">03</span><strong>Workflow</strong><span>Describes replay-safe orchestration and durable decisions.</span><span class="dw-role-card__link">Workflow API →</span></a></li>
-  <li><a class="dw-role-card" data-sdk-role="activity" href="reference/activity/" ><span class="dw-role-card__step">04</span><strong>Activity</strong><span>Performs side effects such as API calls and database work.</span><span class="dw-role-card__link">Activity API →</span></a></li>
+  <li><a class="dw-role-card" data-sdk-role="workflow" href="guides/workflows/" ><span class="dw-role-card__step">01</span><strong>Workflow</strong><span>Says which steps to take, and in which order.</span><span class="dw-role-card__link">Write a workflow →</span></a></li>
+  <li><a class="dw-role-card" data-sdk-role="activity" href="guides/activities/" ><span class="dw-role-card__step">02</span><strong>Activity</strong><span>Does one step, such as a payment or a query. If it fails, it can run again.</span><span class="dw-role-card__link">Write an activity →</span></a></li>
+  <li><a class="dw-role-card" data-sdk-role="worker" href="guides/workers/" ><span class="dw-role-card__step">03</span><strong>Worker</strong><span>The process that runs your workflows and activities.</span><span class="dw-role-card__link">Run a worker →</span></a></li>
+  <li><a class="dw-role-card" data-sdk-role="client" href="guides/client/" ><span class="dw-role-card__step">04</span><strong>Client</strong><span>Starts workflows from your app, and asks for results.</span><span class="dw-role-card__link">Use the client →</span></a></li>
 </ul>
 
 </section>
@@ -196,45 +196,27 @@ tasks on SIGTERM and Ctrl+C. For production, use a
 
 </section>
 
-<section class="dw-section dw-runtime" id="runtime-choices" aria-labelledby="run-durable-workflow-server" markdown="1">
+<section class="dw-section dw-depth" aria-labelledby="guides" markdown="1">
 
-## Run Durable Workflow Server
-
-<div class="dw-runtime-grid">
-  <article class="dw-runtime-card dw-runtime-card--primary" data-runtime="self-hosted" data-access="no-account-required">
-    <span class="dw-tag">Available without an account</span>
-    <h3>Self-hosted Server</h3>
-    <p>Run the published Server image locally, then follow the complete Python journey above.</p>
-    <a class="dw-text-link" data-docs-destination="self-hosted-quickstart" href="#first-workflow">Start locally <span aria-hidden="true">→</span></a>
-  </article>
-</div>
-
-</section>
-
-<section class="dw-section dw-depth" aria-labelledby="continue-building" markdown="1">
-
-## Continue building
+## Guides
 
 <div class="dw-link-grid">
-  <a class="dw-link-card" data-docs-destination="sdk-guide" href="https://durable-workflow.com/docs/polyglot/python/"><strong>Python SDK guide</strong><span>Tutorials, architecture, testing, and operations.</span><span>Read the guide →</span></a>
-  <a class="dw-link-card" data-docs-destination="api-reference" href="reference/client/"><strong>Generated API reference</strong><span>Signatures, return types, exceptions, and public modules.</span><span>Browse reference →</span></a>
-  <a class="dw-link-card" data-docs-destination="pypi" href="https://pypi.org/project/durable-workflow/"><strong>PyPI package</strong><span>Release files, Python requirements, and package metadata.</span><span>Open PyPI →</span></a>
-  <a class="dw-link-card" data-docs-destination="github" href="https://github.com/durable-workflow/sdk-python"><strong>SDK source</strong><span>Examples, changelog, source, and contribution guide.</span><span>View source →</span></a>
-  <a class="dw-link-card" data-docs-destination="main-docs" href="https://durable-workflow.com/docs/introduction/"><strong>Durable Workflow docs</strong><span>Concepts, runtime choices, operations, and platform guides.</span><span>Open the docs →</span></a>
-  <a class="dw-link-card" data-docs-destination="capability-authority" href="https://durable-workflow.com/docs/capabilities/"><strong>Capability authority</strong><span>The supported SDK, runtime, protocol, and feature matrix.</span><span>Check capabilities →</span></a>
-  <a class="dw-link-card" data-docs-destination="compatibility-authority" href="https://durable-workflow.com/docs/compatibility/"><strong>Version compatibility</strong><span>Compatibility contracts and machine-owned release boundaries.</span><span>Check compatibility →</span></a>
-  <a class="dw-link-card" data-docs-destination="python-django-app" href="https://github.com/durable-workflow/sample-app/tree/main/apps/python-django"><strong>Sample App Django app</strong><span>A Django project on this SDK. Run it with <code>scripts/dev python-django</code>.</span><span>Open the app →</span></a>
+  <a class="dw-link-card" href="guides/messages/"><strong>Talk to a running workflow</strong><span>Send a signal, change something with an update, or ask with a query.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/workflows/#the-first-of-two-steps"><strong>Wait for the first of two</strong><span>For example an approval or a deadline.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/errors/"><strong>Handle errors</strong><span>Say why a step failed, and react to it in the workflow.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/testing/"><strong>Test without a Server</strong><span>Run a workflow in memory. Three days pass at once.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/workflows/#change-the-code-while-runs-are-open"><strong>Change code while runs are open</strong><span>Keep old runs on the old path.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/client/#schedules"><strong>Start on a schedule</strong><span>Every night, every hour, or once a month.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/observing/"><strong>See what happens</strong><span>Logs, metrics and traces.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="sdk-reference/"><strong>API reference</strong><span>Every class, method and option.</span><span>Read →</span></a>
 </div>
 
-</section>
-
-<section class="dw-section dw-version" aria-labelledby="versioning" markdown="1">
-
-## Versioning
-
-SDK releases follow semantic versioning and negotiate runtime
-capabilities with Server at startup. Lock the resolved Python package version
-and Server image digest in production builds.
+The guides here cover this SDK. The [Durable Workflow
+docs](https://durable-workflow.com/docs/introduction/) explain the concepts and how to run
+a Server. For a whole project, see the [Django
+app](https://github.com/durable-workflow/sample-app/tree/main/apps/python-django) in our
+Sample App. Releases are on [PyPI](https://pypi.org/project/durable-workflow/), and the
+source is on [GitHub](https://github.com/durable-workflow/sdk-python).
 
 </section>
 
