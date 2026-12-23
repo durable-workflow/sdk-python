@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   links still work and lead to the right guide
   ([#693](https://github.com/durable-workflow/sdk-python/issues/693)).
 
+### Fixed
+
+- If the Server says while the worker finishes a workflow task that it doesn't know the
+  worker, the worker logs only that it registers again. Servers from 3.76.0 on answer so.
+  The worker used to report the task as failed as well, which such a Server refuses, and
+  logged a traceback ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+
 ## [2.61.1]
 
 **A workflow that changes the value of a side effect keeps the right value.**

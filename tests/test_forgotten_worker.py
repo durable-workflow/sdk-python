@@ -38,6 +38,10 @@ class Runtime:
         self.registrations = 0
         self.refuse_registration = False
         self.answers: Counter[tuple[str, int]] = Counter()
+        # Offers a workflow task, and forgets the worker at its request that ends so.
+        self.forget_at = ""
+        self.offered = False
+        self.task_requests: list[str] = []
         runtime = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,6 +55,12 @@ class Runtime:
                     else:
                         runtime.known.add(body["worker_id"])
                         runtime.registrations += 1
+                elif "/workflow-tasks/task-1/" in path:
+                    runtime.task_requests.append(path.rsplit("/", 1)[1])
+                    if runtime.task_requests[-1] == runtime.forget_at:
+                        runtime.known.clear()
+                    if not runtime.known:
+                        status = 409  # As Servers since 3.76.0 answer.
                 elif path == "/worker/heartbeat" and body["worker_id"] not in runtime.known:
                     status = 404
                 elif path.endswith("/poll") and body["worker_id"] not in runtime.known:
@@ -67,6 +77,15 @@ class Runtime:
                     })
                 elif path == "/worker/register":
                     reply = {"registered": True, "worker_id": body["worker_id"]}
+                elif path == "/worker/workflow-tasks/poll" and runtime.forget_at and not runtime.offered:
+                    runtime.offered = True
+                    reply = {"task": {
+                        "task_id": "task-1", "workflow_id": "order-1", "run_id": "run-1",
+                        "workflow_type": "unknown" if runtime.forget_at == "fail" else "order",
+                        "workflow_task_attempt": 1, "payload_codec": "avro", "lease_owner": body["worker_id"],
+                        "next_history_page_token": "more" if runtime.forget_at == "history" else None,
+                        "history_events": [{"sequence": 1, "event_type": "WorkflowStarted", "payload": {}}],
+                    }}
                 elif path.endswith("/poll"):
                     time.sleep(0.02)
                     reply = {"task": None}
@@ -155,6 +174,32 @@ async def test_a_query_poll_leaves_the_registration_to_the_other_polls(runtime: 
         await asyncio.gather(polling, return_exceptions=True)
     assert runtime.answers["/worker/query-tasks/poll", 409] == 1
     assert runtime.registrations == 0
+
+
+@pytest.mark.parametrize("at", ["complete", "fail", "history"])
+async def test_a_worker_forgotten_during_a_workflow_task_drops_the_task(
+    runtime: Runtime, caplog: pytest.LogCaptureFixture, at: str,
+) -> None:
+    @workflow.defn(name="order")
+    class Order:
+        def run(self, ctx: workflow.WorkflowContext) -> str:
+            return "done"
+
+    runtime.forget_at = at
+    async with runtime.client() as client:
+        worker = Worker(client, task_queue="orders", workflows=[Order], shutdown_timeout=2)
+        running = asyncio.ensure_future(worker.run())
+        await until(lambda: runtime.registrations == 2)
+        polled = runtime.answers["/worker/workflow-tasks/poll", 200]
+        await until(lambda: runtime.answers["/worker/workflow-tasks/poll", 200] > polled + 2)
+        assert not running.done()
+        await worker.stop()
+        await running
+    assert runtime.registrations == 2
+    assert runtime.task_requests == [at]
+    assert caplog.text.count("registers again") == 1
+    if at != "fail":  # That task had a fault of its own, and its report was refused.
+        assert "worker_not_registered" not in caplog.text
 
 
 async def test_it_waits_longer_each_time(runtime: Runtime, monkeypatch: pytest.MonkeyPatch,

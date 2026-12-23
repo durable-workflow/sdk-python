@@ -4297,6 +4297,8 @@ class Worker:
                     payload_protection=payload_protection,
                 )
             except Exception as e:
+                if _registration_unknown(e):
+                    raise
                 log.warning("failed to complete workflow update task %s: %s", task_id, e)
                 if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
                     return None
@@ -4628,6 +4630,8 @@ class Worker:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
             return None
         except Exception as e:
+            if _registration_unknown(e):
+                raise
             if (
                 isinstance(e, ServerError)
                 and e.status == 409
@@ -6395,8 +6399,11 @@ class Worker:
             commands = await self._run_workflow_task(task)
             outcome = "completed" if commands is not None else "failed"
         except Exception as exc:
-            log.exception("unhandled error in workflow task execution")
-            await self._report_unhandled_workflow_task_error(task, exc)
+            # A Server that doesn't know this worker would refuse a report too. The
+            # next poll registers it again, and the Server sends the task again.
+            if not _registration_unknown(exc):
+                log.exception("unhandled error in workflow task execution")
+                await self._report_unhandled_workflow_task_error(task, exc)
             outcome = "failed"
         finally:
             _WORKFLOW_TASK_REPORT.reset(report_token)
