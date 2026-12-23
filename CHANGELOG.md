@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A workflow that uses a step as if it were its result failed for good, for example with
+  `TypeError: 'ScheduleActivity' object is not subscriptable`:
+
+  ```python
+  receipt = ctx.schedule_activity("charge", [order])  # `yield` is missing
+  return receipt["id"]
+  ```
+
+  Now the workflow task fails with `StepNeverYielded`, which names the step and its line, and
+  the run goes on after you correct the code. The error also says what the workflow raised
+  ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
+
 ## [2.62.0]
 
 **A workflow that forgets `yield` no longer ends as completed.**

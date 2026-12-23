@@ -7,6 +7,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._unyielded import StepNeverYielded
+from durable_workflow.errors import WorkflowCancelled
 from durable_workflow.workflow import (
     CompleteWorkflow,
     ContinueAsNew,
@@ -236,7 +237,7 @@ def test_a_run_without_any_yield_names_its_step(run: Any) -> None:
         replay(_workflow(run), STARTED, [])
     code = (_greeting if run is no_yield_in_a_helper else run).__code__
     line = code.co_firstlineno + 1
-    assert str(raised.value) == (
+    assert str(raised.value).split(". The workflow also raised")[0] == (
         f"ctx.schedule_activity('greet') was never yielded, at {__file__}:{line}. "
         "Write `yield ctx.schedule_activity('greet', ...)`: without `yield` the step doesn't run"
     )
@@ -285,3 +286,66 @@ def test_a_variable_that_something_reads_is_not_dropped() -> None:
 
     (command,) = replay(_workflow(loops), STARTED, []).commands
     assert isinstance(command, ScheduleActivity) and command.activity_type == "wave"
+
+
+def test_the_error_also_says_what_the_workflow_raised() -> None:
+    def without_yield(self: Any, ctx: WorkflowContext) -> Any:
+        receipt = ctx.schedule_activity("charge", [])
+        return receipt["id"]
+
+    with pytest.raises(StepNeverYielded, match=r"The workflow also raised: ValueError: the result is missing$"):
+        replay(_workflow(dropped_before_an_error), TIMER_FIRED, [])
+    with pytest.raises(StepNeverYielded, match=r"^ctx.schedule_activity\('charge'\).*also raised: TypeError: "):
+        replay(_workflow(without_yield), STARTED, [])
+    with pytest.raises(StepNeverYielded) as plain:
+        replay(_workflow(dropped), STARTED, [])
+    assert str(plain.value).endswith("the step doesn't run")
+
+
+def subscript(ctx: WorkflowContext) -> Any:
+    receipt = ctx.schedule_activity("charge", [])
+    ctx.schedule_activity("greet", ["Ada"]).activity_type  # noqa: B018 -- a later step of the same kind
+    return receipt["id"]  # type: ignore[index]
+
+
+def attribute(ctx: WorkflowContext) -> Any:
+    receipt: Any = ctx.schedule_activity("charge", [])
+    return receipt.total
+
+
+def add(ctx: WorkflowContext) -> Any:
+    return ctx.schedule_activity("charge", []) + 1  # type: ignore[operator]
+
+
+def iterate(ctx: WorkflowContext) -> Any:
+    return [item for item in ctx.schedule_activity("charge", [])]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("use", [subscript, attribute, add, iterate])
+def test_a_step_that_is_used_as_its_result_was_never_yielded(use: Any) -> None:
+    def run(self: Any, ctx: WorkflowContext) -> Any:
+        yield ctx.sleep(5)
+        return use(ctx)
+
+    with pytest.raises(StepNeverYielded, match=r"^ctx.schedule_activity\('charge'\) was never.*ScheduleActivity"):
+        replay(_workflow(run), TIMER_FIRED, [])
+    failed = [*TIMER_FIRED, {"event_type": "WorkflowFailed", "payload": {"message": "the error of an older release"}}]
+    assert isinstance(replay(_workflow(run), failed, []).commands[0], FailWorkflow)
+
+
+def test_other_errors_stay_the_workflows_own() -> None:
+    def leaves_a_step_out(self: Any, ctx: WorkflowContext) -> Any:
+        receipt = ctx.schedule_activity("charge", [])
+        yield ctx.sleep(5)
+        if not getattr(self, "orders", None):
+            raise TypeError("no 'order'")
+        yield receipt
+
+    def cancelled(self: Any, ctx: WorkflowContext) -> Any:
+        yield ctx.sleep(5)
+        ctx.schedule_activity("charge", [])
+        raise WorkflowCancelled("stop")
+
+    for run, error in [(leaves_a_step_out, "TypeError"), (cancelled, "WorkflowCancelled")]:
+        (command,) = replay(_workflow(run), TIMER_FIRED, []).commands
+        assert isinstance(command, FailWorkflow) and command.exception_type == error

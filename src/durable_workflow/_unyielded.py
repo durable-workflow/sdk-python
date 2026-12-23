@@ -19,6 +19,8 @@ from collections.abc import Callable
 from types import CodeType, FrameType
 from typing import Any, ParamSpec, TypeVar
 
+from ._failure_reporting import exception_message
+
 P = ParamSpec("P")
 R = TypeVar("R")
 
@@ -39,12 +41,16 @@ class StepOrigin:
     filename: str
     line: int
 
-    def error(self, problem: str = "was never yielded") -> StepNeverYielded:
+    def error(self, problem: str = "was never yielded", raised: Exception | None = None) -> StepNeverYielded:
+        """The error that names this step. The missing result is often why the code *raised* something, too."""
         name = "..." if self.name is None else repr(self.name)
         call = "..." if self.name is None else f"{self.name!r}, ..."
+        also = "" if raised is None else (
+            f". The workflow also raised: {type(raised).__name__}: {exception_message(raised)}"
+        )
         return StepNeverYielded(
             f"ctx.{self.method}({name}) {problem}, at {self.filename}:{self.line}. "
-            f"Write `yield ctx.{self.method}({call})`: without `yield` the step doesn't run"
+            f"Write `yield ctx.{self.method}({call})`: without `yield` the step doesn't run{also}"
         )
 
 
@@ -89,6 +95,7 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
         )
         object.__setattr__(command, _ORIGIN, origin)
         context: Any = args[0]
+        context._latest_steps[type(command).__name__] = origin
         if context._entry_steps is not None:
             context._entry_steps.append((command, origin))
         if context._beyond_history:
@@ -111,6 +118,24 @@ def used_as_truth_value(command: Any, context: Any) -> bool:
     error = origin.error("was used as a condition but never yielded")
     context._unyielded_steps.append(origin)
     raise error
+
+
+def used_as_result(raised: Exception, latest: dict[str, StepOrigin]) -> StepOrigin | None:
+    """The step that the code used as if it were its result, as in ``receipt["id"]``.
+
+    Python's own error then names the step's class. The step is usually still in
+    a variable of the function that raised it. Otherwise it's the latest of its kind.
+    """
+    kind = next((kind for kind in latest if f"'{kind}'" in str(raised)), None)
+    if kind is None or not isinstance(raised, TypeError | AttributeError):
+        return None
+    trace = raised.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    for value in trace.tb_frame.f_locals.values() if trace is not None else ():
+        if type(value).__name__ == kind and isinstance(origin := getattr(value, _ORIGIN, None), StepOrigin):
+            return origin
+    return latest[kind]
 
 
 def step_origin(value: Any) -> StepOrigin | None:
