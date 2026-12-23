@@ -109,8 +109,9 @@ These public names are gone:
   `await client.get_workflow_handle(workflow_id).repair()`.
 - `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
   because the wait has ended.
-- A workflow that reached a condition that was already true inside a cancelled scope got stuck.
-  It now gets `CancellationScopeCancelled`, as at any other step.
+- A run stood still when it was cancelled, or its scope was, after a race in `ctx.select` that a
+  condition had won at once. The worker looked for the cancellation at the race that the workflow
+  had already left. It now arrives at the step after it, also in runs that already stood still.
 
 ## [2.63.1]
 

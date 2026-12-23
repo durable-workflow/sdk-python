@@ -82,7 +82,7 @@ class Ship:
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
   `CancellationScopeCancelled`.
 - After that, no new step starts in the scope. Clean up after the scope, or in
-  `ctx.cancellation_shield()`.
+  `ctx.cancellation_shield()`. A condition that is already true still returns `True`.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
   with `shield_parent=True`.
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.

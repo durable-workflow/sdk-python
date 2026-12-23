@@ -365,8 +365,55 @@ class CancelledBefore(Recorded):
         return self.log
 
 
+@workflow.defn(name="recorded.after-its-cancel")
+class AfterItsCancel(Recorded):
+    """The workflow cancels its scope, and goes on in it with conditions that are already true."""
+
+    def run(self, ctx: WorkflowContext, seconds: int):  # type: ignore[no-untyped-def]
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            yield scope.cancel("the workflow's own")
+            for key in ("first", "second", "third"):
+                try:
+                    if key == "first":
+                        yield ctx.start_timer(600)
+                    self.mark(ctx, (yield ctx.wait_condition(lambda: True, key=key)))
+                except CancellationScopeCancelled:
+                    self.mark(ctx, "cancelled")
+                if key == "second":
+                    yield ctx.side_effect(lambda: "between")
+
+        yield from ctx.cancellation_scope(body)
+        return (yield from self.finish(ctx, seconds))
+
+
+@workflow.defn(name="recorded.held-race")
+class HeldRace(Recorded):
+    """A race that a true condition wins at once. The cancellation goes to the step after it."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool, seconds: int):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            yield ctx.start_timer(3)
+            won = yield ctx.select({"held": ctx.wait_condition(lambda: True, key="held"),
+                                    "timer": ctx.start_timer(600)})
+            self.mark(ctx, won.key)
+            yield ctx.start_timer(300)
+
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except (CancellationScopeCancelled, WorkflowCancelled) as error:
+            self.mark(ctx, type(error).__name__)
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(seconds)
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            if not scoped:
+                raise
+        return self.log
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore,
+    CancelledBefore, AfterItsCancel, HeldRace,
 ]

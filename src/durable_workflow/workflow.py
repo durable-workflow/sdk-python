@@ -6863,6 +6863,12 @@ def _replay_state(
             if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
                 yield sequence, activity["arguments"]
 
+    def _unrecorded_member(group: SelectGroup) -> int | None:
+        """The member with which this selection ended at once, if history goes on behind it without recording it."""
+        return earlier.decided_member(
+            [operation for _, operation in group.operations], _next_index(), closed=has_terminal_history,
+        )
+
     def _decided_member(group: SelectGroup) -> int | None:
         """The first member that is decided when this selection begins, or None if its members were or will be opened.
 
@@ -6870,7 +6876,7 @@ def _replay_state(
         them. The workflow awaits it alone, and no other member starts.
         """
         members = [operation for _, operation in group.operations]
-        next_sequence, next_index = _next_sequence(), _next_index()
+        next_sequence = _next_sequence()
         if next_sequence in selection_opening_payloads:
             leaves = [leaf for member in members
                       for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
@@ -6878,7 +6884,7 @@ def _replay_state(
                    or earlier.records(selection_opening_payloads.get(sequence, {}), leaf)
                    for sequence, leaf in enumerate(leaves, start=next_sequence)):
                 return None
-        unrecorded = earlier.decided_member(members, next_index, closed=has_terminal_history)
+        unrecorded = _unrecorded_member(group)
         if unrecorded is not None:
             return unrecorded
 
@@ -6896,9 +6902,19 @@ def _replay_state(
         )), None)
 
     def _left_nothing(command: Any) -> bool:
-        return isinstance(command, WaitCondition) and earlier.left_nothing(
-            command, _next_index(), closed=has_terminal_history,
-        )
+        """Whether this condition is already true and has no place in history.
+
+        That is so in a scope whose cancellation the workflow already received:
+        the Server admits no step there, and the workflow goes on.
+        """
+        if not isinstance(command, WaitCondition):
+            return False
+        if _cancelled_scope(command) is None:
+            return earlier.left_nothing(command, _next_index(), closed=has_terminal_history)
+        try:
+            return bool(command.predicate())
+        except Exception:
+            return False
 
     def _start_after_selection(operation: Any) -> Any:
         if not isinstance(operation, WaitCondition):
@@ -6925,7 +6941,8 @@ def _replay_state(
         if cancellation.delivery is not None:
             return _same_call(cancellation.delivery, boundary)
         return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
-                and cancellation.eligible(boundary.sequence, boundary.sequence_span))
+                and cancellation.eligible(boundary.sequence, boundary.sequence_span)
+                and _unrecorded_member(cmd) is None)
 
     awaited_member: _decided_selection.UnstartedMember | None = None
 
@@ -8416,13 +8433,8 @@ def _replay_state(
             return any(_contains_local_activity(member) for _, member in operation.operations)
         return False
 
-    def _cancelled_scope_step(operation: Any) -> ScopedCancellationContext | None:
-        """The cancellation of the scope that a new step joins, if the workflow already received it.
-
-        The Server admits no step there, except cleanup with the delivery's
-        proof, so the step returns the cancellation and isn't sent
-        (durable-workflow/.github#916).
-        """
+    def _cancelled_scope(operation: Any) -> ScopedCancellationContext | None:
+        """The cancellation of the scope that a new step joins, if the workflow already received it."""
         if not ctx._scope_cancellation_states:
             return None
         if isinstance(operation, _OpenCancellationScope):
@@ -8443,9 +8455,15 @@ def _replay_state(
         recorded = _next_unconsumed_recorded_step()
         if recorded is not None and recorded.details.get("cancellation_scope_id") == cancelled:
             return None
-        if _left_nothing(operation):
-            return None
         return ctx._scope_cancellation_states[cancelled]
+
+    def _cancelled_scope_step(operation: Any) -> ScopedCancellationContext | None:
+        """The cancellation that a new step returns, because its scope is cancelled.
+
+        The Server admits no step there, except cleanup with the delivery's
+        proof, so the step isn't sent (durable-workflow/.github#916).
+        """
+        return None if _left_nothing(operation) else _cancelled_scope(operation)
 
     def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
         """Refuse what can't be part of a scope, at the call that starts it."""
@@ -9196,7 +9214,8 @@ def _replay_state(
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
-                if boundary is not None and _pending_scope_delivery(cmd, boundary):
+                if (boundary is not None and _unrecorded_member(cmd) is None
+                        and _pending_scope_delivery(cmd, boundary)):
                     return _state(pending)
                 decided = _decided_member(cmd)
                 if decided is not None:
