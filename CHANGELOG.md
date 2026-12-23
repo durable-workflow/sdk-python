@@ -16,8 +16,6 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 - **Runs that are open during the upgrade** continue if they began under 2.63.0. Let runs that an
   earlier release began end before you update: some of them can't be replayed any more.
 - **Upgrade all workers of a task queue together.**
-- **Exported histories with an open turn:** `verify_bundle` accepts the ones that Server 3.77.0
-  writes, and still those of 3.76.0.
 
 ### Removed
 
@@ -34,6 +32,26 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
   `DURABLE_WORKFLOW_CONTROL_PLANE_VERSION`.
 - The file `server_compatibility.json` in the package.
 - Reading histories that releases before 2.63.0 recorded in a different form.
+
+## [2.63.1]
+
+**Exported history files with an empty map are accepted.** Since 3.0, the Server computes a wrong
+checksum for them, so the SDK refused them, although nobody had changed them.
+
+- **Who is affected:** anyone who checks an exported run with
+  `durable-workflow-history-bundle-verify`, `verify_bundle` or `verify_bundle_json`, or replays
+  it. It happens with the files of every Server from 3.0 to 3.76.0, if they hold an empty map (`{}`).
+  The file of a run that has just started always does.
+- **How to recognize it:** the check reports `integrity.checksum_mismatch`, and a replay ends
+  with "Portable history export integrity verification failed".
+- **What to do:** update the SDK and use the same file again. It needs no new export. Workers and
+  runs aren't affected.
+
+### Fixed
+
+- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+  it over the file as it is. The SDK accepts both. A changed file still fails.
+- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.0 does.
 
 ## [2.63.0]
 

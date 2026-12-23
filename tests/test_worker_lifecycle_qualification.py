@@ -220,7 +220,7 @@ def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", runner.RUNTIME["sha256"])
     receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
     assert receipt_image == runner.NATIVE_IMAGE
-    assert runner.RUNTIME["version"] == "3.58.0"
+    assert runner.RUNTIME["version"] == "3.76.0"
 
 
 def test_the_published_cell_tracks_the_newest_release() -> None:
