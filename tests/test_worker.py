@@ -1123,7 +1123,8 @@ class TestWorkerRegistration:
         )
         with caplog.at_level("WARNING", logger="durable_workflow.worker"):
             await worker._register()
-        assert "doesn't support sticky execution" in caplog.text
+            await worker._register()
+        assert caplog.text.count("doesn't support sticky execution") == 1
         registration = mock_client.register_worker.await_args.kwargs
         assert "sticky_execution" not in registration["capabilities"]
         assert "sticky_execution" not in registration["capability_manifest"] or not (

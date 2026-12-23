@@ -1982,6 +1982,7 @@ class Worker:
         )
         # Registration turns this off if the Server doesn't support it.
         self._sticky_execution_active = self._sticky_cache.enabled
+        self._warned_about_sticky_execution = False
         if "sticky_execution" in self.capabilities and not self._sticky_cache.enabled:
             raise ValueError("sticky_execution requires a positive sticky_cache_capacity")
         self._cooperative_cancellation_supported = False
@@ -2250,7 +2251,9 @@ class Worker:
             self._sticky_cache.enabled
             and isinstance(sticky_support, Mapping) and sticky_support.get("supported") is True
         )
-        if self._sticky_cache.enabled and not self._sticky_execution_active:
+        if self._sticky_cache.enabled and not self._sticky_execution_active and not self._warned_about_sticky_execution:
+            # A worker registers again after an outage. Once is enough.
+            self._warned_about_sticky_execution = True
             log.warning(
                 "This Server doesn't support sticky execution. The worker runs without its workflow cache."
             )

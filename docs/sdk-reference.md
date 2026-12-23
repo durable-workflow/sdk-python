@@ -758,8 +758,9 @@ if first.key == "approved":
 
 - A condition that already holds when the race begins wins at once, for example
   because its signal arrived earlier. If several hold, the first one in the list
-  wins. The race then starts no member: awaiting the handle of such a member
-  starts it, and cancelling it does nothing.
+  wins. The race then starts no member. So when the signal has already arrived, the
+  activity doesn't start. If it has to run in any case, call it after the race.
+  Awaiting the handle of such a member starts it too, and cancelling it does nothing.
 - A losing timer can be cancelled with `yield handle.cancel()`. A losing
   child, group or condition wait keeps running; awaiting its handle later
   returns its outcome.
