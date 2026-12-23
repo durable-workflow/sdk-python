@@ -97,6 +97,7 @@ def test_the_workflows_run() -> None:
     assert env.execute_workflow(page["Prepare"], "a") == "A"
     assert env.execute_workflow(page["InspectFile"], "job", "http://example.com") == "fine"
     assert env.execute_workflow(examples("cancellation")["ReserveStock"], "42") is None
+    assert env.execute_workflow(examples("cancellation")["OrderWithApproval"], "42") == "too late"
     assert env.execute_workflow(examples("observing")["ProcessOrder"], "42") == "done"
     page = examples("testing")
     page["test_paid"]()
