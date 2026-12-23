@@ -358,14 +358,12 @@ def _check_v2_memo(
     if "workflow.memo" in paths:
         return
 
-    # Server 3.76.0 and older write an empty memo as []. Compare JSON kinds as
-    # well as values (True != 1).
+    # Compare JSON kinds as well as values (True != 1).
     projection = {key: _memo_value_projection(value) for key, value in entries.items()}
-    memo = workflow.get("memo")
-    if memo == [] and not projection:
-        memo = {}
     try:
-        projection_matches = json.dumps(memo, sort_keys=True) == json.dumps(projection, sort_keys=True)
+        projection_matches = json.dumps(workflow.get("memo"), sort_keys=True) in [
+            json.dumps(form, sort_keys=True) for form in (projection, _as_php_arrays(projection))
+        ]
     except (TypeError, ValueError):
         projection_matches = False
     if not projection_matches:
@@ -972,12 +970,19 @@ def _canonicalize(bundle: Mapping[str, Any]) -> str:
 
 
 def _canonical_forms(value: Any) -> list[str]:
-    """The canonical JSON that a hash may cover: as the file says it, then as Server 3.76.0 and older hashed it."""
+    """The canonical JSON that a hash may cover: that of the file, then the wrong one of Servers 3.0 to 3.76.0."""
     return [_canonical_json_value(_canonicalize_value(form)) for form in (value, _as_php_arrays(value))]
 
 
 def _as_php_arrays(value: Any) -> Any:
-    """A PHP array whose keys are 0, 1, 2 and so on is a JSON list, and so is an empty one."""
+    """What Servers 3.0 to 3.76.0 compute the checksum over, wrongly.
+
+    An empty map is a list there, and so is a map with the keys "0", "1" and so
+    on, although the file shows maps.
+
+    Delete this in the first release after the one for Server 3.77.0. Then no
+    supported Server writes such files.
+    """
     if isinstance(value, dict):
         items = {key: _as_php_arrays(item) for key, item in value.items()}
         indexes = [str(index) for index in range(len(items))]
