@@ -1676,6 +1676,14 @@ _WORKFLOW_METADATA_COMMANDS = frozenset({
 })
 
 
+def _is_protected_placeholder(value: Any) -> bool:
+    """Whether the Server shows exactly its stand-in for a result that it can't read."""
+    return (
+        isinstance(value, dict) and set(value) == {"$type", "version"} and value["$type"] == "protected"
+        and type(value["version"]) is int and value["version"] == 1
+    )
+
+
 @dataclass
 class _ProtectedWorkerCompletion:
     """Keep one claim's prepared payloads for retries of the same outcome."""
@@ -2539,20 +2547,31 @@ class Client:
         if namespace is not None and namespace != self.namespace:
             raise PayloadProtectionError("payload_authentication_failed")
 
-    def _open_control_result(self, response: Any, kind: BoundaryKind) -> Any:
+    def _open_control_result(self, response: Any, kind: BoundaryKind, asked: Mapping[str, str]) -> Any:
+        """Open the encrypted result of a query or an update.
+
+        ``asked`` holds the identities that the answer has to name. The encryption itself
+        binds a result only to its namespace and kind. A query or an update goes to the
+        workflow, so the answer says which run it was, and has to say it consistently.
+        """
         if not isinstance(response, dict):
             raise PayloadProtectionError("payload_envelope_unsupported")
         self._validate_payload_response_namespace(response)
         projection = response.get("control_plane")
-        if response.get("result") is not None or (
-            isinstance(projection, dict) and projection.get("result") is not None
-        ):
+        answers = [response, projection] if isinstance(projection, dict) else [response]
+        readable = [answer["result"] for answer in answers if answer.get("result") is not None]
+        if not all(_is_protected_placeholder(value) for value in readable):
             raise PayloadProtectionError("payload_protection_required")
         envelope = response.get("result_envelope")
         if envelope is None:
             raise PayloadProtectionError("payload_protection_required")
         if not isinstance(envelope, dict):
             raise PayloadProtectionError("payload_envelope_unsupported")
+        for name, value in {**asked, "run_id": response.get("run_id")}.items():
+            if any(answer.get(name) not in (None, value) for answer in answers) or (
+                readable and response.get(name) is None
+            ):
+                raise PayloadProtectionError("payload_authentication_failed")
         return {
             **response,
             "result": serializer.decode_envelope(
@@ -5732,7 +5751,9 @@ class Client:
             self._validate_payload_response_namespace(response)
             if response.get("request_id") not in (None, key):
                 raise PayloadProtectionError("payload_envelope_unsupported")
-            receipt = self._open_update_result(response) if command.operation == "update" else response
+            receipt = self._open_update_result(
+                response, {"workflow_id": command.workflow_id, "update_name": command.name},
+            ) if command.operation == "update" else response
             receipt["request_id"] = key
             return receipt
         except Exception as exc:
@@ -6139,7 +6160,9 @@ class Client:
             "POST", path, json=body, context=workflow_id, protected_payload_slots=(("input",),),
         )
         if self._payload_protection is not None:
-            return self._open_control_result(response, "query_result")
+            return self._open_control_result(
+                response, "query_result", {"workflow_id": workflow_id, "query_name": query_name},
+            )
         return response
 
     async def cancel_workflow(
@@ -6345,9 +6368,9 @@ class Client:
             data.setdefault("request_id", key)
         return data
 
-    def _open_update_result(self, response: dict[str, Any]) -> dict[str, Any]:
+    def _open_update_result(self, response: dict[str, Any], asked: Mapping[str, str]) -> dict[str, Any]:
         if response.get("update_status") == "completed":
-            return cast(dict[str, Any], self._open_control_result(response, "update_result"))
+            return cast(dict[str, Any], self._open_control_result(response, "update_result", asked))
         if response.get("result") is not None or response.get("result_envelope") is not None:
             raise PayloadProtectionError("payload_envelope_unsupported")
         return response
@@ -6487,7 +6510,7 @@ class Client:
                 body=data,
             )
         if self._payload_protection is not None:
-            return self._open_update_result(data)
+            return self._open_update_result(data, {"workflow_id": workflow_id, "update_id": update_id})
         return cast(dict[str, Any], data)
 
     async def _run_terminal_outcome(

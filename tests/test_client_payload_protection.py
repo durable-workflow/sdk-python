@@ -22,6 +22,7 @@ from durable_workflow import (
 )
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import WorkflowStreamAppendItem
+from durable_workflow.errors import UnrecognizedUpdateOutcome
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.retry_policy import TransportRetryPolicy
 
@@ -173,6 +174,105 @@ async def test_pending_and_completed_update_reads_use_the_retained_envelope():
     async with protected_client(respond) as client:
         assert (await client.update_outcome_receipt("wf", "u1"))["update_status"] == "accepted"
         assert await client.update_outcome("wf", "u1", result_type=str) == "secure"
+
+
+PLACEHOLDER = {"$type": "protected", "version": 1}
+
+
+async def ask(command, answer):
+    """What the client makes of one answer, in the shape in which the Server sends it."""
+    named = {"workflow_id": "order", "run_id": "r1"}
+    kind = "query_result" if command == "query" else "update_result"
+    if command == "query":
+        named |= {"query_name": "total"}
+    else:
+        named |= {"update_id": "u1", "update_name": "total", "update_status": "completed"}
+    body = named | {"result": PLACEHOLDER, "result_envelope": protected("secret", kind)}
+    body |= {"control_plane": body | {"operation": command}}
+    body = answer(body) if answer else body
+
+    async with protected_client(lambda _: httpx.Response(200, json=body)) as client:
+        if command == "query":
+            return (await client.query_workflow("order", "total"))["result"]
+        if command == "update":
+            return (await client.update_workflow("order", "total", wait_for="completed"))["result"]
+        return await client.update_outcome("order", "u1")
+
+
+COMMANDS = ["query", "update", "update read later"]
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_the_server_s_placeholder_does_not_hide_the_encrypted_result(command):
+    assert await ask(command, None) == "secret"
+
+
+def body_kind(body):
+    return "query_result" if "query_name" in body else "update_result"
+
+
+def without(name):
+    return lambda body: {key: value for key, value in body.items() if key != name}
+
+
+def both(value):
+    return lambda body: body | {"result": value, "control_plane": body["control_plane"] | {"result": value}}
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("answer, reason", [
+    pytest.param(both(PLACEHOLDER | {"value": "x"}), "payload_protection_required", id="another field"),
+    pytest.param(both({"$type": "protected", "version": 2}), "payload_protection_required", id="another version"),
+    pytest.param(both({"$type": "protected", "version": True}), "payload_protection_required", id="true as version"),
+    pytest.param(both({"$type": "protected"}), "payload_protection_required", id="no version"),
+    pytest.param(both({"$type": "plain", "version": 1}), "payload_protection_required", id="another type"),
+    pytest.param(lambda body: body | {"result": "text"}, "payload_protection_required", id="readable result"),
+    pytest.param(
+        lambda body: body | {"control_plane": body["control_plane"] | {"result": "text"}},
+        "payload_protection_required", id="readable result in control_plane",
+    ),
+    pytest.param(without("result_envelope"), "payload_protection_required", id="placeholder alone"),
+    pytest.param(
+        lambda body: body | {"result_envelope": serializer.envelope("text")},
+        "payload_protection_required", id="unencrypted envelope",
+    ),
+    pytest.param(
+        lambda body: body | {"result_envelope": protected("secret", "workflow_result")},
+        "payload_authentication_failed", id="envelope of another kind",
+    ),
+    pytest.param(
+        lambda body: body | {"result_envelope": {"codec": "avro", "blob": WRITER.protect(
+            "secret", ProtectionContext("elsewhere", body_kind(body)),
+        )}},
+        "payload_authentication_failed", id="envelope of another namespace",
+    ),
+])
+async def test_a_result_that_is_not_certainly_encrypted_is_refused(command, answer, reason):
+    with pytest.raises(PayloadProtectionError, match=f"^{reason}$"):
+        await ask(command, answer)
+
+
+@pytest.mark.parametrize("place", ["answer", "control_plane", "missing"])
+@pytest.mark.parametrize("command, name", [
+    ("query", "workflow_id"), ("query", "query_name"), ("query", "run_id"),
+    ("update", "workflow_id"), ("update", "update_name"), ("update", "run_id"),
+    ("update read later", "workflow_id"), ("update read later", "update_id"), ("update read later", "run_id"),
+])
+async def test_a_result_of_something_else_is_refused(command, name, place):
+    def answer(body):
+        if place == "missing":
+            return without(name)(body)
+        if place == "control_plane":
+            return body | {"control_plane": body["control_plane"] | {name: "other"}}
+        return body | {name: "other"}
+
+    # The later read has its own error for an answer that names another update or workflow.
+    unknown = command == "update read later" and (name, place) in {
+        ("workflow_id", "answer"), ("update_id", "answer"), ("update_id", "missing"),
+    }
+    error = UnrecognizedUpdateOutcome if unknown else PayloadProtectionError
+    with pytest.raises(error, match=None if unknown else "^payload_authentication_failed$"):
+        await ask(command, answer)
 
 
 @pytest.mark.parametrize("response, reason", [

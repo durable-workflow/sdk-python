@@ -88,7 +88,7 @@ These public names are gone:
   the run.** The error says which step it was:
   `Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.`
   It said `payload_envelope_unsupported` before, and an `except` in the workflow could catch it.
-  Use an ordinary activity instead.
+  Now it can't, and compensation for earlier steps doesn't run. Use an ordinary activity instead.
 
 ### Added
 
@@ -120,6 +120,10 @@ These public names are gone:
   had already left. It now arrives at the step after it, also in runs that already stood still.
 - A run with payload protection that cancelled one of its scopes stood still. The worker now sends
   the cancellation, without the reason, because nothing encrypts it.
+- With payload protection, every query and every update that you waited for raised
+  `PayloadProtectionError: payload_protection_required`, although the handler had run. The client took
+  the Server's placeholder for an encrypted result to be readable text. It now opens the
+  encrypted result, if the answer names the workflow and the query or update that you asked for.
 
 ## [2.63.1]
 
