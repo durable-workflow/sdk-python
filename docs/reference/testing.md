@@ -54,11 +54,69 @@ verify_replay(OrderWorkflow, history, accept_changed_arguments=["charge"])
 A running worker can compare them as well, see
 [Changed arguments](worker.md#changed-arguments).
 
-## Test failures, retries and compensation
+## Test timers, signals and cancellation
 
-This failure/retry behavior and callable child mocks require Python SDK
-2.10.0 or later. Earlier packages let activity mock exceptions escape and do
-not provide these child callables or retry observations.
+`WorkflowEnvironment` gives the run a clock of its own. The clock jumps to the next
+timer, so a test of a week's wait takes no time. `after` says when a signal or a
+cancellation arrives, in seconds of that clock:
+
+```python
+from durable_workflow import WorkflowCancelled, workflow
+from durable_workflow.testing import WorkflowEnvironment
+
+
+@workflow.defn(name="approve-order")
+class ApproveOrder:
+    def __init__(self):
+        self.approved = False
+
+    @workflow.signal("approve")
+    def approve(self):
+        self.approved = True
+
+    def run(self, ctx, order_id):
+        try:
+            in_time = yield ctx.wait_condition(lambda: self.approved, key="approved", timeout=3600)
+        except WorkflowCancelled:
+            yield ctx.schedule_activity("release-stock", [order_id])
+            raise
+        return "approved" if in_time else "too late"
+
+
+def test_approval():
+    env = WorkflowEnvironment()
+    env.signal("approve", after=60)
+    assert env.execute_workflow(ApproveOrder, "order-42") == "approved"
+
+
+def test_nobody_answers():
+    env = WorkflowEnvironment()
+    env.signal("approve", after=7200)
+    assert env.execute_workflow(ApproveOrder, "order-42") == "too late"
+
+
+def test_the_order_is_withdrawn():
+    env = WorkflowEnvironment()
+    env.register_activity_result("release-stock", None)
+    env.cancel("order withdrawn", after=60)
+    try:
+        env.execute_workflow(ApproveOrder, "order-42")
+    except WorkflowCancelled:
+        assert [call.name for call in env.mock_calls] == ["release-stock"]
+    else:
+        raise AssertionError("the run was not cancelled")
+```
+
+- **Races:** `env.register_activity_result("charge", NEVER_FINISHES)` leaves an activity
+  open, so that the timer or the signal wins.
+- **Time:** `WorkflowEnvironment(start_time=...)` sets the start that `ctx.now()` returns.
+- **Signals to other workflows:** `env.sent_signals` lists them, and
+  `env.register_external_signal_outcome(workflow_id, "target_not_found")` refuses one.
+- **Only with a Server:** cancelling a cancellation scope, or a run that waits inside one.
+  The environment raises `NotImplementedError` for these. It also doesn't run updates and
+  queries.
+
+## Test failures, retries and compensation
 
 Synchronous mock exceptions become terminal history events. The production
 replayer then raises `ActivityFailed` or `ChildWorkflowFailed` at the authored
@@ -135,14 +193,11 @@ actual attempts by default. If more retries remain, the harness raises
 `attempt_limit_exceeded`. It does not deliver a fabricated exhausted failure
 to the workflow. Raise the cap deliberately for a larger bounded test.
 
-Retry backoff does not sleep or advance a virtual clock. Mocks must be
-synchronous callables. They do not test durable queue scheduling, actual
-retry delays, timeout/lease enforcement, worker processes, cancellation or
-backend recovery; qualify those behaviors with a real Server and workers.
+The waiting time between retries does not move the clock. Mocks must be
+synchronous callables. Test retry delays, the timeouts of activities and the
+recovery after a crash with a Server and workers.
 
 ## Mock a Nexus service operation
-
-These Nexus mock registration methods require Python SDK 2.10.0 or later.
 
 Register a result or a synchronous callable by endpoint, service and operation
 name. The mock runs once for each authored call, even when later workflow tasks

@@ -4376,6 +4376,9 @@ class _ReplayState:
     outcome: ReplayOutcome
     instance: Any
     context: WorkflowContext
+    #: The sequences of the conditions that hold in a selection that is still
+    #: open. Only ``read_open_conditions`` asks for them.
+    held_conditions: tuple[int, ...] = ()
 
 
 def _authored_source(generator: Any) -> WorkflowSourceLocation | None:
@@ -6906,6 +6909,7 @@ def _replay_state(
     passed_local_activity: bool = False,
     signals_by_lease: bool = True,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
+    read_open_conditions: bool = False,
 ) -> _ReplayState:
     if argument_check is not None:
         argument_check.start()
@@ -7355,6 +7359,8 @@ def _replay_state(
         ):
             ctx._accept_message_stream(arguments)
 
+    held_conditions: list[int] = []
+
     def _state(
         commands: list[Command], prepared_local_activity: PreparedLocalActivityCall | None = None,
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
@@ -7394,7 +7400,9 @@ def _replay_state(
             ],
         )
         outcome._lifetime = lifetime
-        return _ReplayState(outcome=outcome, instance=instance, context=ctx)
+        return _ReplayState(
+            outcome=outcome, instance=instance, context=ctx, held_conditions=tuple(held_conditions),
+        )
 
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
@@ -8600,6 +8608,12 @@ def _replay_state(
             if not _receiver_due(receiver, before_consuming_result=before_consuming_result):
                 break
             _apply_receiver(pending_receivers.pop(0))
+
+    def _held_conditions(leaves: list[Any], base: int) -> list[int]:
+        while pending_receivers:
+            _apply_receiver(pending_receivers.pop(0))
+        return [sequence for sequence, leaf in enumerate(leaves, start=base)
+                if isinstance(leaf, WaitCondition) and leaf.predicate()]
 
     def _apply_condition_wait_receivers(condition_wait_id: str | None) -> None:
         if condition_wait_id is None:
@@ -10816,6 +10830,8 @@ def _replay_state(
                         has_recorded_member_history = True
                 if marker is None:
                     if has_recorded_member_history:
+                        if read_open_conditions:
+                            held_conditions.extend(_held_conditions(annotated, group_base))
                         group_id = next(iter(handles.values())).selection_group_id
                         for sequence, leaf in enumerate(annotated, start=group_base):
                             if not isinstance(leaf, WaitCondition) or not selection_steps.get(sequence):

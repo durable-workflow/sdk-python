@@ -6,6 +6,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**`WorkflowEnvironment` runs every kind of workflow step.** Until now it stopped with
+`unsupported command` or waited until the iteration limit for steps that our own guides
+recommend ([#694](https://github.com/durable-workflow/sdk-python/issues/694)).
+
+### Added
+
+- `WorkflowEnvironment` runs `ctx.patched`, `ctx.get_version`, `ctx.deprecate_patch`,
+  `ctx.upsert_memo`, local activities, `ctx.select`, lists with a policy, conditions with
+  a timeout, cancellation scopes and shields, signals to other workflows, `ctx.now()` and
+  `ctx.replay_now()`.
+- `env.cancel(reason)` requests the run's cancellation, so that a test can check the
+  cleanup. `execute_workflow` raises `WorkflowCancelled` when the run has ended.
+- `env.signal(name, args, after=60)` and `env.cancel(after=60)` arrive after so many
+  seconds of the run's clock. The clock jumps to the next timer, so the test doesn't wait.
+  `WorkflowEnvironment(start_time=...)` sets the start.
+- `NEVER_FINISHES` as the result of an activity or child workflow leaves it open, so that
+  a timer or a signal wins the race against it.
+- `env.register_external_signal_outcome(workflow_id, outcome)` and `env.sent_signals`.
+- `env.execute_workflow(..., workflow_id=...)` sets `ctx.workflow_id`.
+
+### Changed
+
+- If nothing in a test can end a wait, `execute_workflow` says at once what the workflow
+  waits for. It used to run to the iteration limit.
+- `WorkflowEnvironment` raises `NotImplementedError` for the cancellation of a scope.
+  Test that against a Server.
+
+### Fixed
+
+- An `ActivityFailure` that a mock raises keeps its type, and `non_retryable=True` stops
+  the retries. It arrived as the type `ActivityFailure` and was tried again.
+
 ## [2.60.0]
 
 **A race that is already decided when it begins ends at once.**

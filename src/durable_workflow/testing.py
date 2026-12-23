@@ -2,10 +2,14 @@
 
 :class:`WorkflowEnvironment` drives a workflow to completion in a single
 Python process, without a running server or worker. It reuses the same
-:func:`durable_workflow.workflow.replay` machinery the worker uses, but
-resolves yielded commands against user-registered activity mocks and
-auto-fires timers / side-effects / search-attribute upserts so tests do
-not need a real clock or Redis.
+:func:`durable_workflow.workflow.replay` machinery the worker uses. Your mocks
+answer the activities and child workflows. The run has a clock of its own that
+jumps to the next timer, so a test never waits. :meth:`WorkflowEnvironment.signal`
+and :meth:`WorkflowEnvironment.cancel` reach the run at a time that you choose.
+
+What needs a Server: the cancellation of a cancellation scope, and of a run that
+waits inside one (the environment raises :exc:`NotImplementedError`), updates and
+queries, the timeouts of activities, and everything that workers do.
 
 Typical use::
 
@@ -34,39 +38,57 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import _clock_warning, serializer
+from ._cancellation_scope import CAPABILITY_V1_ABANDON
+from ._failure_reporting import classify_activity_failure
+from ._parallel_group_policy import POLICIES
+from ._test_run import Input, RunHistory
+from ._typed_values import to_payload_value
 from .errors import (
     DuplicateRegistrationError,
     NexusOperationFailed,
-    NonRetryableError,
     WorkflowCancelled,
     WorkflowFailed,
     WorkflowTerminated,
 )
 from .workflow import (
+    EXTERNAL_SIGNAL_OUTCOMES,
     ActivityRetryPolicy,
     CompleteWorkflow,
     ContinueAsNew,
     FailWorkflow,
     NexusServiceCall,
-    RecordSideEffect,
-    RecordVersionMarker,
+    RecordLocalActivity,
     ReplayOutcome,
     ScheduleActivity,
+    SignalExternalWorkflow,
     StartChildWorkflow,
     StartTimer,
-    UpsertSearchAttributes,
+    WaitCondition,
     _fail_workflow_from_exception,
+    _replay_state,
     _validate_workflow_entrypoint,
     _workflow_handler_registries,
     registry,
     replay,
 )
+
+
+class _NeverFinishes:
+    def __repr__(self) -> str:
+        return "NEVER_FINISHES"
+
+
+#: As the result of an activity or child mock: the step is still running when
+#: the workflow goes on, so that a timer or a deadline of a selection wins.
+NEVER_FINISHES = _NeverFinishes()
 
 
 @dataclass
@@ -118,6 +140,10 @@ class WorkflowEnvironment:
     :param mock_attempt_limit: positive per-call cap on activity and child
         mock attempts. A larger scheduled budget fails loudly at this cap;
         it is not reported to workflow code as exhausted durable retries.
+    :param start_time: when the run starts, with a time zone. The default is
+        now. ``ctx.now()`` returns this time, and ``ctx.replay_now()`` moves on
+        from it when a timer fires. As on a worker, it does not move on when a
+        signal ends a ``ctx.wait_condition()``.
     """
 
     def __init__(
@@ -126,7 +152,10 @@ class WorkflowEnvironment:
         iteration_limit: int = 1000,
         continue_as_new_limit: int = 50,
         mock_attempt_limit: int = 100,
+        start_time: datetime | None = None,
     ) -> None:
+        if start_time is not None and start_time.tzinfo is None:
+            raise ValueError("start_time must have a time zone")
         if type(mock_attempt_limit) is not int or mock_attempt_limit < 1:
             raise ValueError("mock_attempt_limit must be a positive integer")
         self._activity_results: dict[str, Any] = {}
@@ -135,17 +164,24 @@ class WorkflowEnvironment:
         self._child_workflow_fns: dict[str, Callable[..., Any]] = {}
         self._nexus_results: dict[tuple[str, str, str], Any] = {}
         self._nexus_fns: dict[tuple[str, str, str], Callable[..., Any]] = {}
-        self._pending_signals: list[tuple[str, list[Any]]] = []
-        self._queued_signals_by_run: dict[int, list[tuple[str, list[Any]]]] = {}
+        self._pending_inputs: list[tuple[Input, float]] = []
+        self._inputs_by_run: dict[int, list[tuple[Input, float]]] = {}
         self._iteration_limit = iteration_limit
         self._continue_as_new_limit = continue_as_new_limit
         self._mock_attempt_limit = mock_attempt_limit
+        self._start_time = start_time and start_time.astimezone(timezone.utc)
         self._mock_calls: list[MockCallRecord] = []
+        self._external_signal_outcomes: dict[str, str] = {}
+        self._sent_signals: list[SignalExternalWorkflow] = []
         self._registered_workflows: dict[str, type] = {}
         self._runs: list[WorkflowRunRecord] = []
 
     def register_activity_result(self, name: str, result: Any) -> None:
-        """Canned response: every call to ``name`` returns ``result``."""
+        """Canned response: every call to ``name`` returns ``result``.
+
+        With :data:`NEVER_FINISHES` as the result, the activity stays open, for
+        example so that a timer or a signal wins the race against it.
+        """
         self._activity_results[name] = result
 
     def register_activity(self, name: str, fn: Callable[..., Any]) -> None:
@@ -169,6 +205,25 @@ class WorkflowEnvironment:
         """
         self._child_workflow_fns[workflow_type] = fn
         self._child_workflow_results.pop(workflow_type, None)
+
+    def register_external_signal_outcome(self, workflow_id: str, outcome: str) -> None:
+        """Set what ``ctx.signal_external_workflow(workflow_id, ...)`` returns.
+
+        ``outcome`` is ``"target_not_found"``, ``"target_closed"``,
+        ``"rejected"`` or ``"delivered"``. Without this call, every signal is
+        delivered. :attr:`sent_signals` lists what the workflow sent.
+        """
+        if outcome not in EXTERNAL_SIGNAL_OUTCOMES:
+            raise ValueError(f"external signal outcome must be one of {sorted(EXTERNAL_SIGNAL_OUTCOMES)}")
+        self._external_signal_outcomes[workflow_id] = outcome
+
+    @property
+    def sent_signals(self) -> list[SignalExternalWorkflow]:
+        """The signals to other workflows of the latest execution, in order.
+
+        Each has ``workflow_id``, ``run_id``, ``signal_name`` and ``arguments``.
+        """
+        return list(self._sent_signals)
 
     def register_nexus_operation_result(
         self, endpoint_name: str, service_name: str, operation_name: str, result: Any,
@@ -225,6 +280,7 @@ class WorkflowEnvironment:
         args: list[Any] | None = None,
         *,
         run: int | None = None,
+        after: float = 0,
     ) -> None:
         """Queue a signal to be delivered before the next iteration.
 
@@ -239,14 +295,37 @@ class WorkflowEnvironment:
         ``run`` the signal is consumed at the current front of the
         chain — on the first run before the first iteration, and on
         later iterations in whatever link happens to be running.
+
+        ``after`` delays the signal by so many seconds of the run's clock,
+        counted from the start of the run, or from the present if the mock of
+        an activity calls this method. A timer of an hour fires before a
+        signal with ``after=7200``. A signal that has not arrived when the
+        workflow continues as new reaches the next run.
         """
-        normalized = (name, list(args) if args is not None else [])
+        payload = _signal_payload(name, list(args) if args is not None else [])
+        self._queue(lambda current: current.append("SignalReceived", payload), run, after)
+
+    def cancel(
+        self, reason: str | None = None, *, run: int | None = None, after: float = 0, cleanup_timeout: float = 600,
+    ) -> None:
+        """Request the run's cancellation, as ``Client.request_workflow_cancellation`` does.
+
+        The step that the workflow waits for raises
+        :class:`~durable_workflow.errors.WorkflowCancelled`, the workflow can
+        clean up, and ``execute_workflow`` raises the same class when the run
+        has ended. ``run`` and ``after`` work as in :meth:`signal`.
+        """
+        self._queue(lambda current: current.request_cancellation(reason, cleanup_timeout), run, after)
+
+    def _queue(self, deliver: Input, run: int | None, after: float) -> None:
+        if not 0 <= after < math.inf:
+            raise ValueError("after must be a number of seconds, 0 or more")
         if run is None:
-            self._pending_signals.append(normalized)
+            self._pending_inputs.append((deliver, after))
             return
         if run < 1:
             raise ValueError("run number must be 1 or greater")
-        self._queued_signals_by_run.setdefault(run, []).append(normalized)
+        self._inputs_by_run.setdefault(run, []).append((deliver, after))
 
     @property
     def runs(self) -> list[WorkflowRunRecord]:
@@ -276,6 +355,7 @@ class WorkflowEnvironment:
         workflow_cls: type,
         *args: Any,
         run_id: str = "test-run",
+        workflow_id: str = "test-workflow",
     ) -> Any:
         """Drive ``workflow_cls`` to a terminal state and return its result.
 
@@ -293,10 +373,12 @@ class WorkflowEnvironment:
         """
         self._runs = []
         self._mock_calls = []
+        self._sent_signals = []
         self.register_workflow(workflow_cls)
         current_cls = workflow_cls
         current_args: list[Any] = list(args)
         current_run_id = run_id
+        time = self._start_time or datetime.now(timezone.utc)
 
         for link_index in range(self._continue_as_new_limit):
             history: list[dict[str, Any]] = []
@@ -308,19 +390,29 @@ class WorkflowEnvironment:
             )
             self._runs.append(record)
 
+            run = RunHistory(history, workflow_id, current_run_id, time, self._sent_signals)
             if link_index == 0:
-                self._drain_pending_signals_into(history)
-            for queued in self._queued_signals_by_run.pop(link_number, []):
-                history.append(_signal_event(*queued))
+                self._drain_inputs_into(run)
+            for deliver, after in self._inputs_by_run.pop(link_number, []):
+                run.receive(deliver, after)
 
             continuation: ContinueAsNew | None = None
             terminal_outcome: Any = _SENTINEL
             for _ in range(self._iteration_limit):
-                self._drain_pending_signals_into(history)
-                outcome = replay(
-                    current_cls, history, list(current_args), run_id=current_run_id
+                self._drain_inputs_into(run)
+                state = _replay_state(
+                    current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
+                    replay_clock_entry=run.replay_clock(),
+                    parallel_group_policies=POLICIES,
+                    allow_cancellation_scope_authoring=True,
+                    allow_cancellation_scope_delivery=True,
+                    cancellation_scope_capability=CAPABILITY_V1_ABANDON,
+                    read_open_conditions=True,
                 )
-                terminal_outcome, continuation = self._apply_commands(outcome, history)
+                if state.held_conditions:
+                    run.satisfy(state.held_conditions[0])
+                    continue
+                terminal_outcome, continuation = self._apply_commands(state.outcome, run)
                 if continuation is not None or terminal_outcome is not _SENTINEL:
                     break
             else:
@@ -336,10 +428,12 @@ class WorkflowEnvironment:
                 current_cls = self._resolve_next_workflow(continuation, current_cls)
                 current_args = list(continuation.arguments)
                 current_run_id = f"{current_run_id}-continued"
+                time = run.time
+                self._pending_inputs += run.inputs_left()
                 continue
 
             record.terminal = terminal_outcome
-            if isinstance(terminal_outcome, WorkflowFailed):
+            if isinstance(terminal_outcome, WorkflowFailed | WorkflowCancelled):
                 raise terminal_outcome
             if isinstance(terminal_outcome, CompleteWorkflow):
                 return terminal_outcome.result
@@ -371,60 +465,48 @@ class WorkflowEnvironment:
             "env.register_workflow(YourWorkflow) before execute_workflow()."
         )
 
-    def _drain_pending_signals_into(self, history: list[dict[str, Any]]) -> None:
-        while self._pending_signals:
-            name, sig_args = self._pending_signals.pop(0)
-            history.append(_signal_event(name, sig_args))
+    def _drain_inputs_into(self, run: RunHistory) -> None:
+        inputs, self._pending_inputs = self._pending_inputs, []
+        for deliver, after in inputs:
+            run.receive(deliver, after)
 
     def _apply_commands(
-        self, outcome: ReplayOutcome, history: list[dict[str, Any]]
+        self, outcome: ReplayOutcome, run: RunHistory
     ) -> tuple[Any, ContinueAsNew | None]:
+        if outcome.cancellation_scope_opening is not None:
+            run.open_scope(outcome.cancellation_scope_opening)
+            return _SENTINEL, None
+        if outcome.cancellation_delivery is not None:
+            run.deliver_cancellation(outcome.cancellation_delivery)
+            return _SENTINEL, None
+        waits = True
         for cmd in outcome.commands:
             if isinstance(cmd, CompleteWorkflow | FailWorkflow | ContinueAsNew):
+                if run.cancelled and isinstance(cmd, FailWorkflow) and cmd.exception_type == "WorkflowCancelled":
+                    return WorkflowCancelled(cmd.message), None
                 return _terminal_outcome(cmd)
-            if isinstance(cmd, ScheduleActivity):
-                history.append(self._resolve_activity(cmd))
-            elif isinstance(cmd, StartTimer):
-                history.append({"event_type": "TimerFired", "payload": {}})
-            elif isinstance(cmd, StartChildWorkflow):
-                history.append(self._resolve_child_workflow(cmd))
+            waits = isinstance(cmd, _MOCKED | StartTimer | WaitCondition)
+            if waits:
+                run.begin(cmd)
+            elif isinstance(cmd, SignalExternalWorkflow):
+                run.send_signal(cmd, self._external_signal_outcomes.get(cmd.workflow_id, "delivered"))
             elif isinstance(cmd, NexusServiceCall):
-                history.append(self._resolve_nexus_operation(cmd, f"test-nexus-{len(history) + 1}"))
-            elif isinstance(cmd, RecordSideEffect):
-                history.append(
-                    {
-                        "event_type": "SideEffectRecorded",
-                        "payload": {
-                            "result": serializer.envelope(cmd.result),
-                            "payload_codec": serializer.AVRO_CODEC,
-                        },
-                    }
-                )
-            elif isinstance(cmd, UpsertSearchAttributes):
-                # Record the JSON wire form, as the Server does; replay
-                # checks the workflow's update against it.
-                history.append(
-                    {
-                        "event_type": "SearchAttributesUpserted",
-                        "payload": {
-                            # Every recorded event but a signal is a step.
-                            "sequence": 1 + sum(
-                                event["event_type"] != "SignalReceived" for event in history
-                            ),
-                            "attributes": json.loads(json.dumps(cmd.attributes)),
-                        },
-                    }
-                )
-            elif isinstance(cmd, RecordVersionMarker):
-                history.append(
-                    {
-                        "event_type": "VersionMarkerRecorded",
-                        "payload": {"version": cmd.version},
-                    }
-                )
-            else:
+                called = self._resolve_nexus_operation(cmd, f"test-nexus-{len(run.events) + 1}")
+                run.append(called["event_type"], {"sequence": run.next_sequence(), **called["payload"]})
+            elif not run.record(cmd):
                 raise TypeError(f"unsupported command in test harness: {cmd!r}")
+        # A mock that never finishes can still queue the signal that ends the wait.
+        if waits and not run.go_on(self._run_mocked_step) and not self._pending_inputs:
+            raise RuntimeError(
+                f"the workflow waits for {run.waiting_for() or 'something'}, and nothing in this test ends the wait. "
+                "Queue a signal with env.signal() before execute_workflow(), or in the mock of an earlier activity."
+            )
         return _SENTINEL, None
+
+    def _run_mocked_step(self, cmd: Any) -> dict[str, Any] | None:
+        if isinstance(cmd, StartChildWorkflow):
+            return self._resolve_child_workflow(cmd)
+        return self._resolve_activity(cmd)
 
     def _resolve_nexus_operation(self, cmd: NexusServiceCall, call_id: str) -> dict[str, Any]:
         key = (cmd.endpoint_name, cmd.service_name, cmd.operation_name)
@@ -442,7 +524,7 @@ class WorkflowEnvironment:
             return _nexus_operation_event(cmd, call_id, error=error)
         return _nexus_operation_event(cmd, call_id, result=result)
 
-    def _resolve_activity(self, cmd: ScheduleActivity) -> dict[str, Any]:
+    def _resolve_activity(self, cmd: ScheduleActivity | RecordLocalActivity) -> dict[str, Any] | None:
         if cmd.activity_type in self._activity_fns:
             fn = self._activity_fns[cmd.activity_type]
         elif cmd.activity_type in self._activity_results:
@@ -453,9 +535,11 @@ class WorkflowEnvironment:
                 "call env.register_activity_result() or env.register_activity()."
             )
         result, failure = self._run_mock("activity", cmd.activity_type, fn, cmd.arguments, cmd.retry_policy)
+        if result is NEVER_FINISHES:
+            return None
         return _mock_terminal_event("activity", cmd.activity_type, result, failure)
 
-    def _resolve_child_workflow(self, cmd: StartChildWorkflow) -> dict[str, Any]:
+    def _resolve_child_workflow(self, cmd: StartChildWorkflow) -> dict[str, Any] | None:
         if cmd.workflow_type in self._child_workflow_fns:
             fn = self._child_workflow_fns[cmd.workflow_type]
         elif cmd.workflow_type in self._child_workflow_results:
@@ -466,6 +550,8 @@ class WorkflowEnvironment:
                 "call env.register_child_workflow_result() or env.register_child_workflow()."
             )
         result, failure = self._run_mock("child_workflow", cmd.workflow_type, fn, cmd.arguments, cmd.retry_policy)
+        if result is NEVER_FINISHES:
+            return None
         return _mock_terminal_event("child_workflow", cmd.workflow_type, result, failure)
 
     def _run_mock(
@@ -484,7 +570,7 @@ class WorkflowEnvironment:
                 record.status = "interrupted"
                 raise
             if error is None:
-                record.status = "completed"
+                record.status = "running" if result is NEVER_FINISHES else "completed"
                 return result, None
             failure = _mock_failure(kind, error)
             record.failure = failure
@@ -544,11 +630,18 @@ def _mock_failure(kind: str, error: Exception) -> dict[str, Any]:
             "exception_class": command.exception_class, "exception": command.exception,
             "non_retryable": command.non_retryable,
         }
-    return {
-        "message": str(error), "exception_type": type(error).__name__,
+    reported = classify_activity_failure(error)
+    failure = {
+        "message": str(reported.source), "exception_type": reported.failure_type,
         "exception_class": f"{type(error).__module__}.{type(error).__qualname__}",
-        "non_retryable": isinstance(error, NonRetryableError),
+        "non_retryable": reported.non_retryable,
     }
+    if reported.details is not None:
+        failure["exception"] = {
+            "type": reported.failure_type, "message": failure["message"],
+            "details": serializer.envelope(to_payload_value(reported.details)),
+        }
+    return failure
 
 
 def _mock_retry_stopped(failure: dict[str, Any], excluded: set[str], attempt: int, maximum: int) -> bool:
@@ -637,14 +730,11 @@ def _workflow_name(cls: type) -> str:
     return name if isinstance(name, str) and name else cls.__name__
 
 
-def _signal_event(name: str, sig_args: list[Any]) -> dict[str, Any]:
+def _signal_payload(name: str, sig_args: list[Any]) -> dict[str, Any]:
     return {
-        "event_type": "SignalReceived",
-        "payload": {
-            "signal_name": name,
-            "value": serializer.envelope(sig_args),
-            "payload_codec": serializer.AVRO_CODEC,
-        },
+        "signal_name": name,
+        "value": serializer.envelope(sig_args),
+        "payload_codec": serializer.AVRO_CODEC,
     }
 
 
@@ -659,6 +749,8 @@ def _continued_as_new_event(cmd: ContinueAsNew) -> dict[str, Any]:
         payload["queue"] = cmd.task_queue
     return {"event_type": "WorkflowContinuedAsNew", "payload": payload}
 
+
+_MOCKED = ScheduleActivity | RecordLocalActivity | StartChildWorkflow
 
 # Sentinel marking "no terminal command seen this iteration".
 _SENTINEL = object()
@@ -726,6 +818,7 @@ def replay_history_file(
 
 __all__ = [
     "WorkflowEnvironment",
+    "NEVER_FINISHES",
     "WorkflowRunRecord",
     "MockCallRecord",
     "replay_history",
