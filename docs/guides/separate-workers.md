@@ -143,5 +143,5 @@ worker IDs; a missing process alone is not proof of successful deregistration.
   independent of cache contents.
 
 See [Worker lifecycle and shutdown](../reference/worker.md),
-[local activities and sessions](../sdk-reference.md#local-activities), and
+[local activities and sessions](activities.md#local-activities), and
 [sticky execution](sticky-execution.md) for the respective contracts.

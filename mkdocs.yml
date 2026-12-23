@@ -84,31 +84,43 @@ markdown_extensions:
 
 nav:
   - Start here: index.md
-  - SDK reference: sdk-reference.md
-  - Execution telemetry: telemetry.md
-  - Sticky execution: guides/sticky-execution.md
-  - Payload protection and key rotation: guides/payload-protection.md
-  - Separate worker processes: guides/separate-workers.md
-  - Worker readiness and liveness: guides/worker-health.md
-  - Query deadlines: query-task-authority.md
-  - SDK guide: https://durable-workflow.com/docs/polyglot/python/
-  - PyPI: https://pypi.org/project/durable-workflow/
+  - Write your code:
+      - Workflows: guides/workflows.md
+      - Activities: guides/activities.md
+      - Signals, updates and queries: guides/messages.md
+      - Cancellation: guides/cancellation.md
+      - Errors: guides/errors.md
+      - Values: guides/values.md
+      - The client: guides/client.md
+      - Testing: guides/testing.md
+  - Run it:
+      - Workers: guides/workers.md
+      - Health checks: guides/worker-health.md
+      - Separate processes: guides/separate-workers.md
+      - Logs, metrics and traces: guides/observing.md
+      - OpenTelemetry: telemetry.md
+      - Workflow cache: guides/sticky-execution.md
+      - Payload protection: guides/payload-protection.md
+      - Query deadlines: query-task-authority.md
   - API reference:
+      - Overview: sdk-reference.md
       - Client: reference/client.md
-      - Environment configuration: reference/env_config.md
+      - Sync client: reference/sync.md
       - Worker: reference/worker.md
       - Workflow: reference/workflow.md
       - Activity: reference/activity.md
       - Errors: reference/errors.md
       - Retry policy: reference/retry_policy.md
+      - Testing: reference/testing.md
+      - Environment configuration: reference/env_config.md
       - Serializer: reference/serializer.md
       - External storage: reference/external_storage.md
       - External task input: reference/external_task_input.md
       - External task result: reference/external_task_result.md
       - Invocable carriers: reference/invocable.md
       - Metrics: reference/metrics.md
-      - Sync helpers: reference/sync.md
-      - Testing: reference/testing.md
+  - All SDKs: https://durable-workflow.com/docs/
+  - PyPI: https://pypi.org/project/durable-workflow/
 
 extra:
   published_sdk_version: "2.14.1"

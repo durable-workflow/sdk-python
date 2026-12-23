@@ -58,8 +58,7 @@ Both read methods require Server discovery to advertise
 `capabilities.update_outcome_reads`. An unsupported Server raises
 `RuntimeCapabilityUnsupported`; it does not fall back to resubmitting the update.
 `WorkflowHandle` and `durable_workflow.sync.Client` provide the same methods.
-See the [complete update reference](../sdk-reference.md#workflow-signals-queries-and-updates)
-for wait stages, validation and response checks.
+See [signals, updates and queries](../guides/messages.md) for examples.
 
 ## Trust a private certificate authority
 

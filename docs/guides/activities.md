@@ -1,0 +1,148 @@
+# Activities
+
+An activity does the work that can fail, such as a call to an API or a database. Write
+it as an ordinary function, with or without `async`:
+
+```python
+from durable_workflow import activity
+
+
+@activity.defn(name="charge")
+def charge(order_id, amount):
+    return f"charge-{order_id}-{amount}"
+```
+
+An activity may run more than once, for example when the worker dies before it reports
+the result. So make it safe to repeat.
+
+A function without `async` runs in a thread, so it can block. A function with `async` runs
+in the worker's event loop. If it blocks there, for example with `time.sleep` or
+`requests`, the whole worker stands still.
+
+## Retries and deadlines
+
+Without a retry policy an activity gets one attempt. Set both for each call:
+
+```python
+from durable_workflow import ActivityRetryPolicy, workflow
+
+
+@workflow.defn(name="pay")
+class Pay:
+    def run(self, ctx, order_id):
+        return (yield ctx.schedule_activity(
+            "charge", [order_id, 4200],
+            retry_policy=ActivityRetryPolicy.exponential(
+                max_attempts=5, initial_interval_seconds=1, maximum_interval_seconds=60,
+                non_retryable_error_types=["card_declined"],
+            ),
+            start_to_close_timeout=30,
+            schedule_to_close_timeout=600,
+        ))
+```
+
+| Setting | What it limits |
+| --- | --- |
+| `max_attempts` | All attempts, the first one included |
+| `start_to_close_timeout` | One attempt |
+| `schedule_to_start_timeout` | The wait for a free worker |
+| `schedule_to_close_timeout` | Everything, with all retries |
+| `heartbeat_timeout` | The time between two heartbeats |
+
+When all attempts are used up, the workflow gets an `ActivityFailed`. See
+[errors](errors.md), and [timeouts](https://durable-workflow.com/docs/features/timeouts/) for how the limits work together.
+
+## A key against doing it twice
+
+`activity_execution_id` stays the same for every attempt of one call. Send it as the
+idempotency key to a service that supports one:
+
+```python
+@activity.defn(name="refund")
+def refund(order_id):
+    key = activity.context().info.activity_execution_id
+    return {"order": order_id, "idempotency_key": key}
+```
+
+If one activity makes several calls, add a suffix for each of them. The ID is `None` in
+a test without a Server and in a local activity that runs outside a scope or group.
+
+## Long activities
+
+Call `heartbeat` from time to time, so the Server notices when the worker is gone. It
+also tells the activity to stop:
+
+```python
+@activity.defn(name="import-rows")
+async def import_rows(rows):
+    context = activity.context()
+    for number, row in enumerate(rows):
+        await context.heartbeat({"done": number})
+```
+
+In a function without `async`, use `heartbeat_sync`. A heartbeat raises:
+
+- `ActivityCancelled`, if the run or the activity was cancelled.
+- `ActivityWorkerLost`, if this attempt no longer counts, for example because its
+  deadline has passed. `reason` says why. Stop then. The Server takes no result.
+- `ActivityHeartbeatUnavailable`, if the Server can't be reached right now. The attempt
+  still counts, so go on working and try again later.
+
+`ActivityCancelled` isn't an `Exception`, so `except Exception` doesn't swallow it by
+accident.
+
+**Go on where the last attempt stopped.** `last_heartbeat_details()` returns what the
+previous attempt sent last, or `None`.
+
+### One long blocking call
+
+Send the heartbeats from a second thread. The
+[activity reference](../reference/activity.md#heartbeats-during-one-blocking-call) has a
+complete example.
+
+## Local activities
+
+`ctx.local_activity(...)` runs a short function inside the workflow's worker, without a
+task of its own. It's faster, but if the worker dies before the step is recorded, the
+function runs again:
+
+```python
+@workflow.defn(name="prepare")
+class Prepare:
+    def run(self, ctx, order_id):
+        return (yield ctx.local_activity(
+            "normalize", [order_id],
+            retry_policy={"max_attempts": 2, "backoff_seconds": [1]},
+            start_to_close_timeout=5,
+        ))
+```
+
+Register the activity on the same worker. More about this:
+[local activities](https://durable-workflow.com/docs/features/local-activities/).
+
+## Keep activities on one worker
+
+A worker session sends several activities to the same worker, for example because it
+holds a downloaded file or a loaded model:
+
+```python
+from durable_workflow import WorkerSessionOptions
+
+
+@workflow.defn(name="inspect-file")
+class InspectFile:
+    def run(self, ctx, job_id, url):
+        session = WorkerSessionOptions(job_id, queue="files", requirements=("local-disk",))
+        yield ctx.schedule_activity("download", [url], queue="files", worker_session=session)
+        return (yield ctx.schedule_activity("inspect", [url], queue="files", worker_session=session))
+```
+
+Start the worker with `capabilities=["local-disk"]`. If it dies, another worker takes the
+session over, but it doesn't have the file. So the second activity must be able to fetch
+it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
+
+## An activity without a workflow
+
+`client.start_activity(...)` runs a single activity on a worker. Give each job its own
+`activity_id`. If that ID is running already, you get `ActivityAlreadyStarted`, or with
+`duplicate_policy="use-existing"` the job that runs.
