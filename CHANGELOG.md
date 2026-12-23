@@ -4,6 +4,19 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.61.1]
+
+**`WorkflowEnvironment` runs a child workflow with an ID of its own again.** With 2.61.0 a
+test of a workflow that calls `ctx.start_child_workflow(..., workflow_id=...)` fails with
+`child_workflow_id_changed`. Only tests are affected, not workers.
+
+### Fixed
+
+- `WorkflowEnvironment` accepts `workflow_id` for child workflows.
+- It also accepts every `cancellation_policy` of activities and child workflows and every
+  `parent_close_policy`. Before, any value but the default failed the test with
+  `activity_cancellation_policy_changed` or `child_workflow_policy_changed`.
+
 ## [2.61.0]
 
 **A worker registers again when the Server no longer knows it.**
