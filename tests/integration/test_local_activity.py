@@ -847,7 +847,7 @@ async def test_replacement_worker_replays_local_activity_before_signal(
             assert replacement_task is not None
             commands = await replacement_worker._run_workflow_task(replacement_task)
             assert commands is not None
-            assert [command["type"] for command in commands] == ["complete_workflow"]
+            assert [command["type"] for command in commands] == ["resolve_condition_wait", "complete_workflow"]
             assert await handle.result(timeout=10.0) == {"greeting": "hello, Ada"}
             assert _executions == 1
 

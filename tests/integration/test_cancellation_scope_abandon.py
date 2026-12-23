@@ -226,8 +226,8 @@ def replay_claim(worker: HoldingWorker, handle: Any, case: str, key: str) -> Any
 def finish(worker: HoldingWorker, handle: Any, case: str, key: str, history: list[dict[str, Any]],
            result: Any) -> None:
     replayed = replay_claim(worker, handle, case, key)
-    assert [type(command).__name__ for command in replayed.commands] == ["CompleteWorkflow"]
-    assert replayed.commands[0].result == result
+    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
+    assert replayed.commands[-1].result == result
     keep(f"scope-abandon-{case}", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=[case, key], public_history=history, result=result)
 

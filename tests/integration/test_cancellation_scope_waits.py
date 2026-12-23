@@ -220,27 +220,26 @@ def assert_fenced_wait(history: list[dict[str, Any]], scope_id: str) -> None:
     kinds = kinds_of(history)
     opened = [payload for payload in payloads(history, "ConditionWaitOpened")
               if payload.get("cancellation_scope_id") == scope_id]
-    assert len(opened) == 1, kinds
     cancelled = payloads(history, "ConditionWaitCancelled")
-    assert len(cancelled) == 1, kinds
-    assert cancelled[0]["condition_wait_id"] == opened[0]["condition_wait_id"]
-    block = cancelled[0]["cancellation_scope"]
-    assert block["schema"] == "durable-workflow.scoped-wait-cancellation/v1"
-    assert block["scope_id"] == scope_id
-    timeout = next(payload for payload in payloads(history, "TimerScheduled")
-                   if payload.get("condition_wait_id") == opened[0]["condition_wait_id"])
-    assert timeout["cancellation_scope_id"] == scope_id
-    fences = [payload for payload in payloads(history, "TimerCancelled")
-              if payload.get("timer_id") == timeout["timer_id"]]
-    assert len(fences) == 1
-    assert fences[0]["cancellation_scope"]["schema"] == "durable-workflow.scoped-timer-cancellation/v1"
-    assert cancelled[0]["timer_id"] == timeout["timer_id"]
-    assert "TimerFired" not in [kind for kind, event in zip(kinds, history, strict=True)
-                                if event["payload"].get("timer_id") == timeout["timer_id"]]
+    # A workflow that awaits a condition that lost its race waits for it again.
+    assert len(opened) in {1, 2} and len(cancelled) == len(opened), kinds
+    members = []
+    for opening, ended in zip(opened, cancelled, strict=True):
+        assert ended["condition_wait_id"] == opening["condition_wait_id"]
+        block = ended["cancellation_scope"]
+        assert block["schema"] == "durable-workflow.scoped-wait-cancellation/v1"
+        assert block["scope_id"] == scope_id
+        timeout = next(payload for payload in payloads(history, "TimerScheduled")
+                       if payload.get("condition_wait_id") == opening["condition_wait_id"])
+        assert timeout["cancellation_scope_id"] == scope_id
+        (fence,) = [payload for payload in payloads(history, "TimerCancelled")
+                    if payload.get("timer_id") == timeout["timer_id"]]
+        assert fence["cancellation_scope"]["schema"] == "durable-workflow.scoped-timer-cancellation/v1"
+        assert ended["timer_id"] == timeout["timer_id"]
+        assert timeout["timer_id"] not in {fired["timer_id"] for fired in payloads(history, "TimerFired")}
+        members.append(("condition", opening["condition_wait_id"], timeout["timer_id"]))
     prepared = payloads(history, "CancellationScopeDeliveryPrepared")[0]
-    assert [(member["kind"], member["wait_id"], member["timer_id"]) for member in prepared["wait_members"]] == [
-        ("condition", opened[0]["condition_wait_id"], timeout["timer_id"]),
-    ]
+    assert [(member["kind"], member["wait_id"], member["timer_id"]) for member in prepared["wait_members"]] == members
     # The fence comes between the preparation and the delivery.
     assert (kinds.index("CancellationScopeDeliveryPrepared") < kinds.index("ConditionWaitCancelled")
             < kinds.index("CancellationScopeDelivered"))
@@ -281,7 +280,7 @@ async def test_a_cancelled_scope_cancels_its_open_condition_wait_and_fences_its_
     assert_fenced_wait(history, scope_id)
     assert_late_signal_buffered(history, scope_id)
     delivered = payloads(history, "CancellationScopeDelivered")[0]
-    assert delivered["call_kind"] == {"direct": "condition", "handle": "selection_handle", "timer": "timer"}[case]
+    assert delivered["call_kind"] == ("timer" if case == "timer" else "condition")
     replayed = replay_claim(worker, handle, case)
     assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
     assert replayed.commands[-1].result == result
@@ -331,7 +330,7 @@ async def test_a_condition_wait_resolved_before_the_cancellation_keeps_its_resul
     assert prepared["wait_members"][0]["wait_id"] in {payload["condition_wait_id"] for payload in satisfied}
     assert payloads(history, "CancellationScopeDelivered")[0]["call_kind"] == "timer"
     replayed = replay_claim(worker, handle, "resolved")
-    assert replayed.commands[0].result == result
+    assert replayed.commands[-1].result == result
     keep("scope-wait-resolved", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=["resolved"], public_history=history, result=result)
 
@@ -354,7 +353,9 @@ async def test_a_signal_received_before_the_fence_is_applied_by_a_later_task(
     assert not scoped & {payload["condition_wait_id"] for payload in payloads(history, "ConditionWaitSatisfied")}
     assert "SignalApplied" in kinds or "MessageCursorAdvanced" in kinds
     replayed = replay_claim(worker, handle, "kept")
-    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
+    assert [type(command).__name__ for command in replayed.commands] == [
+        "WaitCondition", "_ResolveConditionWait", "CompleteWorkflow",
+    ]
     assert replayed.commands[-1].result == result
     keep("scope-wait-kept", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=["kept"], public_history=history, result=result)

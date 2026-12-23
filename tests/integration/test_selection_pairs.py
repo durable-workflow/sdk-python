@@ -258,7 +258,9 @@ async def test_a_scope_cancels_the_loser_of_a_new_pair_at_its_handle(
     assert result["cancelled"] == scope_id
     assert result["winner"] == ("child" if case == "scoped-child-beats-timer" else "delay")
     (delivered,) = payloads(history, "CancellationScopeDelivered")
-    assert delivered["call_kind"] == "selection_handle"
+    # The end of the race ended a condition's wait, so its handle waits anew.
+    awaits_anew = case == "scoped-timer-beats-condition"
+    assert delivered["call_kind"] == ("condition" if awaits_anew else "selection_handle")
     (prepared,) = payloads(history, "CancellationScopeDeliveryPrepared")
     loser = case.split("-")[-1]
     if loser == "timer":
@@ -266,8 +268,8 @@ async def test_a_scope_cancels_the_loser_of_a_new_pair_at_its_handle(
             "durable-workflow.scoped-timer-cancellation/v1",
         ]
     elif loser == "condition":
-        (cancelled,) = payloads(history, "ConditionWaitCancelled")
-        assert cancelled["cancellation_scope"]["scope_id"] == scope_id
+        cancelled = payloads(history, "ConditionWaitCancelled")
+        assert {wait["cancellation_scope"]["scope_id"] for wait in cancelled} == {scope_id}
     else:
         requested = payloads(history, "ChildCancellationRequested")
         assert len(requested) == (2 if loser == "group" else 1)
