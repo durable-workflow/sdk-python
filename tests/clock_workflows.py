@@ -58,9 +58,43 @@ class RightWorkflow:
         def stamp() -> float:
             return time.time()
 
-        time_of_day = ctx.now()
+        time_of_day = ctx.start_time
+        ctx.replay_now()
         yield ctx.side_effect(time.time)
         yield ctx.side_effect(lambda: uuid.uuid4().hex)
         yield ctx.side_effect(stamp)
         yield ctx.schedule_activity(charge, [str(ctx.uuid4()), ctx.random().random()])
         return time_of_day - datetime.timedelta(seconds=1)
+
+
+@workflow.defn(name="tests.clock.start")
+class StartWorkflow:
+    def run(self, context: workflow.WorkflowContext) -> Any:
+        yield context.sleep(5)
+        return self.age(5, at=context)
+
+    def age(self, seconds: int, at: Any) -> Any:
+        return began(at) - at.start_time
+
+
+def began(ctx: Any) -> Any:
+    return ctx.now()
+
+
+class Stopwatch:
+    def now(self) -> int:
+        return 0
+
+
+@workflow.defn(name="tests.clock.others")
+class OtherClocksWorkflow:
+    def __init__(self) -> None:
+        self.ctx = Stopwatch()
+
+    def run(self, ctx: Any) -> Any:
+        yield ctx.sleep(5)
+        watch = Stopwatch()
+        began(watch)
+        began(ctx=self.ctx)
+        ctx = watch
+        return watch.now() + self.ctx.now() + ctx.now()

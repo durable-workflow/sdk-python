@@ -383,7 +383,7 @@ async def test_a_long_startup_outage_escalates_to_errors(
         nonlocal calls
         calls += 1
         clock[0] += 31.0  # each attempt takes the clock 31 s further into the outage
-        if calls <= 12:
+        if calls <= 13:
             raise ServerError(500, {"message": "Server Error"})
         raise RuntimeError("incompatible runtime: stop here")
 
@@ -392,9 +392,9 @@ async def test_a_long_startup_outage_escalates_to_errors(
     worker = Worker(client, task_queue="q", workflows=[], activities=[noop], worker_id="worker-1")
     with caplog.at_level(logging.WARNING, logger="durable_workflow.worker"), pytest.raises(RuntimeError):
         await worker._register_through_transients()
-    levels = [record.levelno for record in caplog.records if "registration" in record.getMessage()]
-    # Warnings for the first minute, an error at 62 s, then every 5 minutes (372 s).
+    levels = [record.levelno for record in caplog.records if "can't register yet" in record.getMessage()]
+    # One warning, an error 62 s after the first failure, then every 5 minutes (372 s).
     assert levels.count(logging.WARNING) == 1
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
-              and "has failed for" in record.getMessage()]
-    assert [message.split("failed for ")[1].split(" s")[0] for message in errors] == ["62", "372"]
+              and "hasn't answered the worker for" in record.getMessage()]
+    assert [message.split("the worker for ")[1].split(" s")[0] for message in errors] == ["62", "372"]

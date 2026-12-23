@@ -175,8 +175,9 @@ async def progressing_peer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["workflow", "activity", "query", "update-validation"])
 async def test_progress_cannot_renew_the_absolute_attempt_deadline(
-    kind: str, caplog: pytest.LogCaptureFixture,
+    kind: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(_poll_transport, "_CUT_AGAIN_SECONDS", float("inf"))  # warn at the first cut
     async with (
         progressing_peer(complete_after=0.6) as (endpoint, events),
         Client(endpoint, retry_policy=TransportRetryPolicy(max_attempts=1)) as client,
@@ -212,13 +213,19 @@ async def test_public_poll_keeps_its_retry_budget_and_logical_identity() -> None
 @pytest.fixture(autouse=True)
 def _no_earlier_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_poll_transport, "_warned", {})
+    monkeypatch.setattr(_poll_transport, "_cut", {})
 
 
-def test_a_restarting_server_is_one_warning_a_minute(caplog: pytest.LogCaptureFixture) -> None:
+def test_only_polls_that_are_cut_again_are_a_warning(caplog: pytest.LogCaptureFixture) -> None:
     started = time.monotonic()
-    for error in (httpx.ReadError("reset"), httpx.ReadError("reset"), httpx.ConnectError("refused")):
+
+    def cut(error: Exception) -> int:
         _poll_transport.warn_early_cutoff("/worker/activity-tasks/poll", {"timeout_seconds": 30}, started, error)
-    assert len(caplog.records) == 1
+        return len(caplog.records)
+
+    # A Server that restarts, then a proxy that cuts each poll: one warning a minute.
+    assert [cut(httpx.ReadError("reset")), cut(httpx.ConnectError("refused"))] == [0, 0]
+    assert [cut(httpx.ReadError("reset")) for _ in range(3)] == [1, 1, 1]
 
 
 @pytest.mark.asyncio
@@ -232,8 +239,9 @@ async def test_gateway_cutoff_warns_with_observed_and_configured_wait(
     async with Client("http://fixture", retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
         await client._http.aclose()
         client._http = httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve))
-        with caplog.at_level(logging.WARNING), pytest.raises(ServerError) as raised:
-            await client.poll_workflow_task(worker_id="fixture-worker", task_queue="fixture-queue", timeout=30)
+        for _ in range(2):
+            with caplog.at_level(logging.WARNING), pytest.raises(ServerError) as raised:
+                await client.poll_workflow_task(worker_id="fixture-worker", task_queue="fixture-queue", timeout=30)
     assert raised.value.status == status
     assert "configured wait of 30.000s" in caplog.text
     assert "ended after" in caplog.text

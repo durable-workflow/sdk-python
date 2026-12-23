@@ -6,12 +6,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.62.0]
+
+**A workflow that forgets `yield` no longer ends as completed.**
+
+- **Who is affected:** workflows, with every release, whose `run` creates a step and has no
+  `yield` at all, returns a step, or puts one into a variable that nothing reads:
+
+  ```python
+  def run(self, ctx, order):
+      ctx.schedule_activity("charge", [order])  # `yield` is missing
+      return "done"
+  ```
+
+- **How to recognize it:** the run is `completed`, but its history has no event for the
+  step. The activity never ran, and there was no error.
+- **What to do:** upgrade the workers. Such a run now stays open, and the worker logs
+  `StepNeverYielded` with the step, its line and the correct code. Write `yield` there and
+  restart the worker, and the run goes on. Runs that have already completed without their
+  step stay as they are. If the step matters, start these runs again.
+
+### Added
+
+- `ctx.start_time` is the time the run started
+  ([.github#957](https://github.com/durable-workflow/.github/issues/957)).
+
 ### Changed
 
+- `ctx.now()` gives a `FutureWarning`, once per workflow, when a worker or a test
+  registers it. It returns the time the run started, not the current time, and still does.
+  Use `ctx.start_time` for the start, or `ctx.replay_now()` for the current time.
+- A worker logs one line when it loses the Server and one when the Server answers again.
+  Each kind of poll and the heartbeat used to log lines of their own. An outage that lasts
+  is still repeated as an error, after a minute and then every five minutes.
+- The warning that a long poll ended early comes from the second time on, because one such
+  end is an ordinary restart of the Server. A proxy whose timeout is too short cuts every
+  poll.
 - The [portal](https://python.durable-workflow.com/) has short guides for everything the SDK
   does, with examples that run in our tests. They replace the long reference page. Its
   links still work and lead to the right guide
   ([#693](https://github.com/durable-workflow/sdk-python/issues/693)).
+
+### Fixed
+
+- A workflow whose `run` has no `yield` at all completed without running its steps. Now the
+  workflow task fails with `StepNeverYielded`, which names the call and its line, as it
+  already does for one forgotten `yield` among others. The run goes on after you correct
+  the code. The same holds for a step that the code puts into a variable and never reads,
+  as in `receipt = ctx.schedule_activity(...)`. Runs that completed this way still replay
+  and answer queries ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
+- If the Server says while the worker finishes a workflow task that it doesn't know the
+  worker, the worker logs only that it registers again. Servers from 3.76.0 on answer so.
+  The worker used to report the task as failed as well, which such a Server refuses, and
+  logged a traceback ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
 
 ## [2.61.1]
 

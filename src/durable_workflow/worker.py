@@ -830,18 +830,60 @@ _WORKFLOW_TASK_REPORT: contextvars.ContextVar[_WorkflowTaskReport | None] = cont
 )
 
 
+class _ServerLink:
+    """What one worker logs about a Server that it can't reach (.github#954).
+
+    One line when it loses the Server and one when the Server answers again,
+    however many pollers notice it. A long outage is repeated as an error, after
+    a minute and then every five minutes. The query poller has its own thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lost_at: float | None = None
+        self._last_error_at: float | None = None
+
+    def failed(self, what: str, summary: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            first = self._lost_at is None
+            if self._lost_at is None:
+                self._lost_at = now
+            lasted = now - self._lost_at
+            repeats = lasted >= _POLL_OUTAGE_ERROR_AFTER_SECONDS and (
+                self._last_error_at is None or now - self._last_error_at >= _POLL_OUTAGE_ERROR_EVERY_SECONDS
+            )
+            if repeats:
+                self._last_error_at = now
+        if first:
+            log.warning("%s: %s; it tries again until the Server answers", what, summary)
+        elif repeats:
+            log.error("the Server hasn't answered the worker for %.0f s: %s; it still tries again", lasted, summary)
+
+    def answered(self) -> None:
+        if self._lost_at is None:
+            return
+        with self._lock:
+            lost_at, self._lost_at, self._last_error_at = self._lost_at, None, None
+        if lost_at is not None:
+            log.info("the Server answers the worker again, after %.1f s", time.monotonic() - lost_at)
+
+
 class _PollFailureBackoff:
     """One failure streak per poller, independent of durable retry policies."""
 
-    def __init__(self) -> None:
-        self.reset()
+    def __init__(self, link: _ServerLink | None = None) -> None:
+        self._link = link or _ServerLink()
+        self._forget()
 
     def reset(self) -> None:
+        self._link.answered()
+        self._forget()
+
+    def _forget(self) -> None:
         self._failures = 0
-        self._outage_started_at: float | None = None
         self._last_summary: str | None = None
         self._last_warning_at = 0.0
-        self._last_error_at: float | None = None
 
     def retry_delay(self, error: Exception, task_kind: str, *, minimum_delay: float = 0.0) -> float:
         # Full jitter up to 10 s: uniform(0, min(10, 0.25 * 2**(n - 1))). A
@@ -853,9 +895,6 @@ class _PollFailureBackoff:
         ))
         summary = _poll_error_summary(error)
         now = time.monotonic()
-        if self._outage_started_at is None:
-            self._outage_started_at = now
-        outage = now - self._outage_started_at
         if _auth_refusal(error):
             # Every refusal is loud. The poller still retries so rotated
             # credentials recover without a restart, until the worker's
@@ -866,17 +905,8 @@ class _PollFailureBackoff:
             )
             self._last_summary = summary
             self._last_warning_at = now
-        elif outage >= _POLL_OUTAGE_ERROR_AFTER_SECONDS:
-            # A long outage is an error: once when it crosses the threshold,
-            # then every few minutes while it lasts. A success resets it.
-            if self._last_error_at is None or now - self._last_error_at >= _POLL_OUTAGE_ERROR_EVERY_SECONDS:
-                log.error(
-                    "%s poll has failed for %.0f s: %s; route=/worker/%s-tasks/poll; still retrying, next in %.2f s",
-                    task_kind, outage, summary, task_kind, delay,
-                )
-                self._last_error_at = now
-                self._last_summary = summary
-                self._last_warning_at = now
+        elif _server_lost(error):
+            self._link.failed("the worker lost the Server", _outage_summary(error, f"{task_kind}-tasks/poll"))
         elif summary != self._last_summary or now - self._last_warning_at >= 60.0:
             log.warning(
                 "%s poll error: %s; route=/worker/%s-tasks/poll; retrying in %.2f s",
@@ -885,6 +915,17 @@ class _PollFailureBackoff:
             self._last_summary = summary
             self._last_warning_at = now
         return delay
+
+
+def _server_lost(error: BaseException) -> bool:
+    """Whether the Server gave no complete answer, or it or a proxy in front of it can't answer now."""
+    return isinstance(error, httpx.TransportError) or (
+        isinstance(error, ServerError) and error.status >= 500 and _transient_discovery_error(error)
+    )
+
+
+def _outage_summary(error: Exception, route: str) -> str:
+    return f"{_poll_error_summary(error)}; route=/worker/{route}"
 
 
 def _poll_capacity_delay(error: BaseException, task_kind: str, task_queue: str) -> int | None:
@@ -1966,6 +2007,7 @@ class Worker:
         self._register_again_waits = 0
         self._registration_refused = False
         self._said_started = False
+        self._server_link = _ServerLink()
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
         self._staged_turns_registered = False
@@ -4297,6 +4339,8 @@ class Worker:
                     payload_protection=payload_protection,
                 )
             except Exception as e:
+                if _registration_unknown(e):
+                    raise
                 log.warning("failed to complete workflow update task %s: %s", task_id, e)
                 if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
                     return None
@@ -4628,6 +4672,8 @@ class Worker:
             log.info("workflow task %s left on its original claim: %s", task_id, error)
             return None
         except Exception as e:
+            if _registration_unknown(e):
+                raise
             if (
                 isinstance(e, ServerError)
                 and e.status == 409
@@ -6316,7 +6362,7 @@ class Worker:
         return dispatched
 
     async def _poll_workflow_tasks(self) -> None:
-        failures = _PollFailureBackoff()
+        failures = _PollFailureBackoff(self._server_link)
         while not self._stop.is_set():
             await self._reserve_workflow_capacity()
             if self._stop.is_set():
@@ -6395,8 +6441,11 @@ class Worker:
             commands = await self._run_workflow_task(task)
             outcome = "completed" if commands is not None else "failed"
         except Exception as exc:
-            log.exception("unhandled error in workflow task execution")
-            await self._report_unhandled_workflow_task_error(task, exc)
+            # A Server that doesn't know this worker would refuse a report too. The
+            # next poll registers it again, and the Server sends the task again.
+            if not _registration_unknown(exc):
+                log.exception("unhandled error in workflow task execution")
+                await self._report_unhandled_workflow_task_error(task, exc)
             outcome = "failed"
         finally:
             _WORKFLOW_TASK_REPORT.reset(report_token)
@@ -6443,7 +6492,7 @@ class Worker:
             )
 
     async def _poll_activity_tasks(self) -> None:
-        failures = _PollFailureBackoff()
+        failures = _PollFailureBackoff(self._server_link)
         while not self._stop.is_set():
             self._validate_cooperative_activity_handlers()
             if (len(self._remote_activity_threads) + len(self._remote_activity_processes)
@@ -6567,7 +6616,7 @@ class Worker:
             self._act_semaphore.release()
 
     async def _poll_query_tasks(self, *, client: Client | None = None, track_tasks: bool = True) -> None:
-        failures = _PollFailureBackoff()
+        failures = _PollFailureBackoff(self._server_link)
         query_thread_stop = self._query_thread_stop if client is not None else None
         client = client or self.client
         while not self._stop.is_set() and (
@@ -7064,11 +7113,10 @@ class Worker:
         the last failure.
         """
         failures = 0
-        started = time.monotonic()
-        last_error_at: float | None = None
         while True:
             try:
                 await self._register()
+                self._server_link.answered()
                 self._say_started()
                 return
             except Exception as error:
@@ -7084,16 +7132,7 @@ class Worker:
                 failed = cause if cause is not None else error
                 summary = (connection_problem(failed, getattr(self.client, "base_url", None))
                            or _poll_error_summary(failed))
-                now = time.monotonic()
-                if now - started >= _POLL_OUTAGE_ERROR_AFTER_SECONDS:
-                    # The same escalation as a poll outage: an error once the
-                    # runtime has been unavailable for 60 s, then every 5 min.
-                    if last_error_at is None or now - last_error_at >= _POLL_OUTAGE_ERROR_EVERY_SECONDS:
-                        log.error("worker registration has failed for %.0f s: %s; still retrying, next in %.2f s",
-                                  now - started, summary, delay)
-                        last_error_at = now
-                else:
-                    log.warning("worker registration failed transiently: %s; retrying in %.2f s", summary, delay)
+                self._server_link.failed("the worker can't register yet", summary)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 if self._stop.is_set():
@@ -7236,8 +7275,11 @@ class Worker:
                 raise
             if await self._registered_again(e, asked_at):
                 return None
-            log.log(logging.ERROR if _auth_refusal(e) else logging.WARNING,
-                    "worker heartbeat failed: %s", _poll_error_summary(e))
+            if _server_lost(e):
+                self._server_link.failed("the worker lost the Server", _outage_summary(e, "heartbeat"))
+            else:
+                log.log(logging.ERROR if _auth_refusal(e) else logging.WARNING,
+                        "worker heartbeat failed: %s", _poll_error_summary(e))
             return None
         self._status.request_succeeded("heartbeat")
         return ack
@@ -7429,7 +7471,7 @@ class Worker:
         can take the workflow's tasks and complete it.
         """
         deadline = time.monotonic() + timeout
-        failures = {"workflow": _PollFailureBackoff(), "activity": _PollFailureBackoff()}
+        failures = {kind: _PollFailureBackoff(self._server_link) for kind in ("workflow", "activity")}
         # One condition guards two monotonic counters. A lane takes the next
         # report ticket; the loop snapshots the latest ticket before each
         # description and publishes it afterwards. No signal is ever cleared,

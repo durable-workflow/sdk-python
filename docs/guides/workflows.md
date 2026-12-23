@@ -122,7 +122,7 @@ More about this: [child workflows](https://durable-workflow.com/docs/features/ch
   `ctx.wait_condition`, it's the time the condition became true or its `timeout` was up. It
   raises `ReplayClockUnavailable` after a step without a recorded time, for example a side
   effect.
-- `ctx.now()` is the time the run started. It never changes, so don't wait for it in a loop.
+- `ctx.start_time` is the time the run started.
 
 To wait, use `yield ctx.start_timer(seconds)`.
 

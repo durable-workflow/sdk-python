@@ -19,6 +19,10 @@ _HEADERS = frozenset(("retry-after", "x-durable-workflow-protocol-version"))
 log = logging.getLogger(__name__)
 _WARN_AGAIN_SECONDS = 60.0
 _warned: dict[tuple[str, str], float] = {}
+# A proxy with a short timeout cuts one poll after another. A Server that
+# restarts cuts one, which the worker logs as a lost Server.
+_CUT_AGAIN_SECONDS = 300.0
+_cut: dict[tuple[str, str], float] = {}
 
 
 def unwrap_response(response: httpx.Response) -> httpx.Response:
@@ -54,7 +58,8 @@ def warn_early_cutoff(path: str, body: Any, started: float, error: Exception) ->
         return  # nothing cut off a poll: there was no Server to poll
     now = time.monotonic()
     kind = (path, type(error).__name__)
-    if now - _warned.get(kind, float("-inf")) < _WARN_AGAIN_SECONDS:
+    before, _cut[kind] = _cut.get(kind, float("-inf")), now
+    if now - before > _CUT_AGAIN_SECONDS or now - _warned.get(kind, float("-inf")) < _WARN_AGAIN_SECONDS:
         return
     _warned[kind] = now
     log.warning(

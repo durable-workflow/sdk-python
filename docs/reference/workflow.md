@@ -28,7 +28,7 @@ recorded results of its steps. So the code must take the same way each time:
 
 `ctx.replay_now()` is the time of the latest recorded step. Inside a cancellation
 scope it isn't available: use `yield ctx.side_effect(time.time)` there, which
-records the worker's clock. `ctx.now()` stays at the time the run started.
+records the worker's clock. `ctx.start_time` is the time the run started.
 
 A worker and the test environment warn about the clock and random calls in this
 table with a `NonDeterministicCallWarning`, once per call, with file and line. They

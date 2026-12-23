@@ -3063,6 +3063,9 @@ class WorkflowContext:
         # The replay of a query failed before the last recorded step.
         self._recorded_steps_left = False
         self._unyielded_steps: list[_unyielded.StepOrigin] = []
+        # The steps created before `run` returned its generator. A `run` without
+        # `yield` returns its result instead, so none of them was yielded.
+        self._entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None
 
     @property
     def workflow_id(self) -> str:
@@ -4002,14 +4005,27 @@ class WorkflowContext:
             workflow_type=workflow_type, arguments=list(args), task_queue=task_queue, target_build=target_build,
         )
 
-    def now(self) -> datetime:
-        """Return the persisted workflow-start time, fixed during replay."""
+    @property
+    def start_time(self) -> datetime:
+        """The time this run started, in UTC. It never changes.
+
+        For the workflow's current time, use :meth:`replay_now`.
+        """
         if self._current_time is None:
             raise NonDeterministicReplayError(
                 0, "persisted workflow-start clock", [],
                 detail=self._replay_clock_error or "Workflow replay clock unavailable: missing persisted start time",
             )
         return self._current_time
+
+    def now(self) -> datetime:
+        """Return :attr:`start_time`, not the current time.
+
+        The name misleads, so a worker and the test environment give a
+        :class:`FutureWarning` for a workflow that calls it. Use
+        :attr:`start_time`, or :meth:`replay_now` for the current time.
+        """
+        return self.start_time
 
     def replay_now(self) -> datetime:
         """Return the proved UTC instant of the supported consumed boundary.
@@ -4035,8 +4051,8 @@ class WorkflowContext:
         inline/local operations, unproved times and group-only query time
         remain unavailable. Reads are stable,
         and proved boundaries may move backwards. Adopt
-        business-time decisions through normal workflow versioning. ``now()``
-        remains the legacy fixed-start accessor, and timestamps are not order IDs.
+        business-time decisions through normal workflow versioning. ``start_time``
+        is the fixed start of the run, and timestamps are not order IDs.
         """
         if self._cancellation_context is not None or self._cancellation_scope_id != "root":
             raise ReplayClockUnavailable()
@@ -4050,9 +4066,9 @@ class WorkflowContext:
         return uuid.UUID(bytes=rand_bytes, version=4)
 
     def uuid7(self) -> uuid.UUID:
-        timestamp_ms = int(self.now().timestamp() * 1000)
+        timestamp_ms = int(self.start_time.timestamp() * 1000)
         if timestamp_ms < 0 or timestamp_ms >= (1 << 48):
-            raise ValueError("ctx.uuid7() requires ctx.now() within the UUIDv7 timestamp range")
+            raise ValueError("ctx.uuid7() requires ctx.start_time within the UUIDv7 timestamp range")
 
         rand_a = self._uuid7_counter & 0xFFF
         self._uuid7_counter += 1
@@ -8895,12 +8911,26 @@ def _replay_state(
                 detail="continue_as_new_target_changed: workflow finished without its recorded continuation",
             )
 
+    # A run that finished this way before 2.62.0 still replays and answers queries.
+    finished = reconstruction_only or has_terminal_history
+    entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
+
+    def _refuse_entry_steps(result: Any) -> None:
+        """Fail the task when a `run` without `yield` created a step that it doesn't return as its end."""
+        for command, origin in entry_steps or ():
+            if not (command is result and isinstance(result, ContinueAsNew)):
+                raise origin.error()
+
     # Binding happens outside the application-error path. A TypeError raised
     # by a successfully bound body is still an actual workflow failure.
     try:
         _refresh_replay_logging()
-        with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
-            gen = entry(ctx, *start_input)
+        ctx._entry_steps = entry_steps
+        try:
+            with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
+                gen = entry(ctx, *start_input)
+        finally:
+            ctx._entry_steps = None
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
         SignalHandlerFailed,
@@ -8911,8 +8941,10 @@ def _replay_state(
     except WorkflowCancelled as exc:
         return _state([_fail_workflow_from_exception(exc)])
     except Exception as exc:
+        _refuse_entry_steps(None)  # the workflow's code can stumble over the missing result
         return _state([_fail_workflow_from_exception(exc)])
     if not hasattr(gen, "__next__"):
+        _refuse_entry_steps(gen)
         _validate_workflow_result(gen, workflow_cls)
         if isinstance(gen, ContinueAsNew):
             return _state(_terminal_continuation(gen, []))

@@ -109,7 +109,7 @@ def test_the_order_is_withdrawn():
 
 - **Races:** `env.register_activity_result("charge", NEVER_FINISHES)` leaves an activity
   open, so that the timer or the signal wins.
-- **Time:** `WorkflowEnvironment(start_time=...)` sets the start that `ctx.now()` returns.
+- **Time:** `WorkflowEnvironment(start_time=...)` sets the start that `ctx.start_time` returns.
 - **Signals to other workflows:** `env.sent_signals` lists them, and
   `env.register_external_signal_outcome(workflow_id, "target_not_found")` refuses one.
 - **Only with a Server:** cancelling a cancellation scope, or a run that waits inside one.

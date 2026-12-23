@@ -7,7 +7,15 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._unyielded import StepNeverYielded
-from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, StartTimer, WorkflowContext, replay
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    ContinueAsNew,
+    FailWorkflow,
+    ScheduleActivity,
+    StartTimer,
+    WorkflowContext,
+    replay,
+)
 
 ENCODED = serializer.encode("hello", codec="avro")
 STARTED: list[dict[str, Any]] = [{"event_type": "WorkflowStarted", "payload": {}}]
@@ -31,6 +39,12 @@ def dropped(self: Any, ctx: WorkflowContext) -> Any:
 def dropped_at_the_end(self: Any, ctx: WorkflowContext) -> Any:
     yield ctx.sleep(5)
     ctx.start_child_workflow("invoice", [])
+    return "done"
+
+
+def assigned_and_never_read(self: Any, ctx: WorkflowContext) -> Any:
+    yield ctx.sleep(5)
+    total = ctx.schedule_activity("sum", [1, 2])  # noqa: F841
     return "done"
 
 
@@ -81,6 +95,7 @@ def caught_condition(self: Any, ctx: WorkflowContext) -> Any:
 FORGOTTEN = [
     (dropped, STARTED, "ctx.schedule_activity('greet') was never yielded"),
     (dropped_at_the_end, TIMER_FIRED, "ctx.start_child_workflow('invoice') was never yielded"),
+    (assigned_and_never_read, TIMER_FIRED, "ctx.schedule_activity('sum') was never yielded"),
     (dropped_before_an_error, TIMER_FIRED, "ctx.sleep(...) was never yielded"),
     (returned, TIMER_FIRED, "ctx.schedule_activity('greet') was never yielded"),
     (returned_inside, TIMER_FIRED, "ctx.schedule_activity('greet') was never yielded"),
@@ -183,3 +198,90 @@ def delegated(self: Any, ctx: WorkflowContext) -> Any:
 def test_a_step_in_a_helper_is_yielded() -> None:
     (command,) = replay(_workflow(delegated), STARTED, []).commands
     assert isinstance(command, StartTimer)
+
+
+def no_yield(self: Any, ctx: WorkflowContext) -> Any:
+    ctx.schedule_activity("greet", ["Ada"])
+    return "done"
+
+
+def no_yield_returned(self: Any, ctx: WorkflowContext) -> Any:
+    return ctx.schedule_activity("greet", ["Ada"])
+
+
+def no_yield_kept(self: Any, ctx: WorkflowContext) -> Any:
+    greeting = ctx.schedule_activity("greet", ["Ada"])
+    return f"{greeting}!"
+
+
+def no_yield_read(self: Any, ctx: WorkflowContext) -> Any:
+    greeting: Any = ctx.schedule_activity("greet", ["Ada"])
+    return greeting["text"]
+
+
+def no_yield_in_a_helper(self: Any, ctx: WorkflowContext) -> Any:
+    return [_greeting(ctx)]
+
+
+def _greeting(ctx: WorkflowContext) -> Any:
+    return ctx.schedule_activity("greet", ["Ada"])
+
+
+WITHOUT_YIELD = [no_yield, no_yield_returned, no_yield_kept, no_yield_read, no_yield_in_a_helper]
+
+
+@pytest.mark.parametrize("run", WITHOUT_YIELD)
+def test_a_run_without_any_yield_names_its_step(run: Any) -> None:
+    with pytest.raises(StepNeverYielded) as raised:
+        replay(_workflow(run), STARTED, [])
+    code = (_greeting if run is no_yield_in_a_helper else run).__code__
+    line = code.co_firstlineno + 1
+    assert str(raised.value) == (
+        f"ctx.schedule_activity('greet') was never yielded, at {__file__}:{line}. "
+        "Write `yield ctx.schedule_activity('greet', ...)`: without `yield` the step doesn't run"
+    )
+
+
+@pytest.mark.parametrize("run", [no_yield, no_yield_kept])
+def test_a_run_that_finished_without_its_step_replays_as_before(run: Any) -> None:
+    closed = [*STARTED, {"event_type": "WorkflowCompleted", "payload": {}}]
+    (command,) = replay(_workflow(run), closed, []).commands
+    assert isinstance(command, CompleteWorkflow)
+
+
+def test_a_workflow_that_needs_no_step_is_valid() -> None:
+    def nothing(self: Any, ctx: WorkflowContext) -> Any:
+        return ctx.workflow_id or "done"
+
+    def again(self: Any, ctx: WorkflowContext) -> Any:
+        return ctx.continue_as_new("Ada")
+
+    def wrapped(self: Any, ctx: WorkflowContext) -> Any:
+        pause = ctx.sleep(5)
+
+        def steps() -> Any:
+            yield pause
+
+        return steps()
+
+    assert replay(_workflow(nothing), STARTED, []).commands == [CompleteWorkflow(result="done")]
+    assert isinstance(replay(_workflow(again), STARTED, []).commands[0], ContinueAsNew)
+    assert isinstance(replay(_workflow(wrapped), STARTED, []).commands[0], StartTimer)
+
+
+def test_a_failure_without_a_step_is_a_failure() -> None:
+    def refuses(self: Any, ctx: WorkflowContext) -> Any:
+        raise ValueError("no order")
+
+    assert isinstance(replay(_workflow(refuses), STARTED, []).commands[0], FailWorkflow)
+
+
+def test_a_variable_that_something_reads_is_not_dropped() -> None:
+    def loops(self: Any, ctx: WorkflowContext) -> Any:
+        first = ctx.schedule_activity("greet", ["Ada"])
+        read_by_a_function = ctx.schedule_activity("wave", [])
+        yield (lambda: read_by_a_function)()
+        yield first
+
+    (command,) = replay(_workflow(loops), STARTED, []).commands
+    assert isinstance(command, ScheduleActivity) and command.activity_type == "wave"

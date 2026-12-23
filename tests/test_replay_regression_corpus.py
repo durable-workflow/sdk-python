@@ -850,7 +850,17 @@ class ChangedSideEffectValue:
         return cart["items"]
 
 
+@workflow.defn(name="tests.replay.no-yield")
+class NoYield:
+    """`yield` is missing, so the activity never ran."""
+
+    def run(self, ctx: WorkflowContext, order: str):  # type: ignore[no-untyped-def]
+        ctx.schedule_activity("charge", [order])
+        return f"order {order} done"
+
+
 WORKFLOW_TYPES["tests.replay.changed-side-effect-value"] = ChangedSideEffectValue
+WORKFLOW_TYPES["tests.replay.no-yield"] = NoYield
 WORKFLOW_TYPES["tests.replay.approval-between-steps"] = ApprovalBetweenSteps
 WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
 WORKFLOW_TYPES["tests.replay.race-then-step"] = RaceThenStep

@@ -4,15 +4,19 @@
 runs and Python says nothing, so the worker fails the task with the call and its
 line. It does so only where the run has no recorded step yet: a run that already
 passed such a call goes on as it did.
+
+A ``run`` without any ``yield`` isn't a generator. It finishes in one go, so each
+step that it created is a mistake (sdk-python 2.62.0).
 """
 from __future__ import annotations
 
 import dataclasses
 import dis
 import functools
+import re
 import sys
 from collections.abc import Callable
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any, ParamSpec, TypeVar
 
 P = ParamSpec("P")
@@ -37,19 +41,39 @@ class StepOrigin:
 
     def error(self, problem: str = "was never yielded") -> StepNeverYielded:
         name = "..." if self.name is None else repr(self.name)
+        call = "..." if self.name is None else f"{self.name!r}, ..."
         return StepNeverYielded(
             f"ctx.{self.method}({name}) {problem}, at {self.filename}:{self.line}. "
-            f"Write `yield ctx.{self.method}(...)`: without `yield` the step doesn't run"
+            f"Write `yield ctx.{self.method}({call})`: without `yield` the step doesn't run"
         )
 
 
+@functools.lru_cache(maxsize=512)
+def _unread_stores(code: CodeType) -> frozenset[int]:
+    """The offsets of instructions that put a value into a local variable that nothing reads."""
+    stores, read = {}, set(code.co_cellvars)
+    for instruction in dis.get_instructions(code):
+        # Python 3.13 and newer join two of these into one instruction.
+        parts = re.findall("(STORE|LOAD)_(?:FAST|CLOSURE|DEREF)", instruction.opname)
+        names = instruction.argval if isinstance(instruction.argval, tuple) else (instruction.argval,)
+        if parts and parts[0] == "STORE":
+            stores[instruction.offset] = names[0]
+        read.update(name for part, name in zip(parts, names, strict=False) if part == "LOAD")
+    return frozenset(offset for offset, name in stores.items() if name not in read)
+
+
 def _result_is_discarded(frame: FrameType) -> bool:
-    """Whether the statement that *frame* executes drops the value of its call."""
+    """Whether the statement that *frame* executes drops the value of its call.
+
+    ``total = ctx.schedule_activity(...)`` does too, if nothing reads ``total``.
+    """
     code = frame.f_code.co_code
     following = frame.f_lasti + 2
     while following < len(code) and code[following] == 0:  # inline caches of the call
         following += 2
-    return following < len(code) and code[following] == _POP_TOP
+    return following < len(code) and (
+        code[following] == _POP_TOP or following in _unread_stores(frame.f_code)
+    )
 
 
 def step(method: Callable[P, R]) -> Callable[P, R]:
@@ -65,6 +89,8 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
         )
         object.__setattr__(command, _ORIGIN, origin)
         context: Any = args[0]
+        if context._entry_steps is not None:
+            context._entry_steps.append((command, origin))
         if context._beyond_history:
             if _result_is_discarded(frame):
                 context._unyielded_steps.append(origin)
