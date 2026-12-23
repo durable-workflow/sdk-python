@@ -6,8 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.start_time` is the time the run started
+  ([.github#957](https://github.com/durable-workflow/.github/issues/957)).
+
 ### Changed
 
+- `ctx.now()` gives a `FutureWarning`, once per workflow, when a worker or a test
+  registers it. It returns the time the run started, not the current time, and still does.
+  Use `ctx.start_time` for the start, or `ctx.replay_now()` for the current time.
 - The [portal](https://python.durable-workflow.com/) has short guides for everything the SDK
   does, with examples that run in our tests. They replace the long reference page. Its
   links still work and lead to the right guide

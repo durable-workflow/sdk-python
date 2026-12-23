@@ -4002,14 +4002,27 @@ class WorkflowContext:
             workflow_type=workflow_type, arguments=list(args), task_queue=task_queue, target_build=target_build,
         )
 
-    def now(self) -> datetime:
-        """Return the persisted workflow-start time, fixed during replay."""
+    @property
+    def start_time(self) -> datetime:
+        """The time this run started, in UTC. It never changes.
+
+        For the workflow's current time, use :meth:`replay_now`.
+        """
         if self._current_time is None:
             raise NonDeterministicReplayError(
                 0, "persisted workflow-start clock", [],
                 detail=self._replay_clock_error or "Workflow replay clock unavailable: missing persisted start time",
             )
         return self._current_time
+
+    def now(self) -> datetime:
+        """Return :attr:`start_time`, not the current time.
+
+        The name misleads, so a worker and the test environment give a
+        :class:`FutureWarning` for a workflow that calls it. Use
+        :attr:`start_time`, or :meth:`replay_now` for the current time.
+        """
+        return self.start_time
 
     def replay_now(self) -> datetime:
         """Return the proved UTC instant of the supported consumed boundary.
@@ -4035,8 +4048,8 @@ class WorkflowContext:
         inline/local operations, unproved times and group-only query time
         remain unavailable. Reads are stable,
         and proved boundaries may move backwards. Adopt
-        business-time decisions through normal workflow versioning. ``now()``
-        remains the legacy fixed-start accessor, and timestamps are not order IDs.
+        business-time decisions through normal workflow versioning. ``start_time``
+        is the fixed start of the run, and timestamps are not order IDs.
         """
         if self._cancellation_context is not None or self._cancellation_scope_id != "root":
             raise ReplayClockUnavailable()
@@ -4050,9 +4063,9 @@ class WorkflowContext:
         return uuid.UUID(bytes=rand_bytes, version=4)
 
     def uuid7(self) -> uuid.UUID:
-        timestamp_ms = int(self.now().timestamp() * 1000)
+        timestamp_ms = int(self.start_time.timestamp() * 1000)
         if timestamp_ms < 0 or timestamp_ms >= (1 << 48):
-            raise ValueError("ctx.uuid7() requires ctx.now() within the UUIDv7 timestamp range")
+            raise ValueError("ctx.uuid7() requires ctx.start_time within the UUIDv7 timestamp range")
 
         rand_a = self._uuid7_counter & 0xFFF
         self._uuid7_counter += 1
