@@ -6,12 +6,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.63.1]
+
+**The history file check accepts the files of Server 3.76.0.** It refused them, although nobody
+had changed them.
+
+- **Who is affected:** anyone who checks an exported run with
+  `durable-workflow-history-bundle-verify`, `verify_bundle` or `verify_bundle_json`.
+- **How to recognize it:** the report has the status `failed` and the finding
+  `integrity.checksum_mismatch`, for a file that comes straight from the Server and holds an
+  empty map (`{}`).
+- **What to do:** update the SDK and check the file again. It needs no new export. Workers and
+  runs aren't affected.
+
 ### Fixed
 
-- `durable-workflow-history-bundle-verify`, `verify_bundle` and `verify_bundle_json` accept the
-  history files that Server 3.76.0 exports. They reported `integrity.checksum_mismatch` for every
-  file with an empty map, although nobody had changed it. Verify such a file again; it needs no
-  new export. The files of Server 3.77.0, which writes an empty memo as `{}`, verify too.
+- The checksum may cover the file as it is, or the form that Server 3.76.0 hashes, with an empty
+  map as `[]`. A changed file still fails.
+- An empty memo may be `{}`, as Server 3.77.0 writes it, or `[]`.
 
 ## [2.63.0]
 
