@@ -88,10 +88,13 @@ def published_landing(root: Path, sdk: Path, project: dict[str, Any], tag: str) 
 
 def stage_published_docs(root: Path, sdk: Path, config: dict[str, Any], project: dict[str, Any], tag: str) -> None:
     stage = Path(tempfile.mkdtemp(prefix=".docs-stage-", dir=root))
-    # Every page comes from the published tag. Only the landing page and the
-    # presentation can advance on their own.
-    for source in source_files(sdk, "docs"):
-        target = stage / source.relative_to(sdk / "docs")
+    # If main has the published SDK source, its pages describe that release, so
+    # a corrected page needs no new release. Otherwise pages come from the tag,
+    # and only the landing page and the presentation come from main.
+    changed_api = git(root, "diff", "--name-only", f"refs/tags/{tag}", "HEAD", "--", "src/durable_workflow")
+    pages = sdk if changed_api else root
+    for source in source_files(pages, "docs"):
+        target = stage / source.relative_to(pages / "docs")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     for directory in PRESENTATION_DIRECTORIES:
@@ -100,7 +103,7 @@ def stage_published_docs(root: Path, sdk: Path, config: dict[str, Any], project:
     landing = published_landing(root, sdk, project, tag)
     (stage / "index.md").write_text(landing)
     config["docs_dir"] = str(stage)
-    config["nav"] = yaml.safe_load((sdk / "mkdocs.yml").read_text())["nav"]
+    config["nav"] = yaml.safe_load((pages / "mkdocs.yml").read_text())["nav"]
     documentation = next(plugin["mkdocstrings"] for plugin in config["plugins"]
                          if isinstance(plugin, dict) and "mkdocstrings" in plugin)
     documentation["handlers"]["python"]["paths"] = [str(sdk / "src")]

@@ -111,6 +111,19 @@ def test_stable_build_combines_current_presentation_and_published_content(source
     assert str(root) not in (root / ".docs-provenance.json").read_text()
 
 
+def test_pages_come_from_main_while_it_has_the_published_source(sources: tuple) -> None:
+    root, env, _installed = sources
+    (root / "src/durable_workflow/__init__.py").write_text('PUBLIC = "published"\n')
+    git(root, "add", ".")
+    git(root, "commit", "-m", "The published source with corrected pages")
+    env["GITHUB_SHA"] = git(root, "rev-parse", "HEAD")
+    portal.prepare(root, env)
+    config = yaml.safe_load((root / ".docs-build.yml").read_text())
+    assert "Corrected explanation" in (Path(config["docs_dir"]) / "sdk-reference.md").read_text()
+    assert config["nav"] == [{"Unreleased page": "future.md"}]
+    assert config["plugins"][1]["mkdocstrings"]["handlers"]["python"]["paths"] == [str(root / ".docs-sdk/src")]
+
+
 @pytest.mark.parametrize("fault", [
     "sdk-source", "installed-code", "installed-version", "example", "wheel", "docs-revision", "support-floor",
 ])
