@@ -202,13 +202,10 @@ jobs:
           path: dist-handoff.tar
 
   cross-release-replay:
-    # Credential-free release gate (#443, durable-workflow/.github#533). It
-    # replays the previous stable PyPI release's retained histories on the
-    # exact candidate wheel and the candidate's histories on that release,
-    # offline and through a worker restarted at a persisted checkpoint on the
-    # pinned Native image. Publication needs it, and a build-only run that
-    # fails it does not conclude successfully, so it cannot be approved in a
-    # release-candidate descriptor.
+    # Credential-free release gate (#443): runs that the previous release left
+    # open have to go on with the exact candidate wheel, after the update to the
+    # Server that it needs. Publication needs it, and a build-only run that
+    # fails it can't be approved in a release-candidate descriptor.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -251,7 +248,6 @@ jobs:
           mkdir replay-candidate
           wheel="durable_workflow-${RELEASE_VERSION}-py3-none-any.whl"
           tar -xf isolated-replay-candidate/dist-handoff.tar -C replay-candidate -- "$wheel"
-          checksum="$(sha256sum "replay-candidate/$wheel")"
           revision="$RELEASE_COMMIT"
           if [ "$PUBLISH_REQUESTED" = true ]; then
             # The tag adds only the approval file; the wheel was built from
@@ -260,7 +256,6 @@ jobs:
           fi
           {
             printf 'wheel=replay-candidate/%s\n' "$wheel"
-            printf 'sha256=%s\n' "${checksum%% *}"
             printf 'revision=%s\n' "$revision"
           } >> "$GITHUB_OUTPUT"
 
@@ -269,26 +264,18 @@ jobs:
         with:
           clients: pip,python
 
-      - name: Install the hash-locked orchestrator dependency
-        run: >-
-          python -m pip install --require-hashes --only-binary :all:
-          -r scripts/release/cross_release_replay/orchestrator-requirements.txt
-
-      - name: Replay the release pair in both directions
+      - name: Update the Server and the SDK while runs are open
         env:
           CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
-          CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
           CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
           CONTAINER: sdk-python-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
-          python scripts/release/cross_release_replay/qualify.py
-          --wheel "$CANDIDATE_WHEEL"
-          --checksum "$CANDIDATE_SHA256"
+          python scripts/release/cross_release_replay/replay.py
+          cross-release-replay "$CANDIDATE_WHEEL"
           --revision "$CANDIDATE_REVISION"
           --container "$CONTAINER"
-          --out cross-release-replay
 
-      - name: Summarize the release-pair evidence
+      - name: Summarize the evidence
         run: |
           {
             printf '## Cross-release replay\n\n```json\n'

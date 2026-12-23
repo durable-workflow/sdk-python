@@ -69,11 +69,9 @@ portal readback after publication.
 ### Cross-release replay gate
 
 Both the build-only run and the tagged run include the credential-free
-`cross-release-replay` job, and `publish` needs it. The job replays the
-previous stable PyPI release's retained histories on the candidate wheel and
-the candidate's histories on that release. Each direction runs offline and
-through a worker restarted at a persisted checkpoint. A build-only run that
-fails the gate does not conclude successfully, so it cannot be recorded as a
-reviewed release. See
-[`scripts/release/cross_release_replay/README.md`](scripts/release/cross_release_replay/README.md)
-for the corpus pin and the post-publication set commit.
+`cross-release-replay` job, and `publish` needs it. A worker with the previous
+release leaves runs open on its Server, the Server is updated, and the candidate
+ends them. A build-only run that fails the gate does not conclude successfully,
+so it cannot be recorded as a reviewed release. See
+[`scripts/release/cross_release_replay/README.md`](scripts/release/cross_release_replay/README.md),
+also for what to update after a release.
