@@ -828,7 +828,7 @@ def connection_problem(error: BaseException, base_url: object) -> str | None:
     if isinstance(error, httpx.TimeoutException):
         return f"{server} didn't answer in time ({type(error).__name__})"
     if isinstance(error, httpx.TransportError):
-        return f"can't reach {server} ({error or type(error).__name__}); is it running there?"
+        return f"can't reach {server} ({str(error) or type(error).__name__}); is it running there?"
     return None
 
 

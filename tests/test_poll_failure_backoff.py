@@ -381,7 +381,9 @@ async def test_a_lost_server_is_named_once_and_once_when_it_is_back(
         await asyncio.wait_for(asyncio.gather(*(getattr(worker, f"_poll_{kind}_tasks")() for kind in POLL_KINDS)), 5)
     lines = [record.getMessage() for record in caplog.records]
     assert [line.partition(":")[0] for line in lines if "lost the Server" in line] == ["the worker lost the Server"]
-    assert "the connection broke in the middle of the answer" in caplog.text
+    # The transport's own message can hold a private address.
+    assert "the worker lost the Server: ReadError; route=/worker/" in caplog.text
+    assert "the connection broke in the middle of the answer" not in caplog.text
     assert sum("answers the worker again" in line for line in lines) == 1
 
 

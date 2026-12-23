@@ -906,7 +906,7 @@ class _PollFailureBackoff:
             self._last_summary = summary
             self._last_warning_at = now
         elif _server_lost(error):
-            self._link.failed("the worker lost the Server", _outage_summary(error))
+            self._link.failed("the worker lost the Server", _outage_summary(error, f"{task_kind}-tasks/poll"))
         elif summary != self._last_summary or now - self._last_warning_at >= 60.0:
             log.warning(
                 "%s poll error: %s; route=/worker/%s-tasks/poll; retrying in %.2f s",
@@ -924,8 +924,8 @@ def _server_lost(error: BaseException) -> bool:
     )
 
 
-def _outage_summary(error: Exception) -> str:
-    return connection_problem(error, None) or _poll_error_summary(error)
+def _outage_summary(error: Exception, route: str) -> str:
+    return f"{_poll_error_summary(error)}; route=/worker/{route}"
 
 
 def _poll_capacity_delay(error: BaseException, task_kind: str, task_queue: str) -> int | None:
@@ -7276,7 +7276,7 @@ class Worker:
             if await self._registered_again(e, asked_at):
                 return None
             if _server_lost(e):
-                self._server_link.failed("the worker lost the Server", _outage_summary(e))
+                self._server_link.failed("the worker lost the Server", _outage_summary(e, "heartbeat"))
             else:
                 log.log(logging.ERROR if _auth_refusal(e) else logging.WARNING,
                         "worker heartbeat failed: %s", _poll_error_summary(e))
