@@ -35,6 +35,11 @@ recommend ([#694](https://github.com/durable-workflow/sdk-python/issues/694)).
 
 ### Fixed
 
+- A worker registers again when the Server no longer knows it. Before, it stayed without
+  work until somebody restarted it, and logged a long `worker heartbeat failed:` line every
+  minute. That happens when the Server starts with an empty database, for example after
+  `docker compose down -v`, and when a computer sleeps for more than a day
+  ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
 - An `ActivityFailure` that a mock raises keeps its type, and `non_retryable=True` stops
   the retries. It arrived as the type `ActivityFailure` and was tried again.
 
