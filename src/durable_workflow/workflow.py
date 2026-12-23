@@ -3063,6 +3063,9 @@ class WorkflowContext:
         # The replay of a query failed before the last recorded step.
         self._recorded_steps_left = False
         self._unyielded_steps: list[_unyielded.StepOrigin] = []
+        # The steps created before `run` returned its generator. A `run` without
+        # `yield` returns its result instead, so none of them was yielded.
+        self._entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None
 
     @property
     def workflow_id(self) -> str:
@@ -8908,12 +8911,26 @@ def _replay_state(
                 detail="continue_as_new_target_changed: workflow finished without its recorded continuation",
             )
 
+    # A run that finished this way before 2.62.0 still replays and answers queries.
+    finished = reconstruction_only or has_terminal_history
+    entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
+
+    def _refuse_entry_steps(result: Any) -> None:
+        """Fail the task when a `run` without `yield` created a step that it doesn't return as its end."""
+        for command, origin in entry_steps or ():
+            if not (command is result and isinstance(result, ContinueAsNew)):
+                raise origin.error()
+
     # Binding happens outside the application-error path. A TypeError raised
     # by a successfully bound body is still an actual workflow failure.
     try:
         _refresh_replay_logging()
-        with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
-            gen = entry(ctx, *start_input)
+        ctx._entry_steps = entry_steps
+        try:
+            with replay_clock.execution_scope(ctx, ctx._business_clock.initial[1], entry=True):
+                gen = entry(ctx, *start_input)
+        finally:
+            ctx._entry_steps = None
     except (
         NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
         SignalHandlerFailed,
@@ -8924,8 +8941,10 @@ def _replay_state(
     except WorkflowCancelled as exc:
         return _state([_fail_workflow_from_exception(exc)])
     except Exception as exc:
+        _refuse_entry_steps(None)  # the workflow's code can stumble over the missing result
         return _state([_fail_workflow_from_exception(exc)])
     if not hasattr(gen, "__next__"):
+        _refuse_entry_steps(gen)
         _validate_workflow_result(gen, workflow_cls)
         if isinstance(gen, ContinueAsNew):
             return _state(_terminal_continuation(gen, []))

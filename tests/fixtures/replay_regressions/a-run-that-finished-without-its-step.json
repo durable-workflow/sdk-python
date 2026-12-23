@@ -1,0 +1,155 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "a-run-that-finished-without-its-step",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from Server 3.75.0, written by SDK 2.61.1. The workflow called ctx.schedule_activity() and has no yield at all, so the run finished without the activity. Later versions refuse such a workflow, but this run still replays and answers queries.",
+  "workflow": {
+    "type": "tests.replay.no-yield",
+    "input": [
+      "A-17"
+    ],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "id": "01MAGQKRFE7GN9ND8MFK9HQWS1",
+      "recorded_at": "2026-12-23T05:57:29.198000Z",
+      "payload": {
+        "workflow_instance_id": "old-1798005449",
+        "workflow_run_id": "01MAGQKRFDK2EZ5FC03WMM674J",
+        "workflow_type": "tests.replay.no-yield",
+        "workflow_class": "tests.replay.no-yield",
+        "workflow_command_id": "01MAGQKRFDK2EZ5FC03WMM674K",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAGQKRFDK2EZ5FC03WMM674K",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAGQKRFDK2EZ5FC03WMM674J",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCghBLTE3AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:769a1496829055679ec9910259b67743cff3a6d21b18735d988a4e04d6159772",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-23T05:57:29.197000Z",
+          "applied_at": "2026-12-23T05:57:29.197000Z"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "id": "01MAGQKRFF5J48V6JJ8Q9AAJB0",
+      "recorded_at": "2026-12-23T05:57:29.199000Z",
+      "payload": {
+        "workflow_instance_id": "old-1798005449",
+        "workflow_run_id": "01MAGQKRFDK2EZ5FC03WMM674J",
+        "workflow_type": "tests.replay.no-yield",
+        "workflow_class": "tests.replay.no-yield",
+        "workflow_command_id": "01MAGQKRFDK2EZ5FC03WMM674K",
+        "command": {
+          "id": "01MAGQKRFDK2EZ5FC03WMM674K",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAGQKRFDK2EZ5FC03WMM674J",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCghBLTE3AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:769a1496829055679ec9910259b67743cff3a6d21b18735d988a4e04d6159772",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-23T05:57:29.197000Z",
+          "applied_at": "2026-12-23T05:57:29.197000Z"
+        }
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "WorkflowCompleted",
+      "id": "01MAGQKRPS7XFC638NNN2RF29B",
+      "recorded_at": "2026-12-23T05:57:29.433000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoeb3JkZXIgQS0xNyBkb25l"
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAGQKRFF5J48V6JJ8Q9AAJB1",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "noyield",
+          "connection": "sqlite",
+          "available_at": "2026-12-23T05:57:29.199000Z",
+          "leased_at": "2026-12-23T05:57:29.406000Z",
+          "lease_expires_at": "2026-12-23T05:58:29.406000Z",
+          "last_dispatch_attempt_at": "2026-12-23T05:57:29.199000Z",
+          "last_dispatched_at": "2026-12-23T05:57:29.199000Z",
+          "lease_owner": "py-worker-56f7428c"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "order A-17 done"
+  }
+}

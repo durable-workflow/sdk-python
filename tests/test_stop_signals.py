@@ -128,7 +128,7 @@ def test_a_program_that_goes_on_still_ends() -> None:
 @pytest.mark.parametrize("number", SIGNALS)
 def test_a_worker_that_never_reached_the_server_ends_quietly(number: signal.Signals) -> None:
     process = _start(registration="side_effect = __import__('httpx').ConnectError('refused')")
-    _wait_for_error_line(process, "registration failed transiently")
+    _wait_for_error_line(process, "can't register yet")
     process.send_signal(number)
     output, errors = process.communicate(timeout=30)
     assert output.split() == ["returned"]

@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ctx.now()` gives a `FutureWarning`, once per workflow, when a worker or a test
   registers it. It returns the time the run started, not the current time, and still does.
   Use `ctx.start_time` for the start, or `ctx.replay_now()` for the current time.
+- A worker logs one line when it loses the Server and one when the Server answers again.
+  Each kind of poll and the heartbeat used to log lines of their own. An outage that lasts
+  is still repeated as an error, after a minute and then every five minutes.
+- The warning that a long poll ended early comes from the second time on, because one such
+  end is an ordinary restart of the Server. A proxy whose timeout is too short cuts every
+  poll.
 - The [portal](https://python.durable-workflow.com/) has short guides for everything the SDK
   does, with examples that run in our tests. They replace the long reference page. Its
   links still work and lead to the right guide
@@ -23,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A workflow whose `run` has no `yield` at all completed without running its steps. Now the
+  workflow task fails with `StepNeverYielded`, which names the call and its line, as it
+  already does for one forgotten `yield` among others. The run goes on after you correct
+  the code. The same holds for a step that the code puts into a variable and never reads,
+  as in `receipt = ctx.schedule_activity(...)`. Runs that completed this way still replay
+  and answer queries ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
 - If the Server says while the worker finishes a workflow task that it doesn't know the
   worker, the worker logs only that it registers again. Servers from 3.76.0 on answer so.
   The worker used to report the task as failed as well, which such a Server refuses, and

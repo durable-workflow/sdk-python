@@ -192,7 +192,7 @@ def test_a_long_outage_escalates_to_errors_and_resets_after_success(
         (0, logging.WARNING), (61, logging.ERROR), (362, logging.ERROR), (663, logging.ERROR),
         ("after success", logging.WARNING),
     ]
-    assert "activity poll has failed for 61 s" in caplog.text
+    assert "the Server hasn't answered the worker for 61 s" in caplog.text
 
 
 @pytest.mark.parametrize("kind", POLL_KINDS)
@@ -355,3 +355,48 @@ async def test_actual_client_poll_errors_back_off_then_recover(
         await getattr(worker, f"_poll_{kind}_tasks")()
     assert calls == 6
     assert delays == [0.25, 0.5, 1, 0.25]
+
+
+async def test_a_lost_server_is_named_once_and_once_when_it_is_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = AsyncMock(spec=Client)
+    worker = Worker(client, task_queue="orders")
+    calls = dict.fromkeys(POLL_KINDS, 0)
+
+    def respond(kind: str) -> object:
+        async def poll(**_: object) -> None:
+            calls[kind] += 1
+            if calls[kind] < 5:
+                raise httpx.ReadError("the connection broke in the middle of the answer")
+            if min(calls.values()) > 5:
+                worker._stop.set()
+
+        return poll
+
+    for kind in POLL_KINDS:
+        getattr(client, f"poll_{kind}_task").side_effect = respond(kind)
+    monkeypatch.setattr(random, "uniform", lambda low, high: 0.001)
+    with caplog.at_level(logging.INFO, logger="durable_workflow.worker"):
+        await asyncio.wait_for(asyncio.gather(*(getattr(worker, f"_poll_{kind}_tasks")() for kind in POLL_KINDS)), 5)
+    lines = [record.getMessage() for record in caplog.records]
+    assert [line.partition(":")[0] for line in lines if "lost the Server" in line] == ["the worker lost the Server"]
+    assert "the connection broke in the middle of the answer" in caplog.text
+    assert sum("answers the worker again" in line for line in lines) == 1
+
+
+async def test_a_worker_that_waits_for_its_server_to_start_says_so_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    worker = Worker(AsyncMock(spec=Client), task_queue="orders")
+    answers = iter([httpx.ConnectError("refused")] * 4 + [None])
+
+    async def register() -> None:
+        if (error := next(answers)) is not None:
+            raise error
+
+    monkeypatch.setattr(worker, "_register", register)
+    monkeypatch.setattr(random, "uniform", lambda low, high: 0.001)
+    with caplog.at_level(logging.WARNING, logger="durable_workflow.worker"):
+        await worker._register_through_transients()
+    assert [record.getMessage().partition(":")[0] for record in caplog.records] == ["the worker can't register yet"]
