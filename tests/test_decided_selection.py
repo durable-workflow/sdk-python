@@ -321,3 +321,17 @@ def test_a_wait_that_timed_out_can_be_followed_by_one_with_the_same_key() -> Non
         "resolve_condition_wait", "complete_workflow",
     ]
     assert outcome.commands[-1] == CompleteWorkflow(result=[False, True])
+
+
+def test_a_cancellation_does_not_go_back_to_a_condition_that_the_workflow_has_passed() -> None:
+    """The run is cancelled while a worker holds the task in which the condition becomes true."""
+    @workflow.defn(name="tests.passed")
+    class Passed:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            yield ctx.wait_condition(lambda: True, key="one")
+            yield ctx.wait_condition(lambda: True, key="two")
+            yield ctx.schedule_activity("work", [])
+
+    history = [request(), *held(1, "one"), *held(2, "two"), *activity(3)[:1]]
+    outcome = replay(Passed, history, [], run_id="run-1")
+    assert outcome.cancellation_delivery == CancellationDelivery("request-1", 3, "activity")

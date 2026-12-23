@@ -1087,8 +1087,8 @@ def test_completion_before_cancellation_remains_awaitable() -> None:
 
     outcome = replay(DurableSelectionCancelThenAwaitWorkflow, history, [])
 
-    assert [type(command) for command in outcome.commands] == [CancelDurableOperation, CompleteWorkflow]
-    assert outcome.commands[1].result == {"accepted": None, "slow": "completed-first"}
+    assert [type(command) for command in outcome.commands] == [CompleteWorkflow]
+    assert outcome.commands[0].result == {"accepted": None, "slow": "completed-first"}
 
 
 def test_selection_handles_are_bound_to_the_replay_that_authored_them() -> None:
@@ -1256,5 +1256,5 @@ def test_nested_later_failure_before_cancel_remains_the_awaited_failure() -> Non
 
     outcome = replay(DurableSelectionNestedFailureWorkflow, histories, [])
 
-    assert [type(command) for command in outcome.commands] == [CancelDurableOperation, CompleteWorkflow]
-    assert outcome.commands[1].result == {"winner": "deadline", "failure": "nested later failure"}
+    assert [type(command) for command in outcome.commands] == [CompleteWorkflow]
+    assert outcome.commands[0].result == {"winner": "deadline", "failure": "nested later failure"}

@@ -8937,7 +8937,8 @@ def _replay_state(
                      "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
                  }) or _selection_operation_cancelled(event, member_sequence)
                 for event in events[:request.history_index]
-            ) for member_sequence in range(range_start, range_start + range_span))
+            ) or member_sequence in cancellation.passed_conditions.sequences
+                for member_sequence in range(range_start, range_start + range_span))
             if isinstance(cmd, list) and requested_parallel_policy != "settle":
                 # A failed member ends an ordinary group for the workflow. Its
                 # other members stay open in the scope, and the cancellation
@@ -9759,7 +9760,6 @@ def _replay_state(
                     next_value = None
                     continue
                 if _selection_cancellation_for_handle(cmd.handle) is None:
-                    pending.append(cmd)
                     cancellation_shape: list[Any] | None = None
                     if isinstance(cmd.handle.operation, list):
                         _, cancellation_shape = _annotate_parallel_commands(
@@ -9771,14 +9771,12 @@ def _replay_state(
                         cmd.handle.size,
                         cancellation_shape,
                     )
-                    # Query replay may expose only state behind durable history.
-                    # A terminal member is already a committed no-op boundary.
-                    if (
-                        stop_at_uncommitted_cancellation
-                        and not operation_is_terminal
-                        and _next_unconsumed_recorded_step() is None
-                    ):
-                        return _state(pending)
+                    # A member that has ended needs no cancellation, and the Server records none.
+                    if not operation_is_terminal:
+                        pending.append(cmd)
+                        # Query replay may expose only state behind durable history.
+                        if stop_at_uncommitted_cancellation and _next_unconsumed_recorded_step() is None:
+                            return _state(pending)
                 else:
                     recorded_at = cancelled_selection_indexes[cmd.handle.selection_group_id, cmd.handle.base_sequence]
                     if recorded_at in member_cancellations_left:

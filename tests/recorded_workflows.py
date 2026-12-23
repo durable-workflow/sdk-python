@@ -228,6 +228,28 @@ class Loser(Recorded):
         return (yield from self.finish(ctx, seconds))
 
 
+@workflow.defn(name="recorded.passed")
+class Passed(Recorded):
+    """The run is cancelled while a worker holds the task in which the conditions become true."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool):  # type: ignore[no-untyped-def]
+        def enough() -> Any:
+            return ctx.wait_condition(lambda: len(self.items) >= 1, key="enough")
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            won = yield ctx.select({"timer": ctx.start_timer(60), "enough": enough()})
+            self.mark(ctx, [won.key, (yield enough())])
+            yield ctx.start_timer(60)
+
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except (CancellationScopeCancelled, WorkflowCancelled) as error:
+            self.mark(ctx, type(error).__name__)
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+
+
 @workflow.defn(name="recorded.then-scope")
 class ThenScope(Recorded):
     """A message ends a wait, and the same task opens a scope with a timer in it."""
@@ -275,6 +297,6 @@ class Stream(Recorded):
 
 
 WORKFLOWS = [
-    Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, ThenScope,
-    Stream,
+    Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
+    ThenScope, Stream,
 ]
