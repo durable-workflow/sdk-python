@@ -1,9 +1,9 @@
 # The exact published SDK under qualification and its hash-locked runtime
 # dependencies (the same lock as scripts/release/cross_release_replay).
 # The SDK wheel hash is the PyPI digest bound in
-# .github/release-candidates/2.63.0.json.
-durable-workflow==2.63.0 \
-    --hash=sha256:33b18cd901254f6e6472260bd52f83d88e3103a0bb41235df613398cd9a61184
+# .github/release-candidates/2.63.1.json.
+durable-workflow==2.63.1 \
+    --hash=sha256:bb109a0a77b07cdc022ee0156b2b99e33ac398dba0ffc89cff86f88692c3f7f3
 anyio==4.16.0 \
     --hash=sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb \
     --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
