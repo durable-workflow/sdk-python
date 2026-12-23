@@ -63,15 +63,10 @@ async def execute_one() -> None:
         if os.environ.get("CONDITION_RECOVERY_REGISTER_ONLY") == "1":
             print(json.dumps({"registered": True}), flush=True)
             return
-        expect_empty = os.environ.get("CONDITION_RECOVERY_EXPECT_EMPTY") == "1"
         task = await poll_workflow_task(
             client, worker_id=worker.worker_id, task_queue=worker.task_queue,
-            poll_timeout=1 if expect_empty else 5, until_task=not expect_empty,
+            poll_timeout=5, until_task=True,
         )
-        if expect_empty:
-            assert task is None
-            print(json.dumps({"empty": True}), flush=True)
-            return
         assert task is not None
         task, commands = await run_workflow_task(worker, task)
         print(json.dumps({
@@ -87,14 +82,13 @@ async def execute_one() -> None:
 
 
 async def cold_worker(
-    server_url: str, token: str, queue: str, mode: str, *, expect_empty: bool = False,
+    server_url: str, token: str, queue: str, mode: str, *,
     python_executable: str | None = None, register_only: bool = False,
 ) -> dict[str, Any]:
     environment = {
         **os.environ, "DURABLE_WORKFLOW_SERVER_URL": server_url,
         "DURABLE_WORKFLOW_AUTH_TOKEN": token, "CONDITION_RECOVERY_QUEUE": queue,
         "CONDITION_RECOVERY_MODE": mode,
-        "CONDITION_RECOVERY_EXPECT_EMPTY": "1" if expect_empty else "0",
         "CONDITION_RECOVERY_REGISTER_ONLY": "1" if register_only else "0",
         "CONDITION_RECOVERY_WORKER": f"condition-worker-{uuid.uuid4().hex}",
     }
@@ -157,8 +151,7 @@ async def test_bad_deployment_then_cold_replacement_resumes_original_run(
         assert all(event["event_type"] != "WorkflowFailed" for event in after_rejection)
         assert all(event["event_type"] != "UpdateFailed" for event in after_rejection)
 
-        assert await cold_worker(server_url, server_token, queue, "correct", expect_empty=True) == {"empty": True}
-        await handle.repair()
+        # The Server tries the blocked run again by itself.
         resumed = await cold_worker(server_url, server_token, queue, "correct")
         assert resumed["run_id"] == handle.run_id
         assert resumed["fingerprint"] == initial["fingerprint"]
@@ -185,5 +178,5 @@ async def test_bad_deployment_then_cold_replacement_resumes_original_run(
             "resumed": resumed, "finished": finished,
             "preserved_prefix_events": len(original_history),
             "workflow_failed_events": 0, "workflow_completed_events": 1,
-            "explicit_repair": True, "same_run": True,
+            "explicit_repair": False, "same_run": True,
         }), flush=True)

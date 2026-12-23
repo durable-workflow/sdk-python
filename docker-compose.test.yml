@@ -13,8 +13,8 @@
 
 services:
   server:
-    # Native Server 3.55.0, pinned by its multi-platform index digest.
-    image: ghcr.io/durable-workflow/server@sha256:50e353f1dc3b243867200b2573fffe047c2b567655e2dc2e57d8ab94175fd3ac
+    # Native Server 3.76.0, pinned by its multi-platform index digest.
+    image: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
     init: true
     ports:
       - "8080"

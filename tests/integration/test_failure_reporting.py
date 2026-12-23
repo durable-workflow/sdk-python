@@ -143,7 +143,8 @@ async def test_workflow_task_failure_remains_a_recorded_replay_failure(
                 )
                 assert reply["recorded"] is True
                 assert reply["outcome"] == "failed"
-                assert reply["next_task_id"] is None
+                # The Server offers the same task again by itself.
+                assert reply["next_task_id"] == task["task_id"]
                 assert len(requests) == 1
                 assert len(requests[0].content) <= 1024 * 1024
                 body = json.loads(requests[0].content)
