@@ -8,22 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.63.1]
 
-**The history file check accepts the files of Server 3.76.0.** It refused them, although nobody
+**Exported history files with an empty map are accepted.** The SDK refused them, although nobody
 had changed them.
 
 - **Who is affected:** anyone who checks an exported run with
-  `durable-workflow-history-bundle-verify`, `verify_bundle` or `verify_bundle_json`.
-- **How to recognize it:** the report has the status `failed` and the finding
-  `integrity.checksum_mismatch`, for a file that comes straight from the Server and holds an
-  empty map (`{}`).
-- **What to do:** update the SDK and check the file again. It needs no new export. Workers and
+  `durable-workflow-history-bundle-verify`, `verify_bundle` or `verify_bundle_json`, or replays
+  it. It happens with the files of every Server from 3.0 to 3.76.0, if they hold an empty map (`{}`).
+  The file of a run that has just started always does.
+- **How to recognize it:** the check reports `integrity.checksum_mismatch`, and a replay ends
+  with "Portable history export integrity verification failed".
+- **What to do:** update the SDK and use the same file again. It needs no new export. Workers and
   runs aren't affected.
 
 ### Fixed
 
-- The checksum may cover the file as it is, or the form that Server 3.76.0 hashes, with an empty
-  map as `[]`. A changed file still fails.
-- An empty memo may be `{}`, as Server 3.77.0 writes it, or `[]`.
+- Servers up to 3.76.0 compute the checksum over a form of the file in which an empty map is
+  `[]`. The SDK accepts the checksum over that form and over the file as it is. A changed file
+  still fails.
+- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.0 does.
 
 ## [2.63.0]
 

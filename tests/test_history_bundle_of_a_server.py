@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from durable_workflow import Replayer, workflow
 from durable_workflow.history_bundle_verify import verify_bundle, verify_bundle_json
 
 FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "server_exports"
@@ -42,3 +43,22 @@ def test_a_changed_export_does_not_verify(server: str) -> None:
 def test_an_empty_map_that_became_null_does_not_verify() -> None:
     changed = _text("3.76.0").replace("{}", "null", 1)
     assert "integrity.checksum_mismatch" in verify_bundle_json(changed)["summary"]["findings_by_rule"]
+
+
+@workflow.defn(name="shared.echo")
+class Echo:
+    def run(self, ctx: workflow.WorkflowContext, value: Any) -> Any:
+        return value
+        yield
+
+
+def test_an_export_with_empty_and_numbered_maps_replays() -> None:
+    export = json.loads(_text("3.76.0-portable"))
+    result = Replayer(workflows=[Echo]).replay(export).commands[-1].result
+    assert result == {
+        "empty_map": {},
+        "empty_list": [],
+        "numbered": {"0": "a", "1": "b"},
+        "text": "λ/é",
+        "number": 1.0,
+    }
