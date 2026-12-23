@@ -251,3 +251,73 @@ def test_a_member_of_an_earlier_selection_cannot_race_again() -> None:
     outcome = replay(RacedTwice, [], [])
     assert isinstance(outcome.commands[-1], FailWorkflow)
     assert "can't be a member again" in outcome.commands[-1].message
+
+
+def test_a_cancellation_reaches_a_race_that_waits_for_a_condition() -> None:
+    outcome = replay(LostCondition, [*lost_race()[:2], request()], [True], run_id="run-1")
+    assert outcome.cancellation_delivery == CancellationDelivery("request-1", 1, "parallel", 2)
+
+
+def test_a_condition_that_raises_in_a_race_fails_the_workflow() -> None:
+    @workflow.defn(name="tests.raises-in-a-race")
+    class Raises:
+        def __init__(self) -> None:
+            self.items: list[int] = []
+
+        @workflow.signal("go")
+        def go(self) -> None:
+            self.items.append(0)
+
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            yield ctx.select({
+                "timer": ctx.start_timer(60),
+                "enough": ctx.wait_condition(lambda: bool(self.items) and 1 / self.items[0] > 1, key="enough"),
+            })
+
+    opened = [
+        {"event_type": kind, "payload": {**command, "sequence": sequence, identity: "one"}}
+        for sequence, (kind, identity, command) in enumerate(zip(
+            ("TimerScheduled", "ConditionWaitOpened"), ("timer_id", "condition_wait_id"), sent(Raises, []),
+            strict=True,
+        ), start=1)
+    ]
+    assert replay(Raises, opened, []).commands == []
+    (failed,) = replay(Raises, [*opened, *signal()], []).commands
+    assert isinstance(failed, FailWorkflow)
+    assert failed.exception_type == "ZeroDivisionError"
+
+
+def test_a_wait_that_timed_out_can_be_followed_by_one_with_the_same_key() -> None:
+    @workflow.defn(name="tests.waits-again")
+    class WaitsAgain:
+        def __init__(self) -> None:
+            self.ready = False
+
+        @workflow.signal("go")
+        def go(self) -> None:
+            self.ready = True
+
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            first = yield ctx.wait_condition(lambda: self.ready, key="go", timeout=1)
+            return [first, (yield ctx.wait_condition(lambda: self.ready, key="go", timeout=1))]
+
+    def timed_out(sequence: int) -> Events:
+        (wait,) = sent(WaitsAgain, history)
+        ids = {"sequence": sequence, "condition_wait_id": f"w{sequence}", "condition_key": "go"}
+        timer = {"timer_id": f"t{sequence}", "timer_kind": "condition_timeout", "delay_seconds": 1}
+        return [
+            {"event_type": "ConditionWaitOpened", "payload": {**wait, **ids}},
+            {"event_type": "TimerScheduled", "payload": {**ids, **timer}},
+            {"event_type": "TimerFired", "payload": {**ids, **timer}},
+            {"event_type": "ConditionWaitTimedOut", "payload": {**ids, "timer_id": f"t{sequence}"}},
+        ]
+
+    history: Events = []
+    history += timed_out(1)
+    history += timed_out(2)[:2]
+    assert replay(WaitsAgain, history, []).commands == []
+    outcome = replay(WaitsAgain, [*history, *signal()], [])
+    assert [command.to_server_command("queue")["type"] for command in outcome.commands] == [
+        "resolve_condition_wait", "complete_workflow",
+    ]
+    assert outcome.commands[-1] == CompleteWorkflow(result=[False, True])
