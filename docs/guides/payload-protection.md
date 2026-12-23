@@ -161,6 +161,20 @@ protection. An external payload storage driver receives already-encrypted
 bytes. Server, its database, and operator tools can hold or display the
 protected envelope and its public key ID without access to the key.
 
+Three steps aren't covered: local activities, signals to other workflows and Nexus
+operations. A workflow that reaches one while protection is on fails at that step, for example
+with `Payload protection doesn't cover local activities, so this workflow can't run one while
+protection is on.` No `except` block in the workflow catches this, and no saga undoes the steps
+before it. Use an ordinary activity instead: its arguments and result are encrypted.
+
+The reason that you give a cancelled workflow or scope is text that isn't encrypted:
+
+- **`handle.cancel(reason=...)` and `client.cancel_workflow(...)`** send the reason as you write
+  it. Operators see it in Waterline and in the `dw` command, so keep private data out of it.
+- **`scope.cancel(reason)` and `ctx.request_scope_cancellation(...)`** cancel the scope without
+  the reason. The worker leaves it out, and its log says so once. The workflow
+  finds `None` as the reason of the cancellation.
+
 Workflow IDs, type and command names, namespace, task queue, searchable fields,
 memo and application error text remain visible. Keep sensitive values out of
 these fields and logs. When the SDK itself cannot decode a protected value into its

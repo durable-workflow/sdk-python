@@ -1672,6 +1672,7 @@ _PROTECTED_WRITE_BOUNDARIES: Mapping[str, BoundaryKind] = {
 _WORKFLOW_METADATA_COMMANDS = frozenset({
     "start_timer", "record_version_marker", "upsert_memo", "upsert_search_attributes", "open_condition_wait",
     "resolve_condition_wait", "cancel_selection_operation", "fail_workflow", "fail_update",
+    "request_scope_cancellation",
 })
 
 
@@ -1700,6 +1701,8 @@ def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[t
         if field is None and kind not in _WORKFLOW_METADATA_COMMANDS:
             raise PayloadProtectionError("payload_envelope_unsupported")
         if any(name in command and name != field for name in ("arguments", "result", "request_payload", "details")):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if kind == "request_scope_cancellation" and "reason" in command:
             raise PayloadProtectionError("payload_envelope_unsupported")
         for name in ("exception", "failure"):
             diagnostics = command.get(name)

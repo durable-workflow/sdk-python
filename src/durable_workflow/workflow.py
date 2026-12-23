@@ -156,6 +156,27 @@ def _authored_shieldable_scope() -> str:
     return context._cancellation_scope_id
 
 
+def _without_scope_reason(
+    context: CancellationContext | ScopedCancellationContext,
+) -> CancellationContext | ScopedCancellationContext:
+    """Leave out a reason that workflow code gave for cancelling a scope.
+
+    With payload protection it isn't sent, so an earlier history that has one
+    replays like a new one. The reason of a client's ``cancel()`` stays.
+    """
+    if isinstance(context, ScopedCancellationContext):
+        if context.root_scope_id == "root":
+            return context
+        return replace(context, root_context=replace(context.root_context, reason=None))
+    origin = context.scope_origin
+    if origin is None or origin.root_scope_id == "root":
+        return context
+    return replace(
+        context, reason=None,
+        scope_origin=replace(origin, root_context=replace(origin.root_context, reason=None)),
+    )
+
+
 def _authored_scope_cleanup() -> dict[str, str] | None:
     context = _ACTIVE_WORKFLOW_REPLAY.get()
     if context is None or context._cancellation_shield_depth < 1:
@@ -2647,6 +2668,10 @@ def commands_to_server_commands(
         ))
 
     if payload_protection is not None:
+        for server_command in server_commands:
+            if server_command["type"] == "request_scope_cancellation":
+                # Nothing encrypts this text of the workflow's code, so it stays here.
+                server_command.pop("reason", None)
         for index, key, value, context in envelope_jobs:
             _, boundary = PROTECTED_WORKFLOW_PAYLOADS[server_commands[index]["type"]]
             server_commands[index][key] = _payload_envelope(
@@ -3296,6 +3321,8 @@ class WorkflowContext:
     def _bind_cancellation_context(
         self, context: CancellationContext | ScopedCancellationContext, *, authority_deadline: datetime | None = None,
     ) -> CancellationContext | ScopedCancellationContext:
+        if self._protected_payloads:
+            context = _without_scope_reason(context)
         reference = weakref.ref(self)
 
         def replay_time() -> datetime:
@@ -3389,7 +3416,6 @@ class WorkflowContext:
         cancellation_policy: str | CancellationPolicy | None = None,
     ) -> RecordLocalActivity:
         """Yield an activity executed in this workflow worker process."""
-        self._require_unprotected_payloads()
         return RecordLocalActivity(
             activity_type,
             list(arguments),
@@ -3752,7 +3778,6 @@ class WorkflowContext:
         ``target_namespace`` addresses a service in another namespace and
         participates in the durable call identity and replay checks.
         """
-        self._require_unprotected_payloads()
         if target_namespace is not None and not target_namespace.strip():
             raise ValueError("target_namespace must be nonempty")
         args = list(arguments) if arguments is not None else []
@@ -3840,7 +3865,6 @@ class WorkflowContext:
         The command must be yielded on its own, not in a parallel group or
         selection.
         """
-        self._require_unprotected_payloads()
         return SignalExternalWorkflow(
             workflow_id=workflow_id,
             signal_name=signal_name,
@@ -5216,7 +5240,37 @@ def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = No
         exception=exception,
         failed_step_sequence=failed_step_sequence,
         failed_activity_execution_id=failed_activity_execution_id,
+        # Another run with the same worker would end at the same step.
+        non_retryable=isinstance(exc, PayloadProtectionError) and exc.reason == "payload_envelope_unsupported",
     )
+
+
+def _unprotected_step(what: str, does: str) -> PayloadProtectionError:
+    return PayloadProtectionError(
+        "payload_envelope_unsupported",
+        f"Payload protection doesn't cover {what}, so this workflow can't {does} one while protection is on.",
+    )
+
+
+def _refuse_unprotected_steps(operation: Any) -> None:
+    """End the run at a step whose values would leave the worker as plain text."""
+    if isinstance(operation, RecordLocalActivity):
+        raise _unprotected_step("local activities", "run")
+    if isinstance(operation, SignalExternalWorkflow):
+        raise _unprotected_step("signals to other workflows", "send")
+    if isinstance(operation, NexusServiceCall):
+        raise _unprotected_step("Nexus operations", "start")
+    if isinstance(operation, RecordSideEffect) and operation.workflow_stream is not None:
+        raise PayloadProtectionError("payload_envelope_unsupported")
+    members: Iterable[Any] = ()
+    if isinstance(operation, SelectGroup):
+        members = (member for _, member in operation.operations)
+    elif isinstance(operation, _ParallelGroup):
+        members = operation.operations
+    elif isinstance(operation, list):
+        members = operation
+    for member in members:
+        _refuse_unprotected_steps(member)
 
 
 def _history_event_type(event: Mapping[str, Any]) -> str | None:
@@ -7119,7 +7173,7 @@ def _replay_state(
                 _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
             if payload_protection is not None and payload.get("execution_mode") == "local":
-                raise PayloadProtectionError("payload_envelope_unsupported")
+                raise _unprotected_step("local activities", "run")
             _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
             _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
@@ -9183,6 +9237,8 @@ def _replay_state(
                     continue
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
+            if payload_protection is not None:
+                _refuse_unprotected_steps(cmd)
             scope_refusal = _scope_member_refusal(cmd)
             if scope_refusal is not None:
                 # This worker can't run the step. That isn't a failure of the step, so the
@@ -9192,11 +9248,6 @@ def _replay_state(
                     return _state(pending)
                 refused_step = scope_refusal
                 raise refused_step
-            if payload_protection is not None and (
-                _contains_local_activity(cmd) or isinstance(cmd, NexusServiceCall | SignalExternalWorkflow)
-                or isinstance(cmd, RecordSideEffect) and cmd.workflow_stream is not None
-            ):
-                raise PayloadProtectionError("payload_envelope_unsupported")
             _validate_local_activity_policies(cmd)
             if recorded_failure_order is None and _ordinary_all_group(cmd) and (
                 requested_parallel_policy is None or _failure_order_marker() is not None

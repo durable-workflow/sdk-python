@@ -214,6 +214,7 @@ from .workflow import (
     RecordSideEffect,
     RecordVersionMarker,
     ReplayOutcome,
+    RequestScopeCancellation,
     UpsertMemo,
     UpsertSearchAttributes,
     WaitCondition,
@@ -1841,6 +1842,7 @@ class Worker:
         self._worker_sessions: dict[str, WorkerSession] = {}
         self._stop = asyncio.Event()
         self._local_activity_shutdown = asyncio.Event()
+        self._scope_reason_noticed = False
         self._local_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_threads: set[Future[Any]] = set()
@@ -3701,6 +3703,14 @@ class Worker:
         def serialize_commands(
             source: list[Command], update_name: str | None = None,
         ) -> list[dict[str, Any]]:
+            if payload_protection is not None and not self._scope_reason_noticed and any(
+                isinstance(command, RequestScopeCancellation) and command.reason is not None for command in source
+            ):
+                self._scope_reason_noticed = True
+                log.warning(
+                    "payload protection is on, so the worker leaves out the reason for cancelling a scope: "
+                    "it would be readable on the Server",
+                )
             return commands_to_server_commands(
                 source,
                 self.task_queue,

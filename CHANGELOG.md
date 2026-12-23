@@ -84,6 +84,12 @@ These public names are gone:
 - **An update keeps its answer.** If its handler raises an error on replay, or would answer
   something else, the run goes on. Before, the run stopped.
 
+- **With payload protection, a local activity, a signal to another workflow or a Nexus call ends
+  the run.** The error says which step it was:
+  `Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.`
+  It said `payload_envelope_unsupported` before, and an `except` in the workflow could catch it.
+  Use an ordinary activity instead.
+
 ### Added
 
 - `ActivityRetryPolicy(max_attempts=None)` for no limit, also in `ActivityRetryPolicy.exponential()`.
@@ -112,6 +118,8 @@ These public names are gone:
 - A run stood still when it was cancelled, or its scope was, after a race in `ctx.select` that a
   condition had won at once. The worker looked for the cancellation at the race that the workflow
   had already left. It now arrives at the step after it, also in runs that already stood still.
+- A run with payload protection that cancelled one of its scopes stood still. The worker now sends
+  the cancellation, without the reason, because nothing encrypts it.
 
 ## [2.63.1]
 

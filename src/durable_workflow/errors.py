@@ -37,11 +37,15 @@ class DurableWorkflowError(Exception):
 
 
 class PayloadProtectionError(DurableWorkflowError, ValueError):
-    """A protected payload could not be written or safely opened."""
+    """A protected payload could not be written or safely opened.
 
-    def __init__(self, reason: str) -> None:
+    ``reason`` is a fixed code. The message is the same code, or says which
+    step of the workflow payload protection doesn't cover.
+    """
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(message or reason)
 
 
 class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
