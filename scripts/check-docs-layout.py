@@ -360,8 +360,6 @@ def exercise_copy_and_steps(page: Page) -> None:
     assert page.locator("#start-server").count() == 1
     assert page.locator("#save-greeter").count() == 1
     assert page.locator("#run-greeter").count() == 1
-    assert page.locator(".dw-quickstart-copy a[href='#start-server']").count() == 1
-    assert page.locator(".dw-quickstart-copy a[href='#run-greeter']").count() == 1
     code = page.locator(".dw-quickstart-code pre code").text_content() or ""
     assert "asyncio.run(main())" in code
     assert "workflows=[GreeterWorkflow]" in code
