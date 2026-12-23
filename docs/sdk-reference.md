@@ -1653,32 +1653,6 @@ integrity metadata or recompute a checksum to force acceptance. A clean bundle
 simulation still records `replay_checked_count: 0` and `replay_skipped: true`;
 it checks integrity, rather than executing the candidate workflow code.
 
-## Python conformance gate
-
-The package includes the Python SDK published-artifact parity contract used by
-host conformance runners:
-
-```bash
-durable-workflow-python-conformance --manifest --pretty
-durable-workflow-python-conformance --host-evidence --pretty
-durable-workflow-python-conformance --compose host-evidence.json --pretty > python-conformance-result.json
-durable-workflow-python-conformance --evaluate python-conformance-result.json --pretty
-```
-
-The evaluator rejects smoke-only evidence. A passing record must include the
-official CLI install/start/result path, cold first-user setup, concrete
-artifact versions, protocol traces, a no-PHP-assumption audit, and the complete
-Python capability table. Host runners can feed their raw published-artifact
-observations to `--compose`; omitted parity cells become explicit
-`not_covered` entries so the gate reports the remaining scenario or capability
-instead of accepting a smoke-only result. The composer accepts canonical
-snake_case IDs and runbook-style hyphenated IDs such as `server-up` and
-`result-returned`, nested runner tables, resolved artifact/source aliases,
-boolean `passed` cells, nested protocol trace planes, and no-PHP audit check
-aliases. CLI result-path evidence should come from the actual published
-commands that return terminal workflow output: `workflow:start --wait`,
-`workflow:describe`, or `workflow:show-run --follow`.
-
 ## External payload storage
 
 Large payload transport is automatic when the namespace runtime advertises the
