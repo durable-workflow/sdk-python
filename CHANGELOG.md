@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.62.0]
+
+**A workflow that forgets `yield` no longer ends as completed.**
+
+- **Who is affected:** workflows, with every release, whose `run` creates a step and has no
+  `yield` at all, returns a step, or puts one into a variable that nothing reads:
+
+  ```python
+  def run(self, ctx, order):
+      ctx.schedule_activity("charge", [order])  # `yield` is missing
+      return "done"
+  ```
+
+- **How to recognize it:** the run is `completed`, but its history has no event for the
+  step. The activity never ran, and there was no error.
+- **What to do:** upgrade the workers. Such a run now stays open, and the worker logs
+  `StepNeverYielded` with the step, its line and the correct code. Write `yield` there and
+  restart the worker, and the run goes on. Runs that have already completed without their
+  step stay as they are. If the step matters, start these runs again.
+
 ### Added
 
 - `ctx.start_time` is the time the run started
