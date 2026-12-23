@@ -42,6 +42,10 @@ Handlers are ordinary methods. They can't `yield`, so they only change or read `
 `wait_condition` waits until its function returns true. With `timeout` it returns `False`
 when the time is up.
 
+A handler runs as soon as a worker takes up the workflow, before `run` goes on. So `run` can
+also read `self` without waiting: it sees every signal and update that arrived before its
+next step began. A replay sees the same.
+
 The docs site explains when to use which: [signals](https://durable-workflow.com/docs/features/signals/),
 [updates](https://durable-workflow.com/docs/features/updates/), [queries](https://durable-workflow.com/docs/features/queries/) and
 [condition waits](https://durable-workflow.com/docs/features/condition-waits/).
@@ -84,7 +88,8 @@ A signal that can't be delivered raises nothing. `outcome` is then `target_not_f
 
 ## When arguments don't fit
 
-- **An update** with arguments that the handler can't take fails. The run goes on.
+- **An update** with arguments that the handler can't take fails, and so does one whose
+  handler raises an error. The sender gets the error, and the run goes on.
 - **A signal** with such arguments, or whose handler raises an error, stops the run,
   because it's part of the history and can't be skipped. The run goes on when a worker
   with a handler that accepts the signal takes over. So let handlers accept what older

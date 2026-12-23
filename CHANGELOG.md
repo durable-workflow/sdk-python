@@ -13,25 +13,62 @@ the workers. A worker checks the version once, when it starts, and says what it 
 This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
 ```
 
-- **Runs that are open during the upgrade** continue if they began under 2.63.0. Let runs that an
+- **Runs that are open during the upgrade** go on if they began under 2.63. Let runs that an
   earlier release began end before you update: some of them can't be replayed any more.
-- **Upgrade all workers of a task queue together.**
+- **Upgrade all workers of a task queue together.** A run that a new worker has continued can't
+  go back to an older one.
 
-### Removed
+These public names are gone:
 
-- `ContinueAsNewTargetUnsupported` and `ServiceOperationsUnavailable`. A Server that lacks these
-  features can't be used any more, so nothing raises them. Remove them from imports.
-- `Worker(require_query_task_authority=...)`. The worker always requires it.
-- `replay_clock_entry` of `Replayer.replay()`, `replay_history()` and `replay_history_file()`.
-- `NexusOperationResult.to_recorded_payload()` and `.from_recorded_payload()`,
-  `NEXUS_OPERATION_RESULT_SCHEMA` and `NEXUS_OPERATION_RESULT_VERSION`.
-- The commands `durable-workflow-replay-conformance` and
-  `durable-workflow-workflow-updates-conformance`. To replay your own runs, use
-  `durable-workflow-replay-verify`.
-- The environment variables `DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION` and
-  `DURABLE_WORKFLOW_CONTROL_PLANE_VERSION`.
-- The file `server_compatibility.json` in the package.
-- Reading histories that releases before 2.63.0 recorded in a different form.
+| Gone | Use instead |
+| --- | --- |
+| `ContinueAsNewTargetUnsupported`, `ServiceOperationsUnavailable` | Nothing. The Server has these features, so nothing raises them. Remove the imports |
+| `Worker(require_query_task_authority=...)` | Leave it out. The worker always requires it |
+| `workflow.apply_update()` | `workflow.replay()`. It runs every update that history has applied, and `update_answers` holds the answers that are still missing |
+| `workflow.replay()` with `allow_cancellation_scope_authoring`, `allow_cancellation_scope_delivery` or `cancellation_scope_capability` | `allow_cancellation_scopes=True` |
+| `workflow.replay()` with `replay_clock_entry` or `condition_resolution_task` | `task_started_at`, the start of the workflow task as a timestamp |
+| `workflow.replay()` with `allow_condition_deadlines`, `allow_continue_as_new_target_build`, `allow_ordered_condition_inputs`, `author_ordered_condition_inputs`, `pending_condition_input` or `service_operations_supported` | Leave them out |
+| `Replayer.replay()`, `replay_history()` and `replay_history_file()` with `replay_clock_entry` or `service_operations_supported` | Leave them out |
+| `Client.complete_workflow_task(condition_wait_resolution_clock_wait_id=...)` | The command `resolve_condition_wait` with the wait's `sequence` |
+| `NexusOperationResult.to_recorded_payload()` and `.from_recorded_payload()`, `NEXUS_OPERATION_RESULT_SCHEMA`, `NEXUS_OPERATION_RESULT_VERSION` | `dataclasses.asdict(result)`, if you store results yourself |
+| The commands `durable-workflow-replay-conformance` and `durable-workflow-workflow-updates-conformance`, with their modules | `durable-workflow-replay-verify`, to replay your own runs |
+| The environment variables `DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION` and `DURABLE_WORKFLOW_CONTROL_PLANE_VERSION` | Remove them. The SDK sends the versions that it was written for |
+| `server_compatibility.json` in the package | The version in the first line of these notes |
+
+### Changed
+
+- **An activity without a retry policy is tried again until it succeeds.** Server 3.77.0 does that:
+  after 1 second, then after twice as long each time, up to 100 seconds. Say
+  `retry_policy=ActivityRetryPolicy(max_attempts=1)` for a step that must not run twice.
+  `ActivityRetryPolicy` still allows 3 attempts unless you say otherwise.
+- **`WorkflowEnvironment` retries like the Server.** A test whose mock always fails, without a
+  retry policy in the workflow, now ends with a `RuntimeError` after 100 failures. Set
+  `max_attempts` in the workflow, or raise `NonRetryableError` in the mock.
+- **A condition that is already true when the workflow reaches it is part of the history,** as a
+  wait that ends at once. A wait is opened once, however many signals arrive that don't end it.
+- **`ctx.now()` after a condition** is the time at which the worker found it true, also when it
+  was true at once or won a race.
+- **Signal and update handlers run where the Server says so,** with `SignalApplied` and
+  `UpdateApplied`. A workflow that reads `self` without waiting sees all messages that were
+  applied before its next step.
+- **A task answers all open updates and then goes on with the workflow,** where it needed a task
+  for each of them before.
+- **An update keeps its answer.** If its handler raises an error on replay, or would answer
+  something else, the run goes on. Before, the run stopped.
+
+### Added
+
+- `ActivityRetryPolicy(max_attempts=None)` for no limit, also in `ActivityRetryPolicy.exponential()`.
+- The worker's log says when the next attempt of a failed activity follows, or that it was the last.
+- A cancellation reaches a workflow that waits for a race or a group that includes a condition, a
+  signal or a child workflow.
+
+### Fixed
+
+- `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
+  because the wait has ended.
+- A workflow that reached a condition that was already true inside a cancelled scope got stuck.
+  It now gets `CancellationScopeCancelled`, as at any other step.
 
 ## [2.63.1]
 

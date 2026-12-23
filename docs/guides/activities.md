@@ -21,7 +21,10 @@ in the worker's event loop. If it blocks there, for example with `time.sleep` or
 
 ## Retries and deadlines
 
-Without a retry policy an activity gets one attempt. Set both for each call:
+Without a retry policy, a failed activity is tried again without a limit: after 1 second,
+then after twice as long each time, up to 100 seconds. The workflow waits for it. Say
+`max_attempts=1` for a step that must not run twice, and set a deadline for a call that must
+end at some time:
 
 ```python
 from durable_workflow import ActivityRetryPolicy, workflow
@@ -43,14 +46,15 @@ class Pay:
 
 | Setting | What it limits |
 | --- | --- |
-| `max_attempts` | All attempts, the first one included |
+| `max_attempts` | All attempts, the first one included. An `ActivityRetryPolicy` allows 3 unless you say otherwise; `None` means no limit |
 | `start_to_close_timeout` | One attempt |
 | `schedule_to_start_timeout` | The wait for a free worker |
 | `schedule_to_close_timeout` | Everything, with all retries |
 | `heartbeat_timeout` | The time between two heartbeats |
 
 When all attempts are used up, the workflow gets an `ActivityFailed`. It gets one at once if
-the activity was called with the wrong number of arguments. See
+the activity was called with the wrong number of arguments, or raised an error that isn't
+retryable. A local activity and a child workflow run once unless you set a policy. See
 [errors](errors.md), and [timeouts](https://durable-workflow.com/docs/features/timeouts/) for how the limits work together.
 
 ## A key against doing it twice
