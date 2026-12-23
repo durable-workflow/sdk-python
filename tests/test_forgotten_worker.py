@@ -57,8 +57,10 @@ class Runtime:
                     status = 409
                 runtime.answers[path, status] += 1
                 if status != 200:
-                    reply: Any = {"reason": "worker_not_registered" if status != 403 else "invalid_registration",
-                                  "server_capabilities": {"a_long_list": True}}
+                    reason = "worker_not_registered" if status != 403 else "invalid_registration"
+                    reply: Any = {"reason": reason, "server_capabilities": {"a_long_list": True}}
+                    if path == "/worker/query-tasks/poll":  # As Servers before 3.76.0 answer.
+                        status, reply = 200, {"task": None, "poll_status": "stale_worker_registration"}
                 elif path == "/cluster/info":
                     reply = compatible_cluster_info(worker_protocol={
                         "version": "1.20", "server_capabilities": {"query_tasks": True},
@@ -127,6 +129,7 @@ async def test_a_forgotten_worker_registers_again(runtime: Runtime, caplog: pyte
     assert runtime.registrations == 2
     assert caplog.text.count("registers again") == 1
     assert "a_long_list" not in caplog.text
+    assert "query poll" not in caplog.text
 
 
 @pytest.mark.parametrize("roles", [{"workflows": [Idle]}, {"activities": [idle]}])
@@ -138,6 +141,20 @@ async def test_a_heartbeat_finds_it_too(runtime: Runtime, roles: dict[str, Any])
         assert await worker._send_heartbeat() is None
         assert runtime.registrations == 2
         assert await worker._send_heartbeat() == {"acknowledged": True}
+
+
+async def test_a_query_poll_leaves_the_registration_to_the_other_polls(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        with pytest.raises(ServerError, match="stale_worker_registration"):
+            await client.poll_query_task(worker_id="nobody", task_queue="orders", timeout=1)
+        runtime.answers.clear()
+        worker = make_worker(client)
+        polling = asyncio.ensure_future(worker._poll_query_tasks())
+        await asyncio.sleep(0.5)
+        polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
+    assert runtime.answers["/worker/query-tasks/poll", 409] == 1
+    assert runtime.registrations == 0
 
 
 async def test_it_waits_longer_each_time(runtime: Runtime, monkeypatch: pytest.MonkeyPatch,

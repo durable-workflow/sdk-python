@@ -408,14 +408,20 @@ class RunHistory:
             return "ConditionWaitOpened", payload
         arguments = {"arguments": serializer.envelope(command.arguments), "payload_codec": serializer.AVRO_CODEC}
         if isinstance(command, StartChildWorkflow):
+            policies = {"parent_close_policy": command.parent_close_policy,
+                        "cancellation_policy": command.cancellation_policy}
+            named = {} if command.workflow_id is None else {"requested_child_id": command.workflow_id}
             return "ChildWorkflowScheduled", {
                 "child_workflow_run_id": f"child-{sequence}", "child_workflow_type": command.workflow_type,
-                **arguments, **common,
+                **{name: str(getattr(policy, "value", policy)) for name, policy in policies.items() if policy},
+                **named, **arguments, **common,
             }
         assert isinstance(command, ScheduleActivity | RecordLocalActivity)
         local = {"local_activity": True, "execution_mode": "local"} if isinstance(command, RecordLocalActivity) else {}
+        policy = command.cancellation_policy or "try_cancel"
         return "ActivityScheduled", {
             "activity_execution_id": f"activity-{sequence}", "activity_type": command.activity_type,
+            "cancellation_policy": str(getattr(policy, "value", policy)),
             **arguments, **local, **common,
         }
 

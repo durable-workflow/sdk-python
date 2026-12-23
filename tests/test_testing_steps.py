@@ -11,7 +11,7 @@ import pytest
 from durable_workflow import ActivityFailed, ActivityFailure, ChildWorkflowFailed, workflow
 from durable_workflow.errors import DurableOperationCancelled, WorkflowCancelled
 from durable_workflow.testing import NEVER_FINISHES, WorkflowEnvironment
-from durable_workflow.workflow import WorkflowContext
+from durable_workflow.workflow import CancellationPolicy, ParentClosePolicy, WorkflowContext
 
 
 def run(
@@ -419,6 +419,63 @@ def test_what_needs_a_server_says_so() -> None:
 
     with pytest.raises(NotImplementedError, match="against a Server"):
         run(body, lambda env: env.cancel(after=5))
+
+
+# -- Values that the workflow changes later -------------------------------
+
+
+def test_history_keeps_a_value_as_it_was_at_the_step() -> None:
+    def body(state: Any, ctx: WorkflowContext) -> Any:
+        drawn = yield ctx.side_effect(lambda: {"items": ["book"]})
+        drawn["items"].append("pen")
+        tags = {"Tags": ["new"]}
+        yield ctx.upsert_search_attributes(tags)
+        tags["Tags"].append("open")
+        order = {"items": ["book"]}
+        step = ctx.local_activity("count", [order])
+        order["items"].append("pen")
+        return drawn["items"], tags["Tags"], (yield step)
+
+    result, _ = run(body, lambda env: env.register_activity("count", lambda order: len(order["items"])))
+    assert result == (["book", "pen"], ["new", "open"], 1)
+
+
+# -- Options of a step ----------------------------------------------------
+
+
+@pytest.mark.parametrize("options", [
+    {"cancellation_policy": "abandon", "schedule_to_close_timeout": 60},
+    {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED},
+    {"queue": "gpu", "start_to_close_timeout": 5, "heartbeat_timeout": 2},
+], ids=str)
+def test_an_activity_keeps_its_options(options: dict[str, Any]) -> None:
+    def body(state: Any, ctx: WorkflowContext) -> Any:
+        first = yield ctx.schedule_activity("work", [], **options)
+        both = yield [ctx.schedule_activity("work", [], **options), ctx.start_timer(5)]
+        return first, both[0]
+
+    assert run(body, lambda env: env.register_activity_result("work", 7))[0] == (7, 7)
+
+
+@pytest.mark.parametrize("options", [
+    {"workflow_id": "order-42-shipment"},
+    {"parent_close_policy": ParentClosePolicy.TERMINATE, "cancellation_policy": "try_cancel"},
+    {"parent_close_policy": "request_cancel", "workflow_id": "named", "task_queue": "shipping"},
+], ids=str)
+def test_a_child_keeps_its_options(options: dict[str, Any]) -> None:
+    def body(state: Any, ctx: WorkflowContext) -> Any:
+        try:
+            result = yield ctx.start_child_workflow("shipment", [], **options)
+        except ChildWorkflowFailed:
+            return "failed"
+        yield ctx.start_timer(5)
+        return result
+
+    def broken() -> None:
+        raise ValueError("no truck")
+
+    assert run(body, lambda env: env.register_child_workflow_result("shipment", "sent"))[0] == "sent"
+    assert run(body, lambda env: env.register_child_workflow("shipment", broken))[0] == "failed"
 
 
 # -- Signals at a time ---------------------------------------------------

@@ -694,6 +694,18 @@ def _registration_unknown(error: BaseException) -> bool:
     return isinstance(error, ServerError) and error.reason() == "worker_not_registered"
 
 
+def _query_poll_lost_registration(error: BaseException) -> bool:
+    """Whether the workflow poll or the heartbeat has to say what became of the registration.
+
+    Servers before 3.76.0 answer a query poll with ``stale_worker_registration``
+    also when they don't know the worker at all. The answer comes at once, so the
+    caller waits before it asks again.
+    """
+    return _registration_unknown(error) or (
+        isinstance(error, ServerError) and error.reason() == "stale_worker_registration"
+    )
+
+
 def _closed_activity_attempt(error: BaseException, attempt_id: str) -> bool:
     """A ``409 stale_attempt`` for this attempt: it is settled, so resending cannot record anything."""
     return (isinstance(error, ServerError) and error.status == 409 and isinstance(error.body, Mapping)
@@ -6589,7 +6601,7 @@ class Worker:
                     await asyncio.sleep(delay)
                     continue
                 self._record_poll_metrics("query", "error", time.perf_counter() - poll_start)
-                if _registration_unknown(e):
+                if _query_poll_lost_registration(e):
                     # The workflow poll or the heartbeat registers the worker again.
                     await self._sleep_before_retry(1.0)
                     continue

@@ -8423,6 +8423,10 @@ class Client:
             except httpx.TimeoutException:
                 continue
 
+            if (data or {}).get("poll_status") == "stale_worker_registration":
+                # The Server answers at once and with status 200. Other polls get
+                # a 409 for a registration that no longer counts.
+                raise ServerError(409, {**data, "reason": "stale_worker_registration"})
             return (data or {}).get("task")
 
         return None

@@ -928,7 +928,7 @@ class RecordLocalActivity:
         self.activity_type = self.activity_type.strip()
         if not self.activity_type:
             raise ValueError("local activity type must be a non-empty string")
-        self.arguments = list(self.arguments)
+        self.arguments = _as_it_is_now(list(self.arguments))
         for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
@@ -1313,6 +1313,20 @@ class ContinueAsNew:
         )
         cmd["queue"] = self.task_queue or task_queue
         return cmd
+
+
+def _as_it_is_now(value: Any) -> Any:
+    """Copy a value that history records.
+
+    Commands are encoded when the workflow task ends. If the workflow changes
+    the value until then, history must not record the changed one: a replay
+    would get it and change it again. A value that can't be copied can't be
+    encoded either, and the codec says why.
+    """
+    try:
+        return deepcopy(value)
+    except Exception:
+        return value
 
 
 @dataclass
@@ -3964,7 +3978,7 @@ class WorkflowContext:
 
     @_unyielded.step
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
-        return UpsertSearchAttributes(attributes=dict(attributes))
+        return UpsertSearchAttributes(attributes=_as_it_is_now(dict(attributes)))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
@@ -11309,7 +11323,7 @@ def _replay_state(
                     return _state(pending)
                 if cmd._effect is not None:
                     try:
-                        cmd.result = cmd._effect()
+                        produced = cmd._effect()
                     except Exception as exc:
                         try:
                             _refresh_replay_logging()
@@ -11318,8 +11332,11 @@ def _replay_state(
                         except StopIteration as stop:
                             return _terminal_state(stop.value, include_pending=True)
                     cmd._effect = None
+                    cmd.result = _as_it_is_now(produced)
+                    next_value = produced
+                else:
+                    next_value = cmd.result
                 pending.append(cmd)
-                next_value = cmd.result
                 if isinstance(cmd, RecordHistoryBudget):
                     next_value = HistoryBudget._from_record(cmd.result)
                 continue

@@ -4,6 +4,42 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.61.1]
+
+**A workflow that changes the value of a side effect keeps the right value.**
+
+- **Who is affected:** workflows, with every release, that change a list, dictionary or
+  object that `yield ctx.side_effect(...)` returned before they wait for the next step:
+
+  ```python
+  cart = yield ctx.side_effect(lambda: {"items": ["book"]})
+  cart["items"].append("pen")
+  yield ctx.start_timer(60)
+  ```
+
+- **How to recognize it:** after the next step the change is there twice, here `book`,
+  `pen`, `pen`. There was no error. History recorded the value with the change, and the
+  worker then made the change again.
+- **What to do:** upgrade the workers. Runs that have already recorded such a value keep
+  it. If the wrong value matters, start these runs again. Until you can upgrade, change a
+  copy: `cart = copy.deepcopy((yield ctx.side_effect(...)))`.
+
+### Fixed
+
+- History records the value of a side effect as the function returned it, and lists in
+  `ctx.upsert_search_attributes` as they were at the call.
+- `ctx.local_activity` passes its arguments as they were at the call, like
+  `ctx.schedule_activity`. A list inside an argument that changed before the `yield`
+  reached the function changed.
+- A worker whose registration the Server doesn't accept any more asks for queries once a
+  second. It used to ask again at once, about 20 times a second.
+- `WorkflowEnvironment` runs a child workflow with an ID of its own again. With 2.61.0 a
+  test of a workflow that calls `ctx.start_child_workflow(..., workflow_id=...)` fails with
+  `child_workflow_id_changed`. Workers aren't affected.
+- `WorkflowEnvironment` also accepts every `cancellation_policy` of activities and child
+  workflows and every `parent_close_policy`. Before, any value but the default failed the
+  test with `activity_cancellation_policy_changed` or `child_workflow_policy_changed`.
+
 ## [2.61.0]
 
 **A worker registers again when the Server no longer knows it.**
