@@ -30,7 +30,7 @@ def condition_history(field: str) -> list[dict]:
     return [{
         "event_type": "ConditionWaitOpened",
         "payload": {
-            "sequence": 7,
+            "sequence": 1,
             "condition_wait_id": "wait-original",
             "condition_key": "approved",
             field: "old-key" if field == "condition_key" else "sha256:different",
@@ -53,7 +53,7 @@ def test_condition_drift_is_not_a_business_failure(field: str, consumer: str) ->
 
     mismatch = captured.value.__cause__ if consumer == "query" else captured.value
     assert isinstance(mismatch, NonDeterministicReplayError)
-    assert mismatch.workflow_sequence == 7
+    assert mismatch.workflow_sequence == 1
     assert "wait-original" in str(mismatch)
     assert "changed" in str(mismatch)
 

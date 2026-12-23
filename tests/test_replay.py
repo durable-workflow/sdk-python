@@ -1973,16 +1973,14 @@ class TestVersionMarker:
 
             assert sorted(payload) == sorted(expected_keys)
 
+        # Each payload comes from a run of its own, so the steps get the numbers of this workflow.
         replay_events = [
-            events_by_type["ActivityCompleted"],
-            events_by_type["TimerFired"],
-            events_by_type["SignalReceived"],
-            events_by_type["UpdateApplied"],
-            events_by_type["ConditionWaitOpened"],
-            events_by_type["ConditionWaitSatisfied"],
-            events_by_type["SideEffectRecorded"],
-            events_by_type["ChildRunCompleted"],
-            events_by_type["SearchAttributesUpserted"],
+            {**events_by_type[event_type], "payload": {**events_by_type[event_type]["payload"], "sequence": step}}
+            for event_type, step in (
+                ("ActivityCompleted", 1), ("TimerFired", 2), ("SignalReceived", 3), ("UpdateApplied", 3),
+                ("ConditionWaitOpened", 3), ("ConditionWaitSatisfied", 3), ("SideEffectRecorded", 4),
+                ("ChildRunCompleted", 5), ("SearchAttributesUpserted", 6),
+            )
         ]
 
         outcome = replay(PolyglotHistoryContractWorkflow, applied(replay_events), [])

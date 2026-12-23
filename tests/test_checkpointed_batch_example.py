@@ -143,9 +143,8 @@ def test_existing_directory_and_partial_receipt_are_preserved(tmp_path: Path) ->
 def test_actual_handler_survives_cooperative_preflight_and_callback_serialization(tmp_path: Path) -> None:
     store = ReceiptStore.create(tmp_path / "provider")
     handler = BatchActivity(store).execute
-    worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[handler])
-    worker._cooperative_cancellation = True
-    worker._validate_cooperative_activity_handlers()
+    worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[handler], activity_processes=True)
+    worker._validate_activity_process_handlers()
     assert worker.activities[ACTIVITY] == handler
     invocation = CallbackInvocation(
         handler=worker.activities[ACTIVITY], args=(asdict(batch()),),
@@ -162,10 +161,10 @@ def test_nested_handler_is_refused_by_the_same_preflight_and_serializer() -> Non
     async def legacy_nested_handler(_body: dict[str, Any]) -> None:
         pass
 
-    worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[legacy_nested_handler])
-    worker._cooperative_cancellation = True
-    with pytest.raises(RuntimeError, match="spawn-compatible"):
-        worker._validate_cooperative_activity_handlers()
+    worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[legacy_nested_handler],
+                    activity_processes=True)
+    with pytest.raises(RuntimeError, match="importable from a module"):
+        worker._validate_activity_process_handlers()
     invocation = CallbackInvocation(
         handler=legacy_nested_handler, args=(),
         info=ActivityInfo("task", ACTIVITY, "attempt", 2, "queue", "worker"), task={},
