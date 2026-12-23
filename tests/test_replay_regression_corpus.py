@@ -758,6 +758,27 @@ class ChargeAgainAfterALostWorker:
         return (yield ctx.schedule_activity("charge", []))
 
 
+@workflow.defn(name="tests.replay.quiet-window")
+class QuietWindow:
+    """Waits for a change, then until no further one arrives (sdk-python#682)."""
+
+    def __init__(self) -> None:
+        self.latest = self.changes = 0
+
+    @workflow.signal("changed")
+    def changed(self, revision: int) -> None:
+        self.latest = max(self.latest, revision)
+        self.changes += 1
+
+    def run(self, ctx: WorkflowContext, entity: str):  # type: ignore[no-untyped-def]
+        yield ctx.wait_condition(lambda: self.latest > 0, key="first-change")
+        seen = self.changes
+        more = yield ctx.wait_condition(lambda: self.changes > seen, key="quiet-window", timeout=8)
+        latest = yield ctx.schedule_activity("refresh", [entity, self.latest])
+        return {"seen": seen, "more": more, "latest": latest}
+
+
+WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
 WORKFLOW_TYPES["tests.replay.charge-again-after-a-lost-worker"] = ChargeAgainAfterALostWorker
 WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow

@@ -6,6 +6,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.59.1]
+
+**A workflow that waits for signals no longer gets stuck or ends a wait too early
+when several signals arrive at once.**
+
+- **Who is affected:** every release, on every Server, if a workflow has more than one
+  `wait_condition` that depends on signals, and one of these happens:
+  - A signal arrives before the first workflow task, for example with
+    `signal_with_start`, and the first wait is therefore already true.
+  - Two or more signals arrive before the task that ends a wait.
+- **How to recognize it:** the run stays open, and its workflow tasks fail with
+  `NonDeterministicReplayError` and `condition_key_changed`, although you didn't change
+  the code. Or a wait ends early without an error, because the workflow remembered a
+  signal count such as `seen = self.changes`, and replay counted fewer signals.
+- **What to do:** upgrade the workers. A run that is stuck goes on by itself within a
+  minute. A wait that already ended too early stays ended.
+
+### Fixed
+
+- Replay gives a workflow task the signals and updates that it had already seen when
+  it opened its next wait. It compares when they were recorded with when the task was
+  leased. Before, it held them back until that wait. A run that went on after a wait
+  had ended too early keeps replaying
+  ([#682](https://github.com/durable-workflow/sdk-python/issues/682)).
+
+### Changed
+
+- The package has more keywords on PyPI.
+
 ## [2.59.0]
 
 **A worker that stops during a short outage no longer loses the result of a finished
