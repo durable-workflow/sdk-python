@@ -6268,6 +6268,11 @@ class Worker:
                     summary = (_poll_error_summary(error)
                                if isinstance(error, ServerError | Unauthorized | httpx.TransportError)
                                else f"{type(error).__name__}: {error}")
+                    said = (error.body.get("message") if isinstance(error, ServerError)
+                            and error.status not in (401, 403) and isinstance(error.body, dict) else None)
+                    if isinstance(said, str) and said:
+                        # It says what to do, for example which SDK version the Server needs.
+                        summary += f": {said[:500]}"
                     log.error("worker %s stopping: registration failed with a non-retryable error: %s",
                               self.worker_id, summary)
             if self._shutdown_task is None:

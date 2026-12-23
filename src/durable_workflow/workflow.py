@@ -3578,7 +3578,6 @@ class WorkflowContext:
         workflow command identity is used to derive stable per-item idempotency
         keys.
         """
-        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if not items:
@@ -3654,7 +3653,6 @@ class WorkflowContext:
         error_reason: str | None,
         retention_seconds: int | None,
     ) -> RecordSideEffect:
-        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if retention_seconds is not None and retention_seconds < 1:
@@ -5261,7 +5259,7 @@ def _refuse_unprotected_steps(operation: Any) -> None:
     if isinstance(operation, NexusServiceCall):
         raise _unprotected_step("Nexus operations", "start")
     if isinstance(operation, RecordSideEffect) and operation.workflow_stream is not None:
-        raise PayloadProtectionError("payload_envelope_unsupported")
+        raise _unprotected_step("workflow streams", "write to")
     members: Iterable[Any] = ()
     if isinstance(operation, SelectGroup):
         members = (member for _, member in operation.operations)
@@ -7172,8 +7170,6 @@ def _replay_state(
             if _workflow_sequence(payload) not in update_requests:
                 _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
-            if payload_protection is not None and payload.get("execution_mode") == "local":
-                raise _unprotected_step("local activities", "run")
             _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
             _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
@@ -7386,6 +7382,11 @@ def _replay_state(
     steps_from = [steps_begin[sequence] for sequence in step_sequences]
     for position in range(len(steps_from) - 2, -1, -1):
         steps_from[position] = min(steps_from[position], steps_from[position + 1])
+    # A step up to here has begun in an earlier task, so payload protection doesn't refuse it.
+    last_recorded_sequence = max([
+        *step_sequences, *selection_steps, *committed_scopes.deliveries,
+        cancellation.delivery.sequence if cancellation.delivery is not None else 0,
+    ], default=0)
     # The last sequence that the workflow has passed.
     passed_sequence = 0
     passed_results = passed_waits = 0
@@ -9237,7 +9238,7 @@ def _replay_state(
                     continue
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
-            if payload_protection is not None:
+            if payload_protection is not None and authored_sequence > last_recorded_sequence:
                 _refuse_unprotected_steps(cmd)
             scope_refusal = _scope_member_refusal(cmd)
             if scope_refusal is not None:
@@ -9579,6 +9580,8 @@ def _replay_state(
                 if prepared_group:
                     group = _prepared_group(cmd)
                     if group is not None:
+                        if payload_protection is not None:
+                            raise _unprotected_step("local activities", "run")
                         _set_replaying(False)
                         return _state(pending, prepared_local_activity_group=group)
                     if any(current_call_sequence + offset not in resolved_sequences for offset in range(needed)):
@@ -9895,6 +9898,9 @@ def _replay_state(
                     # still pending. Reissuing it allocates a new durable sequence
                     # and can move a timer's deadline or duplicate external work.
                     return _state(pending)
+                if isinstance(cmd, RecordLocalActivity) and payload_protection is not None:
+                    # It has begun, and its next attempt would send its result as plain text.
+                    raise _unprotected_step("local activities", "run")
                 if isinstance(cmd, RecordLocalActivity) and prepare_local_activities:
                     return _state(pending, _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:

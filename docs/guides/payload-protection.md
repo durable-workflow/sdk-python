@@ -152,6 +152,20 @@ written with. Retain old keys through the lifetime of dependent history,
 external objects, and backups needed for restore. A missing key produces
 `payload_key_unavailable`.
 
+## Turn protection on while workflows are open
+
+Workflows that began without protection have readable values in their history. Give the workers
+and clients `allow_plaintext=True` until these workflows have ended:
+
+```python
+PayloadProtection(keys, active_key_id="v1", allow_plaintext=True)
+```
+
+They then read old values as they are, and encrypt everything that they write. Without it, they
+refuse the old values with `payload_protection_required`. Steps that an open workflow has already
+taken stay valid, also those that protection doesn't cover. Only a new one ends the workflow, or a
+local activity that still has attempts left.
+
 ## What receives protection
 
 The supported values include workflow and ordinary activity arguments and
@@ -161,8 +175,8 @@ protection. An external payload storage driver receives already-encrypted
 bytes. Server, its database, and operator tools can hold or display the
 protected envelope and its public key ID without access to the key.
 
-**Three steps aren't covered: local activities, signals to other workflows and Nexus
-operations.** With protection on, such a step ends the workflow, and compensation for earlier
+**Four steps aren't covered: local activities, signals to other workflows, Nexus operations
+and writing to a workflow stream.** With protection on, such a step ends the workflow, and compensation for earlier
 steps doesn't run. No `except` block in the workflow catches it. The run fails, for example with
 `Payload protection doesn't cover local activities, so this workflow can't run one while
 protection is on.` Use an ordinary activity instead: its arguments and result are encrypted.

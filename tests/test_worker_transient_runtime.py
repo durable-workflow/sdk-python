@@ -399,3 +399,18 @@ async def test_a_long_startup_outage_escalates_to_errors(
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
               and "hasn't answered the worker for" in record.getMessage()]
     assert [message.split("the worker for ")[1].split(" s")[0] for message in errors] == ["62", "372"]
+
+
+async def test_the_log_shows_why_the_server_refused_the_registration(caplog: pytest.LogCaptureFixture) -> None:
+    sentence = "Python SDK 2.40.0 can't complete tasks on this Server. Upgrade to 2.64.0 or later."
+    async with Client("http://test", token="t") as client:
+        worker = Worker(client, task_queue="q", worker_id="w", workflows=[])
+
+        async def refused() -> None:
+            raise ServerError(409, {"reason": "worker_sdk_too_old", "message": sentence})
+
+        worker._register = refused  # type: ignore[method-assign]
+        with caplog.at_level(logging.ERROR, logger="durable_workflow.worker"), pytest.raises(ServerError):
+            await worker._register_for_run()
+    (line,) = [record.getMessage() for record in caplog.records]
+    assert line.endswith(f"reason='worker_sdk_too_old': {sentence}")
