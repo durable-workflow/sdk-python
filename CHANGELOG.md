@@ -65,6 +65,18 @@ These public names are gone:
 
 ### Fixed
 
+- **You can change the options of a step while runs are open:** how long a timer runs, the
+  cancellation policy of an activity or a child workflow, a child's parent close policy, the
+  shielding of a scope, and `on_failure` of `ctx.parallel`, except from or to `"settle"`. Before,
+  a run in which this step had begun stood still with `NonDeterministicReplayError`. A step that
+  has begun keeps what it began with. A run that stands still because of this goes on after the
+  upgrade.
+- A prepared local activity whose timeouts, retry policy or cancellation policy changed between
+  two attempts never got its next attempt. It now runs with the options of its first attempt.
+- A run that was cancelled just when a condition in `ctx.select()` became true stood still. It now
+  gets the cancellation at its next step, also if it already stood still before the upgrade.
+- `yield handle.cancel()` on a member that had ended before was sent again in every task, and a
+  run that then opened a cancellation scope stood still. Nothing is sent now.
 - `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
   because the wait has ended.
 - A workflow that reached a condition that was already true inside a cancelled scope got stuck.

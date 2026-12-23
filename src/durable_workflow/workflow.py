@@ -2878,8 +2878,6 @@ class CancellationScopeOpening:
 class _OpenCancellationScope:
     parent_scope_id: str
     shield_parent: bool
-    # Whether the workflow left the flag out and a shield set it.
-    opened_in_shield: bool = False
 
 
 @dataclass
@@ -3104,9 +3102,7 @@ class WorkflowContext:
         shielded = self._cancellation_shield_depth > self._cancellation_scope_shield_depth
         # The Server opens nothing in a cancelled scope, so a shielded scope belongs further out.
         opening_parent = self._uncancelled_scope(parent) if shield_parent or shielded else parent
-        scope_id = yield _OpenCancellationScope(
-            opening_parent, shield_parent or shielded, shielded and not shield_parent,
-        )
+        scope_id = yield _OpenCancellationScope(opening_parent, shield_parent or shielded)
         if not scope_identity(scope_id) or scope_id == "root":
             raise LocalActivityExecutionAborted("scope body requires its original canonical opening identity")
         self._cancellation_scope_parents[scope_id] = opening_parent
@@ -5910,6 +5906,13 @@ RECORDED_COMMAND_DETAIL_MISMATCH = "recorded_command_detail_mismatch"
 def _recorded_detail_mismatch(
     command: Any, step: _RecordedStep, argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> str | None:
+    """How the workflow's step differs from the recorded one, or None.
+
+    Its type, name, place and scope have to match. Its options don't: for
+    timeouts, retry and cancellation policies, the task queue, a timer's
+    duration, a condition's limit and a scope's shielding, the recorded value
+    applies.
+    """
     if isinstance(command, SignalExternalWorkflow):
         recorded = step.details.get("external_signal")
         return command._recorded_mismatch(
@@ -5938,13 +5941,8 @@ def _recorded_detail_mismatch(
             return "cancellation_scope_cleanup_changed: operation changed its original delivery or shielding"
     if isinstance(command, RequestScopeCancellation) and step.details.get("scope_id") != command.scope_id:
         return "cancellation_scope_request_changed: workflow requested a different scope's cancellation"
-    if isinstance(command, _OpenCancellationScope) and (
-        step.details.get("parent_scope_id") != command.parent_scope_id
-        # Before 2.56.6 a scope opened inside a shield didn't say so. The recorded opening counts.
-        or step.details.get("shield_parent") is not command.shield_parent
-        and not (command.opened_in_shield and step.details.get("shield_parent") is False)
-    ):
-        return "cancellation_scope_opening_changed: original parent or shielding changed"
+    if isinstance(command, _OpenCancellationScope) and step.details.get("parent_scope_id") != command.parent_scope_id:
+        return "cancellation_scope_opening_changed: the scope has another parent"
     if isinstance(command, (
         ScheduleActivity, RecordLocalActivity, StartTimer, StartChildWorkflow, WaitCondition,
     )) and (
@@ -5971,13 +5969,6 @@ def _recorded_detail_mismatch(
                 f"Recorded activity_type {recorded!r}, but current workflow "
                 f"scheduled {command.activity_type!r}."
             )
-        actual_policy = _canonical_activity_policy(command.cancellation_policy) or "try_cancel"
-        recorded_policy = step.details.get("cancellation_policy", "try_cancel")
-        if recorded_policy != actual_policy:
-            return (
-                f"activity_cancellation_policy_changed: recorded {recorded_policy!r}, "
-                f"but current workflow requested {actual_policy!r}."
-            )
     elif isinstance(command, RecordLocalActivity):
         if step.details.get("execution_mode") != "local":
             return "Recorded remote activity cannot replay as a local activity."
@@ -5987,13 +5978,6 @@ def _recorded_detail_mismatch(
                 f"Recorded local activity_type {recorded!r}, but current workflow "
                 f"requested {command.activity_type!r}."
             )
-        actual_policy = command.cancellation_policy or "try_cancel"
-        recorded_policy = step.details.get("cancellation_policy", "try_cancel")
-        if recorded_policy != actual_policy:
-            return (
-                f"local_activity_cancellation_policy_changed: recorded {recorded_policy!r}, "
-                f"but current workflow requested {actual_policy!r}."
-            )
     elif isinstance(command, StartChildWorkflow):
         recorded = step.details.get("workflow_type") or step.details.get("child_workflow_type")
         if isinstance(recorded, str) and recorded != command.workflow_type:
@@ -6001,30 +5985,10 @@ def _recorded_detail_mismatch(
                 f"Recorded child workflow_type {recorded!r}, but current workflow "
                 f"started {command.workflow_type!r}."
             )
-        actual_policies = {
-            "parent_close_policy": "abandon", "cancellation_policy": "abandon",
-            **_canonical_child_policies({
-                "parent_close_policy": command.parent_close_policy,
-                "cancellation_policy": command.cancellation_policy,
-            }),
-        }
-        for field, actual_policy in actual_policies.items():
-            recorded_policy = step.details.get(field, "abandon")
-            if recorded_policy != actual_policy:
-                return (
-                    f"child_workflow_policy_changed: recorded {field} {recorded_policy!r}, "
-                    f"but current workflow requested {actual_policy!r}."
-                )
         if _REQUESTED_CHILD_ID in step.details and step.details[_REQUESTED_CHILD_ID] != command.workflow_id:
             return (
                 f"child_workflow_id_changed: recorded {_shown_child_id(step.details[_REQUESTED_CHILD_ID])}, "
                 f"but current workflow requested {_shown_child_id(command.workflow_id)}."
-            )
-    elif isinstance(command, StartTimer):
-        if "delay_seconds" in step.details and step.details["delay_seconds"] != command.delay_seconds:
-            return (
-                f"Recorded delay_seconds {step.details['delay_seconds']!r}, but current workflow "
-                f"requested {command.delay_seconds!r}."
             )
     elif isinstance(command, RecordVersionMarker):
         recorded = step.details.get("change_id")
@@ -7866,6 +7830,15 @@ def _replay_state(
         # A group of timers alone cannot fail, so it does not decide the rule.
         return any(isinstance(leaf, ScheduleActivity | StartChildWorkflow) for leaf in leaves)
 
+    def _failure_order_marker() -> _RecordedStep | None:
+        """The failure-order marker, if it is the next recorded step."""
+        # An open select() loser or condition wait recorded earlier can still be unconsumed.
+        step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
+        return step if (
+            step is not None and step.shape == "version marker"
+            and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER
+        ) else None
+
     def _resolve_failure_order() -> bool:
         """Read or record the run's failure-order marker at its first all-group.
 
@@ -7883,11 +7856,8 @@ def _replay_state(
         marker = RecordVersionMarker(
             change_id=PARALLEL_FAILURE_ORDER_MARKER, version=1, min_supported=1, max_supported=1,
         )
-        # The marker is the next authored step; an open select() loser or
-        # condition wait recorded earlier can still be unconsumed.
-        step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
-        if (step is not None and step.shape == "version marker"
-                and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER):
+        step = _failure_order_marker()
+        if step is not None:
             _assert_step_matches(marker, step)
             if _recorded_version(step) != 1:
                 raise _version_error("Unsupported parallel failure order marker version.", step)
@@ -7981,11 +7951,6 @@ def _replay_state(
             policy = None
         else:
             policy = requested
-        if requested is not None and policy != requested:
-            raise NonDeterministicReplayError(
-                base_sequence, f"parallel group using {requested}", [],
-                detail="authored failure policy differs from recorded parallel group policy",
-            )
         if policy is not None:
             entry["parallel_group_policy"] = policy
         return entry
@@ -8188,9 +8153,8 @@ def _replay_state(
         one, the await raises the scoped cancellation, and an outcome
         recorded later never changes that.
         """
-        operation = handle.operation
-        if (not isinstance(operation, ScheduleActivity)
-                or _canonical_activity_policy(operation.cancellation_policy) != "abandon"):
+        if (not isinstance(handle.operation, ScheduleActivity)
+                or details_by_sequence.get(handle.base_sequence, {}).get("cancellation_policy") != "abandon"):
             return None
         scope_id = scope_history.memberships.get(handle.base_sequence, "root")
         delivered_at = scope_delivery_indexes.get(scope_id)
@@ -8618,6 +8582,25 @@ def _replay_state(
             for _, member in operation.operations:
                 _validate_local_activity_policies(member)
 
+    def _with_recorded_options(command: RecordLocalActivity, sequence: int) -> RecordLocalActivity:
+        """A later attempt runs with the options that the first one had."""
+        snapshot = next((
+            event["payload"].get("activity") for event in events
+            if _history_event_type(event) == "ActivityScheduled" and _workflow_sequence(event["payload"]) == sequence
+        ), None)
+        if not isinstance(snapshot, Mapping):
+            return command
+        recorded = copy(command)
+        recorded.cancellation_policy = snapshot.get("cancellation_policy")
+        options = snapshot.get("retry_policy") or {}
+        for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
+            setattr(recorded, name, options.get(name))
+        recorded.retry_policy = {
+            name: options[name] for name in ("max_attempts", "backoff_seconds", "non_retryable_error_types")
+            if name in options
+        } or None
+        return recorded
+
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:
         cleanup: dict[str, str] | None = None
         if cancellation.request is not None:
@@ -8649,7 +8632,7 @@ def _replay_state(
                 started = True
             elif _history_event_type(event) == "ActivityRetryScheduled":
                 started = False
-        return PreparedLocalActivityCall(command, sequence, started, cleanup)
+        return PreparedLocalActivityCall(_with_recorded_options(command, sequence), sequence, started, cleanup)
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
         if not 1 <= len(commands) <= 100:
@@ -8734,20 +8717,14 @@ def _replay_state(
                         **details_by_sequence.get(sequence, {}), **_recorded_step_details(payload),
                     },
                 ))
-                if boundary.call_kind == "parallel" and isinstance(leaf, StartTimer | WaitCondition):
-                    expected = ({"delay_seconds": leaf.delay_seconds} if isinstance(leaf, StartTimer) else {
-                        "condition_key": leaf.condition_key,
-                        "timeout_seconds": leaf.timeout_seconds,
-                    })
-                    fingerprint_changed = isinstance(leaf, WaitCondition) and fingerprint_verdict(
+                if boundary.call_kind == "parallel" and isinstance(leaf, WaitCondition):
+                    fingerprint_changed = fingerprint_verdict(
                         payload.get("condition_definition_fingerprint"), leaf.condition_definition_fingerprint,
                     ) == "mismatch"
-                    if fingerprint_changed or any(
-                        field in payload and payload[field] != actual for field, actual in expected.items()
-                    ):
+                    if fingerprint_changed or payload.get("condition_key", leaf.condition_key) != leaf.condition_key:
                         raise NonDeterministicReplayError(
                             sequence, "original group member", [event_type],
-                            detail="scoped group changed its original timer or condition definition",
+                            detail="scoped group changed its original condition",
                         )
 
     def _scope_call_membership(command: Any) -> str:
@@ -9318,7 +9295,9 @@ def _replay_state(
             ):
                 raise PayloadProtectionError("payload_envelope_unsupported")
             _validate_local_activity_policies(cmd)
-            if recorded_failure_order is None and requested_parallel_policy is None and _ordinary_all_group(cmd):
+            if recorded_failure_order is None and _ordinary_all_group(cmd) and (
+                requested_parallel_policy is None or _failure_order_marker() is not None
+            ):
                 recorded_failure_order = _resolve_failure_order()
             if isinstance(cmd, RecordVersionMarker):
                 next_value = _resolve_version(cmd)
@@ -9572,12 +9551,19 @@ def _replay_state(
                 needed = len(cmd)
                 local_group = prepared_group or any(isinstance(leaf, RecordLocalActivity) for leaf in cmd)
                 explicit_policy = cmd[0]._parallel_group_path[0].get("parallel_group_policy") if cmd else None
+                if cmd and (explicit_policy == "settle") != (requested_parallel_policy == "settle"):
+                    # The workflow would receive something else. With the other policies, a failure ends the group.
+                    raise NonDeterministicReplayError(
+                        cmd[0]._parallel_group_path[0]["parallel_group_base_sequence"],
+                        f"parallel group using {requested_parallel_policy or 'propagate'}", [],
+                        detail=f"the recorded group uses {explicit_policy or 'propagate'}",
+                    )
                 if explicit_policy is not None and local_group:
                     raise LocalActivityExecutionAborted("parallel_group_policy requires qualified local admission")
                 if explicit_policy == "cancel_remaining" and any(
                     isinstance(leaf, ScheduleActivity | StartChildWorkflow)
                     and leaf.cancellation_policy == CancellationPolicy.WAIT_CANCELLATION_COMPLETED for leaf in cmd
-                ):
+                ) and not _group_is_open(cmd):
                     raise LocalActivityExecutionAborted("parallel_group_wait_cancellation_unqualified")
                 fails_fast, marked, record_decision = (
                     _absent_policy_failure_decision(cmd) if cmd and not local_group and explicit_policy is None

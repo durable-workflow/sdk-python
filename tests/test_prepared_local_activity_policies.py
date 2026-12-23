@@ -6,7 +6,6 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.cancellation import CancellationPolicy, ParentClosePolicy
-from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import (
     CompleteUpdate,
@@ -17,7 +16,7 @@ from durable_workflow.workflow import (
     validate_update,
 )
 from tests.applied_messages import answer_update
-from tests.test_cancellation_context import delivery, request
+from tests.test_cancellation_context import request
 from tests.test_prepared_local_activity_groups import local_event
 from tests.test_prepared_local_activity_worker import PreparedServer
 from tests.test_updates import _update_accepted_event
@@ -94,24 +93,35 @@ def test_cold_replay_retains_policy_and_skips_completed_callback(policy: str | N
     (None, "wait_cancellation_completed"), ("wait_cancellation_completed", None),
     ("wait_cancellation_completed", "try_cancel"), ("try_cancel", "wait_cancellation_completed"),
 ])
-@pytest.mark.parametrize("complete", [False, True])
-def test_changed_policy_fails_pending_and_completed_replay(recorded: str | None, authored: str | None,
-                                                         complete: bool) -> None:
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyWorkflow, history(recorded, complete=complete), [authored], prepare_local_activities=True,
-               local_activity_cancellation_policies=POLICIES)
-
-
-@pytest.mark.parametrize("delivered", [False, True])
-def test_changed_policy_is_rejected_before_request_or_committed_delivery(delivered: bool) -> None:
-    events = [*history("wait_cancellation_completed"), request()]
-    if delivered:
-        marker = delivery()
-        marker["payload"]["call_kind"] = "local_activity"
-        events.append(marker)
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyWorkflow, events, ["try_cancel"], run_id="run-1", prepare_local_activities=True,
-               local_activity_cancellation_policies=POLICIES)
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_later_attempt_keeps_the_options_of_the_first(
+    recorded: str | None, authored: str | None, cancelled: bool,
+) -> None:
+    options = {"prepare_local_activities": True, "local_activity_cancellation_policies": POLICIES}
+    assert replay(PolicyWorkflow, history(recorded, complete=True), [authored], **options).commands == [
+        workflow.CompleteWorkflow(b"completed"),
+    ]
+    events = history(recorded)
+    events[0]["payload"]["activity"] = {
+        **({"cancellation_policy": recorded} if recorded else {}),
+        "retry_policy": {
+            "snapshot_version": 1, "max_attempts": 3, "backoff_seconds": [5], "non_retryable_error_types": [],
+            "start_to_close_timeout": None, "schedule_to_start_timeout": None, "schedule_to_close_timeout": 300,
+            "heartbeat_timeout": 20,
+        },
+    }
+    if cancelled:
+        events.append(request())
+    outcome = replay(PolicyWorkflow, events, [authored], run_id="run-1", **options)
+    if cancelled:
+        assert outcome.cancellation_delivery is not None
+        return
+    assert outcome.prepared_local_activity is not None
+    descriptor = outcome.prepared_local_activity.descriptor("avro")
+    assert descriptor.get("cancellation_policy") == recorded
+    assert descriptor["retry_policy"] == {"max_attempts": 3, "backoff_seconds": [5], "non_retryable_error_types": []}
+    assert descriptor["schedule_to_close_timeout"] == 300 and descriptor["heartbeat_timeout"] == 20
+    assert "start_to_close_timeout" not in descriptor
 
 
 def test_atomic_group_recovery_preserves_policy_from_canonical_nested_snapshot() -> None:
@@ -127,8 +137,9 @@ def test_atomic_group_recovery_preserves_policy_from_canonical_nested_snapshot()
     group = outcome.prepared_local_activity_group
     assert group is not None and group.committed and all(call.recover for call in group.calls)
     assert group.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyGroupWorkflow, events, ["try_cancel"], **options)
+    changed = replay(PolicyGroupWorkflow, events, ["try_cancel"], **options).prepared_local_activity_group
+    assert changed is not None
+    assert changed.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
 
 
 @pytest.mark.parametrize("policy", ["abandon", CancellationPolicy.ABANDON, "unknown", 1, False,

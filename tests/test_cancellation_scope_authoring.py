@@ -148,7 +148,7 @@ def test_parallel_copy_keeps_scope_membership_and_original_sequence_after_openin
     assert [command["parallel_group_index"] for command in wire] == [0, 1]
 
 
-@pytest.mark.parametrize("change", [{"parent_scope_id": "scope-other"}, {"shield_parent": True}, {"sequence": 2}])
+@pytest.mark.parametrize("change", [{"parent_scope_id": "scope-other"}, {"sequence": 2}])
 def test_changed_opening_cannot_enter_body(change: dict[str, Any]) -> None:
     calls: list[str] = []
 
@@ -161,6 +161,16 @@ def test_changed_opening_cannot_enter_body(change: dict[str, Any]) -> None:
     with pytest.raises((LocalActivityExecutionAborted, NonDeterministicReplayError)):
         run(Probe, [started(), row])
     assert calls == []
+
+
+def test_the_recorded_shielding_of_an_open_scope_applies() -> None:
+    class Probe:
+        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+            return (yield from ctx.cancellation_scope(lambda: "body"))
+
+    row = opening()
+    row["payload"]["shield_parent"] = True
+    assert run(Probe, [started(), row]).commands == [workflow.CompleteWorkflow("body")]
 
 
 @pytest.mark.parametrize("change", [

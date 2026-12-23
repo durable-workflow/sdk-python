@@ -1887,20 +1887,14 @@ class SignalHandlerUnavailable(DurableWorkflowError):
 
 
 class SignalHandlerFailed(DurableWorkflowError):
-    """A signal handler raised on the signal's first application; the workflow task faults.
+    """A signal handler raised; the workflow task faults.
 
-    Raised by the replayer when a signal handler raises while it applies a
-    received signal that history does not yet record as applied. The worker
-    reports a fenced workflow-task failure with ``reason`` and the history
-    ``sequence`` of the signal's ``SignalReceived`` event. It does not fail the
-    run and does not block replay, so a worker with a fixed handler can resume
-    the run. Workflow code never receives it. The handler's exception is the
-    ``__cause__``; its text goes only in the bounded stack trace, and under
-    payload protection only its class name.
-
-    A recorded application whose handler now raises is a replay-blocking
-    :class:`NonDeterministicReplayError` with ``reason`` set to
-    ``recorded_command_detail_mismatch`` instead.
+    The worker reports a fenced workflow-task failure with ``reason`` and the
+    history ``sequence`` of the signal's ``SignalReceived`` event. It does not
+    fail the run and does not block replay, so a worker with a fixed handler
+    can resume the run. Workflow code never receives it. The handler's
+    exception is the ``__cause__``; its text goes only in the bounded stack
+    trace, and under payload protection only its class name.
     """
 
     reason = "signal_handler_failed"

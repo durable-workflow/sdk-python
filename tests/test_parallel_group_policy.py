@@ -504,6 +504,6 @@ def test_replay_rejects_cancellation_without_the_original_failure(field: str, va
 
 
 def test_explicit_authoring_refuses_a_policy_change_on_replay() -> None:
-    with pytest.raises(NonDeterministicReplayError, match="authored failure policy differs"):
+    with pytest.raises(NonDeterministicReplayError, match="the recorded group uses cancel_remaining"):
         replay(SettlesParallelGroup, explicit_history("cancel_remaining"), [],
                parallel_group_policies=("cancel_remaining", "settle"))

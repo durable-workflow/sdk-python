@@ -134,8 +134,7 @@ def test_pending_group_preserves_original_range_without_executing_cleanup(layout
 
 
 @pytest.mark.parametrize("change", [
-    "activity-type", "activity-policy", "child-type", "child-policy", "parent-policy", "timer",
-    "condition-key", "condition-timeout", "condition-predicate", "layout", "size", "prefix",
+    "activity-type", "child-type", "condition-key", "condition-predicate", "layout", "size", "prefix",
 ])
 def test_changed_group_refuses_before_cleanup(change: str) -> None:
     value = fixture("populated-scope-groups.json", "nested")
@@ -143,6 +142,13 @@ def test_changed_group_refuses_before_cleanup(change: str) -> None:
     with pytest.raises(NonDeterministicReplayError):
         run(probe(value, contexts, change=change), value)
     assert contexts == []
+
+
+@pytest.mark.parametrize("change", ["activity-policy", "child-policy", "parent-policy", "timer", "condition-timeout"])
+def test_changed_options_in_the_group_keep_the_recorded_run(change: str) -> None:
+    value = fixture("populated-scope-groups.json", "nested")
+    recorded = run(probe(value, []), value).commands
+    assert run(probe(value, [], change=change), value).commands == recorded
 
 
 def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:

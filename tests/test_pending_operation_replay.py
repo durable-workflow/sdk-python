@@ -142,12 +142,9 @@ def test_original_timer_completion_consumes_signals_once() -> None:
     assert outcome.commands[-1] == CompleteWorkflow(7)
 
 
-def test_pending_timer_still_rejects_changed_delay() -> None:
+def test_a_changed_delay_leaves_the_recorded_timer_open() -> None:
     changed = {"event_type": "TimerScheduled", "payload": {**OPENINGS["timer"]["payload"], "delay_seconds": 121}}
-    with pytest.raises(NonDeterministicReplayError) as captured:
-        replay(PendingOperation, initial_history() + [changed], ["timer"])
-    assert captured.value.workflow_sequence == 2
-    assert captured.value.recorded_event_types == ["TimerScheduled"]
+    assert replay(PendingOperation, initial_history() + [changed], ["timer"]).commands == []
 
 
 @pytest.mark.parametrize("kind", ["activity", "child"])

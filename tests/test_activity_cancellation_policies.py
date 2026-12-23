@@ -42,11 +42,6 @@ def event(kind: str, policy: Any = None) -> dict[str, Any]:
     return {"event_type": kind, "payload": {"sequence": 1, "activity": activity}}
 
 
-def test_changed_activity_policy_is_rejected_during_replay() -> None:
-    with pytest.raises(NonDeterministicReplayError, match="activity_cancellation_policy_changed"):
-        replay(workflow({}), [event("ActivityScheduled", "wait_cancellation_completed")], [])
-
-
 @pytest.mark.parametrize("policy", list(CancellationPolicy))
 def test_typed_and_string_policies_match_both_encoders_and_replay(policy: CancellationPolicy) -> None:
     command = ScheduleActivity("work", [], schedule_to_close_timeout=60, cancellation_policy=policy)
@@ -75,7 +70,7 @@ def test_omitted_policy_preserves_wire_and_historical_try_default() -> None:
 
 @pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
 @pytest.mark.parametrize("delivered", [False, True])
-def test_changed_policy_fails_group_matching_and_cancellation_delivery(mode: str, delivered: bool) -> None:
+def test_a_changed_policy_leaves_the_recorded_step_open(mode: str, delivered: bool) -> None:
     options = {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED}
     commands = commands_to_server_commands(replay(workflow(options, mode), [], []).commands, "queue")
     history = [{"event_type": "ActivityScheduled", "payload": {
@@ -83,9 +78,9 @@ def test_changed_policy_fails_group_matching_and_cancellation_delivery(mode: str
     }} for command in commands]
     if delivered:
         history += [request(), marker(1, "activity" if mode == "sequential" else "parallel", sequence_span=1)]
-        assert replay(workflow(options, mode), history, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
-    with pytest.raises(NonDeterministicReplayError, match="activity_cancellation_policy_changed"):
-        replay(workflow({"cancellation_policy": CancellationPolicy.TRY_CANCEL}, mode), history, [], run_id="run-1")
+    for policy in (CancellationPolicy.WAIT_CANCELLATION_COMPLETED, CancellationPolicy.TRY_CANCEL):
+        outcome = replay(workflow({"cancellation_policy": policy}, mode), history, [], run_id="run-1")
+        assert outcome.commands == ([CompleteWorkflow("request-1")] if delivered else [])
 
 
 @pytest.mark.parametrize("value", ["unknown", "", True, 1, [], ParentClosePolicy.ABANDON])

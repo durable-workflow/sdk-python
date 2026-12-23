@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
-from durable_workflow.errors import NonDeterministicReplayError
 
 
 def opened(sequence: int, scope: str, parent: str, shield: bool) -> dict[str, Any]:
@@ -72,16 +71,3 @@ def test_a_scope_that_an_earlier_release_opened_in_a_shield_replays(shield: bool
         opened(1, "outer", "root", shield), opened(2, "inner", "outer", False), opened(3, "innermost", "inner", shield),
     ])
     assert [type(command) for command in outcome.commands] == [workflow.StartTimer]
-
-
-def test_an_opening_that_changed_is_refused() -> None:
-    with pytest.raises(NonDeterministicReplayError, match="original parent or shielding changed"):
-        replay(ShieldsAroundScopes, [opened(1, "outer", "root", True), opened(2, "inner", "outer", True)])
-
-    @workflow.defn(name="tests.shield-parent")
-    class ShieldParent:
-        def run(self, ctx: Any) -> Any:
-            yield from ctx.cancellation_scope(lambda: ctx.start_timer(1), shield_parent=True)
-
-    with pytest.raises(NonDeterministicReplayError, match="original parent or shielding changed"):
-        replay(ShieldParent, [opened(1, "outer", "root", False)])

@@ -97,19 +97,9 @@ scope that `ctx.cancellation_scope_id()` names to
 update's result. See
 [cancel some steps and go on](../guides/cancellation.md#cancel-some-steps-and-go-on).
 
-An exception from a signal handler faults the workflow task instead of failing
-the run. While history has no record of the signal's application
-(`SignalApplied`, a `ConditionWaitSatisfied` naming the signal, or the instance
-message cursor advanced to it), the fault is `SignalHandlerFailed`
-(`reason: signal_handler_failed`), and a worker with a fixed handler resumes
-the run. Once history records the application, it is a
-`NonDeterministicReplayError` with `reason: recorded_command_detail_mismatch`,
-and the Server holds the run for repair. A missing handler faults the task
-only when a `SignalApplied` or a `ConditionWaitSatisfied` names the signal.
-Otherwise the signal is skipped. A
-handled signal leaves a `SignalApplied` event when its task completes
-successfully and the worker declared the handler at registration, including
-when the condition stays false.
+An exception from a signal handler faults the workflow task with
+`SignalHandlerFailed` (`reason: signal_handler_failed`), and a signal without a
+handler faults it too. The run waits for a worker whose handler takes the signal.
 Keep a signal handler registered while runs that used it are open. See
 [signals, updates and queries](../guides/messages.md#when-arguments-dont-fit).
 Update-handler exceptions fail the update, validator exceptions reject it,

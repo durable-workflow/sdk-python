@@ -111,27 +111,14 @@ def test_existing_positional_constructor_and_omitted_wire_fields_are_preserved()
 @pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
 @pytest.mark.parametrize("field", ["parent_close_policy", "cancellation_policy"])
 @pytest.mark.parametrize("delivered", [False, True])
-def test_changed_policies_fail_cold_replay_and_cancellation_delivery(mode: str, field: str, delivered: bool) -> None:
+def test_a_changed_policy_leaves_the_recorded_child_open(mode: str, field: str, delivered: bool) -> None:
     policies = options()
     history = scheduled(replay(workflow(mode, policies), [], []).commands)
     if delivered:
         history += [request(), marker(1, "child" if mode == "sequential" else "parallel", sequence_span=len(history))]
-        assert replay(workflow(mode, policies), history, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
-    else:
-        cold = replay(workflow(mode, policies), history, [])
-        assert cold.commands == []
-    policies[field] = "abandon"
-    with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed") as captured:
-        replay(workflow(mode, policies), history, [], run_id="run-1")
-    assert captured.value.workflow_sequence == 1
-
-
-@pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
-@pytest.mark.parametrize("field", ["parent_close_policy", "cancellation_policy"])
-def test_historical_defaults_cannot_change_to_cooperative_policies(mode: str, field: str) -> None:
-    history = scheduled(replay(workflow(mode, {}), [], []).commands)
-    with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed"):
-        replay(workflow(mode, {field: options()[field]}), history, [])
+    for current in (policies, {**policies, field: "abandon"}, {}):
+        outcome = replay(workflow(mode, current), history, [], run_id="run-1")
+        assert outcome.commands == ([CompleteWorkflow("request-1")] if delivered else [])
 
 
 @pytest.mark.parametrize("event", [
@@ -157,7 +144,7 @@ def test_later_start_and_terminal_events_preserve_the_scheduled_snapshot() -> No
     assert replay(workflow("sequential", options()), history, []).commands == [CompleteWorkflow("done")]
 
 
-def test_selection_handle_keeps_the_loser_policy_after_the_winner_and_during_cancellation() -> None:
+def test_a_changed_policy_of_a_loser_leaves_the_recorded_child_open() -> None:
     def authoring(second_policy: CancellationPolicy) -> type:
         class AwaitSecond:
             def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -187,15 +174,10 @@ def test_selection_handle_keeps_the_loser_policy_after_the_winner_and_during_can
             "resolution_event_id": "child-completed", "resolution_event_type": "ChildRunCompleted",
         }},
     ]
-    assert replay(original, history, [], run_id="run-1").commands == []
-    for delivered in (False, True):
-        current = list(history)
-        if delivered:
-            current += [request(), marker(3, "selection_handle", operation_sequence=2, operation_sequence_span=1)]
-            assert replay(original, current, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
-        with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed") as captured:
-            replay(authoring(CancellationPolicy.TRY_CANCEL), current, [], run_id="run-1")
-        assert captured.value.workflow_sequence == 2
+    cancelled = [*history, request(), marker(3, "selection_handle", operation_sequence=2, operation_sequence_span=1)]
+    for author in (original, authoring(CancellationPolicy.TRY_CANCEL)):
+        assert replay(author, history, [], run_id="run-1").commands == []
+        assert replay(author, cancelled, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
 
 
 @pytest.mark.parametrize("policies", [
