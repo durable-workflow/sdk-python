@@ -1,0 +1,198 @@
+"""A running worker registers again when the Server no longer knows it."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import threading
+import time
+from collections import Counter
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from durable_workflow import activity, workflow
+from durable_workflow.client import Client
+from durable_workflow.errors import ServerError
+from durable_workflow.retry_policy import TransportRetryPolicy
+from durable_workflow.worker import Worker
+from tests.test_worker import compatible_cluster_info
+
+
+@workflow.defn(name="forgotten.worker")
+class Idle:
+    def run(self, ctx: workflow.WorkflowContext) -> Any:
+        yield ctx.start_timer(1)
+
+
+@activity.defn(name="forgotten.worker")
+def idle() -> None: ...
+
+
+class Runtime:
+    def __init__(self) -> None:
+        self.known: set[str] = set()
+        self.registrations = 0
+        self.refuse_registration = False
+        self.answers: Counter[tuple[str, int]] = Counter()
+        runtime = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self) -> None:
+                path = self.path.removeprefix("/api")
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                status = 200
+                if path == "/worker/register":
+                    if runtime.refuse_registration:
+                        status = 403
+                    else:
+                        runtime.known.add(body["worker_id"])
+                        runtime.registrations += 1
+                elif path == "/worker/heartbeat" and body["worker_id"] not in runtime.known:
+                    status = 404
+                elif path.endswith("/poll") and body["worker_id"] not in runtime.known:
+                    status = 409
+                runtime.answers[path, status] += 1
+                if status != 200:
+                    reply: Any = {"reason": "worker_not_registered" if status != 403 else "invalid_registration",
+                                  "server_capabilities": {"a_long_list": True}}
+                elif path == "/cluster/info":
+                    reply = compatible_cluster_info(worker_protocol={
+                        "version": "1.20", "server_capabilities": {"query_tasks": True},
+                    })
+                elif path == "/worker/register":
+                    reply = {"registered": True, "worker_id": body["worker_id"]}
+                elif path.endswith("/poll"):
+                    time.sleep(0.02)
+                    reply = {"task": None}
+                elif "/worker/registrations/" in path:
+                    reply = {"worker_id": path.rsplit("/", 1)[1], "outcome": "deregistered",
+                             "recovered_workflow_task_count": 0}
+                else:
+                    reply = {"acknowledged": True}
+                sent = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(sent)))
+                self.end_headers()
+                with contextlib.suppress(BrokenPipeError):  # a stopping worker leaves its polls
+                    self.wfile.write(sent)
+
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *_: Any) -> None: ...
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def client(self) -> Client:
+        return Client(self.url, retry_policy=TransportRetryPolicy(max_attempts=1))
+
+
+@pytest.fixture
+def runtime() -> Iterator[Runtime]:
+    found = Runtime()
+    yield found
+    found.server.shutdown()
+
+
+def make_worker(client: Client, **options: Any) -> Worker:
+    return Worker(client, task_queue="orders", workflows=[Idle], activities=[idle], shutdown_timeout=2, **options)
+
+
+async def until(condition: Any) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.02)
+
+
+async def test_a_forgotten_worker_registers_again(runtime: Runtime, caplog: pytest.LogCaptureFixture) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        running = asyncio.ensure_future(worker.run())
+        await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
+        runtime.known.clear()
+        await until(lambda: runtime.registrations == 2)
+        kinds = [f"/worker/{kind}-tasks/poll" for kind in ("workflow", "activity", "query")]
+        polled = {kind: runtime.answers[kind, 200] for kind in kinds}
+        await until(lambda: all(runtime.answers[kind, 200] > polled[kind] + 2 for kind in kinds))
+        assert not running.done()
+        await worker.stop()
+        await running
+    assert runtime.registrations == 2
+    assert caplog.text.count("registers again") == 1
+    assert "a_long_list" not in caplog.text
+
+
+@pytest.mark.parametrize("roles", [{"workflows": [Idle]}, {"activities": [idle]}])
+async def test_a_heartbeat_finds_it_too(runtime: Runtime, roles: dict[str, Any]) -> None:
+    async with runtime.client() as client:
+        worker = Worker(client, task_queue="orders", heartbeat_interval=0.05, shutdown_timeout=2, **roles)
+        await worker._register()
+        runtime.known.clear()
+        assert await worker._send_heartbeat() is None
+        assert runtime.registrations == 2
+        assert await worker._send_heartbeat() == {"acknowledged": True}
+
+
+async def test_it_waits_longer_each_time(runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture) -> None:
+    waits: list[float] = []
+
+    async def wait_for(waited: Any, timeout: float) -> None:
+        waited.close()
+        waits.append(timeout)
+        raise asyncio.TimeoutError
+
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        await worker._register()
+        forgotten = ServerError(409, {"reason": "worker_not_registered"})
+        monkeypatch.setattr("durable_workflow.worker.asyncio.wait_for", wait_for)
+        for _ in range(9):
+            assert await worker._registered_again(forgotten, time.perf_counter())
+        # A refusal of a request from before the registration changes nothing.
+        assert await worker._registered_again(forgotten, 0.0)
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60]
+    assert runtime.registrations == 10
+    assert caplog.text.count("registers again") == 9
+
+
+async def test_only_an_unknown_registration_counts(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        for reason in ("stale_worker_registration", "worker_registration_superseded", "unsupported_protocol_version"):
+            assert not await worker._registered_again(ServerError(409, {"reason": reason}), time.perf_counter())
+    assert runtime.registrations == 0
+
+
+async def test_the_cached_runs_are_thrown_away(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client, sticky_cache_capacity=10)
+        await worker._register()
+        worker._sticky_cache._entries["run"] = object()
+        forgotten = ServerError(409, {"reason": "worker_not_registered"})
+        assert await worker._registered_again(forgotten, time.perf_counter())
+        assert not worker._sticky_cache._entries
+
+
+async def test_a_refused_registration_ends_the_worker(runtime: Runtime, caplog: pytest.LogCaptureFixture) -> None:
+    async with runtime.client() as client:
+        running = asyncio.ensure_future(make_worker(client).run())
+        await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
+        runtime.refuse_registration = True
+        runtime.known.clear()
+        with pytest.raises(ServerError):
+            await asyncio.wait_for(running, 20)
+    assert caplog.text.count("the Server refused to register it again") == 1
+
+
+def test_an_error_text_leaves_the_capability_list_out() -> None:
+    error = ServerError(404, {"reason": "task_not_found", "server_capabilities": {"a_long_list": True}})
+    assert str(error) == "server returned 404: {'reason': 'task_not_found'}"
+    assert error.body == {"reason": "task_not_found", "server_capabilities": {"a_long_list": True}}
