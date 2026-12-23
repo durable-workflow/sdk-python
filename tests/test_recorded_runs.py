@@ -1,0 +1,67 @@
+"""Runs that a Server recorded, replayed cold: complete, and at each workflow task.
+
+``from_3_76_0`` holds runs that sdk-python 2.63.1 began on Server 3.76.0 and
+this SDK finished on 3.77.0. Delete them together with
+``durable_workflow._earlier_histories``.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from durable_workflow import serializer
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    FailWorkflow,
+    ReplayOutcome,
+    commands_to_server_commands,
+    replay,
+)
+from tests.recorded_workflows import WORKFLOWS
+
+FOLDER = Path(__file__).parent / "fixtures" / "recorded_runs"
+RUNS = sorted(path.relative_to(FOLDER).with_suffix("").as_posix() for path in FOLDER.rglob("*.json"))
+CLASSES = {cls.__workflow_name__: cls for cls in WORKFLOWS}  # type: ignore[attr-defined]
+
+
+def recorded(name: str) -> dict[str, Any]:
+    return json.loads((FOLDER / f"{name}.json").read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+
+def cold(run: dict[str, Any], events: int, started_at: str | None = None) -> ReplayOutcome:
+    return replay(
+        CLASSES[run["workflow"]], run["history"][:events], run["arguments"], workflow_id=run["workflow_id"],
+        run_id=run["run_id"], task_started_at=started_at, allow_cancellation_scopes=True,
+        record_parallel_failure_order=True,
+    )
+
+
+def sent(outcome: ReplayOutcome) -> list[dict[str, Any]]:
+    commands = commands_to_server_commands(
+        [*outcome.update_answers, *outcome.commands], "queue", size_warning=None,
+    )
+    return [{name: value for name, value in command.items() if name != "queue"} for command in commands]
+
+
+@pytest.mark.parametrize("name", RUNS)
+def test_a_finished_run_replays_to_what_it_did(name: str) -> None:
+    run = recorded(name)
+    last = cold(run, len(run["history"])).commands[-1]
+    if run["status"] == "completed":
+        assert isinstance(last, CompleteWorkflow)
+        assert last.result == serializer.decode_envelope(run["history"][-1]["payload"]["output"])
+    else:
+        assert isinstance(last, FailWorkflow)
+
+
+@pytest.mark.parametrize("name", RUNS)
+def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
+    run = recorded(name)
+    assert run["tasks"]
+    for task in run["tasks"]:
+        expected = [{key: value for key, value in command.items() if key != "queue"} for command in task["commands"]]
+        assert sent(cold(run, task["events"], task["started_at"])) == expected, task["events"]

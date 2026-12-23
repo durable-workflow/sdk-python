@@ -12,11 +12,11 @@ from durable_workflow.workflow import (
     CompleteUpdate,
     LocalActivityExecutionAborted,
     RecordLocalActivity,
-    apply_update,
     query_state,
     replay,
     validate_update,
 )
+from tests.applied_messages import answer_update
 from tests.test_cancellation_context import delivery, request
 from tests.test_prepared_local_activity_groups import local_event
 from tests.test_prepared_local_activity_worker import PreparedServer
@@ -162,6 +162,6 @@ def test_queries_updates_and_validators_replay_explicit_local_policy_without_run
     expected = b"completed" if complete else None
     assert query_state(PolicyWorkflow, events, [policy], "result", **options) == expected
     assert validate_update(PolicyWorkflow, events, [policy], "inspect", [], **options) == expected
-    updated = apply_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
+    updated = answer_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
                            [policy], "inspect-1", **options)
-    assert isinstance(updated, CompleteUpdate) and updated.result == expected
+    assert updated == CompleteUpdate("inspect-1", None)  # It runs before the workflow goes on.

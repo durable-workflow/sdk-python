@@ -11,15 +11,18 @@ import pytest
 
 from durable_workflow import Replayer, workflow
 from durable_workflow._cancellation_scope_history import CommittedCancellationScopeHistory
+from tests.applied_messages import applied
 from tests.integration.test_cancellation_scope_abandon import ABANDON, ScopeAbandonWorkflow
 from tests.test_cancellation_scope_native import opening, started
 
-FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
+FIXTURES = Path(__file__).parent / "fixtures" / "scope_abandon"
 CASES = ("handle", "direct", "finished")
 
 
 def export(case: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / f"cancellation-scope-abandon-native-{case}.json").read_text())  # type: ignore[no-any-return]
+    value: dict[str, Any] = json.loads((FIXTURES / f"{case}.json").read_text())
+    # The runs ended in the task that applied their last signal.
+    return {**value, "history": applied(value["history"])}
 
 
 def replay(value: dict[str, Any]) -> workflow.ReplayOutcome:
@@ -102,7 +105,7 @@ def test_delivery_leaves_the_abandoned_activity_running_and_fences_nothing() -> 
 def test_native_3_67_abandon_exports_replay_to_their_recorded_result(case: str) -> None:
     value = export(case)
     expected = value["expected"]["command_sequence"][-1]["result"]
-    assert replay(value).commands == [workflow.CompleteWorkflow(result=expected)]
+    assert replay(value).commands[-1] == workflow.CompleteWorkflow(result=expected)
     assert expected["cancelled"] == expected["scope_id"]
 
 
@@ -110,7 +113,7 @@ def test_an_outcome_recorded_after_the_delivery_does_not_change_the_await() -> N
     value = export("handle")
     order = kinds(value)
     assert order.index("CancellationScopeDelivered") < order.index("ActivityCompleted")
-    result = replay(value).commands[0]
+    result = replay(value).commands[-1]
     assert isinstance(result, workflow.CompleteWorkflow)
     assert result.result["scope"] == "cancelled at handle"
     assert result.result["again"] == f"cancelled in {result.result['scope_id']}"
@@ -122,7 +125,7 @@ def test_an_outcome_recorded_before_the_delivery_is_the_awaits_result() -> None:
     order = kinds(value)
     assert (order.index("ScopeCancellationRequested") < order.index("ActivityCompleted")
             < order.index("CancellationScopeDelivered"))
-    result = replay(value).commands[0]
+    result = replay(value).commands[-1]
     assert isinstance(result, workflow.CompleteWorkflow)
     assert result.result["work"] == f"work {value['workflow']['input'][1]} finished"
     assert result.result["cancelled"] == result.result["scope_id"]
@@ -132,7 +135,7 @@ def test_the_await_raises_without_waiting_while_the_abandoned_activity_still_run
     # The handle export with the signal but before the activity's result.
     value = deepcopy(export("handle"))
     value["history"] = [event for event in value["history"] if event["event_type"] != "ActivityCompleted"]
-    result = replay(value).commands[0]
+    result = replay(value).commands[-1]
     assert isinstance(result, workflow.CompleteWorkflow)
     assert result.result == export("handle")["expected"]["command_sequence"][0]["result"]
 
@@ -147,7 +150,6 @@ def test_the_later_result_wakes_the_run_with_nothing_new_to_do() -> None:
         workflow_id=value["workflow"]["workflow_id"], run_id=value["workflow"]["run_id"], payload_codec="avro",
         cancellation_scopes=True,
     )
-    # The run keeps waiting where it was: its open wait, and nothing for the activity.
-    (wait,) = outcome.commands
-    assert isinstance(wait, workflow.WaitCondition) and wait.condition_key == "done"
+    # The run keeps waiting where it was, with nothing for the activity.
+    assert outcome.commands == []
 

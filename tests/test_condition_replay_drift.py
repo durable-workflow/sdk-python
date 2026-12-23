@@ -7,7 +7,8 @@ import pytest
 from durable_workflow import Worker, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
-from durable_workflow.workflow import WorkflowContext, apply_update, query_state, replay
+from durable_workflow.workflow import WorkflowContext, query_state, replay
+from tests.applied_messages import answer_update
 
 
 @workflow.defn(name="tests.replay.condition-identity")
@@ -46,7 +47,7 @@ def test_condition_drift_is_not_a_business_failure(field: str, consumer: str) ->
         if consumer == "query":
             query_state(ConditionIdentityWorkflow, history, [], "state")
         elif consumer == "update":
-            apply_update(ConditionIdentityWorkflow, history, [], "update-original")
+            answer_update(ConditionIdentityWorkflow, history, [], "update-original")
         else:
             replay(ConditionIdentityWorkflow, history, [])
 

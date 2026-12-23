@@ -20,11 +20,11 @@ from durable_workflow.workflow import (
     FailWorkflow,
     StartChildWorkflow,
     WorkflowContext,
-    apply_update,
     commands_to_server_commands,
     query_state,
     replay,
 )
+from tests.applied_messages import answer_update
 
 CORPUS = Path(__file__).parent / "fixtures" / "replay_regressions" / "typed-workflow-values-opt-in.json"
 
@@ -128,7 +128,7 @@ def test_typed_query_and_update_arguments_are_decoded() -> None:
     accepted = {"event_type": "UpdateAccepted", "payload": {
         "update_id": "update-1", "update_name": "retier",
         "arguments": serializer.encode(["basic"], codec="avro"), "payload_codec": "avro"}}
-    result = apply_update(TypedOnboarding, [*history[:-2], accepted], start, "update-1", payload_codec="avro")
+    result = answer_update(TypedOnboarding, [*history[:-2], accepted], start, "update-1", payload_codec="avro")
     assert result == CompleteUpdate("update-1", "basic")
 
 

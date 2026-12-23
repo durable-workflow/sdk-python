@@ -162,7 +162,9 @@ def test_supported_members_and_policies_are_admitted_and_root_calls_are_unchange
             yield ctx.schedule_activity("remote", [], cancellation_policy="abandon", schedule_to_close_timeout=60)
 
     root = native(Root, [started()])
-    assert [type(command).__name__ for command in root.commands] == ["ScheduleActivity"]
+    assert [type(command).__name__ for command in root.commands] == [
+        "WaitCondition", "_ResolveConditionWait", "ScheduleActivity",
+    ]
 
 
 def test_scope_cancellation_is_a_workflow_cancellation_with_its_scope() -> None:

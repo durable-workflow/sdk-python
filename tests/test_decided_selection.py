@@ -1,4 +1,4 @@
-"""A selection that is decided when it begins starts nothing (durable-workflow/.github#942)."""
+"""A race that is decided when it begins starts nothing else (durable-workflow/.github#942)."""
 
 from __future__ import annotations
 
@@ -12,25 +12,39 @@ from durable_workflow.errors import ActivityFailed, DurableOperationCancelled, W
 from durable_workflow.workflow import (
     CompleteWorkflow,
     FailWorkflow,
-    ScheduleActivity,
     StartChildWorkflow,
-    StartTimer,
     WaitCondition,
     WorkflowContext,
+    commands_to_server_commands,
     replay,
 )
+from tests.applied_messages import applied
 from tests.test_cooperative_cancellation import marker, request
 
 Events = list[dict[str, Any]]
 
 
-SENT, LEASED = "2026-12-23T00:00:01Z", "2026-12-23T00:00:02Z"
+AT = "2026-12-23T00:00:01Z"
 
 
-def signal(name: str = "go") -> dict[str, Any]:
-    return {"event_type": "SignalReceived", "timestamp": SENT, "payload": {
-        "signal_name": name, "arguments": serializer.envelope([], codec=serializer.AVRO_CODEC),
-    }}
+def signal(name: str = "go") -> Events:
+    return applied([{"event_type": "SignalReceived", "payload": {
+        "signal_name": name, "signal_id": name, "arguments": serializer.envelope([], codec=serializer.AVRO_CODEC),
+    }}])
+
+
+def held(sequence: int, key: str = "go") -> Events:
+    """A condition that was true when the workflow reached it."""
+    wait = {"sequence": sequence, "condition_wait_id": f"wait-{sequence}", "condition_key": key}
+    return [
+        {"event_type": "ConditionWaitOpened", "payload": wait},
+        {"event_type": "ConditionWaitSatisfied", "payload": {**wait, "resolved_at": AT}},
+    ]
+
+
+def sent(cls: type, history: Events, **options: Any) -> list[dict[str, Any]]:
+    commands = replay(cls, history, [], **options).commands
+    return commands_to_server_commands(commands, "queue", size_warning=None)
 
 
 def activity(sequence: int, value: Any = "done") -> Events:
@@ -87,15 +101,6 @@ class AwaitLoser(Races):
         return results
 
 
-@workflow.defn(name="await-waiting-loser")
-class AwaitWaitingLoser(Races):
-    def run(self, ctx: WorkflowContext) -> Any:
-        won = yield self.race(ctx)
-        yield ctx.wait_condition(lambda: False, key="later", timeout=1)
-        yield won.handles["other"]
-        return won.key
-
-
 @workflow.defn(name="cancel-loser")
 class CancelLoser(Races):
     def run(self, ctx: WorkflowContext) -> Any:
@@ -106,16 +111,6 @@ class CancelLoser(Races):
         except DurableOperationCancelled as error:
             return [won.key, error.operation_kind]
         return "not cancelled"
-
-
-@workflow.defn(name="two-races")
-class TwoRaces(Races):
-    def run(self, ctx: WorkflowContext) -> Any:
-        keys = []
-        for ready in (lambda: self.go, lambda: self.other):
-            won = yield ctx.select({"timer": ctx.start_timer(30), "ready": ctx.wait_condition(ready, key="ready")})
-            keys.append("go" if won.key == "ready" else won.key)
-        return keys
 
 
 @workflow.defn(name="cleanup-after-race")
@@ -134,121 +129,116 @@ class CleanupAfterRace(Races):
 @pytest.mark.parametrize(("signals", "key", "index"), [
     (["go"], "go", 2), (["other"], "other", 1), (["go", "other"], "other", 1),
 ])
-def test_the_first_condition_that_holds_wins_and_nothing_starts(signals: list[str], key: str, index: int) -> None:
-    history = [*map(signal, signals), *activity(1)]
-    assert [type(command) for command in replay(Race, history, []).commands] == [ScheduleActivity]
-    done = replay(Race, history + activity(2, "after"), []).commands
-    assert isinstance(done[0], CompleteWorkflow)
+def test_the_first_condition_that_holds_wins_and_nothing_else_starts(signals: list[str], key: str, index: int) -> None:
+    before = [*activity(1), *(event for name in signals for event in signal(name))]
+    wait, resolve, after = sent(Race, before)
+    # The wait stands alone: nothing in it names the race.
+    assert set(wait) == {"type", "condition_key", "condition_definition_fingerprint"}
+    assert (wait["type"], wait["condition_key"]) == ("open_condition_wait", key)
+    assert resolve == {"type": "resolve_condition_wait", "sequence": 2}
+    assert after["type"] == "schedule_activity"
+    (done,) = replay(Race, [*before, *held(2, key), *activity(3, "after")], []).commands
+    assert isinstance(done, CompleteWorkflow)
     rest = sorted({"child", "other", "go"} - {key})
-    assert done[0].result == [key, index, True, "condition", rest, "after"]
+    assert done.result == [key, index, True, "condition", rest, "after"]
+
+
+def test_awaiting_a_member_that_was_not_started_starts_it_once() -> None:
+    before = [*signal(), *held(1)]
+    (work,) = sent(AwaitLoser, before)
+    assert work["type"] == "schedule_activity" and "parallel_group_path" not in work
+    (done,) = replay(AwaitLoser, [*before, *activity(2, "slow")], []).commands
+    assert isinstance(done, CompleteWorkflow) and done.result == ["go", True, "slow", "slow"]
+    failed = [*before, activity(2)[0], {"event_type": "ActivityFailed", "payload": {
+        "sequence": 2, "activity_type": "work", "message": "no",
+    }}]
+    (done,) = replay(AwaitLoser, failed, []).commands
+    assert isinstance(done, CompleteWorkflow) and done.result == ["go", True, "failed", "failed"]
+
+
+def test_cancelling_a_member_that_was_not_started_sends_nothing() -> None:
+    assert replay(CancelLoser, [*signal(), *held(1)], []).commands == [CompleteWorkflow(result=["go", "child"])]
+
+
+def test_a_cancellation_that_is_due_goes_before_a_decided_race() -> None:
+    history = [*activity(1), *signal(), request()]
+    due = replay(CleanupAfterRace, history, [], run_id="run-1")
+    assert due.commands == []
+    assert due.cancellation_delivery == CancellationDelivery("request-1", 2, "parallel", 3)
+    # The race in the cleanup is decided too, and its condition is recorded.
+    history.append(marker(2, "parallel", sequence_span=3))
+    assert [command["type"] for command in sent(CleanupAfterRace, history, run_id="run-1")] == [
+        "open_condition_wait", "resolve_condition_wait", "start_timer",
+    ]
+    history += [*held(5), {"event_type": "TimerFired", "payload": {"sequence": 6}}]
+    (done,) = replay(CleanupAfterRace, history, [], run_id="run-1").commands
+    assert isinstance(done, CompleteWorkflow) and done.result == "go"
+
+
+def test_a_false_condition_without_time_has_already_ended() -> None:
+    @workflow.defn(name="no-time")
+    class NoTime(Races):
+        def run(self, ctx: WorkflowContext) -> Any:
+            won = yield ctx.select({
+                "work": ctx.schedule_activity("work", []),
+                "go": ctx.wait_condition(lambda: self.go, key="go", timeout=0),
+            })
+            return [won.key, won.value]
+
+    (wait,) = sent(NoTime, [])
+    assert (wait["type"], wait["timeout_seconds"]) == ("open_condition_wait", 0)
+    assert "parallel_group_path" not in wait
+
+
+@workflow.defn(name="lost-condition")
+class LostCondition(Races):
+    def run(self, ctx: WorkflowContext, cancel: bool) -> Any:
+        won = yield ctx.select({"timer": ctx.start_timer(30), "go": ctx.wait_condition(lambda: self.go, key="go")})
+        if cancel:
+            yield won.handles["go"].cancel()
+        try:
+            return [won.key, (yield won.handles["go"])]
+        except DurableOperationCancelled as error:
+            return [won.key, error.operation_kind]
+
+
+def lost_race() -> Events:
+    """The events of a race that its timer won."""
+    timer, wait = commands_to_server_commands(
+        replay(LostCondition, [], [False]).commands, "queue", size_warning=None,
+    )
+    return [
+        {"event_type": "TimerScheduled", "payload": {**timer, "sequence": 1, "timer_id": "t"}},
+        {"event_type": "ConditionWaitOpened", "payload": {**wait, "sequence": 2, "condition_wait_id": "w"}},
+        {"event_type": "TimerFired", "id": "fired", "payload": {**timer, "sequence": 1, "timer_id": "t"}},
+        {"event_type": "SelectionResolved", "id": "won", "payload": {
+            "selection_group_id": "select-calls:1:2", "selection_group_base_sequence": 1, "selection_group_size": 2,
+            "member_key": "timer", "member_index": 0, "member_base_sequence": 1, "member_size": 1,
+            "operation_kind": "timer", "operation_identity": "t", "outcome": "completed",
+            "resolution_event_id": "fired", "resolution_event_type": "TimerFired",
+        }},
+    ]
+
+
+def test_cancelling_a_condition_that_lost_its_race_sends_nothing() -> None:
+    """The end of the race ended the wait, and the Server refuses to cancel it again."""
+    assert replay(LostCondition, lost_race(), [True]).commands == [CompleteWorkflow(result=["timer", "condition"])]
+
+
+def test_awaiting_a_condition_that_lost_its_race_waits_for_it_again() -> None:
+    (wait,) = replay(LostCondition, lost_race(), [False]).commands
+    command = wait.to_server_command("queue")
+    assert (command["type"], command["condition_key"]) == ("open_condition_wait", "go")
+    assert "parallel_group_path" not in command
+    wait, resolve, done = replay(LostCondition, [*lost_race(), *signal()], [False]).commands
+    assert resolve.to_server_command("queue") == {"type": "resolve_condition_wait", "sequence": 3}
+    assert done == CompleteWorkflow(result=["timer", True])
 
 
 def test_every_member_starts_when_no_condition_holds() -> None:
     assert [type(command) for command in replay(Race, activity(1), []).commands] == [
         StartChildWorkflow, WaitCondition, WaitCondition,
     ]
-
-
-def test_awaiting_a_member_that_was_not_started_starts_it_once() -> None:
-    assert [type(command) for command in replay(AwaitLoser, [signal()], []).commands] == [ScheduleActivity]
-    done = replay(AwaitLoser, [signal(), *activity(1, "slow")], []).commands[0]
-    assert isinstance(done, CompleteWorkflow) and done.result == ["go", True, "slow", "slow"]
-    failed = [signal(), activity(1)[0], {"event_type": "ActivityFailed", "payload": {
-        "sequence": 1, "activity_type": "work", "message": "no",
-    }}]
-    done = replay(AwaitLoser, failed, []).commands[0]
-    assert isinstance(done, CompleteWorkflow) and done.result == ["go", True, "failed", "failed"]
-
-
-def test_a_wait_that_starts_later_gets_a_later_id() -> None:
-    later = replay(AwaitWaitingLoser, [signal()], []).commands[0]
-    assert isinstance(later, WaitCondition) and later.condition_wait_occurrence_id == "python:condition-wait:2"
-    payload = {"sequence": 1, "condition_wait_id": "w1", "condition_key": "later",
-               "condition_wait_occurrence_id": later.condition_wait_occurrence_id, "timeout_seconds": 1,
-               "task": {"id": "t1", "leased_at": LEASED},
-               "condition_definition_fingerprint": later.condition_definition_fingerprint}
-    loser = replay(AwaitWaitingLoser, [
-        signal(), {"event_type": "ConditionWaitOpened", "payload": payload},
-        {"event_type": "ConditionWaitTimedOut", "payload": payload},
-    ], []).commands[0]
-    assert isinstance(loser, WaitCondition) and loser.condition_wait_occurrence_id == "python:condition-wait:3"
-
-
-def test_cancelling_a_member_that_was_not_started_sends_nothing() -> None:
-    commands = replay(CancelLoser, [signal()], []).commands
-    assert len(commands) == 1 and isinstance(commands[0], CompleteWorkflow)
-    assert commands[0].result == ["go", "child"]
-
-
-def opened_race(occurrence: int, sequence: int = 1) -> Events:
-    group = f"select-calls:{sequence}:2"
-
-    def member(index: int, key: str, kind: str) -> dict[str, Any]:
-        path = {
-            "parallel_group_id": group, "parallel_group_kind": "mixed", "parallel_group_mode": "select",
-            "parallel_group_base_sequence": sequence, "parallel_group_size": 2, "parallel_group_index": index,
-            "selection_member_key": key, "selection_member_index": index,
-            "selection_member_base_sequence": sequence + index, "selection_member_size": 1,
-            "selection_member_kind": kind,
-        }
-        return {"sequence": sequence + index, "parallel_group_path": [path], **path}
-
-    race = replay(TwoRaces, [signal()] * occurrence, []).commands[1]
-    assert isinstance(race, WaitCondition)
-    assert race.condition_wait_occurrence_id == f"python:condition-wait:{occurrence}"
-    task = {"task": {"id": "t1", "leased_at": LEASED}}
-    return [
-        {"event_type": "TimerScheduled", "payload": {
-            **member(0, "timer", "timer"), **task, "timer_id": "t", "delay_seconds": 30,
-        }},
-        {"event_type": "ConditionWaitOpened", "payload": {
-            **member(1, "ready", "condition"), **task, "condition_wait_id": "w", "condition_key": "ready",
-            "condition_wait_occurrence_id": race.condition_wait_occurrence_id,
-            "condition_definition_fingerprint": race.condition_definition_fingerprint,
-        }},
-    ]
-
-
-TIMER_WON: Events = [
-    {"event_type": "TimerFired", "id": "fired", "payload": {**opened_race(0)[0]["payload"]}},
-    {"event_type": "SelectionResolved", "id": "won", "payload": {
-        "selection_group_id": "select-calls:1:2", "selection_group_base_sequence": 1, "selection_group_size": 2,
-        "member_key": "timer", "member_index": 0, "member_base_sequence": 1, "member_size": 1,
-        "operation_kind": "timer", "operation_identity": "t", "outcome": "completed",
-        "resolution_event_id": "fired", "resolution_event_type": "TimerFired",
-    }},
-]
-
-
-def test_a_recorded_race_is_not_taken_for_an_earlier_one_that_recorded_nothing() -> None:
-    assert [type(command) for command in replay(TwoRaces, [signal()], []).commands] == [StartTimer, WaitCondition]
-    history = [signal(), *opened_race(1)]
-    # Nothing has made the open race's condition true, so its wait goes on.
-    (condition,) = replay(TwoRaces, history, []).commands
-    assert isinstance(condition, WaitCondition) and condition.condition_wait_occurrence_id == "python:condition-wait:1"
-    done = replay(TwoRaces, history + TIMER_WON, []).commands[0]
-    assert isinstance(done, CompleteWorkflow) and done.result == ["go", "timer"]
-
-
-def test_a_race_that_an_earlier_release_opened_replays_as_recorded() -> None:
-    # Both members opened although the signal was there, and the run waits for the timer.
-    history = [signal(), *opened_race(0)]
-    assert not any(isinstance(command, StartTimer) for command in replay(TwoRaces, history, []).commands)
-    second = replay(TwoRaces, history + TIMER_WON, []).commands
-    assert [type(command) for command in second] == [StartTimer, WaitCondition]
-
-
-def test_a_cancellation_that_is_due_goes_before_a_decided_race() -> None:
-    history = [signal(), *activity(1), request()]
-    due = replay(CleanupAfterRace, history, [], run_id="run-1")
-    assert due.commands == []
-    assert due.cancellation_delivery == CancellationDelivery("request-1", 2, "parallel", 3)
-    # The race in the cleanup is decided too, and records nothing.
-    history.append(marker(2, "parallel", sequence_span=3))
-    assert replay(CleanupAfterRace, history, [], run_id="run-1").commands == [StartTimer(1)]
-    history.append({"event_type": "TimerFired", "payload": {"sequence": 5}})
-    done = replay(CleanupAfterRace, history, [], run_id="run-1").commands[0]
-    assert isinstance(done, CompleteWorkflow) and done.result == "go"
 
 
 def test_a_member_of_an_earlier_selection_cannot_race_again() -> None:

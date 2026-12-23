@@ -12,9 +12,7 @@ pinned by SHA-256. It covers durable-workflow/.github#548:
   update's ``UpdateAccepted``. A replacement without the update handler faults
   it with ``update_handler_unavailable``. Neither blocks replay, and a
   compatible worker completes the original run.
-* A recorded successful update whose handler now fails, cannot encode its
-  result or returns a different result raises the replay-blocking
-  ``recorded_command_detail_mismatch``.
+* The recorded answer of an update stays, whatever its handler does on replay.
 """
 from __future__ import annotations
 
@@ -75,12 +73,11 @@ class RejectInput:
     Value: dict[str, int]
 
 
-def make_workflow(record_kind: str | None, *, record_outcome: str = "ok") -> type:
+def make_workflow(record_kind: str | None, *, raises: bool = False) -> type:
     """The fixture workflow, with ``record`` bound to *record_kind* (``None``: not registered).
 
     ``reject-input`` always binds its field to a map, so the fixture's long refuses it
-    before the handler runs. ``record_outcome`` makes a registered ``record`` handler
-    raise, return an unencodable value or return a different value than recorded.
+    before the handler runs. ``raises`` makes the ``record`` handler raise after it took the value.
     """
 
     class UpdateDecodeRecovery:
@@ -99,13 +96,9 @@ def make_workflow(record_kind: str | None, *, record_outcome: str = "ok") -> typ
         record_input = dataclasses.make_dataclass("RecordInput", [("Value", _BINDINGS[record_kind])])
 
         def record(self: Any, request: Any) -> Any:
-            if record_outcome == "raises":
-                raise RuntimeError("the handler now refuses this request")
             self.value = request.Value
-            if record_outcome == "unencodable":
-                return {"Value": object()}
-            if record_outcome == "different":
-                return {"Value": 0}
+            if raises:
+                raise RuntimeError("the handler now refuses this request")
             return {"Value": request.Value}
 
         record.__annotations__ = {"request": record_input, "return": Any}
@@ -114,7 +107,7 @@ def make_workflow(record_kind: str | None, *, record_outcome: str = "ok") -> typ
 
 
 def history(document: dict[str, Any], *, through: int | None = None, protected: bool = False,
-            record_arguments: Any = None, record_result: Any = None) -> list[dict[str, Any]]:
+            record_arguments: Any = None) -> list[dict[str, Any]]:
     """The fixture's recovery history (without the terminal event), sequenced from 1."""
     value = argument_value(document)
 
@@ -136,7 +129,7 @@ def history(document: dict[str, Any], *, through: int | None = None, protected: 
         ("MessageCursorAdvanced", {}),
         ("UpdateAccepted", {**good, "arguments": record_arguments or arguments}),
         ("UpdateApplied", {**good, "arguments": record_arguments or arguments}),
-        ("UpdateCompleted", {**good, "result": record_result or envelope({"Value": value}, "update_result")}),
+        ("UpdateCompleted", {**good, "result": envelope({"Value": value}, "update_result")}),
         ("MessageCursorAdvanced", {}),
         ("TimerFired", timer),
     ]
@@ -145,9 +138,14 @@ def history(document: dict[str, Any], *, through: int | None = None, protected: 
     return events[:through] if through is not None else events
 
 
+def in_progress(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The history of the task that answers the update accepted last."""
+    accepted = events[-1]
+    return [*events, {**accepted, "sequence": accepted["sequence"] + 1, "event_type": "UpdateApplied"}]
+
+
 async def run_task(workflow_cls: type, events: list[dict[str, Any]], *, task_id: str = "task", attempt: int = 1,
-                   worker_id: str | None = None, update_id: str | None = None,
-                   protected: bool = False) -> list[httpx.Request]:
+                   worker_id: str | None = None, protected: bool = False) -> list[httpx.Request]:
     requests: list[httpx.Request] = []
     options: dict[str, Any] = {"payload_protection": PROTECTION} if protected else {}
     async with Client("http://test", worker_token="worker", namespace=NAMESPACE, **options) as client:
@@ -163,8 +161,6 @@ async def run_task(workflow_cls: type, events: list[dict[str, Any]], *, task_id:
             "arguments": serializer.envelope([], protection=SEALING.bind("workflow_input") if protected else None),
             "payload_codec": "avro",
         }
-        if update_id is not None:
-            task["workflow_update_id"] = update_id
         await worker._run_workflow_task(task)
     return [request for request in requests if "/worker/workflow-tasks/" in request.url.path]
 
@@ -186,7 +182,7 @@ async def test_shared_fixture_bad_input_fails_the_update_and_a_compatible_worker
 
     # 1. The original worker refuses reject-input's argument: one fail_update, no task fault.
     claimed = expected["claimed_input"]
-    (request,) = await run_task(make_workflow("long"), full[:4], update_id="update-bad")
+    (request,) = await run_task(make_workflow("long"), in_progress(full[:4]))
     assert request.url.path.endswith("/complete")
     (command,) = body(request)["commands"]
     assert command["type"] == claimed["command"]
@@ -200,7 +196,7 @@ async def test_shared_fixture_bad_input_fails_the_update_and_a_compatible_worker
     assert claimed["update_status"] == "failed"
 
     # 2. The original worker applies record and returns the original long in the result field.
-    (request,) = await run_task(make_workflow("long"), full[:7], update_id="update-record")
+    (request,) = await run_task(make_workflow("long"), full[:8])
     (command,) = body(request)["commands"]
     assert command["type"] == "complete_update"
     assert serializer.decode_envelope(command["result"]) == {"Value": value}
@@ -253,7 +249,7 @@ async def test_claimed_envelope_decode_failure_fails_the_update_with_fixed_text(
     events = history(fixture(), through=3) + [{"sequence": 4, "event_type": "UpdateAccepted", "payload": {
         "update_id": "update-bad", "update_name": "record", "arguments": {"codec": "avro", "blob": "bm90IGF2cm8="},
     }}]
-    (request,) = await run_task(make_workflow("long"), events, update_id="update-bad")
+    (request,) = await run_task(make_workflow("long"), in_progress(events))
     assert request.url.path.endswith("/complete")
     (command,) = body(request)["commands"]
     assert (command["type"], command["exception_type"], command["message"]) == (
@@ -275,7 +271,7 @@ async def test_a_typed_value_error_raised_by_the_handler_body_is_a_handler_failu
     events = history(fixture(), through=3) + [{"sequence": 4, "event_type": "UpdateAccepted", "payload": {
         "update_id": "update-body", "update_name": "record", "arguments": serializer.envelope([5]),
     }}]
-    (request,) = await run_task(BodyRaises, events, update_id="update-body")
+    (request,) = await run_task(BodyRaises, in_progress(events))
     (command,) = body(request)["commands"]
     assert command["type"] == "fail_update"
     assert command["exception_type"] == "TypedValueError"
@@ -294,7 +290,7 @@ async def test_protected_claimed_update_refusal_is_value_free(kind: str) -> None
                                                                "payload": {"update_id": "update-bad",
                                                                            "update_name": "record",
                                                                            "arguments": arguments}}]
-    (request,) = await run_task(make_workflow("long"), events, update_id="update-bad", protected=True)
+    (request,) = await run_task(make_workflow("long"), in_progress(events), protected=True)
     assert request.url.path.endswith("/complete")
     (command,) = body(request)["commands"]
     assert (command["type"], command["exception_type"], command["message"]) == (
@@ -324,24 +320,12 @@ async def test_protected_committed_update_mismatch_keeps_the_value_out_of_the_re
     assert "the protected value is not shown" in failure["stack_trace"]
 
 
-async def test_an_undecodable_recorded_update_result_faults_at_the_completed_sequence() -> None:
-    events = history(fixture(), record_result={"codec": "avro", "blob": "bm90IGF2cm8="})
-    (fault,) = await run_task(make_workflow("long"), events)
-    failure = body(fault)["failure"]
-    assert (failure["reason"], failure["sequence"], failure["type"]) == (
-        "payload_type_mismatch", 9, "PayloadTypeMismatch",
-    )
-
-
-@pytest.mark.parametrize("outcome", ["raises", "unencodable", "different"])
-async def test_a_recorded_success_that_replay_does_not_reproduce_blocks_replay(outcome: str) -> None:
-    (fault,) = await run_task(make_workflow("long", record_outcome=outcome), history(fixture()))
-    assert fault.url.path.endswith("/fail")
-    failure = body(fault)["failure"]
-    assert failure["reason"] == "recorded_command_detail_mismatch"
-    assert failure["type"] == "NonDeterministicReplayError"
-    assert "sequence" not in failure
-    assert "fail_workflow" not in fault.content.decode()
+async def test_an_answered_update_keeps_its_answer_when_its_handler_raises_on_replay() -> None:
+    document = fixture()
+    (request,) = await run_task(make_workflow("long", raises=True), history(document))
+    (command,) = body(request)["commands"]
+    assert command["type"] == "complete_workflow"
+    assert serializer.decode_envelope(command["result"]) == {"Value": argument_value(document)}
 
 
 @pytest.mark.parametrize(("record_kind", "reason", "failure_type"), [
@@ -356,7 +340,7 @@ async def test_a_later_claimed_update_faults_the_task_instead_of_failing_the_upd
         "update_id": "update-next", "update_name": "reject-input", "arguments": serializer.envelope([{"Value": {}}]),
     }}]
     owner = f"next-owner-{reason}"
-    (fault,) = await run_task(make_workflow(record_kind), events, update_id="update-next", attempt=4,
+    (fault,) = await run_task(make_workflow(record_kind), in_progress(events), attempt=4,
                               worker_id=owner)
     assert fault.url.path.endswith("/fail")
     report = body(fault)
@@ -378,14 +362,13 @@ async def observe_update_case(scenario: str) -> dict[str, Any]:
     """Regression-corpus runner: the worker's report for one durable-workflow/.github#548 case."""
     document = fixture()
     if scenario == "claimed_input":
-        (request,) = await run_task(make_workflow("long"), history(document, through=4), update_id="update-bad")
+        (request,) = await run_task(make_workflow("long"), in_progress(history(document, through=4)))
         (command,) = body(request)["commands"]
         return {"endpoint": request.url.path.rsplit("/", 1)[-1], "command": command["type"],
                 "exception_type": command["exception_type"], "message": command["message"]}
     workflow_cls = {
         "committed_history": lambda: make_workflow("map"),
         "missing_handler": lambda: make_workflow(None),
-        "recorded_success_raises": lambda: make_workflow("long", record_outcome="raises"),
     }[scenario]()
     (fault,) = await run_task(workflow_cls, history(document))
     failure = body(fault)["failure"]

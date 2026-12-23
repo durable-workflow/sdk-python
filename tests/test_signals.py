@@ -6,13 +6,14 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.errors import PayloadTypeMismatch, WorkflowPayloadDecodeError
-from durable_workflow.workflow import (
-    CompleteWorkflow,
-    ScheduleActivity,
-    WorkflowContext,
-    replay,
+from durable_workflow.errors import (
+    PayloadTypeMismatch,
+    SignalHandlerFailed,
+    SignalHandlerUnavailable,
+    WorkflowPayloadDecodeError,
 )
+from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, WorkflowContext
+from tests.applied_messages import replay
 
 
 @workflow.defn(name="approval-workflow")
@@ -174,19 +175,20 @@ class TestSignalDispatchDuringReplay:
         assert len(outcome.commands) == 1
         assert isinstance(outcome.commands[0], ScheduleActivity)
 
-    def test_unknown_signal_is_silently_dropped(self) -> None:
-        events = [
-            _signal_received_event("not_a_real_signal", ["payload"]),
-            _activity_completed_event("done"),
-        ]
+    def test_an_applied_signal_without_a_handler_fails_the_task(self) -> None:
+        # The Server accepts only signals that the workflow declares, so this
+        # worker runs a build that lost the handler.
+        with pytest.raises(SignalHandlerUnavailable):
+            replay(ApprovalWorkflow, [_signal_received_event("not_a_real_signal", ["payload"])], [])
 
-        outcome = replay(ApprovalWorkflow, events, [])
+    def test_a_signal_handler_that_raises_fails_the_task(self) -> None:
+        with pytest.raises(SignalHandlerFailed):
+            replay(ApprovalWorkflow, [_signal_received_event("approve", [])], [])
 
-        assert len(outcome.commands) == 1
-        assert isinstance(outcome.commands[0], CompleteWorkflow)
-        # Handler for "approve" was never invoked because no matching signal
-        # arrived — state remains the default.
-        assert outcome.commands[0].result == {"approved": False, "approvals": []}
+    def test_a_signal_that_was_only_received_is_not_seen(self) -> None:
+        events = [_signal_received_event("approve", ["alice"]), _activity_completed_event("done")]
+        outcome = workflow.replay(ApprovalWorkflow, events, [])
+        assert outcome.commands == [CompleteWorkflow({"approved": False, "approvals": []})]
 
     def test_signal_with_no_args_decodes_to_empty_handler_call(self) -> None:
         @workflow.defn(name="ping-workflow")

@@ -19,6 +19,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
 from durable_workflow.worker import Worker, _query_history_events
 from durable_workflow.workflow import CompleteUpdate, FailUpdate, RequestScopeCancellation
+from tests.applied_messages import applied
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
 
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
@@ -71,11 +72,16 @@ def accepted(history: list[dict[str, Any]], update_id: str, name: str, args: lis
 def apply(
     cls: type, history: list[dict[str, Any]], update_id: str, *, scopes: bool = True,
     recorded: dict[str, Any] = CANCEL,
-) -> CompleteUpdate | FailUpdate:
-    return workflow.apply_update(
-        cls, history, [], update_id, workflow_id=recorded["workflow"]["workflow_id"],
+) -> list[Any]:
+    """What a worker sends for the updates of the history: requests, then the answer."""
+    outcome = workflow.replay(
+        cls, applied(history), [], workflow_id=recorded["workflow"]["workflow_id"],
         run_id=recorded["workflow"]["run_id"], payload_codec="avro", allow_cancellation_scopes=scopes,
     )
+    outcome.close()
+    assert outcome.commands == []
+    assert getattr(outcome.update_answers[-1], "update_id", None) == update_id
+    return list(outcome.update_answers)
 
 
 def update_id_of(history: list[dict[str, Any]], occurrence: int = 1) -> str:
@@ -105,16 +111,6 @@ class ProbeWorkflow(ScopeUpdateWorkflow):
         self.ctx.request_scope_cancellation(str(self.ctx.cancellation_scope_id()))
 
 
-@workflow.defn(name="tests.python-scope-update-silent")
-class SilentWorkflow(ScopeUpdateWorkflow):
-    """The live workflow, but its stop update no longer cancels the scope."""
-
-    @workflow.update("stop")
-    def stop(self, reason: str) -> str | None:
-        assert self.ctx is not None
-        return self.ctx.cancellation_scope_id()
-
-
 @workflow.defn(name="tests.python-scope-update-root")
 class RootWorkflow:
     """No scope: run code waits at root and must not use the handler API."""
@@ -139,11 +135,11 @@ class RootWorkflow:
 
 def test_an_update_requests_the_scope_the_run_waits_in_with_its_completion() -> None:
     history = claim()
-    outcome = apply(ScopeUpdateWorkflow, history, update_id_of(history))
-    assert isinstance(outcome, CompleteUpdate)
-    assert outcome.result == SCOPE_ID
-    assert outcome.scope_requests == (RequestScopeCancellation(SCOPE_ID, "the customer cancelled", 30),)
-    wire = workflow.commands_to_server_commands([*outcome.scope_requests, outcome], "queue", size_warning=None)
+    request, answer = sent = apply(ScopeUpdateWorkflow, history, update_id_of(history))
+    assert isinstance(answer, CompleteUpdate)
+    assert answer.result == SCOPE_ID
+    assert request == RequestScopeCancellation(SCOPE_ID, "the customer cancelled", 30)
+    wire = workflow.commands_to_server_commands(sent, "queue", size_warning=None)
     assert [command["type"] for command in wire] == ["request_scope_cancellation", "complete_update"]
     assert wire[0] == {
         "type": "request_scope_cancellation", "scope_id": SCOPE_ID, "reason": "the customer cancelled",
@@ -153,10 +149,9 @@ def test_an_update_requests_the_scope_the_run_waits_in_with_its_completion() -> 
 
 def test_a_failed_update_commits_no_request() -> None:
     history = through(FAILED["history"], "UpdateAccepted")
-    outcome = apply(ScopeUpdateWorkflow, history, update_id_of(history), recorded=FAILED)
+    (outcome,) = apply(ScopeUpdateWorkflow, history, update_id_of(history), recorded=FAILED)
     assert isinstance(outcome, FailUpdate)
     assert "the update failed after its request" in outcome.message
-    assert not hasattr(outcome, "scope_requests")
 
 
 @pytest.mark.parametrize("mode,error", [
@@ -165,18 +160,16 @@ def test_a_failed_update_commits_no_request() -> None:
 ])
 def test_a_refused_request_fails_the_update(mode: str, error: str) -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", [mode])
-    outcome = apply(ProbeWorkflow, history, "probe-update")
+    (outcome,) = apply(ProbeWorkflow, history, "probe-update")
     assert isinstance(outcome, FailUpdate)
     assert outcome.exception_type == error
 
 
 def test_requests_keep_their_order() -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", ["twice"])
-    outcome = apply(ProbeWorkflow, history, "probe-update")
+    *requests, outcome = apply(ProbeWorkflow, history, "probe-update")
     assert isinstance(outcome, CompleteUpdate)
-    assert outcome.scope_requests == (
-        RequestScopeCancellation(SCOPE_ID, "first"), RequestScopeCancellation(SCOPE_ID),
-    )
+    assert requests == [RequestScopeCancellation(SCOPE_ID, "first"), RequestScopeCancellation(SCOPE_ID)]
 
 
 def test_without_advertised_scopes_the_request_fails_the_task() -> None:
@@ -231,9 +224,14 @@ def test_requests_are_classified_by_the_update_task_that_recorded_them() -> None
     assert update_scope_requests(history) == {3: (update_id_of(history), SCOPE_ID)}
     request["workflow_task_id"] = None
     assert update_scope_requests(history) == {}
-    # A request in a task that applied no update is the workflow's own.
+    # A request in a task that answered no update is the workflow's own.
     request["workflow_task_id"] = history[2]["workflow_task_id"]
     assert update_scope_requests(history) == {}
+    # So is one behind the answer: the workflow went on in the same task.
+    request["workflow_task_id"] = next(
+        event for event in history if event["event_type"] == "UpdateCompleted")["workflow_task_id"]
+    history.remove(request)
+    assert update_scope_requests([*history, request]) == {}
 
 
 def replay(
@@ -263,18 +261,13 @@ def test_replay_fails_when_history_does_not_tie_the_request_to_the_update() -> N
         replay(ScopeUpdateWorkflow, history)
 
 
-def test_replay_fails_when_the_update_no_longer_makes_its_recorded_request() -> None:
-    with pytest.raises(NonDeterministicReplayError, match="different scope cancellations"):
-        replay(SilentWorkflow, deepcopy(CANCEL["history"]))
-
-
 def test_a_later_update_claim_replays_the_recorded_request() -> None:
     # The first update's request is recorded but not yet delivered.
     history = accepted(through(CANCEL["history"], "UpdateCompleted"), "update-two", "stop", ["again"])
-    outcome = apply(ScopeUpdateWorkflow, history, "update-two")
+    request, outcome = apply(ScopeUpdateWorkflow, history, "update-two")
     assert isinstance(outcome, CompleteUpdate)
     assert outcome.result == SCOPE_ID
-    assert outcome.scope_requests == (RequestScopeCancellation(SCOPE_ID, "again", 30),)
+    assert request == RequestScopeCancellation(SCOPE_ID, "again", 30)
 
 
 def test_a_failed_update_replays_and_the_scope_keeps_running() -> None:
@@ -293,13 +286,13 @@ def scope_worker() -> tuple[Worker, AsyncMock]:
 
 
 def update_task(
-    history: list[dict[str, Any]], update_id: str, recorded: dict[str, Any] = CANCEL,
+    history: list[dict[str, Any]], recorded: dict[str, Any] = CANCEL,
 ) -> dict[str, Any]:
     return {
         "task_id": "update-task", "workflow_type": ScopeUpdateWorkflow.__workflow_name__,  # type: ignore[attr-defined]
         "workflow_id": recorded["workflow"]["workflow_id"], "run_id": recorded["workflow"]["run_id"],
-        "workflow_task_attempt": 1, "workflow_update_id": update_id, "workflow_wait_kind": "update",
-        "history_events": history,
+        "workflow_task_attempt": 1,
+        "history_events": applied(history),
         "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
     }
 
@@ -307,7 +300,7 @@ def update_task(
 async def test_the_worker_sends_the_request_ahead_of_complete_update() -> None:
     worker, client = scope_worker()
     history = claim()
-    await worker._run_workflow_task(update_task(history, update_id_of(history)))
+    await worker._run_workflow_task(update_task(history))
     client.fail_workflow_task.assert_not_called()
     commands = client.complete_workflow_task.call_args.kwargs["commands"]
     assert [command["type"] for command in commands] == ["request_scope_cancellation", "complete_update"], commands
@@ -317,7 +310,7 @@ async def test_the_worker_sends_the_request_ahead_of_complete_update() -> None:
 async def test_the_worker_sends_only_fail_update_for_a_failed_update() -> None:
     worker, client = scope_worker()
     history = through(FAILED["history"], "UpdateAccepted")
-    await worker._run_workflow_task(update_task(history, update_id_of(history), FAILED))
+    await worker._run_workflow_task(update_task(history, FAILED))
     commands = client.complete_workflow_task.call_args.kwargs["commands"]
     assert [command["type"] for command in commands] == ["fail_update"]
 

@@ -10,11 +10,6 @@ TURN_PROTOCOL = "1.24"
 TURN_CAPABILITIES = ("workflow_task_turns", "staged_workflow_patches")
 
 
-_PENDING_INPUT_TYPES = frozenset({
-    "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
-})
-
-
 @dataclass(frozen=True)
 class WorkflowTaskTurn:
     turn_sequence: int
@@ -39,7 +34,6 @@ class TrackedWorkflowTaskHistory:
     events: tuple[dict[str, Any], ...]
     turns: tuple[WorkflowTaskTurn, ...]
     applications: tuple[WorkflowTaskInput, ...]
-    pending_input: WorkflowTaskInput | None
 
 
 def _sequence(value: Any, field: str, minimum: int) -> int:
@@ -124,54 +118,11 @@ def read_observation_history(
     head = _sequence(claim.get("last_history_sequence"), "last_history_sequence", 1)
     turns = tuple(_turn(record) for record in _rows(claim, "workflow_task_turns"))
     applications = tuple(_application(record) for record in _rows(claim, "workflow_task_turn_inputs"))
-    if not turns or claim.get("workflow_task_pending_input") is not None:
-        raise ValueError("Tracked workflow observation requires committed applications and a turn projection")
+    if not turns:
+        raise ValueError("Tracked workflow observation requires a turn projection")
     current = turns[-1]
     _check_snapshot(events, turns, applications, head=head, current=current, read_only=True)
-    return TrackedWorkflowTaskHistory(task_id, attempt, head, current, tuple(events), turns, applications, None)
-
-
-def _pending_input(
-    pending: WorkflowTaskInput | None, current: WorkflowTaskTurn, events: Sequence[dict[str, Any]],
-    applications: Sequence[WorkflowTaskInput], *, refreshed: bool,
-) -> WorkflowTaskInput | None:
-    if pending is None:
-        return None
-    if pending.turn_sequence != current.turn_sequence or pending.history_sequence > len(events):
-        raise ValueError("Pending workflow input does not belong to the claim's open turn and history")
-    event = events[pending.history_sequence - 1]
-    if event["event_type"] not in _PENDING_INPUT_TYPES:
-        raise ValueError("Pending workflow input must identify the original resume outcome or receipt")
-    signal_id = None
-    if event["event_type"] == "SignalReceived":
-        signal_id = _signal_id(event)
-        if signal_id is None:
-            raise ValueError("Pending workflow signal must identify the original signal receipt")
-    recorded = [
-        item for item in applications
-        if item.history_sequence == pending.history_sequence or (
-            signal_id is not None and _signal_id(events[item.history_sequence - 1]) == signal_id
-        )
-    ]
-    if not recorded:
-        return pending
-    if refreshed and len(recorded) == 1 and recorded[0].turn_sequence == current.turn_sequence:
-        return None
-    raise ValueError("Pending workflow input already has a conflicting recorded application")
-
-
-def _signal_id(event: Mapping[str, Any]) -> str | None:
-    payload = event.get("payload")
-    if not isinstance(payload, Mapping):
-        return None
-    kind = event.get("event_type")
-    if kind in ("SignalReceived", "SignalApplied"):
-        signal_id = payload.get("signal_id")
-    elif kind == "ConditionWaitSatisfied":
-        signal_id = payload.get("workflow_signal_id")
-    else:
-        return None
-    return signal_id if isinstance(signal_id, str) and signal_id else None
+    return TrackedWorkflowTaskHistory(task_id, attempt, head, current, tuple(events), turns, applications)
 
 
 async def read_tracked_history(
@@ -182,11 +133,6 @@ async def read_tracked_history(
     current = _turn(claim.get("workflow_task_turn"))
     if current.history_end_sequence is not None or current.history_start_sequence > original_head:
         raise ValueError("Tracked workflow history requires the claim's original open turn")
-    pending_doc = claim.get("workflow_task_pending_input")
-    pending = _application(pending_doc) if pending_doc is not None else None
-    if pending is not None and pending.history_sequence > original_head:
-        raise ValueError("Pending workflow input is beyond the original claim history")
-
     head = original_head
     events: list[dict[str, Any]] = []
     turns: list[WorkflowTaskTurn] = []
@@ -232,7 +178,6 @@ async def read_tracked_history(
             raise ValueError("Tracked workflow history page exceeded the claim snapshot")
 
     _check_snapshot(events, turns, applications, head=head, current=current)
-    pending = _pending_input(pending, current, events, applications, refreshed=refresh_page_token is not None)
     return TrackedWorkflowTaskHistory(
-        task_id, attempt, head, current, tuple(events), tuple(turns), tuple(applications), pending,
+        task_id, attempt, head, current, tuple(events), tuple(turns), tuple(applications),
     )

@@ -38,6 +38,7 @@ from durable_workflow.workflow import (
     commands_to_server_commands,
     replay,
 )
+from tests.applied_messages import applied
 from tests.integration.polyglot_fixtures import (
     PHP_HISTORY_EVENT_EXPECTED_KEYS,
     PHP_HISTORY_EVENT_FIXTURES,
@@ -1984,7 +1985,7 @@ class TestVersionMarker:
             events_by_type["SearchAttributesUpserted"],
         ]
 
-        outcome = replay(PolyglotHistoryContractWorkflow, replay_events, [])
+        outcome = replay(PolyglotHistoryContractWorkflow, applied(replay_events), [])
 
         assert len(outcome.commands) == 1
         cmd = outcome.commands[0]

@@ -78,7 +78,9 @@ def test_omitted_policy_preserves_wire_and_historical_try_default() -> None:
 def test_changed_policy_fails_group_matching_and_cancellation_delivery(mode: str, delivered: bool) -> None:
     options = {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED}
     commands = commands_to_server_commands(replay(workflow(options, mode), [], []).commands, "queue")
-    history = [{"event_type": "ActivityScheduled", "payload": {"sequence": 1, **command}} for command in commands]
+    history = [{"event_type": "ActivityScheduled", "payload": {
+        "sequence": 1, "activity_execution_id": "activity-1", **command,
+    }} for command in commands]
     if delivered:
         history += [request(), marker(1, "activity" if mode == "sequential" else "parallel", sequence_span=1)]
         assert replay(workflow(options, mode), history, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]

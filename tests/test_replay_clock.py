@@ -11,7 +11,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
-from durable_workflow.workflow import CompleteWorkflow, WaitCondition, WorkflowContext, query_state, replay
+from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, query_state, replay
 
 
 @workflow.defn(name="tests.replay.persisted-clock")
@@ -177,36 +177,6 @@ class RedriveVisibilityWorkflow:
         return self.times
 
 
-@workflow.defn(name="tests.replay.redrive-signal")
-class RedriveSignalWorkflow:
-    """Python counterpart of Core's TestRedriveSignalWorkflow.
-
-    The SDK has no signal-wait primitive; a handler plus a condition waits for
-    the signal. SignalWaitOpened and SignalApplied are preserved, not replayed.
-    """
-
-    applied: list[Any] = []
-
-    def __init__(self) -> None:
-        self.approved_by: Any = None
-        self.time_after_signal: str | None = None
-
-    @workflow.signal("approve")
-    def approve(self, approved_by: Any) -> None:
-        type(self).applied.append(approved_by)
-        self.approved_by = approved_by
-
-    def run(self, ctx: WorkflowContext, name: str):  # type: ignore[no-untyped-def]
-        yield ctx.wait_condition(lambda: self.approved_by is not None, key="approve")
-        self.time_after_signal = ctx.now().isoformat()
-        greeting = yield ctx.schedule_activity("tests.redrive.first", [name])
-        return (yield ctx.schedule_activity("tests.redrive.second", [greeting]))
-
-    @workflow.query("replay_state")
-    def replay_state(self) -> dict[str, Any]:
-        return {"approved_by": self.approved_by, "time_after_signal": self.time_after_signal}
-
-
 @workflow.defn(name="tests.replay.redrive-visibility-changed-stage")
 class RedriveChangedStageWorkflow(RedriveVisibilityWorkflow):
     """The visibility workflow after a deploy changed its search attribute."""
@@ -226,22 +196,7 @@ class RedriveVisibilityCleanupWorkflow(RedriveVisibilityWorkflow):
             return {**self.times, "remaining": error.context.remaining()}
 
 
-@workflow.defn(name="tests.replay.redrive-signal-cleanup")
-class RedriveSignalCleanupWorkflow(RedriveSignalWorkflow):
-    """Observes the cancellation budget if a cancel reaches the first activity."""
-
-    def run(self, ctx: WorkflowContext, name: str):  # type: ignore[no-untyped-def]
-        try:
-            return (yield from super().run(ctx, name))
-        except WorkflowCancelled as error:
-            assert error.context is not None
-            return {"approved_by": self.approved_by, "remaining": error.context.remaining()}
-
-
 REUSED_UPSERT_EVENTS = ("MemoUpserted", "SearchAttributesUpserted")
-REUSED_SIGNAL_EVENTS = ("SignalWaitOpened", "SignalReceived", "SignalApplied")
-
-
 def redrive_fixture(name: str) -> dict[str, Any]:
     fixture = json.loads((REDRIVE_FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     assert isinstance(fixture, dict)
@@ -272,18 +227,9 @@ def visibility_times(history: list[dict[str, Any]]) -> dict[str, str]:
     return times
 
 
-def signal_state(history: list[dict[str, Any]]) -> dict[str, Any]:
-    state = query_state(RedriveSignalWorkflow, history, ["Taylor"], "replay_state",
-                        run_id="redriven-run", payload_codec="avro")
-    assert isinstance(state, dict)
-    return state
-
-
 @pytest.mark.parametrize(("fixture", "event_types", "declared"), [
     ("redrive-reused-upserts-clock", REUSED_UPSERT_EVENTS,
      lambda fixture: [step["event_type"] for step in fixture["redrive_reused_upserts"]["reused_steps"]]),
-    ("redrive-reused-signal-wait-clock", REUSED_SIGNAL_EVENTS,
-     lambda fixture: fixture["redrive_reused_signal_wait"]["reused_events"]),
 ])
 def test_redrive_fixture_carries_reuse_provenance_on_each_named_event(
     fixture: str, event_types: tuple[str, ...], declared: Any,
@@ -334,46 +280,6 @@ def test_redriven_memo_value_cannot_change_on_replay() -> None:
         replay_redriven(ChangedMemo, history)
 
 
-def test_redriven_signal_wait_replays_at_the_failed_run_start_and_applies_once() -> None:
-    history = redriven("redrive-reused-signal-wait-clock")
-    RedriveSignalWorkflow.applied = []
-    assert signal_state(history) == {"approved_by": "Grace", "time_after_signal": REDRIVE_REPLAYED_START}
-    assert RedriveSignalWorkflow.applied == ["Grace"]
-    RedriveSignalWorkflow.applied = []
-    commands = replay_redriven(RedriveSignalWorkflow, history)
-    assert RedriveSignalWorkflow.applied == ["Grace"]
-    assert [(type(command).__name__, getattr(command, "activity_type", None)) for command in commands] == [
-        ("ScheduleActivity", "tests.redrive.first"),
-    ]
-    assert commands[0].arguments == ["Taylor"]
-    applied = only_event(history, "SignalApplied")["payload"]
-    assert serializer.decode(applied["value"], codec="avro") == "Grace"
-    received = only_event(history, "SignalReceived")["payload"]
-    assert serializer.decode(received["arguments"], codec="avro") == ["Grace"]
-
-
-def test_a_cold_worker_replays_reused_signal_wait_events_without_reopening_the_wait() -> None:
-    # #235 scope: the SDK cannot author a Core signal wait, so these reused
-    # events replay for history validity only. A cold replay applies the
-    # recorded signal once and opens no wait again. This does not qualify
-    # Python workers for Core signal waits: the counterpart's next call is
-    # numbered from 1, while Core's wait occupies step 1.
-    history = redriven("redrive-reused-signal-wait-clock")
-    for _ in range(2):
-        RedriveSignalWorkflow.applied = []
-        commands = replay_redriven(RedriveSignalWorkflow, history)
-        assert not any(isinstance(command, WaitCondition) for command in commands)
-        assert RedriveSignalWorkflow.applied == ["Grace"]
-    # Control: without the recorded signal the same replay opens the wait.
-    unsignalled = [deepcopy(event) for event in history
-                   if event["event_type"] not in ("SignalReceived", "SignalApplied")]
-    for number, event in enumerate(unsignalled, start=1):
-        event["sequence"] = number
-    RedriveSignalWorkflow.applied = []
-    assert [type(command) for command in replay_redriven(RedriveSignalWorkflow, unsignalled)] == [WaitCondition]
-    assert RedriveSignalWorkflow.applied == []
-
-
 def _retimed(history: list[dict[str, Any]], event_type: str, mode: str) -> list[dict[str, Any]]:
     changed = deepcopy(history)
     event = only_event(changed, event_type)
@@ -397,16 +303,6 @@ def test_reused_upsert_time_is_not_a_replay_clock_source(event_type: str, mode: 
     }
     assert replay_redriven(RedriveVisibilityWorkflow, history) == replay_redriven(
         RedriveVisibilityWorkflow, redriven("redrive-reused-upserts-clock"),
-    )
-
-
-@pytest.mark.parametrize("mode", ["recorded_at", "reused_recorded_at", "without_reuse_keys"])
-@pytest.mark.parametrize("event_type", REUSED_SIGNAL_EVENTS)
-def test_reused_signal_wait_time_is_not_a_replay_clock_source(event_type: str, mode: str) -> None:
-    history = _retimed(redriven("redrive-reused-signal-wait-clock"), event_type, mode)
-    assert signal_state(history) == {"approved_by": "Grace", "time_after_signal": REDRIVE_REPLAYED_START}
-    assert replay_redriven(RedriveSignalWorkflow, history) == replay_redriven(
-        RedriveSignalWorkflow, redriven("redrive-reused-signal-wait-clock"),
     )
 
 
@@ -441,36 +337,3 @@ def test_reused_upserts_do_not_move_the_cancellation_budget() -> None:
     for event_type in REUSED_UPSERT_EVENTS:
         retimed = _retime_both(history, event_type)
         assert replay_cleanup(RedriveVisibilityCleanupWorkflow, retimed, fixture) == expected, event_type
-
-
-def _signal_successor_with_cancellation() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    upserts = redrive_fixture("redrive-successor-reused-upserts-cancellation-clock")
-    # The same post-prefix request and delivery, bound to the signal workflow.
-    instance = upserts["workflow"]["workflow_id"]
-    tail = json.loads(json.dumps(upserts["history"][-2:]).replace(instance, "regression-corpus-redrive-signal"))
-    upserts["workflow"]["workflow_id"] = "regression-corpus-redrive-signal"
-    upserts["workflow"]["type"] = RedriveSignalCleanupWorkflow.__workflow_name__  # type: ignore[attr-defined]
-    for event in tail:
-        event["sequence"] += 1
-    # The reused signal wait is workflow sequence 1, so the next call is 2.
-    tail[1]["payload"]["sequence"] = 2
-    history = redriven("redrive-reused-signal-wait-clock") + tail
-    history[0]["payload"]["workflow_type"] = upserts["workflow"]["type"]
-    return history, upserts
-
-
-def test_reused_signal_wait_events_do_not_move_the_cancellation_budget() -> None:
-    history, fixture = _signal_successor_with_cancellation()
-    kinds = [event["event_type"] for event in history]
-    assert kinds.index("CooperativeCancellationRequested") > max(kinds.index(kind) for kind in REUSED_SIGNAL_EVENTS)
-    RedriveSignalCleanupWorkflow.applied = []
-    baseline = replay_cleanup(RedriveSignalCleanupWorkflow, history, fixture)
-    assert RedriveSignalCleanupWorkflow.applied == ["Grace"]
-    # Limitation: the SDK authors no signal waits, so its counterpart's wait is
-    # not a numbered call and its first activity is call 1. The delivery
-    # recorded at call 2 is therefore not reached and no remaining() is read.
-    # Such a history comes only from a Core-authored workflow.
-    assert [type(command).__name__ for command in baseline] == ["ScheduleActivity"]
-    for event_type in REUSED_SIGNAL_EVENTS:
-        retimed = _retime_both(history, event_type)
-        assert replay_cleanup(RedriveSignalCleanupWorkflow, retimed, fixture) == baseline, event_type

@@ -33,6 +33,7 @@ from .workflow import (
     UpsertMemo,
     UpsertSearchAttributes,
     WaitCondition,
+    _ResolveConditionWait,
 )
 
 Payload = dict[str, Any]
@@ -104,6 +105,11 @@ class RunHistory:
         """The time of the run's clock."""
         return self._started + timedelta(seconds=self._now)
 
+    @property
+    def timestamp(self) -> str:
+        """The time of the run's clock, as history records it."""
+        return _timestamp(self.time)
+
     def append(self, event_type: str, payload: Payload, *, shown: bool = True) -> Payload:
         number = len(self.replayed) + 1
         event = {
@@ -123,11 +129,6 @@ class RunHistory:
 
     def begin(self, command: Any) -> None:
         """Record a step's beginning."""
-        occurrence = getattr(command, "condition_wait_occurrence_id", None)
-        if occurrence and any(
-            getattr(step.command, "condition_wait_occurrence_id", None) == occurrence for step in self._open.values()
-        ):
-            return  # Replay repeats the command of a condition that is still open.
         sequence = self.next_sequence()
         path = getattr(command, "_parallel_group_path", None) or []
         common: Payload = {"sequence": sequence}
@@ -150,6 +151,15 @@ class RunHistory:
         self._inputs.append((self._now + after, deliver))
         self._inputs.sort(key=lambda planned: planned[0])
         self._deliver_due()
+
+    def signal(self, name: str, arguments: Any, *, applied: bool) -> None:
+        """Record a signal and, if the workflow takes it, that the next task applies it."""
+        signal_id = f"{self.run_id}-signal-{len(self.replayed) + 1}"
+        self.append("SignalReceived", {
+            "signal_id": signal_id, "signal_name": name, "value": arguments, "payload_codec": serializer.AVRO_CODEC,
+        })
+        if applied:
+            self.append("SignalApplied", {"signal_id": signal_id, "signal_name": name})
 
     def inputs_left(self) -> list[tuple[Input, float]]:
         """What has not arrived yet, with its time from now: it reaches the next run."""
@@ -228,6 +238,8 @@ class RunHistory:
             })
         elif isinstance(command, CancelDurableOperation):
             self._cancel(command)
+        elif isinstance(command, _ResolveConditionWait):
+            self._satisfy(command.sequence)
         elif isinstance(command, RequestScopeCancellation):
             raise NotImplementedError(
                 "WorkflowEnvironment can't cancel a scope. Test the cancellation and its cleanup against a Server."
@@ -296,11 +308,10 @@ class RunHistory:
                         "Test the cancellation and its cleanup against a Server."
                     )
 
-    def satisfy(self, sequence: int) -> None:
-        """End the open condition of a selection, because a signal has made it true."""
+    def _satisfy(self, sequence: int) -> None:
         step = self._open.pop(sequence)
         _, opening = self._beginning(step)
-        self._ended(step, self.append("ConditionWaitSatisfied", opening))
+        self._ended(step, self.append("ConditionWaitSatisfied", {**opening, "resolved_at": _timestamp(self.time)}))
 
     def waiting_for(self) -> str:
         """The open steps, for the message of a test that can't go on."""
@@ -362,6 +373,9 @@ class RunHistory:
             failed = event["event_type"] in ("ActivityFailed", "ChildRunFailed")
             if failed or all(sequence in selection.ended for sequence in range(base, base + size)):
                 self._selections.remove(selection)
+                for other in range(selection.base, selection.base + selection.size):
+                    if other in self._open and isinstance(self._open[other].command, WaitCondition):
+                        del self._open[other]  # The other members go on, except the waits for a condition.
                 kind = member["selection_member_kind"]
                 self.append("SelectionResolved", {
                     "selection_group_id": selection.group_id, "selection_group_base_sequence": selection.base,
@@ -393,8 +407,7 @@ class RunHistory:
             }
         if isinstance(command, WaitCondition):
             payload = {"condition_wait_id": f"condition-{sequence}", **common}
-            for name in ("condition_key", "condition_definition_fingerprint", "timeout_seconds",
-                         "condition_wait_occurrence_id"):
+            for name in ("condition_key", "condition_definition_fingerprint", "timeout_seconds"):
                 if getattr(command, name) is not None:
                     payload[name] = getattr(command, name)
             return "ConditionWaitOpened", payload

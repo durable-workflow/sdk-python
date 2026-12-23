@@ -1114,7 +1114,6 @@ class NonDeterministicReplayError(DurableWorkflowError):
         detail: str | None = None,
         reason: str | None = None,
         history_sequence: int | None = None,
-        recorded_signal_application: bool = False,
     ) -> None:
         position = (
             f"workflow sequence {workflow_sequence}" if workflow_sequence > 0 or history_sequence is None
@@ -1140,9 +1139,6 @@ class NonDeterministicReplayError(DurableWorkflowError):
         #: The history sequence of the event the mismatch concerns, when it has
         #: one (for example the ``SignalReceived`` of a recorded signal application).
         self.history_sequence = history_sequence
-        #: Whether a signal handler raised while replaying a signal that history
-        #: records as applied. The handler's exception is the ``__cause__``.
-        self.recorded_signal_application = recorded_signal_application
         self.workflow_source: WorkflowSourceLocation | None = None
 
     def __str__(self) -> str:
@@ -1815,7 +1811,7 @@ class PayloadTypeMismatch(DurableWorkflowError):
 
 
 class UpdateHandlerUnavailable(DurableWorkflowError):
-    """A committed successful update has no registered handler; the workflow task faults.
+    """An applied update has no registered handler; the workflow task faults.
 
     Raised by the replayer when history records ``UpdateApplied`` for an
     update name that this worker's workflow class does not register. This is
@@ -1832,7 +1828,7 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
 
     def __init__(self, update_name: str, workflow_sequence: int, history_sequence: int | None) -> None:
         super().__init__(
-            f"workflow history records a successful update {update_name!r} at workflow sequence "
+            f"workflow history records the update {update_name!r} at workflow sequence "
             f"{workflow_sequence}, but this worker registers no handler for it. Run this workflow on a build "
             "that registers the update handler."
         )
@@ -1847,7 +1843,7 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
         stack trace, never here.
         """
         return (
-            f"The recorded successful update at workflow sequence {int(self.workflow_sequence)} has no handler "
+            f"The recorded update at workflow sequence {int(self.workflow_sequence)} has no handler "
             "registered on this worker. A worker that registers the update handler can resume the run."
         )
 

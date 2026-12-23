@@ -33,6 +33,7 @@ from durable_workflow.workflow import (
     WorkflowContext,
     commands_to_server_commands,
 )
+from tests.applied_messages import applied
 from tests.fake_server import query_status
 from tests.query_task_helpers import leased_query_task
 
@@ -289,7 +290,7 @@ async def test_worker_query_task_replay_fetches_external_history_payload(tmp_pat
             "query_task_attempt": 1,
             "workflow_type": "external-storage-query",
             "query_name": "message",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "SignalReceived",
                     "payload": {
@@ -297,7 +298,7 @@ async def test_worker_query_task_replay_fetches_external_history_payload(tmp_pat
                         "value": signal_args,
                     },
                 },
-            ],
+            ]),
             "workflow_arguments": serializer.envelope([], codec="avro"),
             "query_arguments": query_args,
             "payload_codec": "avro",
@@ -401,7 +402,7 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
                 "query_task_attempt": 1,
                 "workflow_type": "external-storage-query",
                 "query_name": "message",
-                "history_events": [
+                "history_events": applied([
                     {
                         "event_type": "SignalReceived",
                         "payload": {
@@ -409,7 +410,7 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
                             "value": serializer.envelope([message], codec="avro"),
                         },
                     },
-                ],
+                ]),
                 "workflow_arguments": serializer.envelope([], codec="avro"),
                 "query_arguments": serializer.envelope(["!"], codec="avro"),
                 "payload_codec": "avro",

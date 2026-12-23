@@ -7436,7 +7436,6 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
-        condition_wait_resolution_clock_wait_id: str | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
         worker_protocol_version: str | None = None,
     ) -> Any:
@@ -7446,10 +7445,6 @@ class Client:
         ``commands`` is the list of serialized commands the workflow yielded
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
-        ``condition_wait_resolution_clock_wait_id`` confirms the marked
-        condition wait this task first ran past (server#1424). With it, an
-        empty list is still sent as a completion that carries the
-        confirmation, so the satisfaction is recorded.
         """
         protected_slots: tuple[tuple[str | int, ...], ...] = ()
         expected_namespace = None
@@ -7461,7 +7456,7 @@ class Client:
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
 
-        if not commands and condition_wait_resolution_clock_wait_id is None:
+        if not commands:
             if message_stream_cursors or message_stream_waits:
                 raise ValueError("Message stream completion metadata requires nonempty commands.")
             return await self.fail_workflow_task(
@@ -7498,8 +7493,6 @@ class Client:
             body["message_stream_waits"] = message_stream_waits
         if sticky_cache is not None:
             body["sticky_cache"] = sticky_cache
-        if condition_wait_resolution_clock_wait_id is not None:
-            body["condition_wait_resolution_clock_wait_id"] = condition_wait_resolution_clock_wait_id
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/complete", worker=True, json=body,
             context="task_completion",
@@ -7845,7 +7838,10 @@ class Client:
             "checkpointed": True, "reason": None, "task_id": task_id, "workflow_run_id": run_id,
             "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
             "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
-            "next_sequence": start_sequence + len(commands),
+            # A resolve_condition_wait ends a wait and takes no sequence of its own.
+            "next_sequence": start_sequence + sum(
+                command.get("type") != "resolve_condition_wait" for command in commands
+            ),
         }
         if not isinstance(receipt, dict) or any(
             key not in receipt or receipt[key] != value for key, value in expected.items()

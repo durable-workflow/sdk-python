@@ -59,6 +59,7 @@ from .errors import (
 )
 from .workflow import (
     EXTERNAL_SIGNAL_OUTCOMES,
+    MESSAGE_STREAM_SIGNAL,
     ActivityRetryPolicy,
     CompleteWorkflow,
     ContinueAsNew,
@@ -140,8 +141,8 @@ class WorkflowEnvironment:
         mock attempts. A larger scheduled budget fails loudly at this cap;
         it is not reported to workflow code as exhausted durable retries.
     :param start_time: when the run starts, with a time zone. The default is
-        now. ``ctx.now()`` moves on from it when a timer fires. It does not move
-        on when a signal ends a ``ctx.wait_condition()``.
+        now. ``ctx.now()`` moves on from it when a timer fires, and when a
+        signal with ``after`` ends a ``ctx.wait_condition()``.
     """
 
     def __init__(
@@ -164,6 +165,8 @@ class WorkflowEnvironment:
         self._nexus_fns: dict[tuple[str, str, str], Callable[..., Any]] = {}
         self._pending_inputs: list[tuple[Input, float]] = []
         self._inputs_by_run: dict[int, list[tuple[Input, float]]] = {}
+        #: The workflow class of the current run.
+        self._running: type | None = None
         self._iteration_limit = iteration_limit
         self._continue_as_new_limit = continue_as_new_limit
         self._mock_attempt_limit = mock_attempt_limit
@@ -282,10 +285,9 @@ class WorkflowEnvironment:
     ) -> None:
         """Queue a signal to be delivered before the next iteration.
 
-        Signals are drained in the order they were queued and injected
-        into the workflow history as ``SignalReceived`` events; the
-        replayer dispatches each to its registered ``@workflow.signal``
-        handler.
+        Signals are drained in the order they were queued. Each is recorded
+        as ``SignalReceived`` and, if the workflow has a ``@workflow.signal``
+        handler for it, as ``SignalApplied``, where the handler runs.
 
         Pass ``run`` to target a specific link in a continue-as-new
         chain (``run=1`` is the first run, ``run=2`` the run that
@@ -300,8 +302,13 @@ class WorkflowEnvironment:
         signal with ``after=7200``. A signal that has not arrived when the
         workflow continues as new reaches the next run.
         """
-        payload = _signal_payload(name, list(args) if args is not None else [])
-        self._queue(lambda current: current.append("SignalReceived", payload), run, after)
+        arguments = serializer.envelope(list(args) if args is not None else [])
+
+        def deliver(current: RunHistory) -> None:
+            applied = name == MESSAGE_STREAM_SIGNAL or name in getattr(self._running, "__workflow_signals__", {})
+            current.signal(name, arguments, applied=applied)
+
+        self._queue(deliver, run, after)
 
     def cancel(
         self, reason: str | None = None, *, run: int | None = None, after: float = 0, cleanup_timeout: float = 600,
@@ -388,6 +395,7 @@ class WorkflowEnvironment:
             )
             self._runs.append(record)
 
+            self._running = current_cls
             run = RunHistory(history, workflow_id, current_run_id, time, self._sent_signals)
             if link_index == 0:
                 self._drain_inputs_into(run)
@@ -402,11 +410,8 @@ class WorkflowEnvironment:
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
                     parallel_group_policies=POLICIES,
                     allow_cancellation_scopes=True,
-                    read_open_conditions=True,
+                    task_started_at=run.timestamp,
                 )
-                if state.held_conditions:
-                    run.satisfy(state.held_conditions[0])
-                    continue
                 terminal_outcome, continuation = self._apply_commands(state.outcome, run)
                 if continuation is not None or terminal_outcome is not _SENTINEL:
                     break
@@ -725,14 +730,6 @@ def _nexus_operation_event(
 def _workflow_name(cls: type) -> str:
     name = getattr(cls, "__workflow_name__", None)
     return name if isinstance(name, str) and name else cls.__name__
-
-
-def _signal_payload(name: str, sig_args: list[Any]) -> dict[str, Any]:
-    return {
-        "signal_name": name,
-        "value": serializer.envelope(sig_args),
-        "payload_codec": serializer.AVRO_CODEC,
-    }
 
 
 def _continued_as_new_event(cmd: ContinueAsNew) -> dict[str, Any]:

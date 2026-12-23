@@ -34,7 +34,6 @@ def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.Repl
     return workflow.replay(
         CancelledWaitWorkflow, deepcopy(events), run["input"], workflow_id=run["workflow_id"],
         run_id=run["run_id"], payload_codec="avro", allow_cancellation_scopes=True,
-        allow_ordered_condition_inputs=True, author_ordered_condition_inputs=True, pending_condition_input=(None,),
     )
 
 
@@ -70,13 +69,3 @@ def test_a_woken_wait_takes_the_cancellation_at_its_latest_opening() -> None:
     delivered = [event["payload"]["sequence"] for event in history if event["event_type"] == DELIVERY[0]]
     assert len(opened) == 3
     assert delivered == opened[-1:]
-
-
-def test_a_signal_wakes_a_scoped_wait_after_an_already_true_one() -> None:
-    """The second wait was refused as if the Server had no scoped waits (sdk-python#629)."""
-    value = recorded("signalled-scope")
-    history = value["history"]
-    woken = next(index for index, event in enumerate(history) if event["event_type"] == "ConditionWaitSatisfied")
-    [command] = replay(value, history[:woken]).commands
-    assert isinstance(command, workflow.WaitCondition)
-    assert command.condition_key == "next"

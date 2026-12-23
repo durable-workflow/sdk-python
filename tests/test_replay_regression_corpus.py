@@ -47,7 +47,6 @@ from tests.already_true_wait_workflow import AlreadyTrueWaitWorkflow
 from tests.business_clock_workflows import (
     ResolutionClockProbe,
     SelectionBusinessClockWorkflow,
-    SelectionThenWait,
 )
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 from tests.cancelled_local_activity_workflow import CancelledLocalActivityWorkflow
@@ -58,8 +57,6 @@ from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWor
 from tests.ended_workflow import EndedWorkflow
 from tests.fake_server import accepts_registration
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
-from tests.integration.test_cancellation_scope_abandon import ABANDON as SCOPE_ABANDON
-from tests.integration.test_cancellation_scope_abandon import ScopeAbandonWorkflow
 from tests.integration.test_cancellation_scope_update import UPDATE as SCOPE_UPDATE
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
 from tests.integration.test_cancellation_scope_waits import WAITS as SCOPE_WAITS
@@ -73,8 +70,6 @@ from tests.now_workflows import StepsWorkflow
 from tests.query_task_helpers import leased_query_task
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
-from tests.test_coalescing_signal_timer_replay import CoalescingRefresh
-from tests.test_condition_occurrence_id import OccurrenceApproval, SelectionOccurrences
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
 from tests.test_generator_lifecycle import CleanupSideEffect, PendingFinally
 from tests.test_golden_history_replay import (
@@ -86,7 +81,6 @@ from tests.test_golden_history_replay import (
 )
 from tests.test_native_export_replay import Continued as NativeExportContinued
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
-from tests.test_ordered_condition_input import Approval as OrderedConditionApproval
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
 from tests.test_parallel_group_boundaries import GroupAfterSelectionWithCancellation
 from tests.test_parallel_group_policy import CancelsParallelGroup, ParallelFailurePolicyWorkflow, SettlesParallelGroup
@@ -112,25 +106,15 @@ from tests.test_replay import PortableActivityCauses
 from tests.test_replay_clock import (
     PersistedClockWorkflow,
     RedriveChangedStageWorkflow,
-    RedriveSignalWorkflow,
     RedriveVisibilityCleanupWorkflow,
     RedriveVisibilityWorkflow,
 )
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import ConditionUpdateWorkflow, TurnTailWorkflow, claim_replay
+from tests.test_staged_workflow_turn_replay import TurnTailWorkflow, claim_replay
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
-from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
-from tests.test_update_signal_condition_replay import (
-    PostConditionReceiversWorkflow,
-    UpdateSignalConditionTimerWorkflow,
-)
-from tests.test_wait_condition import (
-    OrphanedDuplicateDecision,
-    RemainingTimeoutApproval,
-    SignalCounterUntilFinished,
-)
+from tests.test_typed_workflow_values import TypedTerminalResult
 from tests.test_worker import compatible_cluster_info
 from tests.test_worker_status import RecoveryWorkflow as StatusRecoveryWorkflow
 from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
@@ -138,11 +122,6 @@ from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueA
 from tests.unnoticed_stop_workflow import UnnoticedStopWorkflow
 
 FIXTURE_SCHEMA = "durable-workflow.replay-regression/v1"
-# A workflow task's condition wait resolution clock lease fields (server#1424).
-CONDITION_RESOLUTION_TASK_FIELDS = (
-    "resume_source_kind", "condition_wait_resolution_clock_authoring", "condition_wait_resolution_clock",
-    "condition_wait_resolution_clock_wait_id",
-)
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "replay_regressions"
 
 
@@ -305,20 +284,6 @@ class PagedRecordedSideEffectsWorkflow:
         return first + second
 
 
-@workflow.defn(name="tests.replay.message-stream-consumer")
-class MessageStreamConsumerWorkflow:
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-        messages = yield from ctx.message_stream("orders").receive(2)
-        return [
-            {
-                "message_id": message.message_id,
-                "position": message.position,
-                "arguments": message.arguments,
-            }
-            for message in messages
-        ]
-
-
 @workflow.defn(name="tests.replay.workflow-memo-author")
 class WorkflowMemoAuthorWorkflow:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -361,18 +326,6 @@ class PreparedLocalColdResultsWorkflow:
 class PreparedLocalGroupColdResultsWorkflow:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
         return (yield [ctx.local_activity("prepared.first", []), ctx.local_activity("prepared.second", [])])
-
-
-@workflow.defn(name="tests.replay.cooperative-reopened-condition-cleanup")
-class CooperativeReopenedConditionCleanupWorkflow:
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-        try:
-            yield ctx.wait_condition(lambda: False, key="forward-wait")
-        except WorkflowCancelled as exc:
-            with ctx.cancellation_shield():
-                yield ctx.start_timer(1)
-            return exc.request_id
-        return "not cancelled"
 
 
 @workflow.defn(name="tests.replay.cooperative-timeout-cleanup-cause")
@@ -542,12 +495,10 @@ WORKFLOWS = [
     ChildTimeoutCleanupWorkflow,
     NativeExportTwoArguments,
     NativeExportContinued,
-    CoalescingRefresh,
     ScheduleOriginWindowWorkflow,
     ExternalSignalSenderWorkflow,
     IntegrationSenderWorkflow,
     ResolutionClockProbe,
-    SelectionThenWait,
     SelectionBusinessClockWorkflow,
     PendingFinally,
     BlankFailureWorkflow,
@@ -558,7 +509,6 @@ WORKFLOWS = [
     PromotedContinueReplay,
     PersistedClockWorkflow,
     RedriveChangedStageWorkflow,
-    RedriveSignalWorkflow,
     RedriveSuccessorCancellationClockWorkflow,
     RedriveSuccessorMarkersWorkflow,
     RedriveSuccessorTimerWorkflow,
@@ -570,7 +520,6 @@ WORKFLOWS = [
     UnsupportedAsyncSignalWorkflow,
     ChildPolicyAuthorWorkflow,
     ColdReplacementSatisfiedConditionWorkflow,
-    CooperativeReopenedConditionCleanupWorkflow,
     CooperativeTimeoutCleanupCauseWorkflow,
     CooperativeTimeoutCleanupInterruptionWorkflow,
     GoldenSagaCompensationWorkflow,
@@ -581,7 +530,6 @@ WORKFLOWS = [
     LocalActivityColdResultWorkflow,
     PreparedLocalColdResultsWorkflow,
     PreparedLocalGroupColdResultsWorkflow,
-    MessageStreamConsumerWorkflow,
     NestedParallelPathWorkflow,
     ParallelMetadataProducerWorkflow,
     ParallelResultBindingWorkflow,
@@ -590,14 +538,11 @@ WORKFLOWS = [
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
     TurnTailWorkflow,
-    ConditionUpdateWorkflow,
     PendingOperation,
     RecoveredWorkflow,
     FailoverCompletionWorkflow,
     FencedRecoveryWorkflow,
     PagedRecordedSideEffectsWorkflow,
-    PostConditionReceiversWorkflow,
-    SignalCounterUntilFinished,
     RecordedSideEffectWorkflow,
     SelectionAwaitMarkerWorkflow,
     SelectionCancellationQueryWorkflow,
@@ -611,20 +556,14 @@ WORKFLOWS = [
     ReviewSelectCancel,
     GroupAfterSelectionWithCancellation,
     ReviewZeroCommandCatch,
-    UpdateSignalConditionTimerWorkflow,
     WorkflowStreamAuthorWorkflow,
     WorkflowMemoAuthorWorkflow,
     YieldedContinueAfterMetadataWorkflow,
     StatusRecoveryWorkflow,
-    RemainingTimeoutApproval,
-    OrphanedDuplicateDecision,
     TypedActivityResultsWorkflow,
     CatchesMismatchWorkflow,
-    TypedOnboarding,
     TypedTerminalResult,
     FingerprintApproval,
-    OccurrenceApproval,
-    SelectionOccurrences,
 ]
 WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__)): workflow for workflow in WORKFLOWS}
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
@@ -642,7 +581,6 @@ WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentW
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
-WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
@@ -872,7 +810,6 @@ WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
-WORKFLOW_TYPES[SCOPE_ABANDON] = ScopeAbandonWorkflow
 WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 
 
@@ -1371,13 +1308,8 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         assert start_input is not None
         claim = {**tracked["claim"], "history_events": history}
         cursor = asyncio.run(claim_replay(claim, tuple(tracked["supported_patch_ids"])))
-        pending_condition_input = None
-        if "condition_wait_pending_input_sequence" in claim:
-            pending_condition_input = (claim["condition_wait_pending_input_sequence"],)
         outcome = replay(
             WORKFLOW_TYPES[workflow_type], history, start_input, tracked_turns=cursor,
-            allow_ordered_condition_inputs=pending_condition_input is not None,
-            pending_condition_input=pending_condition_input,
         )
         commands = _command_documents(outcome.commands)
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
@@ -1401,34 +1333,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
 
-    worker_task = fixture.get("worker_task")
-    if isinstance(worker_task, dict) and any(field in worker_task for field in CONDITION_RESOLUTION_TASK_FIELDS):
-        # Two leases of the same run must decide the same.
-        async def run_lease(attempt: int) -> list[dict[str, Any]]:
-            client = AsyncMock(spec=Client)
-            worker = Worker(client, task_queue="regression-corpus", workflows=[WORKFLOW_TYPES[workflow_type]])
-            await worker._run_workflow_task({
-                "task_id": f"workflow-task-{attempt}", "workflow_type": workflow_type,
-                "workflow_task_attempt": attempt, "workflow_id": workflow["workflow_id"],
-                "run_id": workflow["run_id"], "history_events": deepcopy(history),
-                "arguments": serializer.envelope(start_input, codec=payload_codec), "payload_codec": payload_codec,
-                **{field: deepcopy(worker_task[field]) for field in CONDITION_RESOLUTION_TASK_FIELDS
-                   if field in worker_task},
-            })
-            client.complete_workflow_task.assert_awaited_once()
-            completion = client.complete_workflow_task.call_args.kwargs
-            commands = _decode_envelopes(completion["commands"])
-            assert isinstance(commands, list)
-            # The confirmation on the wire is part of the decision (server#1424).
-            commands.append(await _workflow_task_completion_wire(completion))
-            return commands
-
-        commands = asyncio.run(run_lease(1))
-        assert asyncio.run(run_lease(2)) == commands
-
-        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
-        return commands
-
     query = workflow.get("query")
     query_result: Any = None
     registered_workflows = [WORKFLOW_TYPES[workflow_type]]
@@ -1441,17 +1345,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             workflows=[WORKFLOW_TYPES[name] for name in worker_registrations],
         )
         registered_workflows = list(worker.workflows.values())
-    if workflow_type == "tests.ordered-condition-input":
-        task = fixture["worker_task"]
-        outcome = replay(
-            OrderedConditionApproval, history, [] if start_input is None else start_input,
-            allow_ordered_condition_inputs=True,
-            pending_condition_input=(task["condition_wait_pending_input_sequence"],),
-        )
-        commands = _command_documents(outcome.commands)
-        message_stream_cursors = outcome.message_stream_cursors
-        message_stream_waits = outcome.message_stream_waits
-    elif query is None:
+    if query is None:
         export = fixture.get("history_export")
         if isinstance(export, dict) and export.get("schema") == PORTABLE_BUNDLE_SCHEMA:
             replay_history = {**export, "replay_body": {**export["replay_body"], "history_events": history}}
@@ -1512,25 +1406,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         observed.update(commands[0])
     _assert_matches(expected, observed, f"{fixture.get('id', '<unnamed>')}.expected")
     return commands
-
-
-async def _workflow_task_completion_wire(completion: Mapping[str, Any]) -> dict[str, Any]:
-    """Send the worker's completion through the real client and observe its route and body."""
-    client = Client("http://regression-corpus.invalid", token="corpus")
-    sent: list[tuple[str, Any]] = []
-
-    async def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        sent.append((path, kwargs.get("json")))
-        return {}
-
-    client._request = request  # type: ignore[method-assign]
-    try:
-        await client.complete_workflow_task(**completion)
-    finally:
-        await client.aclose()
-    ((path, body),) = sent
-    return {"type": "workflow_task_completion", "route": path.rsplit("/", 1)[-1],
-            "condition_wait_resolution_clock_wait_id": body.get("condition_wait_resolution_clock_wait_id")}
 
 
 def _execute_observed_worker_replay(fixture: dict[str, Any]) -> list[dict[str, Any]]:

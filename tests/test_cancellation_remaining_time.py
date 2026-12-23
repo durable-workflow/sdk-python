@@ -16,6 +16,7 @@ from durable_workflow.workflow import (
     WorkflowContext,
     replay,
 )
+from tests.applied_messages import applied
 from tests.test_cancellation_context import delivery, request, snapshot
 from tests.test_cooperative_cancellation import completed_activity
 from tests.test_durable_selection import _activity_completed, _activity_scheduled, _winner_marker
@@ -287,6 +288,6 @@ def test_upsert_and_signal_events_during_cleanup_do_not_move_the_remaining_budge
             "sequence": 3, "attributes": {"Stage": "cleanup"}, "merged": {"Stage": "cleanup"},
         }},
     ]]
-    assert replay(Cleanup, events, [], run_id="run-1").commands == [
+    assert replay(Cleanup, applied(events), [], run_id="run-1").commands == [
         CompleteWorkflow([[22.123456] * 3, "Grace"]),
     ]

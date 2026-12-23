@@ -42,6 +42,7 @@ from durable_workflow.worker import (
     _query_history_with_export_signal_arguments,
     _should_fail_workflow_task_after_completion_error,
 )
+from tests.applied_messages import applied
 from tests.fake_server import REGISTRATION_TOKEN, SERVER_VERSION, accepts_registration, deregistration, query_status
 from tests.query_task_helpers import leased_query_task
 from tests.test_activity_retry_info import inspect_activity_context
@@ -421,8 +422,6 @@ class TestWorkerRegistration:
                 "activity_heartbeat_resume",
                 "query_tasks",
                 MESSAGE_STREAMS_CAPABILITY,
-                "condition_wait_input_order",
-                "condition_wait_resolution_clock",
                 "lease_registration_token",
                 "activity_delivery_release_v1",
                 "activity_failure_cause_chain_reader",
@@ -580,8 +579,6 @@ class TestWorkerRegistration:
             "query_tasks",
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
-            "condition_wait_input_order",
-            "condition_wait_resolution_clock",
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
             "worker_sessions",
@@ -625,8 +622,6 @@ class TestWorkerRegistration:
             UPDATE_VALIDATION_TASKS_CAPABILITY,
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
-            "condition_wait_input_order",
-            "condition_wait_resolution_clock",
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
             "worker_sessions",
@@ -1885,9 +1880,7 @@ class TestWorkflowTaskExecution:
             "task_id": "t-update",
             "workflow_type": "update-wf",
             "workflow_task_attempt": 1,
-            "workflow_update_id": "upd-worker-1",
-            "workflow_wait_kind": "update",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "UpdateAccepted",
                     "payload": {
@@ -1897,7 +1890,7 @@ class TestWorkflowTaskExecution:
                         "payload_codec": "avro",
                     },
                 },
-            ],
+            ]),
             "arguments": serializer.encode([], codec="avro"),
             "payload_codec": "avro",
         }
@@ -1906,7 +1899,7 @@ class TestWorkflowTaskExecution:
 
         mock_client.complete_workflow_task.assert_called_once()
         commands = mock_client.complete_workflow_task.call_args.kwargs["commands"]
-        assert commands == [
+        assert commands[:1] == [
             {
                 "type": "complete_update",
                 "update_id": "upd-worker-1",
@@ -1916,6 +1909,7 @@ class TestWorkflowTaskExecution:
                 },
             },
         ]
+        assert [command["type"] for command in commands] == ["complete_update", "schedule_activity"]
         mock_client.fail_workflow_task.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1928,9 +1922,7 @@ class TestWorkflowTaskExecution:
             "task_id": "t-update-not-leased",
             "workflow_type": "update-wf",
             "workflow_task_attempt": 3,
-            "workflow_update_id": "upd-worker-1",
-            "workflow_wait_kind": "update",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "UpdateAccepted",
                     "payload": {
@@ -1940,7 +1932,7 @@ class TestWorkflowTaskExecution:
                         "payload_codec": "avro",
                     },
                 },
-            ],
+            ]),
             "arguments": serializer.encode([], codec="avro"),
             "payload_codec": "avro",
         }
@@ -1965,9 +1957,7 @@ class TestWorkflowTaskExecution:
             "task_id": "t-update-retry",
             "workflow_type": "update-wf",
             "workflow_task_attempt": 3,
-            "workflow_update_id": "upd-worker-1",
-            "workflow_wait_kind": "update",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "UpdateAccepted",
                     "payload": {
@@ -1977,7 +1967,7 @@ class TestWorkflowTaskExecution:
                         "payload_codec": "avro",
                     },
                 },
-            ],
+            ]),
             "arguments": serializer.encode([], codec="avro"),
             "payload_codec": "avro",
         }
@@ -2064,7 +2054,7 @@ class TestWorkflowTaskExecution:
             "workflow_id": "wf-counter",
             "run_id": "run-counter",
             "query_name": "current",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "SignalReceived",
                     "workflow_command_id": "cmd-increment",
@@ -2074,7 +2064,7 @@ class TestWorkflowTaskExecution:
                         "signal_name": "increment",
                     },
                 },
-            ],
+            ]),
             "history_export": {
                 "payloads": {"codec": "avro"},
                 "signals": [
@@ -2169,7 +2159,7 @@ class TestWorkflowTaskExecution:
             "workflow_id": "wf-counter",
             "run_id": "run-counter",
             "query_name": "current",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "ConditionWaitOpened",
                     "payload": {
@@ -2187,13 +2177,6 @@ class TestWorkflowTaskExecution:
                     },
                 },
                 {
-                    "event_type": "ConditionWaitOpened",
-                    "payload": {
-                        "condition_wait_id": "wait-count-8",
-                        "condition_key": "done",
-                    },
-                },
-                {
                     "event_type": "SignalReceived",
                     "workflow_command_id": "cmd-increment-5",
                     "payload": {
@@ -2202,7 +2185,7 @@ class TestWorkflowTaskExecution:
                         "signal_name": "increment",
                     },
                 },
-            ],
+            ]),
             "history_export": {
                 "payloads": {"codec": "avro"},
                 "signals": [
@@ -2243,118 +2226,6 @@ class TestWorkflowTaskExecution:
         mock_client.fail_query_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_query_task_replays_signal_woken_false_wait_reopens(
-        self, mock_client: AsyncMock
-    ) -> None:
-        worker = Worker(mock_client, task_queue="q1", workflows=[CounterQueryWorkflow], activities=[])
-        first_signal_arguments = serializer.encode([3], codec="avro")
-        second_signal_arguments = serializer.encode([5], codec="avro")
-        task = {
-            "query_task_id": "qt-false-wait-reopens",
-            "query_task_attempt": 1,
-            "workflow_type": "counter-query-wf",
-            "workflow_id": "wf-counter",
-            "run_id": "run-counter",
-            "query_name": "current",
-            "history_events": [
-                {
-                    "event_type": "ConditionWaitOpened",
-                    "payload": {
-                        "condition_wait_id": "wait-count-0",
-                        "condition_key": "done",
-                    },
-                },
-                {
-                    "event_type": "SignalReceived",
-                    "workflow_command_id": "cmd-increment-3",
-                    "payload": {
-                        "signal_id": "sig-increment-3",
-                        "workflow_command_id": "cmd-increment-3",
-                        "signal_name": "increment",
-                    },
-                },
-                {
-                    "event_type": "ConditionWaitSatisfied",
-                    "payload": {
-                        "condition_wait_id": "wait-count-0",
-                        "condition_key": "done",
-                        "workflow_signal_id": "sig-increment-3",
-                        "signal_name": "increment",
-                    },
-                },
-                {
-                    "event_type": "ConditionWaitOpened",
-                    "payload": {
-                        "condition_wait_id": "wait-count-3",
-                        "condition_key": "done",
-                    },
-                },
-                {
-                    "event_type": "SignalReceived",
-                    "workflow_command_id": "cmd-increment-5",
-                    "payload": {
-                        "signal_id": "sig-increment-5",
-                        "workflow_command_id": "cmd-increment-5",
-                        "signal_name": "increment",
-                    },
-                },
-                {
-                    "event_type": "ConditionWaitSatisfied",
-                    "payload": {
-                        "condition_wait_id": "wait-count-3",
-                        "condition_key": "done",
-                        "workflow_signal_id": "sig-increment-5",
-                        "signal_name": "increment",
-                    },
-                },
-                {
-                    "event_type": "ConditionWaitOpened",
-                    "payload": {
-                        "condition_wait_id": "wait-count-8",
-                        "condition_key": "done",
-                    },
-                },
-            ],
-            "history_export": {
-                "payloads": {"codec": "avro"},
-                "signals": [
-                    {
-                        "id": "sig-increment-3",
-                        "command_id": "cmd-increment-3",
-                        "name": "increment",
-                        "payload_codec": "avro",
-                        "arguments": first_signal_arguments,
-                    },
-                    {
-                        "id": "sig-increment-5",
-                        "command_id": "cmd-increment-5",
-                        "name": "increment",
-                        "payload_codec": "avro",
-                        "arguments": second_signal_arguments,
-                    },
-                ],
-            },
-            "workflow_arguments": serializer.envelope([], codec="avro"),
-            "query_arguments": serializer.envelope([], codec="avro"),
-            "payload_codec": "avro",
-        }
-
-        outcome = await worker._run_query_task(leased_query_task(worker, task))
-
-        assert outcome == "completed"
-        mock_client.complete_query_task.assert_awaited_once_with(
-            query_task_id="qt-false-wait-reopens",
-            lease_owner=worker.worker_id,
-            query_task_attempt=1,
-            result=8,
-            codec="avro",
-            workflow_id="wf-counter",
-            run_id="run-counter",
-            query_name="current",
-        )
-        mock_client.fail_query_task.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_query_task_replays_history_from_export_after_worker_restart(
         self, mock_client: AsyncMock
     ) -> None:
@@ -2370,7 +2241,7 @@ class TestWorkflowTaskExecution:
             "history_events": [],
             "history_export": {
                 "payloads": {"codec": "avro"},
-                "history_events": [
+                "history_events": applied([
                     {
                         "type": "ActivityCompleted",
                         "payload": {
@@ -2396,7 +2267,11 @@ class TestWorkflowTaskExecution:
                             "signal_name": "approve",
                         },
                     },
-                ],
+                    {
+                        "type": "ConditionWaitSatisfied",
+                        "payload": {"sequence": 2, "condition_wait_id": "wait-approval"},
+                    },
+                ]),
                 "signals": [
                     {
                         "id": "sig-approve",
@@ -2456,7 +2331,7 @@ class TestWorkflowTaskExecution:
             "workflow_id": workflow_id,
             "run_id": run_id,
             "query_name": "state",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "ActivityCompleted",
                     "payload": {
@@ -2485,7 +2360,11 @@ class TestWorkflowTaskExecution:
                         "arguments": placeholder,
                     },
                 },
-            ],
+                {
+                    "event_type": "ConditionWaitSatisfied",
+                    "payload": {"sequence": 2, "condition_wait_id": "wait-approval"},
+                },
+            ]),
             "history_export": {
                 "payloads": {"codec": "avro"},
                 "activities": [
@@ -3494,7 +3373,6 @@ class TestWorkerInterceptors:
             if task_kind == "update":
                 task.update(
                     {
-                        "workflow_update_id": "upd-invalid-interceptor-codec",
                         "history_events": [
                             {
                                 "event_type": "UpdateAccepted",
@@ -3637,7 +3515,6 @@ class TestCodecDecodeFailures:
             if task_kind == "update":
                 task.update(
                     {
-                        "workflow_update_id": "upd-codec-boundary",
                         "history_events": [
                             {
                                 "event_type": "UpdateAccepted",
@@ -3658,13 +3535,11 @@ class TestCodecDecodeFailures:
         decode_spy = Mock(side_effect=AssertionError("task payload decoding must not run"))
         replay_spy = Mock(side_effect=AssertionError("workflow replay must not run"))
         query_spy = Mock(side_effect=AssertionError("query handler must not run"))
-        update_spy = Mock(side_effect=AssertionError("update handler must not run"))
         validator_spy = Mock(side_effect=AssertionError("update validator must not run"))
         activity_spy = AsyncMock(side_effect=AssertionError("activity handler must not run"))
         monkeypatch.setattr(serializer, "decode_envelope", decode_spy)
         monkeypatch.setattr(worker_module, "replay", replay_spy)
         monkeypatch.setattr(worker_module, "_prepare_query_state", query_spy)
-        monkeypatch.setattr(worker_module, "apply_update", update_spy)
         monkeypatch.setattr(worker_module, "_prepare_update_validation", validator_spy)
         monkeypatch.setattr(worker, "_execute_activity_callable", activity_spy)
 
@@ -3691,7 +3566,6 @@ class TestCodecDecodeFailures:
         decode_spy.assert_not_called()
         replay_spy.assert_not_called()
         query_spy.assert_not_called()
-        update_spy.assert_not_called()
         validator_spy.assert_not_called()
         activity_spy.assert_not_awaited()
 
@@ -3775,8 +3649,7 @@ class TestCodecDecodeFailures:
             if task_kind == "update":
                 task.update(
                     {
-                        "workflow_update_id": "upd-exact-avro",
-                        "history_events": [
+                        "history_events": applied([
                             {
                                 "event_type": "UpdateAccepted",
                                 "payload": {
@@ -3786,20 +3659,18 @@ class TestCodecDecodeFailures:
                                     "payload_codec": "avro",
                                 },
                             },
-                        ],
+                        ]),
                     }
                 )
 
         decode_spy = Mock(wraps=serializer.decode_envelope)
         replay_spy = Mock(wraps=worker_module.replay)
         query_spy = Mock(wraps=worker_module._prepare_query_state)
-        update_spy = Mock(wraps=worker_module.apply_update)
         validator_spy = Mock(wraps=worker_module._prepare_update_validation)
         activity_spy = AsyncMock(wraps=worker._execute_activity_callable)
         monkeypatch.setattr(serializer, "decode_envelope", decode_spy)
         monkeypatch.setattr(worker_module, "replay", replay_spy)
         monkeypatch.setattr(worker_module, "_prepare_query_state", query_spy)
-        monkeypatch.setattr(worker_module, "apply_update", update_spy)
         monkeypatch.setattr(worker_module, "_prepare_update_validation", validator_spy)
         monkeypatch.setattr(worker, "_execute_activity_callable", activity_spy)
 
@@ -3823,10 +3694,11 @@ class TestCodecDecodeFailures:
             assert await worker._run_workflow_task(task) is not None
             mock_client.complete_workflow_task.assert_awaited_once()
             mock_client.fail_workflow_task.assert_not_awaited()
+            replay_spy.assert_called_once()
             if task_kind == "update":
-                update_spy.assert_called_once()
+                answer = mock_client.complete_workflow_task.await_args.kwargs["commands"][0]
+                assert answer["type"] == "complete_update"
             else:
-                replay_spy.assert_called_once()
                 command = mock_client.complete_workflow_task.await_args.kwargs["commands"][0]
                 assert serializer.decode(command["arguments"]["blob"], codec="avro") == [customer_value]
 

@@ -7,16 +7,21 @@ import pytest
 
 from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
 from durable_workflow._payload_protection import NamespacePayloadProtection
-from durable_workflow.errors import PayloadTypeMismatch, UpdateRejected, WorkflowPayloadDecodeError
+from durable_workflow.errors import (
+    PayloadTypeMismatch,
+    UpdateHandlerUnavailable,
+    UpdateRejected,
+    WorkflowPayloadDecodeError,
+)
 from durable_workflow.workflow import (
     CompleteUpdate,
     FailUpdate,
     WorkflowContext,
-    apply_update,
     query_state,
     replay,
     validate_update,
 )
+from tests.applied_messages import answer_update, applied
 
 
 @workflow.defn(name="update-receiver")
@@ -312,7 +317,7 @@ class TestUpdateApplicationReplay:
 
         assert query_state(
             StatefulUpdateReceiver,
-            history,
+            applied(history),
             [],
             "count",
             payload_codec="avro",
@@ -327,7 +332,7 @@ class TestUpdateApplicationReplay:
 
         assert query_state(
             StatefulUpdateReceiver,
-            history,
+            applied(history),
             [],
             "count",
             payload_codec="avro",
@@ -339,7 +344,7 @@ class TestUpdateApplicationReplay:
             _update_accepted_event("upd-2", "increment", [5]),
         ]
 
-        command = apply_update(
+        command = answer_update(
             StatefulUpdateReceiver,
             history,
             [],
@@ -351,19 +356,9 @@ class TestUpdateApplicationReplay:
         assert command.update_id == "upd-2"
         assert command.result == {"count": 7}
 
-    def test_apply_update_fails_unknown_updates(self) -> None:
-        command = apply_update(
-            StatefulUpdateReceiver,
-            [_update_accepted_event("upd-3", "missing", [])],
-            [],
-            "upd-3",
-            payload_codec="avro",
-        )
-
-        assert isinstance(command, FailUpdate)
-        assert command.update_id == "upd-3"
-        assert command.exception_type == "UnknownUpdate"
-        assert "unknown update" in command.message
+    def test_an_update_without_a_handler_waits_for_a_worker_that_has_one(self) -> None:
+        with pytest.raises(UpdateHandlerUnavailable, match="'missing'.*registers no handler"):
+            answer_update(StatefulUpdateReceiver, [_update_accepted_event("upd-3", "missing", [])], [], "upd-3")
 
     def test_validation_rejects_before_acceptance_and_apply_does_not_run_validator_twice(self) -> None:
         with pytest.raises(UpdateRejected, match="amount must be non-negative"):
@@ -376,7 +371,7 @@ class TestUpdateApplicationReplay:
                 payload_codec="avro",
             )
 
-        command = apply_update(
+        command = answer_update(
             StatefulUpdateReceiver,
             [_update_accepted_event("upd-4", "increment", [-1])],
             [],
@@ -389,7 +384,7 @@ class TestUpdateApplicationReplay:
         assert command.result == {"count": -1}
 
     def test_apply_update_fails_handler_exceptions(self) -> None:
-        command = apply_update(
+        command = answer_update(
             StatefulUpdateReceiver,
             [_update_accepted_event("upd-5", "explode", [])],
             [],
@@ -413,6 +408,7 @@ class TestUpdateApplicationReplay:
                     "payload_codec": codec,
                 },
             },
+            {"event_type": "UpdateCompleted", "payload": {"update_id": "upd-bad-codec", "result": None}},
         ]
 
         # Committed update arguments this worker cannot decode fault the task
@@ -437,6 +433,7 @@ class TestUpdateApplicationReplay:
                     "payload_codec": "avro",
                 },
             },
+            {"event_type": "UpdateCompleted", "payload": {"update_id": "upd-bad", "result": None}},
         ]
 
         with (
@@ -468,7 +465,7 @@ class TestUpdateApplicationReplay:
         assert payload["exception_type"] == "ValueError"
 
     def test_apply_update_decode_failure_uses_typed_error_context(self) -> None:
-        command = apply_update(
+        command = answer_update(
             StatefulUpdateReceiver,
             [
                 {

@@ -17,7 +17,7 @@ from durable_workflow._condition_fingerprint import (
     fingerprint_verdict,
 )
 from durable_workflow.errors import NonDeterministicReplayError
-from durable_workflow.workflow import CompleteWorkflow, WaitCondition, WorkflowContext, replay
+from durable_workflow.workflow import WaitCondition, WorkflowContext, replay
 from tests.condition_fingerprint_predicates import Approvals
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -174,16 +174,3 @@ class KeylessNoSource:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
         yield ctx.wait_condition(eval("lambda self=self: self.approved"))  # noqa: S307
         return "approved"
-
-
-def test_a_keyless_wait_without_source_links_its_false_wake_reopen() -> None:
-    history = [START, _opened("w1", 1, None, 1), _signal("note", 1, 2), _satisfied("w1", 1, 2),
-               _opened("w2", 2, None, 3), _signal("approve", 2, 4), _satisfied("w2", 2, 4)]
-    assert list(replay(KeylessNoSource, history, []).commands) == [CompleteWorkflow("approved")]
-
-
-def test_a_keyless_wait_without_source_reopens_without_a_fingerprint() -> None:
-    (command,) = replay(KeylessNoSource, [START, _opened("w1", 1, None, 1), _signal("note", 1, 2)], []).commands
-    assert isinstance(command, WaitCondition) and command.condition_definition_fingerprint is None
-
-

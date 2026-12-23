@@ -60,10 +60,7 @@ from . import (
     _argument_comparison,
     _behavior_flags,
     _clock_warning,
-    _condition_input_order,
-    _condition_resolution_clock,
     _continue_as_new,
-    _late_signal_sequence,
     _parallel_group_policy,
     _refused_token,
     _server_version,
@@ -208,15 +205,21 @@ from .workflow import (
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
+    RecordSideEffect,
+    RecordVersionMarker,
     ReplayOutcome,
     ScheduleActivity,
     StartChildWorkflow,
+    UpsertMemo,
+    UpsertSearchAttributes,
+    WaitCondition,
+    _fail_update_from_exception,
     _prepare_query_state,
     _prepare_update_validation,
+    _ResolveConditionWait,
     _UpdateValidationReplayOptions,
     _validate_workflow_entrypoint,
     _workflow_handler_registries,
-    apply_update,
     commands_to_server_commands,
     replay,
 )
@@ -306,6 +309,7 @@ WORKFLOW_TASK_COMPLETION_REFUSED = "workflow_task_completion_refused"
 # A run whose cleanup time is unknown gets this long for a stop confirmation: the default cleanup time.
 _STOP_CONFIRMATION_SECONDS = 600.0
 _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS = {
+    "condition_wait_ended",
     "conflicting_completion",
     "lease_expired",
     "lease_owner_mismatch",
@@ -341,13 +345,6 @@ _UNENCODABLE_FAILURE_DETAILS = object()
 _FIXED_TEXT_TASK_FAULTS = (PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed)
 #: Bytes of signal handler detail a workflow-task failure carries in its stack trace.
 SIGNAL_HANDLER_TRACE_BYTES = 4096
-
-
-def _signal_handler_raised(error: BaseException) -> bool:
-    """Whether *error* reports a signal handler that raised: first or recorded application."""
-    return isinstance(error, SignalHandlerFailed) or (
-        isinstance(error, NonDeterministicReplayError) and error.recorded_signal_application
-    )
 
 
 def _signal_handler_stack_trace(error: BaseException) -> str:
@@ -406,23 +403,6 @@ class _LocalActivityTimedOut(Exception):
 
 class _CooperativeCancellationObserved(LocalActivityExecutionAborted):
     """Return transport observation to the worker, never to authored cleanup."""
-
-
-class _ConditionClockRequiresCompletion(LocalActivityExecutionAborted):
-    """The engine refused retained-claim work until the task's confirmation completes."""
-
-
-def _requires_completion(error: BaseException | None) -> bool:
-    """Whether a refusal (or its cause) is ``condition_wait_resolution_clock_requires_completion``."""
-    seen: set[int] = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, _ConditionClockRequiresCompletion) or (
-            isinstance(error, ServerError) and error.reason() == _condition_resolution_clock.REQUIRES_COMPLETION
-        ):
-            return True
-        error = error.__cause__ or error.__context__
-    return False
 
 
 class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
@@ -510,9 +490,13 @@ _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = context
 )
 # Commands that only a workflow task's completion can carry.
 _COMPLETION_ONLY_COMMANDS = frozenset({
-    "record_local_activity", "open_condition_wait", "open_signal_wait", "complete_workflow", "fail_workflow",
-    "continue_as_new", "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
+    "record_local_activity", "complete_workflow", "fail_workflow", "continue_as_new",
+    "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
 })
+# The steps that a claim can record before a prepared local activity.
+_PREPARED_PREFIX_COMMANDS = (
+    RecordSideEffect, RecordVersionMarker, UpsertMemo, UpsertSearchAttributes, WaitCondition, _ResolveConditionWait,
+)
 # If the Server forgets a worker again this soon after it registered, the worker waits
 # before it registers once more: 1 s, then twice as long each time, up to the maximum.
 _REGISTER_AGAIN_MEMORY_SECONDS = 180.0
@@ -996,35 +980,12 @@ def _is_final_query_task_rejection(error: BaseException) -> bool:
     )
 
 
-def _resolution_clock_refusal(error: BaseException | None) -> bool:
-    """Whether a refusal (or its cause) is a ``condition_wait_resolution_clock_*`` decision.
-
-    Native records any workflow-task failure report as a replay failure that
-    blocks the run until repair, so these refusals are never reported: the
-    claim is left to its lease and the task is delivered again.
-    """
-    seen: set[int] = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, _ConditionClockRequiresCompletion):
-            return True
-        if isinstance(error, ServerError):
-            reason = error.reason()
-            if isinstance(reason, str) and "condition_wait_resolution_clock" in reason:
-                return True
-        if isinstance(error, InvalidArgument) and (
-            "condition_wait_resolution_clock" in str(error)
-            or (isinstance(error.errors, Mapping)
-                and any("condition_wait_resolution_clock" in str(key) for key in error.errors))
-        ):
-            return True
-        error = error.__cause__ or error.__context__
-    return False
+def _takes_sequence(command: Mapping[str, Any]) -> bool:
+    """Whether a retained command is a step of its own. The end of a condition's wait names the wait's step."""
+    return bool(command["type"] != "resolve_condition_wait")
 
 
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
-    if _resolution_clock_refusal(error):
-        return False
     # The run already failed with a structural-limit failure. A workflow-task
     # failure would retry the same oversized completion or block replay.
     if isinstance(error, WorkflowTaskCompletionTooLarge):
@@ -1041,17 +1002,6 @@ def _should_fail_workflow_task_after_completion_error(error: BaseException) -> b
         return error.reason() not in _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS
 
     return isinstance(error, DurableWorkflowError)
-
-
-def _bare_confirmation_refused(error: BaseException) -> bool:
-    """Native's validation refusal of an empty-commands completion (422 ``errors.commands``)."""
-    if isinstance(error, InvalidArgument):
-        errors: Any = error.errors
-    elif isinstance(error, ServerError) and error.status == 422 and isinstance(error.body, Mapping):
-        errors = error.body.get("errors")
-    else:
-        return False
-    return isinstance(errors, Mapping) and "commands" in errors
 
 
 def _should_retry_workflow_task_completion_error(error: BaseException) -> bool:
@@ -2081,9 +2031,6 @@ class Worker:
         if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
-        capabilities.append(_condition_input_order.CAPABILITY)
-        # This worker authors, confirms and replays resolution clocks (server#1424).
-        capabilities.append(_condition_resolution_clock.CAPABILITY)
         # This worker proves its lease requests with its registration token.
         capabilities.append(LEASE_REGISTRATION_TOKEN_CAPABILITY)
         if self.activities:
@@ -2439,20 +2386,7 @@ class Worker:
                     task, cached_prefix=prefix, refresh_page_token=first_page_token,
                 )
                 if prefix:
-                    # Server #1878: bring the cached receipts up to this snapshot.
-                    events = _late_signal_sequence.refresh_retained(
-                        snapshot.events, retained=len(prefix), appended=len(prefix),
-                        inputs={application.history_sequence for application in snapshot.applications},
-                    )
-                    self._sticky_cache.record_replay(hit=events is not None, forced=events is None)
-                    if events is not None:
-                        snapshot = dataclasses.replace(snapshot, events=tuple(events))
-                    else:
-                        if key is not None:
-                            self._sticky_cache.discard(key)
-                        snapshot = await self.client.tracked_workflow_task_history(
-                            task, refresh_page_token=self._tracked_refresh_token(task),
-                        )
+                    self._sticky_cache.record_replay(hit=True)
             except ActivityFailureCauseReaderRequired as error:
                 raise _cause_reader_required(task) from error
             task["_tracked_turn_history"] = snapshot
@@ -2501,14 +2435,10 @@ class Worker:
             if key is not None and task.get("sticky_replay_mode") == "sticky_hit_expected" else None
         )
         if prefix and prefix[-1].get("sequence") == after and _suffix_continues(suffix, after, last):
-            # The suffix starts after the cache: bring the cached receipts
-            # up to date with it (Server #1878).
-            refreshed = _late_signal_sequence.refresh_retained(
-                prefix + suffix, retained=len(prefix), appended=len(prefix),
-            )
-            if refreshed is not None and complete_history(refreshed):
+            history = prefix + suffix
+            if complete_history(history):
                 self._sticky_cache.record_replay(hit=True)
-                return refreshed
+                return history
         if key is not None:
             self._sticky_cache.discard(key)
             self._sticky_cache.record_replay(hit=False, forced=True)
@@ -2589,13 +2519,6 @@ class Worker:
         *, payload_codec: str | None, execute_local: Callable[[RecordLocalActivity], Any],
         payload_protection: NamespacePayloadProtection | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
-        pending_condition_input: tuple[int | None] | None = None
-        if _condition_input_order.PENDING_INPUT in task:
-            raw_sequence = task[_condition_input_order.PENDING_INPUT]
-            sequence = _condition_input_order.positive_sequence(raw_sequence)
-            if raw_sequence is not None and sequence is None:
-                raise LocalActivityExecutionAborted("invalid ordered condition input snapshot")
-            pending_condition_input = (sequence,)
         observation = task.get("cancellation_request")
         if observation is not None:
             observed = self._observe_workflow_cancellation(task, observation)
@@ -2617,7 +2540,7 @@ class Worker:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
             if state.request is not None:
                 task["_replayed_cancellation_request_id"] = state.request.request_id
-            inline_local = task.get(_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES) is True
+            inline_local = task.get("_inline_local_activities") is True
             try:
                 outcome = await asyncio.to_thread(
                     replay, cls, history, start_input, workflow_id=task.get("workflow_id"),
@@ -2637,21 +2560,13 @@ class Worker:
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     parallel_group_policies=self._parallel_group_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
-                    allow_ordered_condition_inputs=True,
-                    allow_condition_deadlines=True,
-                    author_ordered_condition_inputs=task.get(_condition_input_order.AUTHORING) is True,
-                    pending_condition_input=pending_condition_input,
-                    condition_resolution_task=task,
+                    task_started_at=_string_or_none(task.get("started_at")),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
                     allow_cancellation_scopes=self._cooperative_cancellation,
                     history_budget_task=task,
                     argument_check=self._argument_check(task, payload_protection),
                 )
-                if outcome.condition_wait_resolution_clock_wait_id is not None:
-                    # Later passes on this claim keep the decision after it commits work.
-                    confirmed = outcome.condition_wait_resolution_clock_wait_id
-                    task[_condition_resolution_clock.CONFIRMED_ON_CLAIM] = confirmed
                 scope_boundary = (
                     outcome.cancellation_scope_delivery.boundary if outcome.cancellation_scope_delivery is not None
                     else outcome.cancellation_scope_opening
@@ -2705,7 +2620,7 @@ class Worker:
                         # delivers again (server#1800).
                         log.info("workflow task %s waits for scope %s delivery: %s", task["task_id"], key,
                                  error.reason())
-                        return ReplayOutcome([]), history
+                        return outcome, history
                     if receipt.preparation.context != scope_intent.context:
                         raise LocalActivityExecutionAborted("scope receipt changes its selected original request")
                     budget.restrict(receipt.preparation.authority_deadline)
@@ -2718,43 +2633,22 @@ class Worker:
                             "candidate scope opening requires an original protocol 1.20 claim",
                         )
                     opening = outcome.cancellation_scope_opening
-                    try:
-                        opening_receipt = await _claim_request(self.client.open_cancellation_scope_on_claim(
-                            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-                            workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
-                            parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                        ))
-                    except Exception as error:
-                        if (not _requires_completion(error)
-                                or outcome.condition_wait_resolution_clock_wait_id is None):
-                            raise
-                        # Complete the confirmation alone; its follow-up task
-                        # opens the scope on a claim with no open marked wait.
-                        log.info("workflow task %s confirms its condition wait before opening a scope",
-                                 task["task_id"])
-                        return ReplayOutcome(
-                            [], condition_wait_resolution_clock_wait_id=(
-                                outcome.condition_wait_resolution_clock_wait_id
-                            ),
-                        ), history
+                    opening_receipt = await _claim_request(self.client.open_cancellation_scope_on_claim(
+                        task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                        workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
+                        parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
+                    ))
                     history = list(opening_receipt.history)
                     continue
                 if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
-                    try:
-                        if outcome.prepared_local_activity_group is not None:
-                            history = await self._execute_prepared_local_activity_group(task, history, outcome)
-                        else:
-                            history = await self._execute_prepared_local_activity(task, history, outcome)
-                    except LocalActivityExecutionAborted as error:
-                        if (not _requires_completion(error)
-                                or outcome.condition_wait_resolution_clock_wait_id is None or inline_local):
-                            raise
-                        # The engine prepares nothing before this claim's
-                        # confirmation completes: run the local work inline
-                        # and send it with the confirmation in one completion.
-                        log.info("workflow task %s runs local activities inline to complete its confirmation",
-                                 task["task_id"])
-                        task[_condition_resolution_clock.INLINE_LOCAL_ACTIVITIES] = True
+                    if not all(isinstance(command, _PREPARED_PREFIX_COMMANDS) for command in outcome.commands):
+                        # Only the completion can carry these commands, so the
+                        # local activities run now and their outcomes go with them.
+                        task["_inline_local_activities"] = True
+                    elif outcome.prepared_local_activity_group is not None:
+                        history = await self._execute_prepared_local_activity_group(task, history, outcome)
+                    else:
+                        history = await self._execute_prepared_local_activity(task, history, outcome)
                     continue
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
@@ -2937,8 +2831,9 @@ class Worker:
         belong to a completion, whose own follow-up task goes on.
         """
         commands = list(outcome.commands)[:100]
-        if outcome.condition_wait_resolution_clock_wait_id is not None:
-            return None
+        if len(outcome.commands) > 100 and isinstance(commands[-1], WaitCondition):
+            # Its end is the next command, and the two stay together.
+            del commands[-1]
         wire = commands_to_server_commands(
             commands, self.task_queue,
             payload_codec=_command_payload_codec(_validate_payload_codec(payload_codec) or serializer.AVRO_CODEC),
@@ -2948,7 +2843,7 @@ class Worker:
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             payload_protection=payload_protection,
         )
-        start = next_sequence - len(outcome.commands)
+        start = next_sequence - sum(not isinstance(command, _ResolveConditionWait) for command in outcome.commands)
         if start < 1 or any(
             command["type"] in _COMPLETION_ONLY_COMMANDS
             or command["type"] == "start_child_workflow" and command.get("await") == "started"
@@ -2967,7 +2862,7 @@ class Worker:
             task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
         ))
         recorded = {event.get("payload", {}).get("sequence") for event in history}
-        if any(sequence not in recorded for sequence in range(start, start + len(wire))):
+        if any(sequence not in recorded for sequence in range(start, start + sum(map(_takes_sequence, wire)))):
             raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
         return history
 
@@ -2975,10 +2870,6 @@ class Worker:
         self, task: dict[str, Any], commands: list[Command], next_sequence: int, codec: str,
     ) -> list[dict[str, Any]]:
         wire = commands_to_server_commands(commands, self.task_queue, payload_codec=codec)
-        if any(command["type"] not in {
-            "record_side_effect", "record_version_marker", "upsert_memo", "upsert_search_attributes",
-        } for command in wire):
-            raise LocalActivityExecutionAborted("prepared prefix has no supported authored sequence range")
         receipt = await self._checkpoint_prepared_commands(task, wire, next_sequence)
         return await self._refresh_prepared_local_history(task, receipt)
 
@@ -2987,7 +2878,7 @@ class Worker:
     ) -> dict[str, Any]:
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
-        start = next_sequence - len(commands)
+        start = next_sequence - sum(map(_takes_sequence, commands))
         if start < 1:
             raise LocalActivityExecutionAborted("prepared checkpoint has no authored sequence range")
         checkpoint = hashlib.sha256(json.dumps(
@@ -2998,8 +2889,6 @@ class Worker:
             operation="checkpoint-group" if group else "checkpoint",
             body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
         )
-        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
-            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -3024,8 +2913,6 @@ class Worker:
             task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
             body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
         )
-        if receipt.get("reason") == _condition_resolution_clock.REQUIRES_COMPLETION:
-            raise _ConditionClockRequiresCompletion("the engine requires this claim's confirmation to complete first")
         attempt = PreparedAttempt.admitted(
             receipt, task_id=task_id, run_id=task["run_id"], owner=self.worker_id, epoch=epoch, nonce=nonce,
             heartbeat_timeout=call.command.heartbeat_timeout, cleanup=call.cleanup, request_started=started,
@@ -3680,7 +3567,6 @@ class Worker:
                 log.warning("failed to report start input decode failure: %s", fe)
             return None
 
-        run_id: str = task.get("run_id", "")
         command_codec = _command_payload_codec(codec)
 
         cls = self.workflows.get(wf_type)
@@ -3696,129 +3582,6 @@ class Worker:
             except Exception as e:
                 log.warning("failed to report unknown workflow type: %s", e)
             return None
-
-        update_id = task.get("workflow_update_id")
-        if isinstance(update_id, str) and update_id:
-            try:
-                snapshot = task.get("_tracked_turn_history")
-                tracked_turns = (
-                    WorkflowTurnReplay(dataclasses.replace(snapshot, pending_input=None), None,
-                                       self._supported_patch_ids or ())
-                    if isinstance(snapshot, TrackedWorkflowTaskHistory) else None
-                )
-                update_command = apply_update(
-                    cls,
-                    history,
-                    start_input,
-                    update_id,
-                    workflow_id=task.get("workflow_id"),
-                    run_id=run_id,
-                    payload_codec=codec,
-                    external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
-                    payload_protection=payload_protection,
-                    prepare_local_activities=self._prepared_local_activities,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups,
-                    local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                    parallel_group_policies=self._parallel_group_policies,
-                    tracked_turns=tracked_turns,
-                    staged_patch_ids=self._staged_patch_ids,
-                    allow_cancellation_scopes=self._cooperative_cancellation,
-                    argument_check=self._argument_check(task, payload_protection),
-                )
-            except UnsupportedStagedWorkflowPatch as error:
-                await self._release_workflow_patch("workflow", task, task_id, attempt, error)
-                return None
-            except UnsupportedSdkBehaviorFlag as error:
-                await self._release_behavior_flag(task, task_id, attempt, error)
-                return None
-            except (CancellationScopeNotSupported, CancelledScopeLoop, StepNeverYielded) as error:
-                await self._fail_refused_step(task_id, attempt, error)
-                return None
-            except (
-                NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
-                SignalHandlerFailed,
-            ) as exc:
-                log.exception("workflow update task %s replay failed for run %s", task_id, run_id)
-                mismatch: dict[str, Any] = {}
-                update_message = f"workflow replay failed before update {update_id!r}: {exc}"
-                update_failure_type = type(exc).__name__
-                update_stack_trace: str | None = None
-                if isinstance(exc, NonDeterministicReplayError) and exc.reason is not None:
-                    mismatch["failure_reason"] = exc.reason
-                    if exc.history_sequence is not None:
-                        mismatch["failure_sequence"] = exc.history_sequence
-                    if _signal_handler_raised(exc):
-                        update_stack_trace = _signal_handler_stack_trace(exc)
-                if isinstance(exc, _FIXED_TEXT_TASK_FAULTS):
-                    # Fixed text only; the update ID and binding details are
-                    # application-controlled and go in the unscanned trace.
-                    update_message = exc.task_failure_message()
-                    update_failure_type = exc.task_failure_type
-                    update_stack_trace = (
-                        _signal_handler_stack_trace(exc) if _signal_handler_raised(exc)
-                        else protected_decoder_text(exc) or f"before update {update_id!r}\n" + traceback.format_exc()
-                    )
-                    mismatch["failure_reason"] = exc.reason
-                    if exc.history_sequence is not None:
-                        mismatch["failure_sequence"] = exc.history_sequence
-                    if isinstance(exc, PayloadTypeMismatch):
-                        mismatch["failure_codec_error"] = exc.codec_error
-                try:
-                    await self._fail_workflow_task(
-                        task_id=task_id,
-                        lease_owner=self.worker_id,
-                        workflow_task_attempt=attempt,
-                        message=update_message,
-                        failure_type=update_failure_type,
-                        stack_trace=update_stack_trace,
-                        **mismatch,
-                    )
-                except Exception as failure_error:
-                    log.warning("failed to report update replay failure: %s", failure_error)
-                return None
-            # An update handler's scope requests go ahead of its
-            # complete_update in the same completion (sdk-python#548).
-            scope_requests = update_command.scope_requests if isinstance(update_command, CompleteUpdate) else ()
-            commands = commands_to_server_commands(
-                [*scope_requests, update_command],
-                self.task_queue,
-                payload_codec=command_codec,
-                size_warning=self._payload_size_warning_config(),
-                warning_context=self._workflow_payload_warning_context(
-                    task,
-                    kind="workflow_command",
-                    update_name=self._update_name_for_id(history, update_id),
-                ),
-                external_storage=self.external_storage,
-                external_storage_threshold_bytes=self.external_storage_threshold_bytes,
-                payload_protection=payload_protection,
-            )
-            log.info(
-                "completing workflow update task %s for update %s with %s",
-                task_id,
-                update_id,
-                ", ".join(command["type"] for command in commands),
-            )
-            try:
-                await self._complete_workflow_task_with_retry(
-                    task_id=task_id,
-                    attempt=attempt,
-                    commands=commands,
-                    sticky_cache=self._sticky_cache_claim(task, history, commands),
-                    lease_expires_at=task.get("lease_expires_at"),
-                    payload_protection=payload_protection,
-                )
-            except Exception as e:
-                if _registration_unknown(e):
-                    raise
-                log.warning("failed to complete workflow update task %s: %s", task_id, e)
-                if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
-                    return None
-                if _should_fail_workflow_task_after_completion_error(e):
-                    await self._report_workflow_task_after_completion_error(task_id, attempt, e)
-                    return None
-            return commands
 
         loop = asyncio.get_running_loop()
 
@@ -3880,12 +3643,6 @@ class Worker:
                 log.warning("failed to report replay Avro-missing failure: %s", fe)
             return None
         except Exception as e:
-            if _resolution_clock_refusal(e):
-                # Claim work refused by the resolution clock fence: never a
-                # replay failure, which Native would block until repair.
-                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
-                            "refusal: %s", task_id, e)
-                return None
             if isinstance(e, (ServerError, InvalidArgument)):
                 # The Server refused a request of this task, for example to open
                 # a scope. The run's code is not at fault, so the task is retried.
@@ -3915,7 +3672,7 @@ class Worker:
             replay_stack_trace: str | None = (
                 None if isinstance(e, NonDeterministicReplayError) else protected or traceback.format_exc()
             )
-            if _signal_handler_raised(e):
+            if isinstance(e, SignalHandlerFailed):
                 # The handler's detail goes only in the bounded stack trace.
                 replay_stack_trace = _signal_handler_stack_trace(e)
             if isinstance(e, _FIXED_TEXT_TASK_FAULTS):
@@ -3954,17 +3711,6 @@ class Worker:
                 if isinstance(command, FailWorkflow) and command.interruption is not None else command
                 for command in workflow_commands
             ]
-        if (not workflow_commands and _condition_input_order.PENDING_INPUT in task
-                and outcome.condition_wait_resolution_clock_wait_id is None):
-            await self._fail_workflow_task(
-                task_id=task_id,
-                lease_owner=self.worker_id,
-                workflow_task_attempt=attempt,
-                message="Workflow task waiting for scheduled history.",
-                failure_type="WorkflowTaskWaitingForHistory",
-            )
-            return None
-
         if not self._cooperative_cancellation and any(
             isinstance(command, ScheduleActivity) and command.cancellation_policy is not None
             for command in workflow_commands
@@ -4002,7 +3748,9 @@ class Worker:
                 log.warning("failed to report child cancellation policy capability failure: %s", failure_error)
             return None
 
-        def serialize_commands(source: list[Command]) -> list[dict[str, Any]]:
+        def serialize_commands(
+            source: list[Command], update_name: str | None = None,
+        ) -> list[dict[str, Any]]:
             return commands_to_server_commands(
                 source,
                 self.task_queue,
@@ -4011,13 +3759,17 @@ class Worker:
                 warning_context=self._workflow_payload_warning_context(
                     task,
                     kind="workflow_command",
+                    update_name=update_name,
                 ),
                 external_storage=self.external_storage,
                 external_storage_threshold_bytes=self.external_storage_threshold_bytes,
                 payload_protection=payload_protection,
             )
 
+        answers: list[dict[str, Any]] = []
         try:
+            for answer in outcome.update_answers:
+                answers += self._serialize_update_answer(task, history, answer, serialize_commands)
             commands = serialize_commands(workflow_commands)
         except ExternalPayloadError as error:
             log.warning("abandoning workflow task %s before commit: %s", task_id, error)
@@ -4038,6 +3790,7 @@ class Worker:
                     non_retryable=True,
                 ),
             ])
+        commands = [*answers, *commands]
         log.info(
             "completing workflow task %s with %d command(s): %s",
             task_id,
@@ -4049,12 +3802,11 @@ class Worker:
                 task_id=task_id,
                 attempt=attempt,
                 commands=commands,
-                message_stream_cursors=outcome.message_stream_cursors,
-                message_stream_waits=outcome.message_stream_waits,
+                message_stream_cursors=outcome.message_stream_cursors if commands else None,
+                message_stream_waits=outcome.message_stream_waits if commands else None,
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
                 payload_protection=payload_protection,
-                condition_wait_resolution_clock_wait_id=outcome.condition_wait_resolution_clock_wait_id,
             )
         except Exception as e:
             if _registration_unknown(e):
@@ -4076,27 +3828,8 @@ class Worker:
                     task_id, attempt, e, failure_reason=_continue_as_new.PROMOTED_BUILD_UNAVAILABLE,
                 )
                 return None
-            if not commands and _bare_confirmation_refused(e):
-                # A Server before server#1424 rule 6 refuses an empty completion
-                # that carries a confirmation. Acknowledge the task the way that
-                # Server expects; the wait stays open until a later task.
-                log.warning(
-                    "workflow task %s: the Server refused a condition wait confirmation with no commands "
-                    "(it predates bare confirmations, server#1424); reporting waiting for history instead",
-                    task_id,
-                )
-                try:
-                    await self._fail_workflow_task(
-                        task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
-                        message="Workflow task waiting for scheduled history.",
-                        failure_type="WorkflowTaskWaitingForHistory",
-                    )
-                except Exception as report_error:
-                    log.warning("failed to report workflow task %s waiting for history: %s", task_id, report_error)
-                return None
-            if _resolution_clock_refusal(e):
-                log.warning("abandoning workflow task %s to its lease after a condition wait resolution clock "
-                            "refusal: %s", task_id, e)
+            if isinstance(e, ServerError) and e.reason() == "condition_wait_ended":
+                log.info("workflow task %s: a wait ended meanwhile; the task comes again", task_id)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
@@ -4105,6 +3838,23 @@ class Worker:
                 await self._report_workflow_task_after_completion_error(task_id, attempt, e)
                 return None
         return commands
+
+    def _serialize_update_answer(
+        self, task: dict[str, Any], history: list[dict[str, Any]], answer: Command,
+        serialize: Callable[..., list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Encode an update's answer. A result that can't be encoded fails the update, not the workflow."""
+        name = self._update_name_for_id(history, answer.update_id) if isinstance(answer, CompleteUpdate) else None
+        try:
+            return serialize([answer], name)
+        except ExternalPayloadError:
+            raise
+        except Exception as error:
+            if not isinstance(answer, CompleteUpdate):
+                raise
+            log.warning("workflow task %s: the result of update %s could not be encoded (%s); failing the update",
+                        task["task_id"], answer.update_id, type(error).__name__)
+            return serialize([_fail_update_from_exception(answer.update_id, "update handler failed", error)], name)
 
     async def _complete_workflow_task_with_retry(
         self,
@@ -4117,7 +3867,6 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
-        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         try:
             await self._send_workflow_task_completion(
@@ -4129,7 +3878,6 @@ class Worker:
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
                 payload_protection=payload_protection,
-                condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
             )
         except WorkflowTaskCompletionTooLarge as error:
             if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
@@ -4144,7 +3892,6 @@ class Worker:
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
                         payload_protection=payload_protection,
-                        condition_wait_resolution_clock_wait_id=condition_wait_resolution_clock_wait_id,
                     )
                     return
                 except WorkflowTaskCompletionTooLarge as still_too_large:
@@ -4212,7 +3959,6 @@ class Worker:
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
-        condition_wait_resolution_clock_wait_id: str | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
 
@@ -4235,10 +3981,6 @@ class Worker:
         while True:
             try:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
-                if condition_wait_resolution_clock_wait_id is not None:
-                    completion_kwargs["condition_wait_resolution_clock_wait_id"] = (
-                        condition_wait_resolution_clock_wait_id
-                    )
                 if protected_completion is not None:
                     completion_kwargs["_protected_completion"] = protected_completion
                 await self.client.complete_workflow_task(

@@ -268,30 +268,23 @@ def opened_scopes(history: Sequence[dict[str, Any]], run_id: str) -> frozenset[s
 def update_scope_requests(history: Sequence[dict[str, Any]]) -> dict[int, tuple[str, str]]:
     """Scope requests that update handlers made, as ``{sequence: (update_id, scope_id)}``.
 
-    Native records an update handler's ``request_scope_cancellation`` in the
-    completion that carries the update's outcome (sdk-python#548), so its
-    ``ScopeCancellationRequested`` shares a ``workflow_task_id`` with that
-    update's ``UpdateApplied`` or ``UpdateCompleted``. Workflow code never
-    authors these requests: replay leaves them out of its recorded steps, and
-    its authored sequence skips them.
+    A worker sends a handler's requests directly before that update's answer
+    (sdk-python#548), and all answers before what the workflow does next in
+    the same task. So a request belongs to the next ``UpdateCompleted`` of its
+    task. Without one it is the workflow's own. Replay leaves a handler's
+    requests out of its recorded steps, and its authored sequence skips them.
     """
-    updates: dict[str, str] = {}
-    for event in history:
-        kind = event.get("event_type", event.get("type"))
-        task_id = event.get("workflow_task_id")
-        payload = event.get("payload")
-        update_id = payload.get("update_id") if isinstance(payload, dict) else None
-        if (kind in {"UpdateApplied", "UpdateCompleted"} and isinstance(task_id, str) and task_id
-                and isinstance(update_id, str) and update_id):
-            updates.setdefault(task_id, update_id)
     requests: dict[int, tuple[str, str]] = {}
-    for event in history:
-        task_id = event.get("workflow_task_id")
+    answered_next: dict[str, str] = {}
+    for event in reversed(history):
+        kind, task_id = event.get("event_type", event.get("type")), event.get("workflow_task_id")
         payload = event.get("payload")
-        if (event.get("event_type", event.get("type")) != "ScopeCancellationRequested"
-                or not isinstance(task_id, str) or task_id not in updates or not isinstance(payload, dict)):
+        if not isinstance(task_id, str) or not task_id or not isinstance(payload, dict):
             continue
-        sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
-        if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
-            requests[sequence] = (updates[task_id], scope_id)
-    return requests
+        if kind == "UpdateCompleted" and isinstance(payload.get("update_id"), str):
+            answered_next[task_id] = payload["update_id"]
+        elif kind == "ScopeCancellationRequested" and task_id in answered_next:
+            sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
+            if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
+                requests[sequence] = (answered_next[task_id], scope_id)
+    return dict(sorted(requests.items()))
