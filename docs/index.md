@@ -208,7 +208,7 @@ tasks on SIGTERM and Ctrl+C. For production, use a
 
 <div class="dw-link-grid">
   <a class="dw-link-card" href="guides/messages/"><strong>Talk to a running workflow</strong><span>Send a signal, change something with an update, or ask with a query.</span><span>Read →</span></a>
-  <a class="dw-link-card" href="guides/workflows/#the-first-of-two-steps"><strong>Wait for the first of two</strong><span>For example an approval or a deadline.</span><span>Read →</span></a>
+  <a class="dw-link-card" href="guides/workflows/#the-first-of-two-steps"><strong>Wait for the first of two</strong><span>For example a shipment or a deadline.</span><span>Read →</span></a>
   <a class="dw-link-card" href="guides/errors/"><strong>Handle errors</strong><span>Say why a step failed, and react to it in the workflow.</span><span>Read →</span></a>
   <a class="dw-link-card" href="guides/testing/"><strong>Test without a Server</strong><span>Run a workflow in memory. Three days pass at once.</span><span>Read →</span></a>
   <a class="dw-link-card" href="guides/workflows/#change-the-code-while-runs-are-open"><strong>Change code while runs are open</strong><span>Keep old runs on the old path.</span><span>Read →</span></a>
