@@ -28,10 +28,11 @@ Docker, and Python 3.12 or later on Linux:
 
 ```sh
 python -m build --wheel
-python scripts/release/cross_release_replay/replay.py ./evidence dist/durable_workflow-*.whl --revision "$(git rev-parse HEAD)"
+python scripts/release/cross_release_replay/replay.py --revision "$(git rev-parse HEAD)"
 ```
 
-The previous release is the closest lower one on PyPI. `DW_REPLAY_SERVER_IMAGE`
+`dist` must hold only this wheel. The result is in `cross-release-replay`, which
+must not exist yet. The previous release is the closest lower one on PyPI. `DW_REPLAY_SERVER_IMAGE`
 names another image for the new Server, to try one that isn't published.
 
 ## After publication

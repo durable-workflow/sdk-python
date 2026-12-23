@@ -245,19 +245,16 @@ jobs:
             printf 'candidate handoff differs from the build artifact digest\n' >&2
             exit 1
           fi
-          mkdir replay-candidate
+          mkdir dist
           wheel="durable_workflow-${RELEASE_VERSION}-py3-none-any.whl"
-          tar -xf isolated-replay-candidate/dist-handoff.tar -C replay-candidate -- "$wheel"
+          tar -xf isolated-replay-candidate/dist-handoff.tar -C dist -- "$wheel"
           revision="$RELEASE_COMMIT"
           if [ "$PUBLISH_REQUESTED" = true ]; then
             # The tag adds only the approval file; the wheel was built from
             # the approved source commit, which the build job verified.
             revision="$(jq -er '.source_commit' ".github/release-candidates/${RELEASE_VERSION}.json")"
           fi
-          {
-            printf 'wheel=replay-candidate/%s\n' "$wheel"
-            printf 'revision=%s\n' "$revision"
-          } >> "$GITHUB_OUTPUT"
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
 
       - name: Bootstrap patched pip trust
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
@@ -266,12 +263,10 @@ jobs:
 
       - name: Update the Server and the SDK while runs are open
         env:
-          CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
           CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
           CONTAINER: sdk-python-release-replay-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
           python scripts/release/cross_release_replay/replay.py
-          cross-release-replay "$CANDIDATE_WHEEL"
           --revision "$CANDIDATE_REVISION"
           --container "$CONTAINER"
 

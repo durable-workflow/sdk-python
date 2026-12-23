@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Update the Server and the Python SDK while runs are open, and compare what they do.
 
-  replay.py OUTPUT WHEEL --revision COMMIT
+  replay.py --revision COMMIT
 
-WHEEL is the candidate, built from COMMIT. The release before it comes from
-PyPI. OUTPUT gets evidence.json, the histories in cases/ and, in sets/, the
-candidate's set for durable-workflow/.github.
+The candidate is the wheel in dist/, built from COMMIT. The release before it
+comes from PyPI. The new directory cross-release-replay gets evidence.json, the
+histories in cases/ and, in sets/, the candidate's set for
+durable-workflow/.github.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any
 from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
+OUTPUT = Path("cross-release-replay").resolve()
 SERVER_IMAGE = "ghcr.io/durable-workflow/server@"
 # The Server that this SDK release needs, and the one that the release before
 # ran with. After a release, set the previous one to the current one.
@@ -109,9 +111,16 @@ def install(wheel: Path, directory: Path) -> Path:
     return python
 
 
-def fixture(python: Path, *arguments: object, environment: dict[str, str] | None = None) -> str:
-    print(" ".join([python.parents[1].name, *(str(getattr(part, "name", part)) for part in arguments[:3])]), flush=True)
-    return subprocess.run([python, "-I", HERE / "fixture.py", *map(str, arguments)], check=True, env=environment,
+def drive(python: Path, action: str, directory: Path, environment: dict[str, str]) -> str:
+    """Let a worker leave the runs open, or finish them. Their files are in the directory."""
+    print(python.parents[1].name, action, directory.name, flush=True)
+    return subprocess.run([python, "-I", HERE / "fixture.py", action], check=True, cwd=directory, env=environment,
+                          text=True, stdout=subprocess.PIPE, timeout=180).stdout
+
+
+def replay_history(python: Path, name: str, file: Path) -> str:
+    print(python.parents[1].name, "replay", name, file.parent.name, flush=True)
+    return subprocess.run([python, "-I", HERE / "fixture.py", "replay", name], check=True, input=file.read_text(),
                           text=True, stdout=subprocess.PIPE, timeout=180).stdout
 
 
@@ -131,10 +140,11 @@ class Server:
             "-e", "DW_AUTH_TOKEN", "-e", "DB_CONNECTION=sqlite", "-e", "DB_DATABASE=/data/server.sqlite", image,
         ], check=True, stdout=subprocess.DEVNULL, env=self.environment)
         address = subprocess.check_output(["docker", "port", self.name, "8080/tcp"], text=True).split()[0]
-        self.environment["DW_ENDPOINT"] = f"http://{address}"
+        endpoint = f"http://127.0.0.1:{address.rpartition(':')[2]}"
+        self.environment["DW_ENDPOINT"] = endpoint
         for _ in range(150):
             try:
-                fetch(f"http://{address}/api/ready")
+                fetch(f"{endpoint}/api/ready")
                 return
             except OSError:
                 time.sleep(0.2)
@@ -263,15 +273,16 @@ def write_set(output: Path, runs: Path, recorded: dict[str, Any], candidate: dic
 
 
 def replay(work: Path, args: argparse.Namespace) -> dict[str, Any]:
-    output, candidate = args.output.resolve(), artifact(args.wheel)
+    (candidate_wheel,) = Path("dist").resolve().glob("*.whl")
+    candidate = artifact(candidate_wheel)
     pip("download", "-q", "--no-deps", "--only-binary", ":all:", "-d", str(work / "wheel"),
         f"durable-workflow<{candidate['version']}")
     (wheel,) = (work / "wheel").iterdir()
     recorded = fetch_set(work / "set", version_of(wheel))
     require(artifact(wheel) == recorded["artifact"], "the recorded set belongs to another wheel")
-    old, new = (install(file, work / version_of(file)) for file in (wheel, args.wheel.resolve()))
+    old, new = (install(file, work / version_of(file)) for file in (wheel, candidate_wheel))
 
-    previous, upgraded, current = (output / "cases" / name for name in ("previous", "upgraded", "current"))
+    previous, upgraded, current = (OUTPUT / "cases" / name for name in ("previous", "upgraded", "current"))
     for directory in (previous, upgraded, current):
         directory.mkdir(parents=True)
     # The second image is for a trial with a Server that isn't published.
@@ -282,11 +293,11 @@ def replay(work: Path, args: argparse.Namespace) -> dict[str, Any]:
             (images[0], old, old, previous), (images[0], old, new, upgraded), (images[1], new, new, current),
         ):
             server.start(image)
-            fixture(leaving, "leave", directory, environment=server.environment)
+            drive(leaving, "leave", directory, server.environment)
             server.stop()
             server.swap_results(directory)
             server.start(image if finishing is leaving else images[1])
-            reports.append(fixture(finishing, "finish", directory, environment=server.environment))
+            reports.append(drive(finishing, "finish", directory, server.environment))
             server.stop()
     finally:
         server.stop()
@@ -297,12 +308,13 @@ def replay(work: Path, args: argparse.Namespace) -> dict[str, Any]:
         # A set of an earlier version was recorded with other workflows.
         if name in recorded["cases"] and recorded.get("fixture_version", 1) == FIXTURE_VERSION:
             histories.append(work / "set" / f"{name}.json")
-        fixture(new, "replay", name, *histories)
+        for history in histories:
+            replay_history(new, name, history)
         want = authored(decisions(previous, name))
         for directory in (upgraded, current):
             require(authored(decisions(directory, name)) == want, f"{directory.name} {name} sent other commands")
     for file in (*map(write_swapped, (previous, upgraded, current)), work / "set" / "controls" / f"{SWAPPED}.json"):
-        reports.append(fixture(new, "replay", SWAPPED, file))
+        reports.append(replay_history(new, SWAPPED, file))
     expected = recorded["controls"][SWAPPED]["expected"]
     require(all(json.loads(report) == expected for report in reports), f"swapped results: {reports}")
 
@@ -310,21 +322,19 @@ def replay(work: Path, args: argparse.Namespace) -> dict[str, Any]:
     return {
         "result": "passed", "predecessor": recorded["artifact"], "candidate": candidate, "revision": args.revision,
         "servers": [PREVIOUS_SERVER[0], SERVER[0]], "images": images, "corpus_revision": CORPUS_REVISION,
-        "cases": names, "sets": {folder: write_set(output / folder, current, recorded, candidate, args.revision)},
+        "cases": names, "sets": {folder: write_set(OUTPUT / folder, current, recorded, candidate, args.revision)},
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("wheel", type=Path)
     parser.add_argument("--revision", required=True, metavar="COMMIT")
     parser.add_argument("--container", default=f"dw-python-release-replay-{os.getpid()}")
     args = parser.parse_args()
-    args.output.mkdir()
+    OUTPUT.mkdir()
     with tempfile.TemporaryDirectory() as work:
         evidence = replay(Path(work), args)
-    write_json(args.output / "evidence.json", evidence)
+    write_json(OUTPUT / "evidence.json", evidence)
     print("Every run went on after the update, and every history replays.")
 
 

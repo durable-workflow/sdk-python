@@ -2,9 +2,11 @@
 
 ``replay.py`` starts this file with the interpreter of each release:
 
-  fixture.py leave DIRECTORY         start every case, and stop the worker at its checkpoint
-  fixture.py finish DIRECTORY        end the runs that another worker has left
-  fixture.py replay CASE HISTORY…    replay finished histories without a Server
+  fixture.py leave          start every case, and stop the worker at its checkpoint
+  fixture.py finish         end the runs that another worker has left
+  fixture.py replay CASE    replay a finished history from standard input, without a Server
+
+The runs' files are in the current directory.
 """
 
 from __future__ import annotations
@@ -336,9 +338,9 @@ async def send(client: Client, run: dict[str, Any], name: str, args: list[Any], 
         await client.signal_workflow(run["workflow_id"], name, args=args)
 
 
-async def leave(client: Client, directory: Path, name: str) -> None:
+async def leave(client: Client, name: str) -> None:
     case = CASES[name]
-    run: dict[str, Any] = {"workflow_id": f"{directory.name}-{name}"}
+    run: dict[str, Any] = {"workflow_id": f"{Path.cwd().name}-{name}"}
     handle = await client.start_workflow(
         workflow_type=case.workflow.__workflow_name__,  # type: ignore[attr-defined]
         task_queue=QUEUE, workflow_id=run["workflow_id"], input=case.input,
@@ -352,18 +354,18 @@ async def leave(client: Client, directory: Path, name: str) -> None:
         await wait_for(client, run, key)
         await send(client, run, message, args)
     run["checkpoint_history_sequence"] = await wait_for(client, run, case.checkpoint)
-    (directory / f"{name}.run.json").write_text(json.dumps(run))
+    Path(f"{name}.run.json").write_text(json.dumps(run))
 
 
-async def between(client: Client, directory: Path) -> None:
+async def between(client: Client) -> None:
     for name, case in CASES.items():
         if case.between is not None:
-            run = json.loads((directory / f"{name}.run.json").read_text())
+            run = json.loads(Path(f"{name}.run.json").read_text())
             await send(client, run, *case.between, wait="accepted")
 
 
-async def finish(client: Client, directory: Path, name: str, report: asyncio.Future[dict[str, Any]]) -> None:
-    run = json.loads((directory / f"{name}.run.json").read_text())
+async def finish(client: Client, name: str, report: asyncio.Future[dict[str, Any]]) -> None:
+    run = json.loads(Path(f"{name}.run.json").read_text())
     for message in CASES[name].then:
         if message == "resume":
             await wait_for(client, run, message)
@@ -373,12 +375,12 @@ async def finish(client: Client, directory: Path, name: str, report: asyncio.Fut
         return
     await wait_for(client, run, "WorkflowCompleted")
     export = await client.export_history(run["workflow_id"], run["run_id"])
-    (directory / f"{name}.history.json").write_text(json.dumps(export, ensure_ascii=False))
+    Path(f"{name}.history.json").write_text(json.dumps(export, ensure_ascii=False))
     for event in export["history_events"]:
         if event["type"] == "ChildWorkflowScheduled":
             child = event["payload"]
             export = await client.export_history(child["child_workflow_instance_id"], child["child_workflow_run_id"])
-            (directory / f"{name}.child.json").write_text(json.dumps(export, ensure_ascii=False))
+            Path(f"{name}.child.json").write_text(json.dumps(export, ensure_ascii=False))
 
 
 def shape_mismatch(error: NonDeterministicReplayError, events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -413,7 +415,7 @@ def observe_mismatch(report: asyncio.Future[dict[str, Any]]) -> None:
     worker_module.replay = observed  # type: ignore[assignment]
 
 
-async def drive(action: str, directory: Path) -> None:
+async def drive(action: str) -> None:
     report: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     observe_mismatch(report)
     async with Client(os.environ["DW_ENDPOINT"], token=os.environ["DW_AUTH_TOKEN"]) as client:
@@ -423,25 +425,25 @@ async def drive(action: str, directory: Path) -> None:
         )
         running = asyncio.create_task(worker.run())
         runs = asyncio.gather(*(
-            leave(client, directory, name) if action == "leave" else finish(client, directory, name, report)
+            leave(client, name) if action == "leave" else finish(client, name, report)
             for name in CASES
         ))
         await asyncio.wait({running, runs}, timeout=120, return_when=asyncio.FIRST_COMPLETED)
         if running.done():
             await running
         if not runs.done():
-            raise SystemExit(f"{action} {directory.name} took longer than two minutes")
+            raise SystemExit(f"{action} took longer than two minutes")
         await runs
         await worker.stop()
         await running
         if action == "leave":
-            await between(client, directory)
+            await between(client)
 
 
-def replay(name: str, file: str) -> None:
-    """Replay a finished run. The last command has to give the recorded result."""
+def replay(name: str, export: dict[str, Any]) -> None:
+    """Replay the export of a finished run. The last command has to give the recorded result."""
     case = CASES[name]
-    events = json.loads(Path(file).read_text())["history_events"]
+    events = export["history_events"]
     arguments = [1] if name == "continue-as-new" else case.input
     try:
         outcome = workflow.replay(case.workflow, events, arguments, payload_codec="avro")
@@ -454,12 +456,11 @@ def replay(name: str, file: str) -> None:
         raise SystemExit("the replay didn't notice the swapped results")
     (command,) = workflow.commands_to_server_commands(outcome.commands, QUEUE, payload_codec="avro")
     if command["type"] != "complete_workflow" or command["result"] != events[-1]["payload"]["output"]:
-        raise SystemExit(f"the replay of {file} ends with {command}")
+        raise SystemExit(f"the replay of {name} ends with {command}")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "replay":
-        for history in sys.argv[3:]:
-            replay(sys.argv[2], history)
+        replay(sys.argv[2], json.load(sys.stdin))
     else:
-        asyncio.run(drive(sys.argv[1], Path(sys.argv[2])))
+        asyncio.run(drive(sys.argv[1]))
