@@ -259,7 +259,6 @@ def replay_claim(worker: HoldingWorker, handle: Any, case: str) -> Any:
     claimed = worker.histories[handle.workflow_id]
     return Replayer(workflows=[ScopeWaitsWorkflow]).replay(
         deepcopy(claimed), [case], workflow_id=handle.workflow_id, run_id=handle.run_id, payload_codec="avro",
-        cancellation_scopes=True,
     )
 
 

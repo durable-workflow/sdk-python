@@ -150,7 +150,7 @@ async def finished(server_url: str, server_token: str, other: str, seconds: int,
         if other != "scope":
             replayed = Replayer(workflows=[RefusedRace]).replay(
                 deepcopy(claimed), [other, seconds], workflow_id=queue, run_id=run.handle.run_id,
-                payload_codec="avro", cancellation_scopes=True,
+                payload_codec="avro",
             )
             assert replayed.commands[-1].result == result
         return result, history

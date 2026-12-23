@@ -56,7 +56,7 @@ class Run:
         """The run's result and history. A replay of the export gives the same result."""
         result = await self.handle.result(timeout=60)
         export = await self.client.export_history(self.handle.workflow_id, self.handle.run_id)
-        replayed = Replayer(workflows=WORKFLOWS).replay(export, cancellation_scopes=True)
+        replayed = Replayer(workflows=WORKFLOWS).replay(export)
         assert replayed.commands[-1] == CompleteWorkflow(result)
         return result, await history_of(self.handle)
 

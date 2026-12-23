@@ -166,7 +166,7 @@ def assert_update_cancelled_scope(
 def replay_claim(worker: RecordingWorker, handle: Any) -> Any:
     return Replayer(workflows=[ScopeUpdateWorkflow]).replay(
         deepcopy(worker.histories[handle.workflow_id]), [], workflow_id=handle.workflow_id, run_id=handle.run_id,
-        payload_codec="avro", cancellation_scopes=True,
+        payload_codec="avro",
     )
 
 

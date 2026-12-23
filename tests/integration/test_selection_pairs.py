@@ -184,7 +184,6 @@ async def run_case(
 def replay_claim(claimed: list[dict[str, Any]], handle: Any, case: str) -> Any:
     return Replayer(workflows=[SelectionPairsWorkflow]).replay(
         deepcopy(claimed), [case], workflow_id=handle.workflow_id, run_id=handle.run_id, payload_codec="avro",
-        cancellation_scopes=True,
     )
 
 

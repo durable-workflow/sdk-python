@@ -185,7 +185,6 @@ async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_conti
     claimed = worker.histories[queue]
     replayed = Replayer(workflows=[ScopeParentWorkflow]).replay(
         deepcopy(claimed), [child_policy], workflow_id=queue, run_id=handle.run_id, payload_codec="avro",
-        cancellation_scopes=True,
     )
     assert [type(command).__name__ for command in replayed.commands] == ["CompleteWorkflow"]
     assert replayed.commands[0].result == result
