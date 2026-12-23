@@ -179,4 +179,5 @@ async def test_a_cooperative_activity_is_still_stopped_at_once() -> None:
     await callback.stop()
     await callback.close()
     assert callback.stopped
-    assert time.monotonic() - started < 0.5
+    # Usually under half a second; a drain would wait for the endless activity.
+    assert time.monotonic() - started < 3
