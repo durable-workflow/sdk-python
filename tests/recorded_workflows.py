@@ -338,7 +338,35 @@ class LimitedRace(Recorded):
         return (yield from self.finish(ctx, seconds))
 
 
+@workflow.defn(name="recorded.cancelled-before")
+class CancelledBefore(Recorded):
+    """The first call after a cancellation is a condition that is already true."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool):  # type: ignore[no-untyped-def]
+        def rest(_: Any):  # type: ignore[no-untyped-def]
+            self.mark(ctx, (yield ctx.wait_condition(lambda: True, key="held")))
+            yield ctx.schedule_activity("recorded.work", [0, "never sent"])
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            yield ctx.schedule_activity("recorded.work", [2, None])
+            if scoped:
+                yield scope.cancel("the workflow's own")
+                yield from ctx.cancellation_scope(rest)
+            yield from rest(None)
+
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except (CancellationScopeCancelled, WorkflowCancelled) as error:
+            self.mark(ctx, type(error).__name__)
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            if not scoped:
+                raise
+        return self.log
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
+    CancelledBefore,
 ]

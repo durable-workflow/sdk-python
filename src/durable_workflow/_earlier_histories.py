@@ -160,7 +160,8 @@ class EarlierHistory:
             opening = self.events[next_index]
             if not self._before_the_upgrade(next_index) or (
                 _kind(opening) == "ConditionWaitOpened" and self.records(_payload(opening), condition)
-            ):
+            ) or _payload(opening).get("call_kind") == "condition":
+                # The last one is a cancellation that the workflow received at a condition.
                 return False
         return _holds(condition)
 
