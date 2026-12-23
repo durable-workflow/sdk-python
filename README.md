@@ -20,7 +20,7 @@ token, here `dev-token`.
 
 ```sh
 docker rm -f durable-workflow-server >/dev/null 2>&1 || true
-docker run -d --pull always --name durable-workflow-server \
+docker run -d --name durable-workflow-server \
   -p 127.0.0.1:8080:8080 \
   -v durable-workflow-quickstart:/app/database \
   -e DW_AUTH_TOKEN=dev-token \
