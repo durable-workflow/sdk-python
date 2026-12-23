@@ -44,7 +44,7 @@ DELIVERY_CAPABILITY = "activity_delivery_release_v1"
 RELEASE_SOURCE = "8983a11600f9ad1a5c3135854bd0a34e66c9bf9b"
 SHUTDOWN_TIMEOUT_MS = 30_000  # Worker(shutdown_timeout=30.0)
 BUDGET_MS = {
-    # Worker._execute_cooperative_remote_callable.observe_ownership sleeps 1.0 s
+    # Worker._execute_activity_in_process.observe_ownership sleeps 1.0 s
     "observation_interval_ms": 1_000,
     # Client.activity_task_status bounds each observation at 5.0 s
     "observation_request_timeout_ms": 5_000,

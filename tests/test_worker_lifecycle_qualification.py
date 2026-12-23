@@ -49,7 +49,7 @@ runner = load("run")
 
 def test_declared_budgets_are_the_sdk_defaults() -> None:
     assert inspect.signature(Worker).parameters["shutdown_timeout"].default * 1000 == harness.SHUTDOWN_TIMEOUT_MS
-    observe = inspect.getsource(Worker._execute_cooperative_remote_callable)
+    observe = inspect.getsource(Worker._execute_activity_in_process)
     loop = observe[observe.index("async def observe_ownership"):]
     interval = harness.BUDGET_MS["observation_interval_ms"] / 1000
     assert f"await asyncio.sleep({interval})" in loop.split("await confirm_claim")[0]
