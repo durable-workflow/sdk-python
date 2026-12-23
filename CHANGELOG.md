@@ -6,6 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**This release needs Durable Workflow Server 3.77.0 or later.** Update the Server first, then
+the workers. A worker checks the version once, when it starts, and says what it found:
+
+```text
+This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
+```
+
+- **Runs that are open during the upgrade** continue if they began under 2.63.0. Let runs that an
+  earlier release began end before you update: some of them can't be replayed any more.
+- **Upgrade all workers of a task queue together.**
+
+### Removed
+
+- `ContinueAsNewTargetUnsupported` and `ServiceOperationsUnavailable`. A Server that lacks these
+  features can't be used any more, so nothing raises them. Remove them from imports.
+- `Worker(require_query_task_authority=...)`. The worker always requires it.
+- `replay_clock_entry` of `Replayer.replay()`, `replay_history()` and `replay_history_file()`.
+- `NexusOperationResult.to_recorded_payload()` and `.from_recorded_payload()`,
+  `NEXUS_OPERATION_RESULT_SCHEMA` and `NEXUS_OPERATION_RESULT_VERSION`.
+- The commands `durable-workflow-replay-conformance` and
+  `durable-workflow-workflow-updates-conformance`. To replay your own runs, use
+  `durable-workflow-replay-verify`.
+- The environment variables `DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION` and
+  `DURABLE_WORKFLOW_CONTROL_PLANE_VERSION`.
+- The file `server_compatibility.json` in the package.
+- Reading histories that releases before 2.63.0 recorded in a different form.
+
 ## [2.63.0]
 
 **`ctx.now()` is the workflow's current time.** Until now it was the time the run started, for

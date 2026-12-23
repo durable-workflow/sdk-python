@@ -8420,7 +8420,7 @@ def _replay_state(
         if not isinstance(opened_fingerprint, str) or not opened_fingerprint:
             # A keyless wait without source has no identity beyond call order.
             # Within its own chain (both opens recorded without a fingerprint)
-            # it is the same wait, as 2.14.0 linked it by its process-local v1.
+            # it is the same wait.
             first_fingerprint = (
                 chain_first.get("condition_definition_fingerprint") if chain_first is not None else "absent"
             )
@@ -8503,7 +8503,7 @@ def _replay_state(
                 detail="continue_as_new_target_changed: workflow finished without its recorded continuation",
             )
 
-    # A run that finished this way before 2.62.0 still replays and answers queries.
+    # A finished run still answers queries.
     finished = reconstruction_only or has_terminal_history
     entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
 
@@ -9862,9 +9862,7 @@ def _replay_state(
         # The occurrence's resolution clock decision is durable in its first
         # opening; a reopen neither adds nor drops it.
         reopened._resolution_clock = _condition_resolution_clock.marked(first)
-        # A reopen sends the fingerprint its first open recorded, so a wait
-        # first opened under v1 (2.14.0 and earlier) keeps v1 across the
-        # upgrade and links v1 to v1, never v1 to v2 (#258).
+        # A reopen sends the fingerprint its first open recorded (#258).
         recorded = first.get("condition_definition_fingerprint")
         if isinstance(recorded, str) and recorded:
             reopened.condition_definition_fingerprint = recorded

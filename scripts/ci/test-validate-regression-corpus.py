@@ -1367,6 +1367,60 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         self.assertTrue(result["counts"]["codec"]["related_change"])
         self.assertEqual(result["counts"]["codec"]["revision_verified"], 1)
 
+    def _add_replay_cases_to_base(self) -> Path:
+        old = "tests/fixtures/replay_regressions/old.json"
+        self.policy["categories"]["replay"] = {
+            "fixtures": [{"glob": "tests/fixtures/replay_regressions/*.json", "format": "replay-regression-v1"}],
+            "guards": [{"glob": "src/durable_workflow/replay.py"}],
+        }
+        self._write_json("regression-corpus-policy.json", self.policy)
+        self._write_json(old, _replay_fixture("old"))
+        self._write_json("tests/fixtures/replay_regressions/kept.json", _replay_fixture("kept", "golden.other"))
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'old and new'\n")
+        self._git("add", ".")
+        self._git(
+            "-c", "user.name=Regression Corpus Test", "-c", "user.email=regression-corpus@example.invalid",
+            "commit", "--quiet", "--message=replay-baseline",
+        )
+        return self.root / old
+
+    def test_a_removed_case_takes_its_code_along(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
+
+        self.assertEqual(self._validate()["status"], "pass")
+
+    def test_a_changed_replay_needs_a_case_when_none_goes(self) -> None:
+        self._add_replay_cases_to_base()
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
+            self._validate()
+
+    def test_a_case_cannot_be_changed(self) -> None:
+        old = self._add_replay_cases_to_base()
+        changed = _replay_fixture("old")
+        changed["expected"]["result"] = "hello Grace"
+        old.write_text(json.dumps(changed), encoding="utf-8")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed"):
+            self._validate()
+
+    def test_a_case_cannot_be_changed_under_another_file_name(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+        changed = _replay_fixture("old")
+        changed["expected"]["result"] = "hello Grace"
+        self._write_json("tests/fixtures/replay_regressions/renamed.json", changed)
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "old was moved or changed"):
+            self._validate()
+
+    def test_a_codec_case_stays(self) -> None:
+        (self.root / "tests/fixtures/codec_regressions/base.json").unlink()
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed or removed"):
+            self._validate()
+
 
 if __name__ == "__main__":
     unittest.main()
