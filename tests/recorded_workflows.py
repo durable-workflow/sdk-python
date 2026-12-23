@@ -296,7 +296,49 @@ class Stream(Recorded):
         return (yield from self.finish(ctx))
 
 
+@workflow.defn(name="recorded.approval")
+class Approval(Recorded):
+    """One condition ends. The next one is cancelled, with its scope or with the run."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            yield ctx.wait_condition(lambda: len(self.items) >= 9, key="paid", timeout=60)
+
+        self.mark(ctx, (yield ctx.wait_condition(lambda: len(self.items) >= 2, key="approved", timeout=60)))
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except (CancellationScopeCancelled, WorkflowCancelled) as error:
+            self.mark(ctx, type(error).__name__)
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            if not scoped:
+                raise
+        return self.log
+
+
+@workflow.defn(name="recorded.limited-race")
+class LimitedRace(Recorded):
+    """A scope is cancelled while a condition with a time limit races against a timer in it."""
+
+    def run(self, ctx: WorkflowContext, seconds: int):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            yield ctx.select({
+                "timer": ctx.start_timer(600),
+                "enough": ctx.wait_condition(lambda: len(self.items) >= 9, key="enough", timeout=500),
+            })
+
+        try:
+            yield from ctx.cancellation_scope(body)
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+        return (yield from self.finish(ctx, seconds))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
-    ThenScope, Stream,
+    ThenScope, Stream, Approval, LimitedRace,
 ]

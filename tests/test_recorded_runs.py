@@ -67,6 +67,22 @@ def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
         assert sent(cold(run, task["events"], task["started_at"])) == expected, task["events"]
 
 
+def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did() -> None:
+    found = 0
+    for name in RUNS:
+        run = recorded(name)
+        kinds = [event["event_type"] for event in run["history"]]
+        for index, event in enumerate(run["history"]):
+            if event["event_type"] != "CancellationScopeDelivered":
+                continue
+            before = index - kinds[index::-1].index("CancellationScopeDeliveryPrepared")
+            delivery = cold(run, before).cancellation_scope_delivery
+            assert delivery is not None, (name, index)
+            assert delivery.boundary.sequence == event["payload"]["sequence"], (name, index)
+            found += 1
+    assert found
+
+
 def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:
     run = recorded("scope")
     history = [{name: value for name, value in event.items() if name != "namespace"} for event in run["history"]]

@@ -84,6 +84,7 @@ class EarlierHistory:
         sequences: dict[int, int] = {}
         waits: dict[str, str] = {}
         ended: dict[str, int] = {}
+        limits: dict[str, int] = {}
         skipped: set[int] = set()
         for index, event in enumerate(self.events):
             kind, payload = _kind(event), _payload(event)
@@ -99,6 +100,9 @@ class EarlierHistory:
                     original = opening[1]["condition_wait_id"]
                     if original in ended:
                         self._leave_out(ended.pop(original))
+                        if original in limits:
+                            # Otherwise the member would look decided by its time limit.
+                            self._leave_out(limits.pop(original))
                     if member is None:
                         # A wait on its own stands where it opened last.
                         self._leave_out(opening[0])
@@ -113,6 +117,9 @@ class EarlierHistory:
             logical = waits.get(wait_id, wait_id) if isinstance(wait_id, str) else None
             if kind == "ConditionWaitSatisfied" and isinstance(logical, str):
                 ended[logical] = index
+            if (kind == "TimerCancelled" and payload.get("timer_kind") == "condition_timeout"
+                    and isinstance(logical, str)):
+                limits[logical] = index
             changed: dict[str, Any] = {"condition_wait_id": logical} if logical != wait_id else {}
             changed.update((name, sequences[value]) for name in ("sequence", "workflow_sequence")
                            if type(value := payload.get(name)) is int and value in sequences)
