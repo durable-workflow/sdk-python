@@ -554,6 +554,26 @@ class Worker:
             (self.root / name).write_text(source, encoding="utf-8")
             self.assertEqual(VALIDATOR._guard_matches(self.root, "HEAD", {name}, guard), related, source)
 
+    def test_only_apply_update_is_exempt_beside_the_replay_of_a_workflow(self) -> None:
+        name = "src/durable_workflow/workflow.py"
+        policy = json.loads((Path(__file__).parents[2] / "regression-corpus-policy.json").read_text())
+        (guard,) = (guard for guard in policy["categories"]["replay"]["guards"] if guard["glob"] == name)
+        before = (
+            "def apply_update(history):\n    return history[0]\n\n\n"
+            "def next_step(history):\n    return history[1]\n"
+        )
+        (self.root / name).write_text(before, encoding="utf-8")
+        self._git("add", name)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "workflow")
+        update = before.replace("history[0]", "history[2]")
+        for source, related in (
+            (update, False),
+            (before.replace("history[1]", "history[3]"), True),
+            (update.replace("history[1]", "history[3]"), True),
+        ):
+            (self.root / name).write_text(source, encoding="utf-8")
+            self.assertEqual(VALIDATOR._guard_matches(self.root, "HEAD", {name}, guard), related, source)
+
     def test_docstring_only_edit_inside_replay_symbol_is_neutral(self) -> None:
         source = self.root / "src/durable_workflow/worker.py"
         source.write_text(
