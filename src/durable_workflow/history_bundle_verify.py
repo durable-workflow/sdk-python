@@ -358,12 +358,14 @@ def _check_v2_memo(
     if "workflow.memo" in paths:
         return
 
-    # MemoPayload::decodeEntries normalizes the top-level map to a PHP array;
-    # its empty display projection is [], while nested empty maps retain an
-    # explicit map adapter. Compare JSON kinds as well as values (True != 1).
-    projection = {key: _memo_value_projection(value) for key, value in entries.items()} if entries else []
+    # Server 3.76.0 and older write an empty memo as []. Compare JSON kinds as
+    # well as values (True != 1).
+    projection = {key: _memo_value_projection(value) for key, value in entries.items()}
+    memo = workflow.get("memo")
+    if memo == [] and not projection:
+        memo = {}
     try:
-        projection_matches = json.dumps(workflow.get("memo"), sort_keys=True) == json.dumps(projection, sort_keys=True)
+        projection_matches = json.dumps(memo, sort_keys=True) == json.dumps(projection, sort_keys=True)
     except (TypeError, ValueError):
         projection_matches = False
     if not projection_matches:
@@ -591,14 +593,13 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
 
     projection: list[Any] = [turns, inputs]
     if isinstance(open_turn, dict):
-        projection.append(_canonical_open_turn(open_turn))
+        projection.append(open_turn)
     try:
-        canonical = _canonical_json_value(_canonicalize_value(projection))
+        digests = [_sha256(form) for form in _canonical_forms(projection)]
     except (TypeError, ValueError):
         return  # The integrity check reports invalid canonical JSON.
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     dedupe_key = _string_or_none(bundle.get("dedupe_key"))
-    if dedupe_key is None or not dedupe_key.endswith(f":turns:{digest}"):
+    if dedupe_key is None or not any(dedupe_key.endswith(f":turns:{digest}") for digest in digests):
         findings.append(_finding(
             "bundle.turn_dedupe_key_mismatch", SEVERITY_ERROR,
             "The dedupe key must bind the recorded turns and input applications.", path="dedupe_key",
@@ -846,7 +847,7 @@ def _check_integrity(
         )
 
     try:
-        canonical_json = _canonicalize(bundle)
+        forms = _canonical_forms({key: value for key, value in bundle.items() if key != "integrity"})
     except (TypeError, ValueError) as exc:
         findings.append(
             _finding(
@@ -868,8 +869,10 @@ def _check_integrity(
 
     checksum_ok: bool | None = None
     recomputed_checksum: str | None = None
+    canonical_json = forms[0]
     if checksum_algorithm == "sha256" and checksum is not None:
-        recomputed_checksum = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        canonical_json = next((form for form in forms if hmac.compare_digest(_sha256(form), checksum)), forms[0])
+        recomputed_checksum = _sha256(canonical_json)
         checksum_ok = hmac.compare_digest(recomputed_checksum, checksum)
         if not checksum_ok:
             findings.append(
@@ -965,23 +968,29 @@ def _check_integrity(
 
 
 def _canonicalize(bundle: Mapping[str, Any]) -> str:
-    cloned = {k: v for k, v in bundle.items() if k != "integrity"}
-    open_turn = cloned.get("workflow_task_open_turn")
-    if _int_or_none(cloned.get("schema_version")) == TRACKED_BUNDLE_SCHEMA_VERSION and isinstance(open_turn, dict):
-        cloned["workflow_task_open_turn"] = _canonical_open_turn(open_turn)
-    canonical = _canonicalize_value(cloned)
-    return _canonical_json_value(canonical)
+    return _canonical_json_value(_canonicalize_value({key: item for key, item in bundle.items() if key != "integrity"}))
 
 
-def _canonical_open_turn(open_turn: dict[str, Any]) -> dict[str, Any]:
-    states = open_turn.get("staged_patch_states")
-    if isinstance(states, dict) and all(isinstance(key, str) for key in states):
-        indexes = [str(index) for index in range(len(states))]
-        # Both producers hash the map as an associative PHP array, whose
-        # empty or consecutively indexed form is encoded as a JSON list.
-        if list(states) == indexes or sorted(states) == indexes:
-            return {**open_turn, "staged_patch_states": [states[key] for key in indexes]}
-    return open_turn
+def _canonical_forms(value: Any) -> list[str]:
+    """The canonical JSON that a hash may cover: as the file says it, then as Server 3.76.0 and older hashed it."""
+    return [_canonical_json_value(_canonicalize_value(form)) for form in (value, _as_php_arrays(value))]
+
+
+def _as_php_arrays(value: Any) -> Any:
+    """A PHP array whose keys are 0, 1, 2 and so on is a JSON list, and so is an empty one."""
+    if isinstance(value, dict):
+        items = {key: _as_php_arrays(item) for key, item in value.items()}
+        indexes = [str(index) for index in range(len(items))]
+        if list(items) == indexes or (all(isinstance(key, str) for key in items) and sorted(items) == indexes):
+            return [items[index] for index in indexes]
+        return items
+    if isinstance(value, list):
+        return [_as_php_arrays(item) for item in value]
+    return value
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _canonical_json_value(value: Any) -> str:
