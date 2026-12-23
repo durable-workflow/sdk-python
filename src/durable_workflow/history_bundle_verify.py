@@ -589,16 +589,16 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
             return
         previous_input = history
 
-    projection: list[Any] = [turns, inputs]
-    if isinstance(open_turn, dict):
-        projection.append(_canonical_open_turn(open_turn))
+    forms = _open_turn_forms(open_turn) if isinstance(open_turn, dict) else [None]
     try:
-        canonical = _canonical_json_value(_canonicalize_value(projection))
+        digests = [
+            _sha256(_canonical_json_value(_canonicalize_value([turns, inputs, *([form] if form is not None else [])])))
+            for form in forms
+        ]
     except (TypeError, ValueError):
         return  # The integrity check reports invalid canonical JSON.
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     dedupe_key = _string_or_none(bundle.get("dedupe_key"))
-    if dedupe_key is None or not dedupe_key.endswith(f":turns:{digest}"):
+    if dedupe_key is None or not any(dedupe_key.endswith(f":turns:{digest}") for digest in digests):
         findings.append(_finding(
             "bundle.turn_dedupe_key_mismatch", SEVERITY_ERROR,
             "The dedupe key must bind the recorded turns and input applications.", path="dedupe_key",
@@ -846,7 +846,7 @@ def _check_integrity(
         )
 
     try:
-        canonical_json = _canonicalize(bundle)
+        forms = _canonical_forms(bundle)
     except (TypeError, ValueError) as exc:
         findings.append(
             _finding(
@@ -868,8 +868,10 @@ def _check_integrity(
 
     checksum_ok: bool | None = None
     recomputed_checksum: str | None = None
+    canonical_json = forms[0]
     if checksum_algorithm == "sha256" and checksum is not None:
-        recomputed_checksum = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        canonical_json = next((form for form in forms if hmac.compare_digest(_sha256(form), checksum)), forms[0])
+        recomputed_checksum = _sha256(canonical_json)
         checksum_ok = hmac.compare_digest(recomputed_checksum, checksum)
         if not checksum_ok:
             findings.append(
@@ -965,23 +967,33 @@ def _check_integrity(
 
 
 def _canonicalize(bundle: Mapping[str, Any]) -> str:
-    cloned = {k: v for k, v in bundle.items() if k != "integrity"}
-    open_turn = cloned.get("workflow_task_open_turn")
-    if _int_or_none(cloned.get("schema_version")) == TRACKED_BUNDLE_SCHEMA_VERSION and isinstance(open_turn, dict):
-        cloned["workflow_task_open_turn"] = _canonical_open_turn(open_turn)
-    canonical = _canonicalize_value(cloned)
-    return _canonical_json_value(canonical)
+    return _canonical_json_value(_canonicalize_value({k: v for k, v in bundle.items() if k != "integrity"}))
 
 
-def _canonical_open_turn(open_turn: dict[str, Any]) -> dict[str, Any]:
+def _canonical_forms(bundle: Mapping[str, Any]) -> list[str]:
+    """The canonical JSON that the bundle's hashes may cover, the one that the file says first."""
+    open_turn = bundle.get("workflow_task_open_turn")
+    if _int_or_none(bundle.get("schema_version")) != TRACKED_BUNDLE_SCHEMA_VERSION or not isinstance(open_turn, dict):
+        return [_canonicalize(bundle)]
+    return [_canonicalize({**bundle, "workflow_task_open_turn": form}) for form in _open_turn_forms(open_turn)]
+
+
+def _open_turn_forms(open_turn: dict[str, Any]) -> list[dict[str, Any]]:
+    """The open turn as the file says it, then as a Server up to 3.76 hashed it.
+
+    That Server hashed the map of patch states as a PHP array, whose empty or
+    consecutively numbered form is a JSON list.
+    """
     states = open_turn.get("staged_patch_states")
     if isinstance(states, dict) and all(isinstance(key, str) for key in states):
         indexes = [str(index) for index in range(len(states))]
-        # Both producers hash the map as an associative PHP array, whose
-        # empty or consecutively indexed form is encoded as a JSON list.
-        if list(states) == indexes or sorted(states) == indexes:
-            return {**open_turn, "staged_patch_states": [states[key] for key in indexes]}
-    return open_turn
+        if sorted(states) == sorted(indexes):
+            return [open_turn, {**open_turn, "staged_patch_states": [states[key] for key in indexes]}]
+    return [open_turn]
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _canonical_json_value(value: Any) -> str:

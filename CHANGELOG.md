@@ -16,6 +16,8 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 - **Runs that are open during the upgrade** continue if they began under 2.63.0. Let runs that an
   earlier release began end before you update: some of them can't be replayed any more.
 - **Upgrade all workers of a task queue together.**
+- **Exported histories with an open turn:** `verify_bundle` accepts the ones that Server 3.77.0
+  writes, and still those of 3.76.0.
 
 ### Removed
 

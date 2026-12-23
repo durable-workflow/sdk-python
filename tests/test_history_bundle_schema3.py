@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from pathlib import Path
 from typing import Any
@@ -90,3 +91,39 @@ def test_dedupe_key_binds_the_open_turn_decisions() -> None:
     report = _verify_structural_mutation(bundle)
     assert report["status"] == "failed"
     assert "bundle.turn_dedupe_key_mismatch" in report["summary"]["findings_by_rule"]
+
+
+def _hashed_as_written(states: dict[str, str]) -> dict[str, Any]:
+    """A bundle whose open turn holds these states, hashed as the file says, like Server 3.77.0 does it."""
+    bundle = _load("native-open-empty")
+    bundle["workflow_task_open_turn"]["staged_patch_states"] = states
+    projection = [bundle[f"workflow_task_{part}"] for part in ("turns", "turn_inputs", "open_turn")]
+    prefix = bundle["dedupe_key"].rpartition(":turns:")[0]
+
+    def compact(value: Any) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+    bundle["dedupe_key"] = f"{prefix}:turns:{hashlib.sha256(compact(projection)).hexdigest()}"
+    covered = compact({key: value for key, value in bundle.items() if key != "integrity"})
+    bundle["integrity"] |= {
+        "checksum": hashlib.sha256(covered).hexdigest(),
+        "signature_algorithm": "hmac-sha256",
+        "signature": hmac.new(b"key", covered, hashlib.sha256).hexdigest(),
+    }
+    return bundle
+
+
+@pytest.mark.parametrize("states", [{}, {"0": "active", "1": "inactive"}, {"rate": "active"}])
+def test_the_open_turn_is_verified_as_the_file_says_it(states: dict[str, str]) -> None:
+    report = verify_bundle(_hashed_as_written(states), signing_key="key")
+    assert report["status"] == "ok", report["findings"]
+    assert report["integrity"]["checksum_matches"] is True
+    assert report["integrity"]["signature_verified"] is True
+
+
+def test_a_changed_open_turn_is_refused() -> None:
+    bundle = _hashed_as_written({})
+    bundle["workflow_task_open_turn"]["staged_patch_states"] = {"0": "active"}
+    report = verify_bundle(bundle, signing_key="key")
+    assert {"integrity.checksum_mismatch", "integrity.signature_mismatch", "bundle.turn_dedupe_key_mismatch"} <= set(
+        report["summary"]["findings_by_rule"])
