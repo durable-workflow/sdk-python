@@ -802,7 +802,27 @@ class ApprovalOrDeadline:
         return {"winners": winners, "shipped": shipped}
 
 
+@workflow.defn(name="tests.replay.race-then-step")
+class RaceThenStep:
+    """A race that is decided when it begins, then another step (.github#942)."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    @workflow.signal("go")
+    def go(self, value: object) -> None:
+        self.count += 1
+
+    def run(self, ctx: WorkflowContext, work: dict[str, int]):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("race.work", [work["ms"]])
+        won = yield ctx.select([ctx.start_timer(60), ctx.wait_condition(lambda: self.count > 0, key="ready")])
+        yield ctx.schedule_activity("race.work", [work["ms"]])
+        yield ctx.start_timer(1)
+        return str(won.index)
+
+
 WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
+WORKFLOW_TYPES["tests.replay.race-then-step"] = RaceThenStep
 WORKFLOW_TYPES["tests.replay.approval-or-deadline"] = ApprovalOrDeadline
 WORKFLOW_TYPES["tests.replay.charge-again-after-a-lost-worker"] = ChargeAgainAfterALostWorker
 WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
