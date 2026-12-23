@@ -6,6 +6,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.62.2]
+
+**In `ctx.select()`, a signal made a condition win although it was false.** A workflow could
+take a refusal for an approval, without any error. Upgrade all workers now.
+
+- **Who is affected:** workflows, with every release from 2.4.2 to 2.62.1, that use
+  `ctx.wait_condition(...)`, with or without `timeout`, as a member of `ctx.select()`, for
+  example against a timer or a child workflow:
+
+  ```python
+  first = yield ctx.select({
+      "approved": ctx.wait_condition(lambda: self.approved, key="approved"),
+      "late": ctx.start_timer(3600),
+  })
+  ```
+
+  Any signal decided this race for `"approved"`, also `approve` with `False` and signals that
+  have nothing to do with it. The same happened to a condition that had lost its race and that
+  the workflow waited for later through its handle. `yield ctx.wait_condition(...)` on its own
+  isn't affected, also with a `timeout`. Updates didn't cause it.
+- **How to recognize it:** in the run's history, a signal is followed by
+  `ConditionWaitSatisfied` and `SelectionResolved` with `"operation_kind": "condition"`. Look at
+  the value of that signal, or of the last one before it that sets the condition. If it leaves
+  the condition false, the run went on as if the condition were true. The run itself shows no
+  error. Runs that have already ended can be affected too.
+- **What changes:** the worker evaluates the condition after every signal. While it is false, the
+  race goes on, and a timer or the condition's own `timeout` keeps its original time.
+- **What to do after the upgrade:** check the runs that raced a condition since you use
+  `ctx.select()`. The upgrade doesn't change a race that was already decided: such a run goes on
+  from the recorded winner. Races that are still open decide correctly from now on, without a
+  repair. If such an open race holds a condition with its own `timeout`, that `timeout` starts
+  again with every signal that leaves the condition false.
+- **Upgrade all workers of a task queue together.** An older worker still decides wrongly. It
+  also can't continue a run whose race went on after a signal: its workflow tasks fail with
+  `NonDeterministicReplayError` until a worker with 2.62.2 takes them. For the same reason,
+  don't go back to an older release while such runs are open.
+
 ## [2.62.1]
 
 Two fixes. Upgrade the workers for both.

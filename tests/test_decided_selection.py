@@ -223,7 +223,9 @@ TIMER_WON: Events = [
 def test_a_recorded_race_is_not_taken_for_an_earlier_one_that_recorded_nothing() -> None:
     assert [type(command) for command in replay(TwoRaces, [signal()], []).commands] == [StartTimer, WaitCondition]
     history = [signal(), *opened_race(1)]
-    assert replay(TwoRaces, history, []).commands == []
+    # Nothing has made the open race's condition true, so its wait goes on.
+    (condition,) = replay(TwoRaces, history, []).commands
+    assert isinstance(condition, WaitCondition) and condition.condition_wait_occurrence_id == "python:condition-wait:1"
     done = replay(TwoRaces, history + TIMER_WON, []).commands[0]
     assert isinstance(done, CompleteWorkflow) and done.result == ["go", "timer"]
 

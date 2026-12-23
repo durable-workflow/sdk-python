@@ -2152,6 +2152,7 @@ class Worker:
         self._child_workflow_explicit_id_supported = False
         self._service_operations_supported = False
         self._ordered_condition_inputs_supported = False
+        self._condition_deadlines_supported = False
         self._update_validation_tasks_supported = False
         self._query_thread_stop = threading.Event()
         self._query_thread: threading.Thread | None = None
@@ -2425,6 +2426,10 @@ class Worker:
         self._service_operations_supported = _server_supports_service_operations(info)
         self._ordered_condition_inputs_supported = (
             isinstance(server_capabilities, Mapping) and _condition_input_order.marked(server_capabilities)
+        )
+        self._condition_deadlines_supported = (
+            isinstance(server_capabilities, Mapping)
+            and server_capabilities.get("condition_wait_occurrence_deadline") is True
         )
         has_update_validators = any(
             contract["update_validators"] for contract in self.workflow_command_contracts.values()
@@ -3160,6 +3165,7 @@ class Worker:
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     allow_continue_as_new_target_build=self._continue_as_new_target_build_supported,
                     allow_ordered_condition_inputs=self._ordered_condition_inputs_supported,
+                    allow_condition_deadlines=self._condition_deadlines_supported,
                     author_ordered_condition_inputs=task.get(_condition_input_order.AUTHORING) is True,
                     pending_condition_input=pending_condition_input,
                     replay_clock_entry=task.get("replay_clock"),

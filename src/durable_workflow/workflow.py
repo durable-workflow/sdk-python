@@ -45,6 +45,7 @@ from . import (
     _condition_reading,
     _condition_resolution_clock,
     _decided_selection,
+    _reopened_member,
     _signal_view,
     _timeout_cleanup,
     _unyielded,
@@ -2190,6 +2191,8 @@ class WaitCondition:
     condition_wait_occurrence_id: str | None = None
     _ordered_inputs: bool = field(default=False, init=False, repr=False, compare=False)
     _resolution_clock: bool = field(default=False, init=False, repr=False, compare=False)
+    # The authored time limit, when the Server keeps the first opening's deadline.
+    _deadline_budget: int | None = field(default=None, init=False, repr=False, compare=False)
     _cancellation_scope_id: str = field(
         default_factory=_authored_shieldable_scope, init=False, repr=False, compare=False,
     )
@@ -2218,10 +2221,13 @@ class WaitCondition:
             cmd["condition_definition_fingerprint"] = self.condition_definition_fingerprint
         if self.timeout_seconds is not None:
             cmd["timeout_seconds"] = self.timeout_seconds
+            budget = self._deadline_budget
             if self._ordered_inputs:
                 cmd[_condition_input_order.CAPABILITY] = _condition_input_order.ORDER
+                budget = self.timeout_seconds
+            if budget is not None:
                 cmd["deadline_policy"] = "occurrence"
-                cmd["condition_wait_timeout_budget_seconds"] = self.timeout_seconds
+                cmd["condition_wait_timeout_budget_seconds"] = budget
         if self.condition_wait_occurrence_id is not None:
             cmd["condition_wait_occurrence_id"] = self.condition_wait_occurrence_id
         if self._resolution_clock and _condition_resolution_clock.authorable(self):
@@ -5028,6 +5034,7 @@ def replay(
     record_parallel_failure_order: bool = False,
     allow_continue_as_new_target_build: bool = False,
     allow_ordered_condition_inputs: bool = False,
+    allow_condition_deadlines: bool = False,
     author_ordered_condition_inputs: bool = False,
     pending_condition_input: tuple[int | None] | None = None,
     replay_clock_entry: Mapping[str, Any] | None = None,
@@ -5097,6 +5104,7 @@ def replay(
         record_parallel_failure_order=record_parallel_failure_order,
         allow_continue_as_new_target_build=allow_continue_as_new_target_build,
         allow_ordered_condition_inputs=allow_ordered_condition_inputs,
+        allow_condition_deadlines=allow_condition_deadlines,
         author_ordered_condition_inputs=author_ordered_condition_inputs,
         pending_condition_input=pending_condition_input,
         replay_clock_entry=replay_clock_entry,
@@ -6928,6 +6936,7 @@ def _replay_state(
     record_parallel_failure_order: bool = False,
     allow_continue_as_new_target_build: bool = False,
     allow_ordered_condition_inputs: bool = False,
+    allow_condition_deadlines: bool = False,
     author_ordered_condition_inputs: bool = False,
     pending_condition_input: tuple[int | None] | None = None,
     replay_clock_entry: Mapping[str, Any] | None = None,
@@ -6989,6 +6998,12 @@ def _replay_state(
     # an all() group and never supplies replay time: the workflow had closed
     # past it. Every history reader below sees the activity as still open.
     events = [event for event in retained_events if not _settled_at_close(event)]
+    # A condition that a selection opened again stays the member the workflow
+    # wrote. Its later openings took sequences that no authored step has.
+    # The Server lists them in a scope's cancellation, whose records are
+    # therefore read from the rows as they are.
+    physical_events = events
+    events, reopened_members = _reopened_member.read(events)
     # Scope requests an update handler made are not workflow code's steps,
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)
@@ -7003,7 +7018,7 @@ def _replay_state(
     )
     try:
         scope_history = (
-            CancellationScopeHistory.read(events, run_id) if allow_cancellation_scope_authoring
+            CancellationScopeHistory.read(physical_events, run_id) if allow_cancellation_scope_authoring
             else CancellationScopeHistory({}, {})
         )
     except ValueError as error:
@@ -7028,7 +7043,7 @@ def _replay_state(
     workflow_id = workflow_id or _workflow_id_from_history(events)
     try:
         committed_scopes = (
-            CommittedCancellationScopeHistory.read(events, run_id, workflow_id or "", scope_history)
+            CommittedCancellationScopeHistory.read(physical_events, run_id, workflow_id or "", scope_history)
             if allow_cancellation_scope_delivery else CommittedCancellationScopeHistory({}, {}, {})
         )
     except (ValueError, TypeError, KeyError) as error:
@@ -7398,6 +7413,11 @@ def _replay_state(
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
         cancellation_scope_opening: CancellationScopeOpening | None = None,
     ) -> _ReplayState:
+        if open_losers and not (
+                commands and isinstance(commands[-1], CompleteWorkflow | FailWorkflow | ContinueAsNew)
+                or prepared_local_activity or prepared_local_activity_group or cancellation_scope_opening
+                or cancellation_intent or scope_intent or reconstruction_only):
+            commands = [*commands, *_open_loser_again(commands)]
         if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
             ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
         if tracked_turns is not None:
@@ -7538,6 +7558,8 @@ def _replay_state(
     cancelled_selection_indexes: dict[tuple[str, int], int] = {}
     validated_selection_cancellations: set[tuple[str, int]] = set()
     authored_selection_handles: dict[int, DurableOperationHandle] = {}
+    # Condition waits that lost their selection and are not in receipt order.
+    open_losers: dict[str, WaitCondition] = {}
 
     def _append_resolved_result(value: Any, shape: str, event: Mapping[str, Any]) -> None:
         payload = event.get("payload") or {}
@@ -9271,7 +9293,8 @@ def _replay_state(
                 step.workflow_sequence for step in recorded_steps + recorded_wait_steps + recorded_pending_steps
             ]
             base_sequence = max(
-                [*recorded_sequences, *consumed_policy_sequences, *consumed_selection_sequences], default=0,
+                [*recorded_sequences, *consumed_policy_sequences, *consumed_selection_sequences,
+                 *reopened_members.sequences], default=0,
             ) + len(pending) + 1
 
         def _build(group: list[Any], group_base: int) -> tuple[list[Any], list[Any]]:
@@ -9637,6 +9660,7 @@ def _replay_state(
                 step.workflow_sequence for step in recorded_steps + recorded_wait_steps + recorded_pending_steps
             ]
             recorded_sequences.extend(consumed_selection_sequences)
+            recorded_sequences.extend(reopened_members.sequences)
             base_sequence = max(recorded_sequences, default=0) + len(pending) + 1
 
         member_specs: list[tuple[int | str, int, int, str, Any, list[Any] | None, list[Any]]] = []
@@ -9753,9 +9777,9 @@ def _replay_state(
             wait_yield_count += 1
 
     def _skip_update_requests() -> None:
-        """Step past sequences an update handler's scope requests took."""
+        """Step past sequences that an update handler's scope requests or a reopened condition took."""
         nonlocal authored_sequence
-        while authored_sequence in update_requests:
+        while authored_sequence in update_requests or authored_sequence in reopened_members.sequences:
             authored_sequence += 1
 
     def _cancellation_boundary(command: Any) -> CancellationDelivery | None:
@@ -10320,27 +10344,86 @@ def _replay_state(
         """
         if first_index >= len(wait_opened):
             return command
+        return _reopened(command, wait_opened[first_index], wait_opened_times[first_index])
+
+    def _reopened(command: WaitCondition, first: Mapping[str, Any], opened_at: datetime | None) -> WaitCondition:
         reopened = copy(command)
         # An upgraded worker must not add an ID to a legacy chain or inherit
         # a later physical open's ID when duplicate chains merge (#259).
-        occurrence = wait_opened[first_index].get("condition_wait_occurrence_id")
+        occurrence = first.get("condition_wait_occurrence_id")
         reopened.condition_wait_occurrence_id = occurrence if isinstance(occurrence, str) and occurrence else None
         # The occurrence's resolution clock decision is durable in its first
         # opening; a reopen neither adds nor drops it.
-        reopened._resolution_clock = _condition_resolution_clock.marked(wait_opened[first_index])
+        reopened._resolution_clock = _condition_resolution_clock.marked(first)
         # A reopen sends the fingerprint its first open recorded, so a wait
         # first opened under v1 (2.14.0 and earlier) keeps v1 across the
         # upgrade and links v1 to v1, never v1 to v2 (#258).
-        recorded = wait_opened[first_index].get("condition_definition_fingerprint")
+        recorded = first.get("condition_definition_fingerprint")
         if isinstance(recorded, str) and recorded:
             reopened.condition_definition_fingerprint = recorded
         authored = command.timeout_seconds
-        opened_at = wait_opened_times[first_index]
+        if command._parallel_group_path is not None:
+            if first.get("deadline_policy") != "occurrence":
+                # The Server only accepts the recorded limit, and it starts again.
+                reopened.timeout_seconds = first.get("timeout_seconds")
+                return reopened
+            authored = reopened._deadline_budget = first.get("condition_wait_timeout_budget_seconds")
         if authored is None or opened_at is None or history_time is None:
             return reopened
         remaining = math.ceil(authored - (history_time - opened_at).total_seconds())
         reopened.timeout_seconds = min(authored, max(0, remaining))
         return reopened
+
+    def _undecided_conditions(leaves: Sequence[Any], base: int) -> Iterator[tuple[WaitCondition, Mapping[str, Any]]]:
+        """The open conditions of a selection, with their first opening. Every input has reached its handler.
+        """
+        waits = {}
+        for sequence, leaf in enumerate(leaves, start=base):
+            if isinstance(leaf, WaitCondition) and selection_steps.get(sequence):
+                wait_id = _selection_leaf_identity("condition", sequence)
+                if wait_id not in ordered_condition_history.waits:
+                    waits[wait_id] = leaf
+        for wait_id in waits:
+            _apply_condition_wait_receivers(wait_id)
+        for wait_id in waits:
+            if tracked_turns is not None:
+                tracked_turns.enter_condition_evaluation_turn(reopened_members.newest.get(wait_id, wait_id))
+        # No signal has reached a turn that recorded no input.
+        if tracked_turns is None or tracked_turns.at_live_turn():
+            for wait_id, leaf in waits.items():
+                yield leaf, events[condition_wait_opened_indexes[wait_id]]
+
+    def _open_loser_again(commands: Sequence[Command]) -> list[WaitCondition]:
+        """The condition that lost its selection, if it is what the next signal ends and it is still false.
+
+        The workflow can wait for it later, through its handle.
+        """
+        if (cancellation_consumed or consumed_scope_deliveries
+                or any(isinstance(command, WaitCondition) for command in commands)):
+            return []
+        newest = max(condition_wait_opened_indexes, key=condition_wait_opened_indexes.__getitem__)
+        leaf = open_losers.get(newest)
+        opened_at = condition_wait_opened_indexes[newest]
+        if (leaf is None or newest in condition_wait_terminal_indexes
+                or not any(_is_external_receiver_event(_history_event_type(event)) for event in events[opened_at:])):
+            return []
+        _apply_condition_wait_receivers(newest)
+        if tracked_turns is not None:
+            tracked_turns.enter_condition_evaluation_turn(reopened_members.newest.get(newest, newest))
+            if not tracked_turns.at_live_turn():
+                return []
+        with contextlib.suppress(Exception):  # The handle reports it.
+            if leaf.predicate():
+                return []
+        opening = events[opened_at]
+        return [_reopened(leaf, opening["payload"], _history_event_time(opening))]
+
+    def _apply_receivers_of_reopened(base: int, size: int, decided_at: int) -> None:
+        """Give the workflow the inputs that left a condition false before another member won."""
+        if any(selection_opening_payloads.get(sequence, {}).get("condition_wait_id") in reopened_members.newest
+               for sequence in range(base, base + size)):
+            while pending_receivers and pending_receivers[0].history_index < decided_at:
+                _apply_receiver(pending_receivers.pop(0))
 
     def _observe_replay_outcomes(indexes: Iterable[int | None], *, tracked_input_required: bool = False) -> None:
         observes_cancellation = ctx._cancellation_context is not None or bool(consumed_scope_deliveries)
@@ -10907,12 +10990,26 @@ def _replay_state(
                                 pending.append(
                                     _ResolveConditionWait(wait_id, decision, receipt, competing_id),
                                 )
+                        # The Server ends a condition that a signal reached,
+                        # unless the task's answer opens it again
+                        # (sdk-python#710). The other members stay open, so
+                        # a timer keeps its time.
+                        for condition, opening in list(_undecided_conditions(annotated, group_base)):
+                            try:
+                                holds = bool(condition.predicate())
+                            except Exception as exc:
+                                return _state([
+                                    _fail_workflow_from_exception(exc, prefix="wait_condition predicate raised"),
+                                ])
+                            if not holds:
+                                pending.append(_reopened(condition, opening["payload"], _history_event_time(opening)))
                         return _state(pending)
                     _set_replaying(False)
-                    if allow_ordered_condition_inputs and author_ordered_condition_inputs:
-                        for leaf in annotated:
-                            if isinstance(leaf, WaitCondition) and leaf.timeout_seconds is not None:
-                                leaf._ordered_inputs = True
+                    for leaf in annotated:
+                        if isinstance(leaf, WaitCondition) and leaf.timeout_seconds is not None:
+                            leaf._ordered_inputs = allow_ordered_condition_inputs and author_ordered_condition_inputs
+                            if allow_condition_deadlines:
+                                leaf._deadline_budget = leaf.timeout_seconds
                     pending.extend(annotated)
                     return _state(pending)
 
@@ -10974,6 +11071,13 @@ def _replay_state(
                         detail="the committed winner has no terminal member history",
                     )
                 _observe_replay_outcomes([marker_index])
+                _apply_receivers_of_reopened(group_base, len(annotated), marker_index)
+                for sequence, leaf in enumerate(annotated, start=group_base):
+                    if (isinstance(leaf, WaitCondition) and sequence != winner.base_sequence
+                            and (winner.selection_group_id, sequence) not in cancelled_selection_members):
+                        wait_id = _selection_leaf_identity("condition", sequence)
+                        if wait_id not in ordered_condition_history.waits:
+                            open_losers[wait_id] = leaf
                 for sequence in range(
                     winner.base_sequence,
                     winner.base_sequence + winner.size,
@@ -11253,6 +11357,7 @@ def _replay_state(
                 _assert_authored_selection_handle(cmd.handle)
                 if _selection_cancellation_for_handle(cmd.handle) is None:
                     pending.append(cmd)
+                    open_losers.pop(cmd.handle.identity, None)
                     cancellation_shape: list[Any] | None = None
                     if isinstance(cmd.handle.operation, list):
                         _, cancellation_shape = _annotate_parallel_commands(

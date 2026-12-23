@@ -261,8 +261,11 @@ class WorkflowTurnReplay:
         self._used.add(sequence)
         self._ordinal = ordinal
 
+    def at_live_turn(self) -> bool:
+        return self.current == self._history.current_turn and self._used == self._inputs.keys()
+
     def require_live_turn(self) -> None:
-        if self.current != self._history.current_turn or self._used != self._inputs.keys():
+        if not self.at_live_turn():
             raise _fault("Replay did not reach the open workflow turn through its recorded input applications.")
 
     def require_committed_inputs(self) -> None:
