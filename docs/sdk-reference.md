@@ -2701,20 +2701,9 @@ Full documentation is available at:
 
 ## Compatibility
 
-Stable `2.x` releases follow semantic versioning. The SDK discovers runtime
-capabilities at startup, and the server must advertise these protocol manifests
-from `GET /api/cluster/info`:
-
-- `control_plane.version: "2"`
-- `control_plane.request_contract.schema: durable-workflow.v2.control-plane-request.contract` version `1`
-- `auth_composition_contract.schema: durable-workflow.v2.auth-composition.contract` version `1`
-- `worker_protocol.version: >=1.19,<2.0`
-- `worker_protocol.external_task_input_contract.schema: durable-workflow.v2.external-task-input.contract` version `1`
-- `worker_protocol.external_task_result_contract.schema: durable-workflow.v2.external-task-result.contract` version `1`
-
-The top-level server `version` is build identity only. The worker checks these
-protocol manifests at startup and fails closed when compatibility is missing,
-unknown, or undiscoverable.
+Stable `2.x` releases follow semantic versioning. A worker starts if
+`GET /api/cluster/info` of the Server names a `worker_protocol.version` from 1.20
+up to, but not including, 2.0. The Server's own version doesn't matter.
 
 Some features need a newer Server than the SDK's supported baseline. They are
 discovered from the Server's capabilities and refused before anything is sent
@@ -2724,10 +2713,6 @@ when the Server does not advertise them, so the rest of the SDK keeps working:
 | --- | --- |
 | `Client.signal_with_start()` | native Server 3.15.0 or later (`capabilities.signal_with_start`) |
 | `ctx.signal_external_workflow()` | native Server 3.15.0 or later (`signal_external_workflow` worker command) |
-
-Carriers and support tooling can validate `auth_composition_contract` with
-`parse_auth_composition_contract()` before resolving connection, namespace,
-token, TLS, profile, and redacted effective-configuration diagnostics.
 
 External task carriers can validate fixture artifacts from
 `worker_protocol.external_task_input_contract.fixtures` with

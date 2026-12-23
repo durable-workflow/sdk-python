@@ -163,8 +163,6 @@ PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST: dict[str, dict[str, str | bool]] =
 }
 _MESSAGE_STREAMS_CAPABILITY = "message_streams"
 _MESSAGE_STREAMS_MINIMUM_WORKER_PROTOCOL = (1, 15)
-CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA = "durable-workflow.v2.control-plane-request.contract"
-CONTROL_PLANE_REQUEST_CONTRACT_VERSION = 1
 log = logging.getLogger("durable_workflow.client")
 #: A ``failure.codec_error`` code: lower-case ASCII words joined by underscores.
 _CODEC_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")

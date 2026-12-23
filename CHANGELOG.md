@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.60.0]
+
 **A race that is already decided when it begins ends at once.**
 
 - **Who is affected:** every release, if a workflow uses `ctx.select` with a
@@ -27,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the context's method to use instead. It appears once per call and stops nothing
   ([#684](https://github.com/durable-workflow/sdk-python/issues/684)).
 
+### Changed
+
+- A worker refuses a Server at its start only if it can't work with it. It no longer
+  looks at `auth_composition_contract`, `control_plane.version` and
+  `control_plane.request_contract`, which it never used. If the Server doesn't support
+  sticky execution, the worker logs a warning and runs without its workflow cache
+  ([#690](https://github.com/durable-workflow/sdk-python/issues/690)).
+
 ### Fixed
 
 - If a condition in `ctx.select` already holds when the race begins, it wins at once, the
@@ -40,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `parse_auth_composition_contract`, `AuthCompositionContract`,
+  `AuthCompositionContractError` and the constants `AUTH_COMPOSITION_…`. They checked a
+  description of how tools combine their settings, and nothing in the SDK used the result
+  ([#690](https://github.com/durable-workflow/sdk-python/issues/690)).
 - The module `durable_workflow.python_conformance` and the command
   `durable-workflow-python-conformance`. They described what a test runner for the
   former PHP Server had to record, and no such runner exists. To check that your

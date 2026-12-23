@@ -131,17 +131,8 @@ from ._workflow_task_history import (
 )
 from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
 from .activity import ActivityContext, ActivityInfo, _set_context
-from .auth_composition import (
-    AUTH_COMPOSITION_CONTRACT_SCHEMA,
-    AUTH_COMPOSITION_CONTRACT_VERSION,
-    AuthCompositionContractError,
-    parse_auth_composition_contract,
-)
 from .cancellation import CancellationContext
 from .client import (
-    CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA,
-    CONTROL_PLANE_REQUEST_CONTRACT_VERSION,
-    CONTROL_PLANE_VERSION,
     DEFAULT_SDK_VERSION,
     MINIMUM_WORKER_PROTOCOL_VERSION,
     PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
@@ -1710,6 +1701,11 @@ def _server_protocol_compatible(server_version: str, sdk_version: str) -> bool:
 
 
 def _validate_server_compatibility(info: dict[str, Any]) -> None:
+    """Refuse a Server only if this worker can't talk to it.
+
+    That depends on the worker protocol alone. The worker calls no control plane
+    route, so it doesn't look at what the Server says about that one.
+    """
     requested_protocol = _protocol_version_from_env(
         "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
     )
@@ -1718,39 +1714,6 @@ def _validate_server_compatibility(info: dict[str, Any]) -> None:
             "Server compatibility error: sdk-python supports worker protocol "
             f"{MINIMUM_WORKER_PROTOCOL_VERSION} or protocol {PROTOCOL_VERSION}; "
             f"requested {requested_protocol!r}."
-        )
-
-    control_plane = info.get("control_plane")
-    if not isinstance(control_plane, dict):
-        raise RuntimeError(
-            "Server compatibility error: missing control_plane manifest; "
-            f"sdk-python requires control_plane.version {CONTROL_PLANE_VERSION}."
-        )
-
-    control_plane_version = _manifest_version(control_plane)
-    if control_plane_version != CONTROL_PLANE_VERSION:
-        raise RuntimeError(
-            "Server compatibility error: unsupported control_plane.version "
-            f"{control_plane_version!r}; sdk-python requires {CONTROL_PLANE_VERSION!r}."
-        )
-
-    request_contract = control_plane.get("request_contract")
-    if not isinstance(request_contract, dict):
-        raise RuntimeError(
-            "Server compatibility error: missing control_plane.request_contract; "
-            f"expected {CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA} v{CONTROL_PLANE_REQUEST_CONTRACT_VERSION}."
-        )
-
-    request_schema = request_contract.get("schema")
-    request_version = request_contract.get("version")
-    if (
-        request_schema != CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA
-        or not _contract_version_matches(request_version, CONTROL_PLANE_REQUEST_CONTRACT_VERSION)
-    ):
-        raise RuntimeError(
-            "Server compatibility error: unsupported control_plane.request_contract "
-            f"{request_schema!r} v{request_version!r}; expected "
-            f"{CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA} v{CONTROL_PLANE_REQUEST_CONTRACT_VERSION}."
         )
 
     worker_protocol = info.get("worker_protocol")
@@ -1767,18 +1730,6 @@ def _validate_server_compatibility(info: dict[str, Any]) -> None:
             f"{worker_protocol_version!r}; sdk-python requires major-equal and "
             f"minor>={requested_protocol!r}."
         )
-
-    auth_composition = info.get("auth_composition_contract")
-    if not isinstance(auth_composition, dict):
-        raise RuntimeError(
-            "Server compatibility error: missing auth_composition_contract; "
-            f"expected {AUTH_COMPOSITION_CONTRACT_SCHEMA} v{AUTH_COMPOSITION_CONTRACT_VERSION}."
-        )
-
-    try:
-        parse_auth_composition_contract(auth_composition)
-    except AuthCompositionContractError as exc:
-        raise RuntimeError(f"Server compatibility error: unsupported auth_composition_contract: {exc}") from exc
 
 
 def _server_supports_query_tasks(info: dict[str, Any]) -> bool:
@@ -1876,14 +1827,6 @@ def _server_supports_update_validation_tasks(info: dict[str, Any]) -> bool:
         and isinstance(task_kinds, list)
         and all(task_kind in task_kinds for task_kind in _WORKFLOW_WORK_TASK_KINDS)
     )
-
-
-def _contract_version_matches(value: Any, expected: int) -> bool:
-    if isinstance(value, int):
-        return value == expected
-    if isinstance(value, str) and value.isdigit():
-        return int(value) == expected
-    return False
 
 
 RECORD_PARALLEL_FAILURE_ORDER_ENV = "DURABLE_WORKFLOW_RECORD_PARALLEL_FAILURE_ORDER"
@@ -2037,6 +1980,8 @@ class Worker:
         self._sticky_cache = StickyWorkflowCache(
             sticky_cache_capacity, sticky_cache_max_bytes, sticky_cache_ttl_seconds,
         )
+        # Registration turns this off if the Server doesn't support it.
+        self._sticky_execution_active = self._sticky_cache.enabled
         if "sticky_execution" in self.capabilities and not self._sticky_cache.enabled:
             raise ValueError("sticky_execution requires a positive sticky_cache_capacity")
         self._cooperative_cancellation_supported = False
@@ -2293,27 +2238,29 @@ class Worker:
             server_capabilities.get("worker_deregistration_fencing")
             if isinstance(server_capabilities, Mapping) else None
         )
-        self._deregistration_fenced = isinstance(deregistration, Mapping) and deregistration.get("supported") is True
-        if isinstance(deregistration, Mapping) and self._deregistration_fenced and (
-            deregistration.get("schema") != "durable-workflow.v2.worker-deregistration.v1"
-            or deregistration.get("endpoint") != "/worker/registrations/{workerId}/deregister"
-            or type(deregistration.get("receipt_retention_seconds")) is not int
-            or deregistration["receipt_retention_seconds"] <= 0
-        ):
-            raise RuntimeError("Server compatibility error: invalid worker_deregistration_fencing contract")
+        self._deregistration_fenced = (
+            isinstance(deregistration, Mapping)
+            and deregistration.get("supported") is True
+            and deregistration.get("schema") == "durable-workflow.v2.worker-deregistration.v1"
+        )
         sticky_support = (
             server_capabilities.get("sticky_execution") if isinstance(server_capabilities, Mapping) else None
         )
-        if self._sticky_cache.enabled and (
-            not isinstance(sticky_support, Mapping) or sticky_support.get("supported") is not True
-        ):
-            raise RuntimeError("sticky execution requires Server's advertised sticky_execution support")
+        self._sticky_execution_active = (
+            self._sticky_cache.enabled
+            and isinstance(sticky_support, Mapping) and sticky_support.get("supported") is True
+        )
+        if self._sticky_cache.enabled and not self._sticky_execution_active:
+            log.warning(
+                "This Server doesn't support sticky execution. The worker runs without its workflow cache "
+                "and loads the full history for each task."
+            )
         # Server #1017: a sticky worker may take only the history after its cached sequence.
         suffix_support = (
             server_capabilities.get("sticky_history_suffix") if isinstance(server_capabilities, Mapping) else None
         )
         self._sticky_history_suffix_supported = (
-            self._sticky_cache.enabled and isinstance(suffix_support, Mapping)
+            self._sticky_execution_active and isinstance(suffix_support, Mapping)
             and suffix_support.get("supported") is True and suffix_support.get("version") == 1
         )
         self._cooperative_cancellation_supported = (
@@ -2489,7 +2436,9 @@ class Worker:
         affinity_manifest: dict[str, dict[str, Any]] = {
             name: dict(entry) for name, entry in PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST.items()
         }
-        if self._sticky_cache.enabled:
+        if self._sticky_cache.enabled and not self._sticky_execution_active:
+            capabilities = [name for name in capabilities if name not in {"sticky_execution", "sticky_history_suffix"}]
+        if self._sticky_execution_active:
             if "sticky_execution" not in capabilities:
                 capabilities.append("sticky_execution")
             affinity_manifest["sticky_execution"] = {
@@ -3027,7 +2976,7 @@ class Worker:
         return history
 
     def _sticky_cache_key(self, task: dict[str, Any]) -> CacheKey | None:
-        if not self._sticky_cache.enabled:
+        if not self._sticky_execution_active:
             return None
         workflow_id, run_id = task.get("workflow_id"), task.get("run_id")
         if not isinstance(workflow_id, str) or not workflow_id or not isinstance(run_id, str) or not run_id:

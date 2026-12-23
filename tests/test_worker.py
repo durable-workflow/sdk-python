@@ -16,13 +16,7 @@ import pytest
 
 import durable_workflow.worker as worker_module
 from durable_workflow import activity, serializer, workflow
-from durable_workflow.auth_composition import (
-    AUTH_COMPOSITION_CONTRACT_SCHEMA,
-    AUTH_COMPOSITION_CONTRACT_VERSION,
-)
 from durable_workflow.client import (
-    CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA,
-    CONTROL_PLANE_REQUEST_CONTRACT_VERSION,
     CONTROL_PLANE_VERSION,
     PROTOCOL_VERSION,
     Client,
@@ -321,37 +315,11 @@ def mock_client() -> AsyncMock:
 def compatible_cluster_info(**overrides: object) -> dict[str, object]:
     info: dict[str, object] = {
         "version": "not-authoritative",
-        "auth_composition_contract": {
-            "schema": AUTH_COMPOSITION_CONTRACT_SCHEMA,
-            "version": AUTH_COMPOSITION_CONTRACT_VERSION,
-            "precedence": {
-                "connection_values": ["flag", "environment", "selected_profile", "default"],
-                "profile_selection": ["flag_env", "DW_ENV", "current_profile", "default_profile"],
-            },
-            "canonical_environment": {
-                "server_url": "DURABLE_WORKFLOW_SERVER_URL",
-                "namespace": "DURABLE_WORKFLOW_NAMESPACE",
-                "auth_token": "DURABLE_WORKFLOW_AUTH_TOKEN",
-                "tls_verify": "DURABLE_WORKFLOW_TLS_VERIFY",
-                "profile": "DW_ENV",
-            },
-            "auth_material": {
-                "token": {"status": "supported", "effective_config_value": "redacted"},
-                "mtls": {"status": "reserved"},
-                "signed_headers": {"status": "reserved"},
-            },
-            "effective_config": {
-                "required_fields": ["server_url", "namespace", "profile", "auth", "tls", "identity"],
-            },
-            "redaction": {
-                "never_echo": ["bearer_tokens", "private_keys", "raw_authorization_headers"],
-            },
-        },
         "control_plane": {
             "version": CONTROL_PLANE_VERSION,
             "request_contract": {
-                "schema": CONTROL_PLANE_REQUEST_CONTRACT_SCHEMA,
-                "version": CONTROL_PLANE_REQUEST_CONTRACT_VERSION,
+                "schema": "durable-workflow.v2.control-plane-request.contract",
+                "version": 1,
                 "operations": {},
             },
         },
@@ -1138,32 +1106,40 @@ class TestWorkerRegistration:
         mock_client.register_worker.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_register_rejects_missing_control_plane_manifest(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(control_plane=None))
+    async def test_register_looks_only_at_the_worker_protocol(self, mock_client: AsyncMock) -> None:
+        info = {"worker_protocol": {"version": PROTOCOL_VERSION}}
+        mock_client.get_cluster_info = AsyncMock(return_value=info)
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="missing control_plane manifest"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
+        await worker._register()
+        mock_client.register_worker.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_register_rejects_unsupported_control_plane_version(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(control_plane={"version": "3", "request_contract": {}})
+    async def test_register_goes_on_without_a_workflow_cache(
+        self, mock_client: AsyncMock, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        worker = Worker(
+            mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[],
+            capabilities=["sticky_execution"], sticky_cache_capacity=10,
         )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="unsupported control_plane.version"):
+        with caplog.at_level("WARNING", logger="durable_workflow.worker"):
             await worker._register()
-        mock_client.register_worker.assert_not_called()
+        assert "doesn't support sticky execution" in caplog.text
+        registration = mock_client.register_worker.await_args.kwargs
+        assert "sticky_execution" not in registration["capabilities"]
+        assert "sticky_execution" not in registration["capability_manifest"] or not (
+            registration["capability_manifest"]["sticky_execution"]["supported"]
+        )
+        assert worker._sticky_cache_key({"workflow_id": "w", "run_id": "r"}) is None
 
     @pytest.mark.asyncio
-    async def test_register_rejects_missing_request_contract(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(control_plane={"version": CONTROL_PLANE_VERSION})
-        )
+    async def test_register_ignores_a_deregistration_that_it_does_not_know(self, mock_client: AsyncMock) -> None:
+        mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(worker_protocol={
+            "version": PROTOCOL_VERSION,
+            "server_capabilities": {"worker_deregistration_fencing": {"supported": True, "schema": "another.v2"}},
+        }))
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="missing control_plane.request_contract"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
+        await worker._register()
+        assert worker._deregistration_fenced is False
 
     @pytest.mark.asyncio
     async def test_register_rejects_worker_protocol_major_mismatch(self, mock_client: AsyncMock) -> None:
@@ -1263,26 +1239,6 @@ class TestWorkerRegistration:
         mock_client.register_worker.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_register_rejects_missing_auth_composition_contract(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(auth_composition_contract=None))
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="missing auth_composition_contract"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_register_rejects_unsupported_auth_composition_contract(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(
-                auth_composition_contract={"schema": AUTH_COMPOSITION_CONTRACT_SCHEMA, "version": 2}
-            )
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="unsupported auth_composition_contract"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_register_fails_closed_when_cluster_info_fails(self, mock_client: AsyncMock) -> None:
         mock_client.get_cluster_info = AsyncMock(side_effect=RuntimeError("network down"))
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
@@ -1346,13 +1302,6 @@ class TestStickyWorkerRegistration:
         assert "sticky_history_suffix" not in registration["capability_manifest"]
         assert worker._sticky_history_suffix_supported is False
         await worker.stop()
-
-    @pytest.mark.asyncio
-    async def test_enabled_cache_requires_server_support(self, mock_client: AsyncMock) -> None:
-        worker = Worker(mock_client, task_queue="q", sticky_cache_capacity=2)
-        with pytest.raises(RuntimeError, match="advertised sticky_execution support"):
-            await worker._register()
-        mock_client.register_worker.assert_not_awaited()
 
     def test_manual_capability_cannot_advertise_disabled_cache(self, mock_client: AsyncMock) -> None:
         with pytest.raises(ValueError, match="positive sticky_cache_capacity"):

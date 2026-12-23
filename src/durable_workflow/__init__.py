@@ -11,14 +11,6 @@ from ._activity_checkpoint import ActivityHeartbeatCheckpoint
 from ._continue_as_new import ContinueAsNewTargetBuild
 from ._payload_protection import PayloadProtection
 from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo
-from .auth_composition import (
-    AUTH_COMPOSITION_CONTRACT_SCHEMA,
-    AUTH_COMPOSITION_CONTRACT_VERSION,
-    AUTH_COMPOSITION_REQUIRED_EFFECTIVE_CONFIG_FIELDS,
-    AuthCompositionContract,
-    AuthCompositionContractError,
-    parse_auth_composition_contract,
-)
 from .cancellation import (
     CancellationContext,
     CancellationLineage,
@@ -351,11 +343,6 @@ __all__ = [
     "NEXUS_CALLER_SDK_LANGUAGE",
     "NEXUS_OPERATION_RESULT_SCHEMA",
     "NEXUS_OPERATION_RESULT_VERSION",
-    "AUTH_COMPOSITION_CONTRACT_SCHEMA",
-    "AUTH_COMPOSITION_CONTRACT_VERSION",
-    "AUTH_COMPOSITION_REQUIRED_EFFECTIVE_CONFIG_FIELDS",
-    "AuthCompositionContract",
-    "AuthCompositionContractError",
     "NonRetryableError",
     "TypedValueError",
     "ReplayOutcome",
@@ -426,7 +413,6 @@ __all__ = [
     "WorkflowStreamItem",
     "WorkflowStreamPage",
     "activity",
-    "parse_auth_composition_contract",
     "sync",
     "testing",
     "workflow",
