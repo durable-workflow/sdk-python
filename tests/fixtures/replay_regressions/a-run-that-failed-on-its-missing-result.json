@@ -1,0 +1,244 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "a-run-that-failed-on-its-missing-result",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from Server 3.75.0, written by SDK 2.62.0. The workflow used the step that ctx.schedule_activity() returned as if it were the result, because `yield` is missing, so the run failed with a TypeError. Later versions fail the workflow task instead, but this run still replays.",
+  "workflow": {
+    "type": "tests.replay.step-used-as-result",
+    "input": [
+      "A-17"
+    ],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "id": "01MAGTG9G4W1HTH1RDFN32Z58C",
+      "recorded_at": "2026-12-23T06:48:01.283000Z",
+      "payload": {
+        "workflow_instance_id": "step-used-as-result",
+        "workflow_run_id": "01MAGTG9G3ZGXYMC9XP1W6X9K3",
+        "workflow_type": "tests.replay.step-used-as-result",
+        "workflow_class": "tests.replay.step-used-as-result",
+        "workflow_command_id": "01MAGTG9G3ZGXYMC9XP1W6X9K4",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAGTG9G3ZGXYMC9XP1W6X9K4",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAGTG9G3ZGXYMC9XP1W6X9K3",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCghBLTE3AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:f2f2342598905139b8331ff715ade149be3214a747d0d95e0d2aeb5cea7b6358",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-23T06:48:01.283000Z",
+          "applied_at": "2026-12-23T06:48:01.283000Z"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "id": "01MAGTG9G4W1HTH1RDFN32Z58D",
+      "recorded_at": "2026-12-23T06:48:01.284000Z",
+      "payload": {
+        "workflow_instance_id": "step-used-as-result",
+        "workflow_run_id": "01MAGTG9G3ZGXYMC9XP1W6X9K3",
+        "workflow_type": "tests.replay.step-used-as-result",
+        "workflow_class": "tests.replay.step-used-as-result",
+        "workflow_command_id": "01MAGTG9G3ZGXYMC9XP1W6X9K4",
+        "workflow_definition_fingerprint": "sha256:ade8b316a1a905e645e7a5daa89244058e38f0627a0ecd95097811356b2c89b9",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [
+          "state"
+        ],
+        "declared_query_contracts": [
+          {
+            "name": "state",
+            "parameters": []
+          }
+        ],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:tests.replay.step-used-as-result",
+        "command": {
+          "id": "01MAGTG9G3ZGXYMC9XP1W6X9K4",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAGTG9G3ZGXYMC9XP1W6X9K3",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCghBLTE3AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:f2f2342598905139b8331ff715ade149be3214a747d0d95e0d2aeb5cea7b6358",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-23T06:48:01.283000Z",
+          "applied_at": "2026-12-23T06:48:01.283000Z"
+        }
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "TimerScheduled",
+      "id": "01MAGTG9H1CRV99WGJRFRW9BJ2",
+      "recorded_at": "2026-12-23T06:48:01.313000Z",
+      "payload": {
+        "timer_id": "01MAGTG9H1CRV99WGJRFRW9BJ1",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-23T06:48:02.313000Z",
+        "task": {
+          "id": "01MAGTG9G4W1HTH1RDFN32Z58E",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "step-as-result",
+          "connection": "sqlite",
+          "available_at": "2026-12-23T06:48:01.284000Z",
+          "leased_at": "2026-12-23T06:48:01.294000Z",
+          "lease_expires_at": "2026-12-23T06:49:01.294000Z",
+          "last_dispatch_attempt_at": "2026-12-23T06:48:01.284000Z",
+          "last_dispatched_at": "2026-12-23T06:48:01.284000Z",
+          "lease_owner": "py-worker-e254090f"
+        }
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "TimerFired",
+      "id": "01MAGTGAND5V5ZT1XFJCPJPDHD",
+      "recorded_at": "2026-12-23T06:48:02.476000Z",
+      "payload": {
+        "timer_id": "01MAGTG9H1CRV99WGJRFRW9BJ1",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-23T06:48:02.313000Z",
+        "fired_at": "2026-12-23T06:48:02.476Z",
+        "task": {
+          "id": "01MAGTG9H1CRV99WGJRFRW9BJ3",
+          "type": "timer",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "step-as-result",
+          "connection": "sqlite",
+          "available_at": "2026-12-23T06:48:02.313000Z",
+          "leased_at": "2026-12-23T06:48:02.476000Z",
+          "lease_expires_at": "2026-12-23T06:49:02.476000Z",
+          "last_dispatch_attempt_at": "2026-12-23T06:48:01.313000Z",
+          "last_dispatched_at": "2026-12-23T06:48:01.313000Z",
+          "lease_owner": "01MAGTG9H1CRV99WGJRFRW9BJ3"
+        }
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "WorkflowFailed",
+      "id": "01MAGTGAP0Z2VNZ88A0Z2M1YHY",
+      "recorded_at": "2026-12-23T06:48:02.496000Z",
+      "payload": {
+        "failure_id": "01MAGTGAP0Z2VNZ88A0Z2M1YHX",
+        "source_kind": "workflow_run",
+        "source_id": "01MAGTG9G3ZGXYMC9XP1W6X9K3",
+        "failure_category": "application",
+        "non_retryable": false,
+        "exception_type": "TypeError",
+        "exception_class": "builtins.TypeError",
+        "message": "'ScheduleActivity' object is not subscriptable",
+        "exception": {
+          "class": "builtins.TypeError",
+          "type": "TypeError",
+          "message": "'ScheduleActivity' object is not subscriptable",
+          "code": 0,
+          "file": "",
+          "line": 0,
+          "trace": [],
+          "properties": []
+        },
+        "task": {
+          "id": "01MAGTGAND5V5ZT1XFJCPJPDHE",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "step-as-result",
+          "connection": "sqlite",
+          "available_at": "2026-12-23T06:48:02.477000Z",
+          "leased_at": "2026-12-23T06:48:02.481000Z",
+          "lease_expires_at": "2026-12-23T06:49:02.481000Z",
+          "last_dispatch_attempt_at": "2026-12-23T06:48:02.477000Z",
+          "last_dispatched_at": "2026-12-23T06:48:02.477000Z",
+          "lease_owner": "py-worker-e254090f"
+        },
+        "command": {
+          "type": "fail_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "fail_workflow",
+    "message": "'ScheduleActivity' object is not subscriptable",
+    "exception_type": "TypeError",
+    "exception_class": "builtins.TypeError"
+  }
+}

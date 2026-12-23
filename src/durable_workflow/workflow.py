@@ -3066,6 +3066,8 @@ class WorkflowContext:
         # The steps created before `run` returned its generator. A `run` without
         # `yield` returns its result instead, so none of them was yielded.
         self._entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None
+        # The latest step of each class, for an error that names the class.
+        self._latest_steps: dict[str, _unyielded.StepOrigin] = {}
 
     @property
     def workflow_id(self) -> str:
@@ -8915,11 +8917,11 @@ def _replay_state(
     finished = reconstruction_only or has_terminal_history
     entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
 
-    def _refuse_entry_steps(result: Any) -> None:
+    def _refuse_entry_steps(result: Any, raised: Exception | None = None) -> None:
         """Fail the task when a `run` without `yield` created a step that it doesn't return as its end."""
         for command, origin in entry_steps or ():
             if not (command is result and isinstance(result, ContinueAsNew)):
-                raise origin.error()
+                raise origin.error(raised=raised)
 
     # Binding happens outside the application-error path. A TypeError raised
     # by a successfully bound body is still an actual workflow failure.
@@ -8941,7 +8943,7 @@ def _replay_state(
     except WorkflowCancelled as exc:
         return _state([_fail_workflow_from_exception(exc)])
     except Exception as exc:
-        _refuse_entry_steps(None)  # the workflow's code can stumble over the missing result
+        _refuse_entry_steps(None, exc)
         return _state([_fail_workflow_from_exception(exc)])
     if not hasattr(gen, "__next__"):
         _refuse_entry_steps(gen)
@@ -8968,14 +8970,16 @@ def _replay_state(
         _refuse_unyielded_steps(None)
         return command
 
-    def _refuse_unyielded_steps(value: Any) -> None:
+    def _refuse_unyielded_steps(value: Any, raised: Exception | None = None) -> None:
         """Fail the task when a step was dropped, or stands where a plain value belongs."""
         nonlocal refused_step
         if not ctx._beyond_history:
             return
         origin = ctx._unyielded_steps[0] if ctx._unyielded_steps else _unyielded.step_origin(value)
+        if origin is None and raised is not None:
+            origin = _unyielded.used_as_result(raised, ctx._latest_steps)
         if origin is not None:
-            refused_step = origin.error()
+            refused_step = origin.error(raised=raised)
             raise refused_step
 
     _set_replaying(True)
@@ -11764,7 +11768,7 @@ def _replay_state(
     except Exception as exc:
         if exc is refused_step:
             raise
-        _refuse_unyielded_steps(None)  # the workflow's code can stumble over the missing result
+        _refuse_unyielded_steps(None, exc)
         return _state(pending + [_fail_workflow_from_exception(exc)])
     finally:
         _ACTIVE_WORKFLOW_REPLAY.reset(replay_token)

@@ -859,6 +859,17 @@ class NoYield:
         return f"order {order} done"
 
 
+@workflow.defn(name="tests.replay.step-used-as-result")
+class StepUsedAsResult:
+    """`yield` is missing, so `receipt` is the step and not its result."""
+
+    def run(self, ctx: WorkflowContext, order: str):  # type: ignore[no-untyped-def]
+        yield ctx.sleep(1)
+        receipt = ctx.schedule_activity("charge", [order])
+        return receipt["id"]
+
+
+WORKFLOW_TYPES["tests.replay.step-used-as-result"] = StepUsedAsResult
 WORKFLOW_TYPES["tests.replay.changed-side-effect-value"] = ChangedSideEffectValue
 WORKFLOW_TYPES["tests.replay.no-yield"] = NoYield
 WORKFLOW_TYPES["tests.replay.approval-between-steps"] = ApprovalBetweenSteps
