@@ -531,6 +531,29 @@ class Worker:
 
         self.assertFalse(self._replay_guard_matches())
 
+    def test_only_the_text_of_the_codec_error_is_exempt_in_the_serializer(self) -> None:
+        name = "src/durable_workflow/serializer.py"
+        policy = json.loads((Path(__file__).parents[2] / "regression-corpus-policy.json").read_text())
+        (guard,) = (guard for guard in policy["categories"]["codec"]["guards"] if guard["glob"] == name)
+        before = (
+            'CODECS = ("avro",)\n\n\n'
+            "def _validate_payload_codec(codec):\n    if codec not in CODECS:\n"
+            "        raise _unsupported_payload_codec(codec)\n\n\n"
+            'def _unsupported_payload_codec(codec):\n    return ValueError("old text")\n'
+        )
+        (self.root / name).write_text(before, encoding="utf-8")
+        self._git("add", name)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "serializer")
+        text = before.replace("old text", "new text")
+        for source, related in (
+            (text, False),
+            (text.replace('("avro",)', '("avro", "json")'), True),
+            (text.replace("not in", "in"), True),
+            (text.replace("raise _unsupported_payload_codec(codec)", "return"), True),
+        ):
+            (self.root / name).write_text(source, encoding="utf-8")
+            self.assertEqual(VALIDATOR._guard_matches(self.root, "HEAD", {name}, guard), related, source)
+
     def test_docstring_only_edit_inside_replay_symbol_is_neutral(self) -> None:
         source = self.root / "src/durable_workflow/worker.py"
         source.write_text(

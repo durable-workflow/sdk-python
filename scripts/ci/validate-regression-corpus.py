@@ -17,6 +17,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1299,8 +1300,19 @@ def _strip_python_docstrings(tree: ast.AST) -> None:
             del node.body[0]
 
 
-def _python_change_is_semantically_neutral(base_source: str, current_source: str) -> bool:
-    """Compare Python syntax while excluding actual docstrings and source trivia."""
+def _strip_python_functions(tree: ast.AST, names: AbstractSet[str]) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.ClassDef):
+            node.body = [
+                part for part in node.body
+                if not (isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef) and part.name in names)
+            ]
+
+
+def _python_change_is_semantically_neutral(
+    base_source: str, current_source: str, ignored_functions: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Compare Python syntax without docstrings, source trivia and the ignored functions."""
 
     try:
         base_tree = ast.parse(base_source)
@@ -1310,6 +1322,8 @@ def _python_change_is_semantically_neutral(base_source: str, current_source: str
 
     _strip_python_docstrings(base_tree)
     _strip_python_docstrings(current_tree)
+    _strip_python_functions(base_tree, ignored_functions)
+    _strip_python_functions(current_tree, ignored_functions)
     return ast.dump(base_tree, include_attributes=False) == ast.dump(
         current_tree,
         include_attributes=False,
@@ -1320,6 +1334,7 @@ def _python_file_change_is_semantically_neutral(
     root: Path,
     base_ref: str,
     path: str,
+    ignored_functions: AbstractSet[str] = frozenset(),
 ) -> bool:
     if not path.endswith(".py"):
         return False
@@ -1333,7 +1348,7 @@ def _python_file_change_is_semantically_neutral(
         current_source = current_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    return _python_change_is_semantically_neutral(base_source, current_source)
+    return _python_change_is_semantically_neutral(base_source, current_source, ignored_functions)
 
 
 def _changed_content(
@@ -1410,14 +1425,15 @@ def _guard_matches(
 ) -> bool:
     guard = _object(raw_guard, "guard")
     matching = sorted(path for path in changed if _matches(path, _string(guard["glob"], "guard.glob")))
-    matching = [path for path in matching if not _python_file_change_is_semantically_neutral(root, base_ref, path)]
+    ignored_python_symbols = set(
+        _unique_strings(guard["ignored_python_symbols"], "guard.ignored_python_symbols")
+    ) if guard.get("ignored_python_symbols") is not None else set()
+    matching = [path for path in matching if not _python_file_change_is_semantically_neutral(
+        root, base_ref, path, ignored_python_symbols)]
     if not matching:
         return False
     patterns = guard.get("content_patterns")
     python_symbols = guard.get("python_symbols")
-    ignored_python_symbols = set(
-        _unique_strings(guard["ignored_python_symbols"], "guard.ignored_python_symbols")
-    ) if guard.get("ignored_python_symbols") is not None else set()
     if patterns is None and python_symbols is None and not ignored_python_symbols:
         return True
     untracked = set(_run(["git", "ls-files", "--others", "--exclude-standard"], root).splitlines())
