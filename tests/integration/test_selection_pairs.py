@@ -4,8 +4,7 @@ A two-member selection may race a timer against a child workflow, a group of
 children or a condition wait, in or out of a cancellation scope, when the
 Server lists the pair in ``server_capabilities.selection_member_pairs``. The
 SDK leaves the pair check to the Server. Set ``DURABLE_WORKFLOW_SERVER_URL``
-to such a Server. The receipt-ordered cases also need
-``DW_ORDERED_CONDITION_WAIT_AUTHORING=1`` on the Server. Set
+to such a Server. Set
 ``DURABLE_WORKFLOW_SCOPE_HISTORY_DIR`` to keep each finished run's history
 for the replay corpus.
 """
@@ -57,10 +56,8 @@ def members(ctx: workflow.WorkflowContext, case: str, ready: Any) -> dict[str, A
         return {"delay": ctx.start_timer(1), "children": [child(8), child(8)]}
     if pair == "condition-beats-timer":
         return {"ready": ctx.wait_condition(ready, key="ready"), "delay": ctx.start_timer(3600)}
-    if pair == "timer-beats-condition":
-        return {"delay": ctx.start_timer(1), "ready": ctx.wait_condition(ready, key="ready")}
-    # ordered-*: a timed condition wait reads its inputs in receipt order.
-    return {"delay": ctx.start_timer(2), "ready": ctx.wait_condition(ready, key="ready", timeout=3600)}
+    assert pair == "timer-beats-condition"
+    return {"delay": ctx.start_timer(1), "ready": ctx.wait_condition(ready, key="ready")}
 
 
 @workflow.defn(name=PAIRS)
@@ -107,8 +104,6 @@ class SelectionPairsWorkflow:
             outcome["scope"] = yield from ctx.cancellation_scope(body)
             return outcome
         first = yield from race()
-        if case.startswith("ordered-"):
-            return outcome
         (loser,) = first.remaining().values()
         if first.key == "delay":
             # A losing child, group or condition keeps running.
@@ -173,20 +168,7 @@ async def run_case(
         try:
             handle = await client.start_workflow(workflow_type=PAIRS, workflow_id=queue, task_queue=queue,
                                                  input=[case])
-            if case.startswith("ordered-"):
-                opened = await until(handle, "ConditionWaitOpened")
-                assert payloads(opened, "ConditionWaitOpened")[0]["condition_wait_input_order"] == (
-                    "durable_receipt_order"
-                )
-                # Hold the run with no worker, so the signal and the timer
-                # fire both reach the next task.
-                await stop_worker(worker, running)
-                await handle.signal("ready" if case == "ordered-condition-wins" else "nudge")
-                await until(handle, "SelectionCandidateReady")
-                worker = pairs_worker(client, queue, "replacement")
-                running = await start_worker(worker)
-                claims = worker.histories
-            elif case.endswith("condition-beats-timer"):
+            if case.endswith("condition-beats-timer"):
                 await until(handle, "ConditionWaitOpened")
                 await handle.signal("ready")
             elif case == "timer-beats-condition":
@@ -216,7 +198,9 @@ def finish(case: str, handle: Any, history: list[dict[str, Any]], claimed: list[
     # A winning child, group or condition cancels the losing timer in the
     # task that completes the run.
     cancels = ["CancelDurableOperation"] if case.endswith("-beats-timer") and not case.startswith("scoped-") else []
-    assert [type(command).__name__ for command in replayed.commands] == [*cancels, "CompleteWorkflow"]
+    # The task that finds a condition true says so first, then goes on.
+    ended = ["_ResolveConditionWait"] if case in {"condition-beats-timer", "timer-beats-condition"} else []
+    assert [type(command).__name__ for command in replayed.commands] == [*ended, *cancels, "CompleteWorkflow"]
     assert replayed.commands[-1].result == result
     keep(f"selection-pair-{case}", claimed, workflow_id=handle.workflow_id, run_id=handle.run_id, input=[case],
          public_history=history, result=result)
@@ -258,30 +242,6 @@ async def test_a_timer_can_win_while_its_child_group_or_condition_keeps_running(
         index for index, kind in enumerate(kinds)
         if kind in {"ChildRunCompleted", "ConditionWaitSatisfied"}
     )
-    finish(case, handle, history, claimed, result)
-
-
-@pytest.mark.parametrize("case", ["ordered-condition-wins", "ordered-timer-wins"])
-async def test_a_receipt_ordered_condition_decides_before_a_racing_timer(
-    server_url: str, server_token: str, case: str,
-) -> None:
-    handle, history, claimed, result = await run_case(server_url, server_token, case)
-    kinds = kinds_of(history)
-    (candidate,) = payloads(history, "SelectionCandidateReady")
-    assert candidate["operation_kind"] == "timer"
-    assert candidate["resolution_event_type"] == "TimerFired"
-    # The signal was received before the timer fired; the condition decides first.
-    assert kinds.index("SignalReceived") < kinds.index("TimerFired") < kinds.index("SelectionCandidateReady")
-    assert kinds.index("SelectionCandidateReady") < kinds.index("SelectionResolved")
-    winner = winner_of(history)
-    if case == "ordered-condition-wins":
-        assert winner["operation_kind"] == "condition"
-        assert winner["resolution_event_type"] == "ConditionWaitSatisfied"
-        assert result["winner"] == "ready" and result["value"] is True
-    else:
-        assert winner["operation_kind"] == "timer"
-        assert winner["resolution_event_type"] == "TimerFired"
-        assert result["winner"] == "delay"
     finish(case, handle, history, claimed, result)
 
 

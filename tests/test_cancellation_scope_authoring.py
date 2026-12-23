@@ -186,13 +186,11 @@ def test_invalid_opening_tree_refuses_before_application_factory(change: dict[st
 
 
 @pytest.mark.parametrize("mutation", [
-    "namespace", "id", "order", "missing_start", "duplicate_scope", "duplicate_sequence",
+    "id", "order", "missing_start", "duplicate_scope", "duplicate_sequence",
 ])
 def test_invalid_canonical_history_cannot_supply_a_scope(mutation: str) -> None:
     history = [started(), opening()]
-    if mutation == "namespace":
-        history[1]["namespace"] = "foreign"
-    elif mutation == "id":
+    if mutation == "id":
         history[1]["id"] = history[0]["id"]
     elif mutation == "order":
         history.reverse()

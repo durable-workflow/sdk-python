@@ -16,6 +16,8 @@ for Server 3.77.0. It is the only place that knows about these differences:
 - The handler of a message that arrived during a race waited with the race's
   condition, and every later one behind it. If another member won, they all
   ran only when a later condition of the workflow ended.
+- The end of a race didn't end the wait of a condition that lost. A cancellation
+  reached the workflow at that member, where it now waits anew.
 - A message of a message stream has no ``SignalApplied``. The run's own
   ``MessageCursorAdvanced`` shows that a worker had it.
 - The time at which a condition became true is in
@@ -124,6 +126,13 @@ class EarlierHistory:
     def open_sequence(self, wait_id: str, sequence: int) -> int:
         """The sequence by which the Server knows an open wait."""
         return self._newest.get(wait_id, sequence)
+
+    def cancelled_at_member(self, base_sequence: int) -> bool:
+        """Whether a cancellation reached the workflow while it awaited this member of a finished race."""
+        return any(
+            _payload(event).get("call_kind") == "selection_handle"
+            and _payload(event).get("operation_sequence") == base_sequence for event in self.events
+        )
 
     # -- Conditions that recorded nothing -----------------------------------
 

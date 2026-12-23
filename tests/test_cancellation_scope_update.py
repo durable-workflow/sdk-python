@@ -17,7 +17,7 @@ from durable_workflow import CancellationScopeNotSupported, serializer, workflow
 from durable_workflow._cancellation_scope import update_scope_requests, waited_scope
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
-from durable_workflow.worker import Worker, _query_history_events
+from durable_workflow.worker import Worker
 from durable_workflow.workflow import CompleteUpdate, FailUpdate, RequestScopeCancellation
 from tests.applied_messages import applied
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
@@ -313,14 +313,3 @@ async def test_the_worker_sends_only_fail_update_for_a_failed_update() -> None:
     await worker._run_workflow_task(update_task(history, FAILED))
     commands = client.complete_workflow_task.call_args.kwargs["commands"]
     assert [command["type"] for command in commands] == ["fail_update"]
-
-
-def test_query_task_history_takes_the_worker_namespace_for_scope_replay() -> None:
-    # Native's query and update-validation task history carries no namespace.
-    bare = [{key: value for key, value in event.items() if key != "namespace"} for event in claim()]
-    filled = _query_history_events(bare, None, default_codec="avro", namespace="default")
-    assert [event["namespace"] for event in filled] == ["default"] * len(bare)
-    assert [{key: value for key, value in event.items() if key != "namespace"} for event in filled] == bare
-    # A history without scopes is left as it was.
-    unscoped = [event for event in bare if event["event_type"] != "CancellationScopeOpened"]
-    assert _query_history_events(unscoped, None, default_codec="avro", namespace="default") == unscoped

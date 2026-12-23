@@ -195,6 +195,39 @@ class Cleanup(Recorded):
             raise
 
 
+@workflow.defn(name="recorded.loser")
+class Loser(Recorded):
+    """A cancellation of the run or of a scope, while the workflow awaits the condition that lost a race."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool, itself: bool, seconds: int):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            won = yield ctx.select({
+                "timer": ctx.start_timer(1),
+                "enough": ctx.wait_condition(lambda: len(self.items) >= 1, key="enough"),
+            })
+            self.mark(ctx, won.key)
+            if itself:
+                yield scope.cancel("the race is over")
+            for _ in range(2):
+                try:
+                    self.mark(ctx, (yield won.handles["enough"]))
+                except CancellationScopeCancelled:
+                    self.mark(ctx, "scope cancelled")
+
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except WorkflowCancelled:
+            self.mark(ctx, "cancelled")
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(seconds)
+                self.mark(ctx, "cleaned up")
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+        return (yield from self.finish(ctx, seconds))
+
+
 @workflow.defn(name="recorded.stream")
 class Stream(Recorded):
     def run(self, ctx: WorkflowContext, seconds: float, again: bool):  # type: ignore[no-untyped-def]
@@ -210,4 +243,6 @@ class Stream(Recorded):
         return (yield from self.finish(ctx))
 
 
-WORKFLOWS = [Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Stream]
+WORKFLOWS = [
+    Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Stream,
+]

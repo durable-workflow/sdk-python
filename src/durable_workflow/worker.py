@@ -1296,7 +1296,6 @@ def _query_history_events(
     history_export: Any,
     *,
     default_codec: str | None,
-    namespace: Any = None,
 ) -> Any:
     events = history if isinstance(history, list) else []
 
@@ -1305,22 +1304,7 @@ def _query_history_events(
         if isinstance(export_events, list) and len(export_events) > len(events):
             events = export_events
 
-    events = _query_history_with_export_signal_arguments(
-        events,
-        history_export,
-        default_codec=default_codec,
-    )
-    # Native's query and update-validation task history omits each event's
-    # namespace, which scope replay checks. The task was claimed in the
-    # worker's namespace, so its events belong to it (sdk-python#548).
-    if isinstance(namespace, str) and namespace and isinstance(events, list) and any(
-        isinstance(event, Mapping) and event.get("event_type") == "CancellationScopeOpened" for event in events
-    ):
-        events = [
-            {**event, "namespace": namespace} if isinstance(event, Mapping) and "namespace" not in event else event
-            for event in events
-        ]
-    return events
+    return _query_history_with_export_signal_arguments(events, history_export, default_codec=default_codec)
 
 
 def _callable_fingerprint_payload(value: object) -> str:
@@ -5058,7 +5042,6 @@ class Worker:
             tracked_turns = self._observation_turns(task, query_task_id, attempt)
             history = task["history_events"] if tracked_turns is not None else _query_history_events(
                 task.get("history_events", []), task.get("history_export"), default_codec=codec,
-                namespace=getattr(client, "namespace", None),
             )
             payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
@@ -5871,7 +5854,6 @@ class Worker:
             tracked_turns = self._observation_turns(task, task_id, attempt)
             history = task["history_events"] if tracked_turns is not None else _query_history_events(
                 task.get("history_events", []), task.get("history_export"), default_codec=codec,
-                namespace=getattr(self.client, "namespace", None),
             )
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),

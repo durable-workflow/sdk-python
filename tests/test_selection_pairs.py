@@ -23,7 +23,7 @@ from tests.integration.test_selection_pairs import PAIRS, SelectionPairsWorkflow
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
 CASES = (
     "child-beats-timer", "group-beats-timer", "condition-beats-timer", "timer-beats-child", "timer-beats-group",
-    "timer-beats-condition", "ordered-condition-wins", "ordered-timer-wins", "scoped-child-beats-timer",
+    "timer-beats-condition", "scoped-child-beats-timer",
     "scoped-timer-beats-child", "scoped-timer-beats-group", "scoped-timer-beats-condition",
 )
 
@@ -103,7 +103,7 @@ def test_native_3_67_selection_pair_exports_replay_to_their_recorded_result(case
     expected = value["expected"]["command_sequence"][-1]["result"]
     assert outcome.commands[-1] == workflow.CompleteWorkflow(result=expected)
     winner = {"child-beats-timer": "child", "group-beats-timer": "children", "condition-beats-timer": "ready",
-              "ordered-condition-wins": "ready", "scoped-child-beats-timer": "child"}.get(case, "delay")
+              "scoped-child-beats-timer": "child"}.get(case, "delay")
     assert expected["winner"] == winner
     if case.startswith("scoped-"):
         assert expected["scope"] == "cancelled at handle"

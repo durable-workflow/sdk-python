@@ -56,7 +56,6 @@ class CancellationScopeHistory:
         scopes: dict[str, int] = {}
         event_ids: set[str] = set()
         last_history_sequence = last_opening = 0
-        namespace: str | None = None
         has_scopes = any(event.get("event_type", event.get("type")) == "CancellationScopeOpened" for event in history)
         if has_scopes:
             kinds = [event.get("event_type", event.get("type")) for event in history[:2]]
@@ -67,20 +66,14 @@ class CancellationScopeHistory:
             payload = event.get("payload")
             if has_scopes:
                 event_id, event_sequence = event.get("id"), event.get("sequence")
-                incoming_namespace = event.get("namespace")
                 if (
                     not scope_identity(event_id) or event_id in event_ids
                     or type(event_sequence) is not int or event_sequence <= last_history_sequence
-                    or not scope_identity(incoming_namespace)
-                    or (namespace is not None and namespace != incoming_namespace)
                     or not isinstance(payload, dict) or not isinstance(kind, str) or not kind
                 ):
-                    raise ValueError(
-                        "invalid_cancellation_scope_history: changed canonical identity, order or namespace",
-                    )
+                    raise ValueError("invalid_cancellation_scope_history: changed canonical identity or order")
                 event_ids.add(event_id)
                 last_history_sequence = event_sequence
-                namespace = incoming_namespace
             if not isinstance(payload, dict):
                 payload = {}
             sequence = payload.get("sequence")

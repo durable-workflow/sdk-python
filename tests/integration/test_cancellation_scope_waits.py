@@ -256,19 +256,6 @@ def assert_late_signal_buffered(history: list[dict[str, Any]], scope_id: str) ->
     assert after and after[-1]["condition_wait_id"] in satisfied
 
 
-def claim_commands(history: list[dict[str, Any]]) -> list[str]:
-    """The commands the run's last claim sent.
-
-    Under receipt-ordered authoring (``DW_ORDERED_CONDITION_WAIT_AUTHORING=1``)
-    the root ``after`` wait is ordered, and the last claim decides it before
-    it completes the run (sdk-python#583).
-    """
-    ordered = any(payload.get("condition_key") == "after"
-                  and payload.get("condition_wait_input_order") == "durable_receipt_order"
-                  for payload in payloads(history, "ConditionWaitOpened"))
-    return ["_ResolveConditionWait", "CompleteWorkflow"] if ordered else ["CompleteWorkflow"]
-
-
 def replay_claim(worker: HoldingWorker, handle: Any, case: str) -> Any:
     claimed = worker.histories[handle.workflow_id]
     return Replayer(workflows=[ScopeWaitsWorkflow]).replay(
@@ -296,7 +283,7 @@ async def test_a_cancelled_scope_cancels_its_open_condition_wait_and_fences_its_
     delivered = payloads(history, "CancellationScopeDelivered")[0]
     assert delivered["call_kind"] == {"direct": "condition", "handle": "selection_handle", "timer": "timer"}[case]
     replayed = replay_claim(worker, handle, case)
-    assert [type(command).__name__ for command in replayed.commands] == claim_commands(history)
+    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
     assert replayed.commands[-1].result == result
     keep(f"scope-wait-{case}", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=[case], public_history=history, result=result)
@@ -322,7 +309,7 @@ async def test_cancelling_a_scope_reaches_a_condition_wait_in_its_inner_scope(
     assert cancelled[0]["condition_wait_id"] == descendant["wait_members"][0]["wait_id"]
     assert_late_signal_buffered(history, inner)
     replayed = replay_claim(worker, handle, "nested")
-    assert [type(command).__name__ for command in replayed.commands] == claim_commands(history)
+    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
     assert replayed.commands[-1].result == result
     keep("scope-wait-nested", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=["nested"], public_history=history, result=result)
@@ -367,7 +354,7 @@ async def test_a_signal_received_before_the_fence_is_applied_by_a_later_task(
     assert not scoped & {payload["condition_wait_id"] for payload in payloads(history, "ConditionWaitSatisfied")}
     assert "SignalApplied" in kinds or "MessageCursorAdvanced" in kinds
     replayed = replay_claim(worker, handle, "kept")
-    assert [type(command).__name__ for command in replayed.commands] == claim_commands(history)
+    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
     assert replayed.commands[-1].result == result
     keep("scope-wait-kept", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=["kept"], public_history=history, result=result)

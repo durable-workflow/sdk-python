@@ -4215,6 +4215,10 @@ class Replayer:
             portable_arguments = payloads["arguments"]["data"]
         else:
             events = _history_events_from_export(history)
+            exported_run = history.get("workflow") if isinstance(history, Mapping) else None
+            if isinstance(exported_run, Mapping):
+                workflow_id = workflow_id or exported_run.get("instance_id")
+                run_id = run_id or exported_run.get("run_id") or ""
         selected_workflow_type = workflow_type or _workflow_type_from_history(events)
         workflow_cls = self._workflow_cls(selected_workflow_type)
         if start_input is not None:
@@ -9188,7 +9192,7 @@ def _replay_state(
         """
         if (authored_selection_handles.get(id(handle)) is not handle
                 or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members
-                or _scope_cancelled_member(handle) is not None):
+                or earlier.cancelled_at_member(handle.base_sequence)):
             return None
         shape = None
         leaves = [handle.operation]

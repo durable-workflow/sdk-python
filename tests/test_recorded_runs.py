@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import serializer
+from durable_workflow import Replayer, serializer
 from durable_workflow.workflow import (
     CompleteWorkflow,
     FailWorkflow,
@@ -65,3 +65,13 @@ def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
     for task in run["tasks"]:
         expected = [{key: value for key, value in command.items() if key != "queue"} for command in task["commands"]]
         assert sent(cold(run, task["events"], task["started_at"])) == expected, task["events"]
+
+
+def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:
+    run = recorded("scope")
+    history = [{name: value for name, value in event.items() if name != "namespace"} for event in run["history"]]
+    export = {"workflow": {"instance_id": run["workflow_id"], "run_id": run["run_id"]}, "history_events": history}
+    outcome = Replayer(workflows=WORKFLOWS).replay(
+        export, run["arguments"], workflow_type=run["workflow"], cancellation_scopes=True,
+    )
+    assert outcome.commands == cold(run, len(run["history"])).commands
