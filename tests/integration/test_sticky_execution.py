@@ -65,13 +65,12 @@ async def stop_worker(worker: Worker, runner: asyncio.Task[None]) -> None:
 
 
 async def assert_warm_suffix_replay(handle: Any, worker: Worker, load: AsyncMock, pages: AsyncMock,
-                                    before: int, retained: tuple[list[dict[str, Any]], str | None, int]) -> None:
-    assert len(retained[0]) >= 1000
-    assert (retained[1], retained[2]) == (None, 0)
+                                    before: int, retained: list[dict[str, Any]]) -> None:
+    assert len(retained) >= 1000
     await handle.signal("advance", [3])
     assert await handle.result(timeout=60) == {"total": 359400, "stage": 3}
     last_task = load.await_args.args[0]
-    assert last_task["history_after_sequence"] == retained[0][-1]["sequence"]
+    assert last_task["history_after_sequence"] == retained[-1]["sequence"]
     assert len(last_task["history_events"]) < 100
     # No retained page is fetched again and the warm task never restarts from the first page.
     assert pages.await_count == before, [call.kwargs for call in pages.await_args_list[before:]]
