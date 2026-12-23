@@ -29,6 +29,41 @@ Run the cleanup in `ctx.cancellation_shield()`, and raise the error again. Witho
 shield, a step in the cleanup is cancelled too. `WorkflowCancelled` isn't an `Exception`,
 so `except Exception` doesn't swallow it by accident.
 
+## Wait in a race
+
+If the workflow waits in `ctx.select()` for a condition or a child workflow, put the race
+into a cancellation scope. Otherwise the cancellation never reaches the workflow, and the
+run is closed without its cleanup when the time for it is over.
+
+```python
+@workflow.defn(name="order-with-approval")
+class OrderWithApproval:
+    def __init__(self):
+        self.approved = False
+
+    @workflow.signal("approve")
+    def approve(self, approved):
+        self.approved = approved
+
+    def run(self, ctx, order_id):
+        def approval(scope):
+            return (yield ctx.select({
+                "approved": ctx.wait_condition(lambda: self.approved, key="approved"),
+                "too late": ctx.start_timer(48 * 3600),
+            }))
+
+        try:
+            first = yield from ctx.cancellation_scope(approval)
+        except WorkflowCancelled:
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("release", [order_id])
+            raise
+        return first.key
+```
+
+Without another step in the race, you don't need `select()` or a scope. Give the condition a
+time limit: `ctx.wait_condition(lambda: self.approved, key="approved", timeout=48 * 3600)`.
+
 ## Clean up before a deadline
 
 A run that reaches its timeout is closed at once. To clean up first, reserve some of the
