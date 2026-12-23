@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - History records the value of a side effect as the function returned it, and lists in
   `ctx.upsert_search_attributes` as they were at the call.
+- `ctx.local_activity` passes its arguments as they were at the call, like
+  `ctx.schedule_activity`. A list inside an argument that changed before the `yield`
+  reached the function changed.
 - `WorkflowEnvironment` runs a child workflow with an ID of its own again. With 2.61.0 a
   test of a workflow that calls `ctx.start_child_workflow(..., workflow_id=...)` fails with
   `child_workflow_id_changed`. Workers aren't affected.

@@ -431,10 +431,13 @@ def test_history_keeps_a_value_as_it_was_at_the_step() -> None:
         tags = {"Tags": ["new"]}
         yield ctx.upsert_search_attributes(tags)
         tags["Tags"].append("open")
-        yield ctx.start_timer(1)
-        return drawn["items"], tags["Tags"]
+        order = {"items": ["book"]}
+        step = ctx.local_activity("count", [order])
+        order["items"].append("pen")
+        return drawn["items"], tags["Tags"], (yield step)
 
-    assert run(body)[0] == (["book", "pen"], ["new", "open"])
+    result, _ = run(body, lambda env: env.register_activity("count", lambda order: len(order["items"])))
+    assert result == (["book", "pen"], ["new", "open"], 1)
 
 
 # -- Options of a step ----------------------------------------------------

@@ -57,8 +57,10 @@ class Runtime:
                     status = 409
                 runtime.answers[path, status] += 1
                 if status != 200:
-                    reply: Any = {"reason": "worker_not_registered" if status != 403 else "invalid_registration",
-                                  "server_capabilities": {"a_long_list": True}}
+                    reason = "worker_not_registered" if status != 403 else "invalid_registration"
+                    if path == "/worker/query-tasks/poll":
+                        reason = "stale_worker_registration"  # As Servers before 3.76.0 say.
+                    reply: Any = {"reason": reason, "server_capabilities": {"a_long_list": True}}
                 elif path == "/cluster/info":
                     reply = compatible_cluster_info(worker_protocol={
                         "version": "1.20", "server_capabilities": {"query_tasks": True},
@@ -127,6 +129,7 @@ async def test_a_forgotten_worker_registers_again(runtime: Runtime, caplog: pyte
     assert runtime.registrations == 2
     assert caplog.text.count("registers again") == 1
     assert "a_long_list" not in caplog.text
+    assert "query poll" not in caplog.text
 
 
 @pytest.mark.parametrize("roles", [{"workflows": [Idle]}, {"activities": [idle]}])

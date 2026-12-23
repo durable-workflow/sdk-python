@@ -928,7 +928,7 @@ class RecordLocalActivity:
         self.activity_type = self.activity_type.strip()
         if not self.activity_type:
             raise ValueError("local activity type must be a non-empty string")
-        self.arguments = list(self.arguments)
+        self.arguments = _as_it_is_now(list(self.arguments))
         for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
