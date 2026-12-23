@@ -84,7 +84,9 @@ def _went_on_after_last_wait(events: Sequence[Mapping[str, Any]]) -> bool:
 def _waits_again(state: Any, events: Sequence[Mapping[str, Any]]) -> bool:
     """Whether replay stays at a wait although the run has left it."""
     commands = state.outcome.commands
-    return bool(commands) and hasattr(commands[-1], "condition_wait_occurrence_id") and _went_on_after_last_wait(events)
+    # A condition of a selection has the other members as later steps.
+    return (bool(commands) and hasattr(commands[-1], "condition_wait_occurrence_id")
+            and not getattr(commands[-1], "_parallel_group_path", None) and _went_on_after_last_wait(events))
 
 
 def choose_view(replay_once: Callable[_P, _R]) -> Callable[_P, _R]:

@@ -1369,10 +1369,9 @@ def test_a_longer_grace_wait_after_a_timeout_is_a_separate_call() -> None:
     assert isinstance(command, WaitCondition) and command.timeout_seconds == 371
 
 
-def test_a_selection_condition_member_is_not_reopened_by_a_wrong_signal() -> None:
-    # Ordinary parallel lists refuse WaitCondition. A condition inside
-    # ctx.select is never re-sent while open, so its original timer keeps its
-    # deadline and the remaining-time rule does not apply to it (#245).
+def test_a_selection_condition_member_is_reopened_by_a_wrong_signal() -> None:
+    # The Server ends the condition with the signal unless the answer opens it
+    # again (#710). The activity beside it isn't sent a second time.
     from tests.test_durable_selection import (
         DurableSelectionConditionSignalReplayWorkflow,
         _condition_terminal_selection_history,
@@ -1384,8 +1383,11 @@ def test_a_selection_condition_member_is_not_reopened_by_a_wrong_signal() -> Non
     wrong = {"event_type": "SignalReceived", "recorded_at": "2026-11-03T00:00:03+00:00", "payload": {
         "sequence": 1, "signal_name": "change-value", "value": serializer.envelope(["wrong"]),
         "payload_codec": serializer.AVRO_CODEC}}
-    outcome = replay(DurableSelectionConditionSignalReplayWorkflow, [START, *opens, wrong], [])
-    assert list(outcome.commands) == []
+    (condition,) = replay(DurableSelectionConditionSignalReplayWorkflow, [START, *opens, wrong], []).commands
+    assert isinstance(condition, WaitCondition)
+    (path,) = condition._parallel_group_path
+    recorded = next(event for event in opens if event["event_type"] == "ConditionWaitOpened")["payload"]
+    assert path["parallel_group_index"] == recorded["parallel_group_index"]
 
 
 # #248: a physical reopen never records more time than the wait's first open

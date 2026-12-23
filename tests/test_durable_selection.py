@@ -17,6 +17,7 @@ from durable_workflow.workflow import (
     FailWorkflow,
     ScheduleActivity,
     SelectionResult,
+    WaitCondition,
     WorkflowContext,
     commands_to_server_commands,
     query_state,
@@ -965,7 +966,8 @@ def test_selected_condition_signal_sequence_overrides_open_wait_position() -> No
 
     outcome = replay(DurableSelectionTwoConditionSignalReplayWorkflow, history, [])
 
-    assert len(outcome.commands) == 1
+    # The condition that lost is still false, so its wait goes on (#710).
+    assert [type(command) for command in outcome.commands] == [ScheduleActivity, WaitCondition]
     assert isinstance(outcome.commands[0], ScheduleActivity)
     assert outcome.commands[0].activity_type == "successor"
     assert outcome.commands[0].arguments == ["after-signal"]
