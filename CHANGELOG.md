@@ -76,7 +76,9 @@ These public names are gone:
 - A run that was cancelled just when a condition in `ctx.select()` became true stood still. It now
   gets the cancellation at its next step, also if it already stood still before the upgrade.
 - `yield handle.cancel()` on a member that had ended before was sent again in every task, and a
-  run that then opened a cancellation scope stood still. Nothing is sent now.
+  run that then opened a cancellation scope stood still. Nothing is sent now. Wake a run that
+  stands still because of this once after the upgrade:
+  `await client.get_workflow_handle(workflow_id).repair()`.
 - `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
   because the wait has ended.
 - A workflow that reached a condition that was already true inside a cancelled scope got stuck.
