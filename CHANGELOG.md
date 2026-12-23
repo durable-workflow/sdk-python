@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The module `durable_workflow.python_conformance` and the command
+  `durable-workflow-python-conformance`. They described what a test runner for the
+  former PHP Server had to record, and no such runner exists. To check that your
+  workflow code still fits recorded runs, use a
+  [replay test](https://python.durable-workflow.com/reference/testing/)
+  ([.github#937](https://github.com/durable-workflow/.github/issues/937)).
+
 ## [2.59.1]
 
 **A workflow that waits for signals no longer gets stuck or ends a wait too early

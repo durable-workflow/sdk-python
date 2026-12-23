@@ -30,10 +30,9 @@ corpus pin after each release (see
 update `SDK` in [`run.py`](run.py), the `durable-workflow` line in
 [`requirements.txt`](requirements.txt) (the wheel digest from
 `.github/release-candidates/<version>.json`), `RELEASE_SOURCE` and
-`BUDGET_SOURCES` in [`harness.py`](harness.py), this README, the CI job name
-and the `CONFORMANCE.md` row. `tests/test_worker_lifecycle_qualification.py`
-fails a release prep that would leave the pin behind the newest earlier
-release.
+`BUDGET_SOURCES` in [`harness.py`](harness.py), this README and the CI job name.
+`tests/test_worker_lifecycle_qualification.py` fails a release prep that would
+leave the pin behind the newest earlier release.
 
 ## Running
 
