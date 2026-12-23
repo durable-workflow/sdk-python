@@ -96,7 +96,7 @@ exception is cancelling a cancellation scope: an update handler can pass the
 scope that `ctx.cancellation_scope_id()` names to
 `ctx.request_scope_cancellation()`, and the worker sends the request with the
 update's result. See
-[Cancel a scope from an update](../sdk-reference.md#cancel-a-scope-from-an-update).
+[cancel some steps and go on](../guides/cancellation.md#cancel-some-steps-and-go-on).
 
 An exception from a signal handler faults the workflow task instead of failing
 the run. While history has no record of the signal's application
@@ -113,7 +113,7 @@ successfully and the worker declared the handler at registration, including
 when the condition stays false. Histories from older versions can have only a
 cursor advance for these signals on runs started without a signal contract.
 Keep a signal handler registered while runs that used it are open. See
-[Workflow signals, queries, and updates](../sdk-reference.md#workflow-signals-queries-and-updates).
+[signals, updates and queries](../guides/messages.md#when-arguments-dont-fit).
 Update-handler exceptions fail the update, validator exceptions reject it,
 and query-handler exceptions fail the query. They do not silently succeed.
 

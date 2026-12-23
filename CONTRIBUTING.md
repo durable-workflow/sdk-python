@@ -1,6 +1,28 @@
 # Contributing
 
-Run Ruff, mypy, and focused pytest coverage for changed code.
+Run Ruff, mypy, and focused pytest coverage for changed code:
+
+```bash
+pip install -e '.[dev]'
+ruff check src/ tests/
+mypy src/durable_workflow/
+pytest tests/ -m "not integration"
+```
+
+The integration tests need Docker. They run against the Server image that
+`docker-compose.test.yml` pins:
+
+```bash
+export COMPOSE_PROJECT_NAME=sdk-python-local
+docker compose -f docker-compose.test.yml up -d --wait
+SERVER_PORT=$(docker compose -f docker-compose.test.yml port server 8080 | sed 's/.*://')
+DURABLE_WORKFLOW_SERVER_URL="http://127.0.0.1:$SERVER_PORT" DURABLE_WORKFLOW_AUTH_TOKEN=test-token pytest tests/integration/ -v
+docker compose -f docker-compose.test.yml down -v
+```
+
+The cancellation cases among them run only with
+`DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION=1`. See
+[tests/integration/COOPERATIVE.md](tests/integration/COOPERATIVE.md).
 
 The TLS tests use the OpenSSL CLI to create a throwaway private CA and run a
 local HTTPS endpoint. Install `openssl` to run those controls locally; the

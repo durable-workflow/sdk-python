@@ -4,6 +4,15 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The [portal](https://python.durable-workflow.com/) has short guides for everything the SDK
+  does, with examples that run in our tests. They replace the long reference page. Its
+  links still work and lead to the right guide
+  ([#693](https://github.com/durable-workflow/sdk-python/issues/693)).
+
 ## [2.61.1]
 
 **A workflow that changes the value of a side effect keeps the right value.**
