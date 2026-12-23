@@ -6,7 +6,7 @@
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.75.1, written by SDK 2.61.1. The workflow called ctx.schedule_activity() and has no yield at all, so the run finished without the activity. Later versions refuse such a workflow, but this run still replays and answers queries.",
+  "description": "Live history from Server 3.75.0, written by SDK 2.61.1. The workflow called ctx.schedule_activity() and has no yield at all, so the run finished without the activity. Later versions refuse such a workflow, but this run still replays and answers queries.",
   "workflow": {
     "type": "tests.replay.no-yield",
     "input": [

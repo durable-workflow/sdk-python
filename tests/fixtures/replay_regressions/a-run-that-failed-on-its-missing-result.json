@@ -6,7 +6,7 @@
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.74.0, written by SDK 2.62.0. The workflow used the step that ctx.schedule_activity() returned as if it were the result, because `yield` is missing, so the run failed with a TypeError. Later versions fail the workflow task instead, but this run still replays.",
+  "description": "Live history from Server 3.75.0, written by SDK 2.62.0. The workflow used the step that ctx.schedule_activity() returned as if it were the result, because `yield` is missing, so the run failed with a TypeError. Later versions fail the workflow task instead, but this run still replays.",
   "workflow": {
     "type": "tests.replay.step-used-as-result",
     "input": [
