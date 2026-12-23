@@ -24,7 +24,7 @@ The Compose file runs the Native Server, `durableworkflow/server:3`, on SQLite
 in a single container. Override it to test a specific release:
 
 ```bash
-SERVER_IMAGE=durableworkflow/server:3.58.0 docker compose up --build --exit-code-from python-worker python-worker
+SERVER_IMAGE=durableworkflow/server:3.76.0 docker compose up --build --exit-code-from python-worker python-worker
 ```
 
 Useful environment variables:
