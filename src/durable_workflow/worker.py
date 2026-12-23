@@ -698,7 +698,8 @@ def _query_poll_lost_registration(error: BaseException) -> bool:
     """Whether the workflow poll or the heartbeat has to say what became of the registration.
 
     Servers before 3.76.0 answer a query poll with ``stale_worker_registration``
-    also when they don't know the worker at all.
+    also when they don't know the worker at all. The answer comes at once, so the
+    caller waits before it asks again.
     """
     return _registration_unknown(error) or (
         isinstance(error, ServerError) and error.reason() == "stale_worker_registration"
