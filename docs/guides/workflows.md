@@ -66,24 +66,20 @@ queue first. More about this: [concurrency](https://durable-workflow.com/docs/fe
 `ctx.select` waits for the first of two steps, for example to set a deadline:
 
 ```python
-@workflow.defn(name="await-approval")
-class AwaitApproval:
-    def __init__(self):
-        self.approved = False
-
-    @workflow.signal("approve")
-    def approve(self):
-        self.approved = True
-
-    def run(self, ctx):
+@workflow.defn(name="ship-in-time")
+class ShipInTime:
+    def run(self, ctx, order_id):
         first = yield ctx.select({
-            "approved": ctx.wait_condition(lambda: self.approved, key="approved"),
+            "shipped": ctx.schedule_activity("ship", [order_id]),
             "deadline": ctx.start_timer(3600),
         })
-        if first.key == "approved":
-            yield first.handles["deadline"].cancel()
+        if first.key == "deadline":
+            yield first.handles["shipped"].cancel()
         return first.key
 ```
+
+For an approval with a deadline you don't need a race. Use `ctx.wait_condition` with a
+`timeout`, as in [signals, updates and queries](messages.md).
 
 - **A condition that is already true wins at once,** the first one in the list if there
   are several, and the race starts nothing. So when the signal has already arrived, an

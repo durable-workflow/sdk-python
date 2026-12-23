@@ -91,7 +91,7 @@ def test_the_workflows_run() -> None:
     assert env.execute_workflow(page["BookTrip"]) == "booked"
     assert env.execute_workflow(page["Quote"], "42") == {"profile": "Ada", "shipping": 5}
     assert env.execute_workflow(page["Check"], "42") == []
-    assert env.execute_workflow(page["AwaitApproval"]) == "deadline"
+    assert env.execute_workflow(page["ShipInTime"], "42") == "shipped"
     page = examples("activities")
     assert env.execute_workflow(page["Pay"], "42") == "paid"
     assert env.execute_workflow(page["Prepare"], "a") == "A"
