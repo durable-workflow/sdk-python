@@ -30,9 +30,19 @@ def ask(history: str, ending: str, *, last: int | None = None, message: str | No
     )
 
 
-def test_a_failure_of_a_run_that_is_still_open_is_refused() -> None:
+@pytest.mark.parametrize(("history", "ending", "answer"), [
+    ("failed", "failed", ["started"]),
+    ("cancelled", "cancelled", ["started", "cleaned up"]),
+])
+def test_a_run_whose_last_task_still_runs_answers(history: str, ending: str, answer: list[str]) -> None:
+    """The workflow has ended, and history doesn't say so yet (sdk-python#688)."""
+    assert ask(history, ending, last=-1) == answer
+
+
+def test_a_failure_before_the_last_recorded_step_is_refused() -> None:
+    """Changed code that raises where the open run went on."""
     with pytest.raises(QueryFailed, match="workflow replay failed before query: no stock"):
-        ask("failed", "failed", last=-1)
+        ask("cancelled", "failed", last=-1)
 
 
 def test_another_failure_than_the_recorded_one_is_refused() -> None:

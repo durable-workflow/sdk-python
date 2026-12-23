@@ -181,6 +181,16 @@ class InvalidWorkflowDefinition(DurableWorkflowError, ValueError):
     """Workflow authoring uses an unsupported entry point or result."""
 
 
+class NonDeterministicCallWarning(UserWarning):
+    """Workflow code reads the clock or makes a random value.
+
+    The value is another one on every replay. Once it decides a branch or goes
+    into the input of a step, the run no longer does what its history says. Use
+    the context's method that the warning names. To silence it for a value that
+    doesn't matter, use :func:`warnings.filterwarnings` with this category.
+    """
+
+
 class DuplicateRegistrationError(DurableWorkflowError, ValueError):
     """One registration scope assigns a wire name to multiple definitions."""
 

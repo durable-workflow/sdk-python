@@ -3046,6 +3046,8 @@ class WorkflowContext:
         self.logger = _ReplayLogger(_REPLAY_LOGGER)
         # Set by replay while the workflow's code runs past its recorded steps.
         self._beyond_history = False
+        # The replay of a query failed before the last recorded step.
+        self._recorded_steps_left = False
         self._unyielded_steps: list[_unyielded.StepOrigin] = []
 
     @property
@@ -5076,8 +5078,14 @@ _UNATTESTED_ENTRY = (
 )
 
 
-def _is_recorded_end(failure: FailWorkflow, events: list[dict[str, Any]], *, cancelled: bool) -> bool:
-    """Whether the exception that ended the replay is how history says the run ended."""
+def _is_the_end_of_the_run(
+    failure: FailWorkflow, events: list[dict[str, Any]], *, cancelled: bool, steps_left: bool,
+) -> bool:
+    """Whether the run ended, or is about to end, with the exception that ended the replay.
+
+    An open run is about to end this way if the replay used all its recorded
+    steps: the workflow task that closes it is still running (sdk-python#688).
+    """
     for event in reversed(events):
         event_type = _history_event_type(event)
         payload = event.get("payload")
@@ -5091,7 +5099,7 @@ def _is_recorded_end(failure: FailWorkflow, events: list[dict[str, Any]], *, can
             return failure.interruption is not None
         if event_type == "WorkflowFailed":
             return payload.get("message") == failure.message
-    return False
+    return not steps_left
 
 
 def _prepare_query_state(
@@ -5154,7 +5162,9 @@ def _prepare_query_state(
     if state.outcome.commands and isinstance(state.outcome.commands[0], FailWorkflow):
         failure = state.outcome.commands[0]
         cancelled = state.context.cancellation_context is not None
-        if not _is_recorded_end(failure, history_events, cancelled=cancelled):
+        if not _is_the_end_of_the_run(
+            failure, history_events, cancelled=cancelled, steps_left=state.context._recorded_steps_left,
+        ):
             state.outcome.close()
             raise QueryFailed(f"workflow replay failed before query: {failure.message}") from None
 
@@ -7348,6 +7358,8 @@ def _replay_state(
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
         cancellation_scope_opening: CancellationScopeOpening | None = None,
     ) -> _ReplayState:
+        if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
+            ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
         if tracked_turns is not None:
             if reconstruction_only:
                 tracked_turns.require_committed_inputs()

@@ -2961,7 +2961,11 @@ class TestWorkflowTaskExecution:
             "query_task_attempt": 1,
             "workflow_type": "query-state-unavailable-wf",
             "query_name": "status",
-            "history_events": [],
+            # The workflow fails before the step that its history has.
+            "history_events": [{
+                "event_type": "TimerScheduled",
+                "payload": {"sequence": 1, "timer_id": "timer-1", "delay_seconds": 5},
+            }],
             "workflow_arguments": serializer.envelope([], codec="avro"),
             "query_arguments": serializer.envelope([], codec="avro"),
             "payload_codec": "avro",
