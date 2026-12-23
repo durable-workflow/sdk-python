@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import serializer
+from . import _clock_warning, serializer
 from .errors import (
     DuplicateRegistrationError,
     NexusOperationFailed,
@@ -217,6 +217,7 @@ class WorkflowEnvironment:
         if name in self._registered_workflows and self._registered_workflows[name] is not workflow_cls:
             raise DuplicateRegistrationError("workflow", name, self._registered_workflows[name], workflow_cls)
         self._registered_workflows[name] = workflow_cls
+        _clock_warning.check(workflow_cls)
 
     def signal(
         self,

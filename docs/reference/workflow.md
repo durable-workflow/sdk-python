@@ -30,8 +30,15 @@ recorded results of its steps. So the code must take the same way each time:
 scope it isn't available: use `yield ctx.side_effect(time.time)` there, which
 records the worker's clock. `ctx.now()` stays at the time the run started.
 
-Nothing warns about these calls. If a replay takes another way than the recorded
-run, its workflow task fails with `NonDeterministicReplayError`.
+A worker and the test environment warn about the clock and random calls in this
+table with a `NonDeterministicCallWarning`, once per call, with file and line. They
+find the calls in the code of the workflow and of the functions that it calls, but
+not in installed packages. A sleep or a request isn't reported. To silence the
+warning for a value that doesn't matter, for example in a log line, use
+`warnings.filterwarnings("ignore", category=NonDeterministicCallWarning)`.
+
+If a replay takes another way than the recorded run, its workflow task fails with
+`NonDeterministicReplayError`.
 
 ## Signal, update and query handlers
 

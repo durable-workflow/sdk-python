@@ -50,6 +50,11 @@ def _signal_received_event(name: str, args: list[object]) -> dict[str, object]:
     }
 
 
+RECORDED_TIMER = {
+    "event_type": "TimerScheduled", "payload": {"sequence": 1, "timer_id": "timer-1", "delay_seconds": 5},
+}
+
+
 class TestQueryDecoratorRegistry:
     def test_defn_collects_query_methods_into_registry(self) -> None:
         queries = QueryableCounter.__workflow_queries__  # type: ignore[attr-defined]
@@ -120,6 +125,8 @@ class TestQueryStateReplay:
     def test_replay_failure_raises_query_failed_before_invoking_handler(self) -> None:
         @workflow.defn(name="replay-failing-query")
         class ReplayFailingQuery:
+            """Fails before the step that its history has."""
+
             @workflow.query("status")
             def status(self) -> str:
                 return "unreachable"
@@ -128,4 +135,4 @@ class TestQueryStateReplay:
                 raise RuntimeError("replay cannot continue")
 
         with pytest.raises(QueryFailed, match="workflow replay failed"):
-            query_state(ReplayFailingQuery, [], [], "status")
+            query_state(ReplayFailingQuery, [RECORDED_TIMER], [], "status")

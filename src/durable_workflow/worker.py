@@ -59,6 +59,7 @@ from . import (
     _activity_delivery,
     _argument_comparison,
     _behavior_flags,
+    _clock_warning,
     _condition_input_order,
     _condition_resolution_clock,
     _continue_as_new,
@@ -2015,6 +2016,7 @@ class Worker:
             if name in self.workflows:
                 raise DuplicateRegistrationError("workflow", name, self.workflows[name], definition)
             self.workflows[name] = definition
+            _clock_warning.check(definition)
         self.workflow_definition_fingerprints = {
             workflow_type: _workflow_definition_fingerprint(workflow_cls)
             for workflow_type, workflow_cls in self.workflows.items()

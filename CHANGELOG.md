@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **What to do:** upgrade the workers. A run that already waits in such a race goes on
   when the other member ends, or when you send the signal again.
 
+### Added
+
+- The worker and `WorkflowEnvironment` warn if workflow code calls `time.time()`,
+  `datetime.now()`, `uuid.uuid4()`, `random.random()` or a similar function, whose value
+  is another one on every replay. `NonDeterministicCallWarning` names the file, the line
+  and the context's method to use instead. It appears once per call and stops nothing
+  ([#684](https://github.com/durable-workflow/sdk-python/issues/684)).
+
 ### Fixed
 
 - If a condition in `ctx.select` already holds when the race begins, it wins at once, the
@@ -26,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handle of such a member starts it, and cancelling it does nothing. A race that an
   earlier release has opened replays as it was recorded
   ([.github#942](https://github.com/durable-workflow/.github/issues/942)).
+- A query is answered while a failed or cancelled run is closing. For a moment after the
+  last step, it was refused with status 409 and "workflow replay failed before query"
+  ([#688](https://github.com/durable-workflow/sdk-python/issues/688)).
 
 ### Removed
 
