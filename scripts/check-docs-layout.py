@@ -387,7 +387,7 @@ def check_landing_views(browser: Browser, base_url: str, screenshots: Path | Non
 
 
 def check_api_views(browser: Browser, base_url: str) -> None:
-    for path in ("/sdk-reference/", "/reference/client/"):
+    for path in ("/guides/workflows/", "/reference/client/"):
         for width in (1440, 1000, 390, 320):
             for theme in ("light", "dark"):
                 page, errors = open_page(browser, base_url, path, {"width": width, "height": 920})
