@@ -199,7 +199,7 @@ def assert_landing_contract(page: Page) -> None:
             surface: document.querySelectorAll('[data-docs-surface="python-sdk-landing"]').length,
             install: text('[data-docs-action="install"] code'),
             localJourney: text('[data-docs-journey="local-self-hosted"]'),
-            primaryServer: document.querySelectorAll('[data-runtime="self-hosted"]').length,
+            guides: document.querySelectorAll('.dw-link-card[href*="guides/"]').length,
             cloud: document.querySelectorAll('[data-runtime="cloud"]').length,
             roles: [...document.querySelectorAll('[data-sdk-role]')].map((item) => item.dataset.sdkRole).sort(),
             credentials: [...document.querySelectorAll('[data-credential-role]')]
@@ -218,7 +218,7 @@ def assert_landing_contract(page: Page) -> None:
     assert contract["surface"] == 1
     assert "pip install durable-workflow" in contract["install"]
     assert "durableworkflow/server:3" in contract["localJourney"]
-    assert contract["primaryServer"] == 1
+    assert contract["guides"] >= 5
     assert contract["cloud"] == 0
     assert contract["roles"] == ["activity", "client", "worker", "workflow"]
     assert contract["credentials"] == []
