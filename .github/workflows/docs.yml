@@ -14,6 +14,7 @@ on:
       - 'scripts/check-docs-layout.py'
       - 'scripts/prepare_portal.py'
       - 'scripts/portal_example.py'
+      - 'scripts/asset_versions.py'
       - 'examples/order.py'
       - 'scripts/docstring_cross_references.py'
       - '.github/workflows/docs.yml'
