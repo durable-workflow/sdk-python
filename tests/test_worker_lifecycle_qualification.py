@@ -21,7 +21,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
-from durable_workflow import Worker
+from durable_workflow import Worker, _activity_process
 from durable_workflow._activity_process import SupervisedCallback
 from durable_workflow._failure_reporting import classify_activity_failure
 from durable_workflow.client import Client
@@ -56,8 +56,8 @@ def test_declared_budgets_are_the_sdk_defaults() -> None:
     status = inspect.getsource(Client.activity_task_status)
     timeout = harness.BUDGET_MS["observation_request_timeout_ms"] / 1000
     assert status.count(f"timeout={timeout}") == 2
-    stop = inspect.getsource(SupervisedCallback.stop)
-    assert f"wait_for(wait_for_stop(), timeout={harness.BUDGET_MS['callback_cleanup_timeout_ms'] / 1000})" in stop
+    assert "wait_for(wait_for_stop(), timeout=_STOP_TIMEOUT)" in inspect.getsource(SupervisedCallback.stop)
+    assert harness.BUDGET_MS["callback_cleanup_timeout_ms"] / 1000 == _activity_process._STOP_TIMEOUT
     assert set(harness.BUDGET_SOURCES) == {"shutdown_timeout_ms", *harness.BUDGET_MS}
 
 
