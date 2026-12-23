@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, TypeVar
 
 from .errors import QueryTaskAuthorityLost
@@ -18,8 +18,8 @@ _UTC6 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
 _OBSERVATION_INTERVAL_SECONDS = 5.0
 
 
-def _timestamp(value: Any, *, canonical: bool) -> datetime:
-    if not isinstance(value, str) or (canonical and _UTC6.fullmatch(value) is None):
+def _timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or _UTC6.fullmatch(value) is None:
         raise ValueError("missing or malformed query timing")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -34,7 +34,6 @@ class QueryTaskAuthority:
     task_id: str
     attempt: int
     owner: str
-    observed: bool
     timing: dict[str, str]
     until: float
     identity: dict[str, Any]
@@ -42,7 +41,7 @@ class QueryTaskAuthority:
 
     @classmethod
     def delivery(cls, client: object, namespace: str, task: Mapping[str, Any], *,
-                 owner: str, task_queue: str, observed: bool) -> QueryTaskAuthority:
+                 owner: str, task_queue: str) -> QueryTaskAuthority:
         task_id, attempt = task.get("query_task_id"), task.get("query_task_attempt")
         if (not isinstance(owner, str) or not owner or not isinstance(task_queue, str) or not task_queue
                 or not isinstance(task_id, str) or not task_id or type(attempt) is not int or attempt < 1
@@ -50,25 +49,17 @@ class QueryTaskAuthority:
                 or task.get("namespace", namespace) != namespace):
             raise QueryTaskAuthorityLost(str(task_id or ""), "invalid_query_claim")
         try:
-            lease = _timestamp(task.get("lease_expires_at"), canonical=observed)
-            timing = {"lease_expires_at": task["lease_expires_at"]}
-            bounds = [lease]
-            if observed or "query_admitted_at" in task or "query_deadline_at" in task:
-                admitted = _timestamp(task.get("query_admitted_at"), canonical=True)
-                deadline = _timestamp(task.get("query_deadline_at"), canonical=True)
-                if deadline < admitted or (observed and lease > deadline):
-                    raise ValueError("inconsistent original query timing")
-                timing.update({"query_admitted_at": task["query_admitted_at"],
-                               "query_deadline_at": task["query_deadline_at"]})
-                bounds.append(deadline)
-            # Legacy compatibility has no non-renewing observation. Its local
-            # clock check cannot establish an undisclosed caller deadline.
-            reference = (_timestamp(task.get("server_time"), canonical=True) if observed
-                         else datetime.now(timezone.utc))
-            until = time.monotonic() + (min(bounds) - reference).total_seconds()
+            lease = _timestamp(task.get("lease_expires_at"))
+            admitted = _timestamp(task.get("query_admitted_at"))
+            deadline = _timestamp(task.get("query_deadline_at"))
+            if deadline < admitted or lease > deadline:
+                raise ValueError("inconsistent original query timing")
+            timing = {name: task[name] for name in ("lease_expires_at", "query_admitted_at", "query_deadline_at")}
+            reference = _timestamp(task.get("server_time"))
+            until = time.monotonic() + (lease - reference).total_seconds()
         except (ValueError, TypeError, OverflowError) as error:
             raise QueryTaskAuthorityLost(task_id, "invalid_query_timing") from error
-        result = cls(client, namespace, task_id, attempt, owner, observed, timing, until,
+        result = cls(client, namespace, task_id, attempt, owner, timing, until,
                      {key: task.get(key) for key in ("workflow_id", "run_id", "task_queue")})
         result.remaining()
         return result
@@ -89,8 +80,6 @@ class QueryTaskAuthority:
 
     async def confirm(self) -> None:
         remaining = self.remaining()
-        if not self.observed:
-            return
         started = time.monotonic()
         try:
             if self.observer is None:
@@ -104,8 +93,8 @@ class QueryTaskAuthority:
             if (reply.get("can_continue") is not True or reply.get("query_task_status") != "leased"
                     or reply.get("reason") is not None):
                 raise QueryTaskAuthorityLost(self.task_id, str(reply.get("reason") or "query_claim_unavailable"))
-            server_time = _timestamp(reply.get("server_time"), canonical=True)
-            bound = min(_timestamp(value, canonical=True) for key, value in self.timing.items()
+            server_time = _timestamp(reply.get("server_time"))
+            bound = min(_timestamp(value) for key, value in self.timing.items()
                         if key != "query_admitted_at")
             # Charging the entire observation round trip is conservative. A
             # later observation may shorten this bound but can never reset it.
@@ -126,7 +115,7 @@ class QueryTaskAuthority:
                 await asyncio.sleep(min(_OBSERVATION_INTERVAL_SECONDS, self.remaining()))
                 await self.confirm()
 
-        observation = asyncio.create_task(watch()) if observe and self.observed else None
+        observation = asyncio.create_task(watch()) if observe else None
         pending: set[asyncio.Future[Any]] = {execution}
         if observation is not None:
             pending.add(observation)

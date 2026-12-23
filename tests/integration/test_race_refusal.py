@@ -17,7 +17,7 @@ import pytest
 from durable_workflow import Client, Replayer, activity, workflow
 from durable_workflow.errors import WorkflowCancelled
 from tests.integration.test_cancellation_scopes import RecordingWorker, history_of
-from tests.integration.test_selection_pairs import kinds_of, lists_new_pairs, payloads, start_worker, stop_worker, until
+from tests.integration.test_selection_pairs import kinds_of, payloads, start_worker, stop_worker, until
 
 RACE = "tests.python-race-refusal"
 CHILD = "tests.python-race-refusal-child"
@@ -115,11 +115,6 @@ async def until_open(handle: Any, count: int) -> None:
     raise AssertionError(f"the condition was not opened {count} times")
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 class Run:
     def __init__(self, handle: Any, worker: RecordingWorker, running: Any, client: Client, queue: str) -> None:
         self.handle, self.worker, self.running, self.client, self.queue = handle, worker, running, client, queue
@@ -141,8 +136,6 @@ async def finished(server_url: str, server_token: str, other: str, seconds: int,
     """Run one race, ``act`` on it, and return the result and the history. It must replay to the same result."""
     queue = f"py-refusal-{other}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await lists_new_pairs(client):
-            pytest.skip("Server does not race a condition against a timer")
         worker = new_worker(client, queue)
         running = await start_worker(worker)
         run = Run(None, worker, running, client, queue)
@@ -168,7 +161,7 @@ async def finished(server_url: str, server_token: str, other: str, seconds: int,
 
 @pytest.mark.parametrize("other", ["timer", "child", "children"])
 async def test_a_refusal_and_an_unrelated_signal_leave_the_race_open(
-    server_url: str, server_token: str, protocol: None, other: str,
+    server_url: str, server_token: str, other: str,
 ) -> None:
     async def act(run: Run) -> None:
         await run.signal("approve", False)
@@ -181,7 +174,7 @@ async def test_a_refusal_and_an_unrelated_signal_leave_the_race_open(
     assert len(payloads(history, "SelectionResolved")) == 1
 
 
-async def test_the_timer_keeps_its_time_after_a_refusal(server_url: str, server_token: str, protocol: None) -> None:
+async def test_the_timer_keeps_its_time_after_a_refusal(server_url: str, server_token: str) -> None:
     async def act(run: Run) -> None:
         await run.signal("approve", False)
         await run.restart_worker()
@@ -194,7 +187,7 @@ async def test_the_timer_keeps_its_time_after_a_refusal(server_url: str, server_
 
 @pytest.mark.parametrize("approved", [True, False])
 async def test_a_condition_with_its_own_limit(
-    server_url: str, server_token: str, protocol: None, approved: bool,
+    server_url: str, server_token: str, approved: bool,
 ) -> None:
     async def act(run: Run) -> None:
         await run.signal("approve", False)
@@ -209,7 +202,7 @@ async def test_a_condition_with_its_own_limit(
 
 
 async def test_an_update_that_refuses_leaves_the_race_open(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     async def act(run: Run) -> None:
         await run.handle.update("decide", [False], wait_for="completed")
@@ -221,7 +214,7 @@ async def test_an_update_that_refuses_leaves_the_race_open(
 
 
 async def test_a_condition_that_lost_its_race_waits_on_after_a_refusal(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     async def act(run: Run) -> None:
         await until(run.handle, "SelectionResolved")
@@ -233,7 +226,7 @@ async def test_a_condition_that_lost_its_race_waits_on_after_a_refusal(
 
 
 async def test_a_scope_still_cancels_a_race_after_a_refusal(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     async def act(run: Run) -> None:
         await run.signal("approve", False)

@@ -33,9 +33,10 @@ def delivery(**changes: Any) -> dict[str, Any]:
     }
 
 
-def authority(task: dict[str, Any], *, client: object | None = None, observed: bool = True) -> QueryTaskAuthority:
-    return QueryTaskAuthority.delivery(client or object(), "billing", task, owner="w1", task_queue="q1",
-                                       observed=observed)
+def authority(task: dict[str, Any], *, client: object | None = None) -> QueryTaskAuthority:
+    result = QueryTaskAuthority.delivery(client or object(), "billing", task, owner="w1", task_queue="q1")
+    result.observer = AsyncMock(side_effect=lambda: observation(task))
+    return result
 
 
 def observation(task: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -81,7 +82,7 @@ async def test_observation_never_extends_original_budget_or_accepts_changed_dead
 
 
 async def test_expiry_cancels_loading_without_starting_another_operation() -> None:
-    budget = authority(delivery(), observed=False)
+    budget = authority(delivery())
     budget.until = time.monotonic() + 0.03
     cancelled = asyncio.Event()
 
@@ -119,7 +120,7 @@ async def test_worker_checks_after_replay_before_handler(monkeypatch: pytest.Mon
     client.complete_query_task.return_value = {"outcome": "completed"}
     worker = Worker(client, worker_id="w1", task_queue="q1", workflows=[QueryWorkflow])
     task = delivery()
-    budget = authority(task, client=client, observed=False)
+    budget = authority(task, client=client)
     original = worker_module._prepare_query_state
 
     def prepare(*args: Any, **kwargs: Any) -> Any:
@@ -182,7 +183,7 @@ async def test_protected_query_validates_before_handler_and_scrubs_failure(
             protected_query={"contract": contracts[0]},
         )
         monkeypatch.setattr(ProtectedQueryWorkflow, "calls", [])
-        token = current_query_authority.set(authority(task, client=client, observed=False))
+        token = current_query_authority.set(authority(task, client=client))
         try:
             outcome = await worker._run_query_task(task)
         finally:
@@ -224,7 +225,7 @@ async def test_boolean_attempt_mutation_cannot_invoke_query_handler() -> None:
     client = AsyncMock(spec=Client)
     client.namespace = "billing"
     task = delivery()
-    budget = authority(task, client=client, observed=False)
+    budget = authority(task, client=client)
     worker = Worker(client, worker_id="w1", task_queue="q1", workflows=[QueryWorkflow])
     task["query_task_attempt"] = True
     QueryWorkflow.calls = 0
@@ -334,36 +335,3 @@ async def test_status_loss_cancels_active_query_fetch(monkeypatch: pytest.Monkey
     assert fetching.is_set() and cancelled.is_set()
 
 
-@pytest.mark.parametrize(("version", "supported", "accepted"), [
-    ("1.20", False, False), ("1.19", True, False), ("1.20", True, True),
-])
-async def test_required_authority_is_checked_before_registration(monkeypatch: pytest.MonkeyPatch,
-        version: str, supported: bool, accepted: bool) -> None:
-    from tests.test_worker import compatible_cluster_info
-
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", version)
-    info = compatible_cluster_info()
-    protocol = info["worker_protocol"]
-    assert isinstance(protocol, dict)
-    protocol["server_capabilities"]["query_task_authority"] = supported
-    client = AsyncMock(spec=Client)
-    client.get_cluster_info.return_value = info
-    client.register_worker.return_value = {"worker_id": "w1", "registered": True}
-    worker = Worker(client, worker_id="w1", task_queue="q1", workflows=[QueryWorkflow],
-                    require_query_task_authority=True)
-    if accepted:
-        await worker._register()
-        client.register_worker.assert_awaited_once()
-    else:
-        with pytest.raises(RuntimeError, match="query_task_authority_unavailable"):
-            await worker._register()
-        client.register_worker.assert_not_called()
-
-
-async def test_explicit_legacy_status_does_not_send_a_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-    async with Client("https://runtime.example", namespace="billing") as client:
-        client._request = AsyncMock()  # type: ignore[method-assign]
-        with pytest.raises(ValueError, match="protocol 1.20"):
-            await client.query_task_status(query_task_id="query-1", lease_owner="w1", query_task_attempt=1)
-        client._request.assert_not_called()

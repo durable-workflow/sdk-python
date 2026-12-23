@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 from durable_workflow.client import Client
-from durable_workflow.errors import RuntimeCapabilityUnsupported, RuntimeDiscoveryUnavailable
 
 
 def renewal_client(supported: object = True) -> Client:
@@ -57,22 +56,6 @@ async def test_real_client_transport_preserves_worker_plane_and_namespace() -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("supported", [False, None, "true", 1])
-async def test_renewal_requires_affirmative_capability_before_a_worker_request(supported: object) -> None:
-    client = renewal_client(supported)
-    client._request = AsyncMock()
-    try:
-        expected = RuntimeCapabilityUnsupported if supported is False else RuntimeDiscoveryUnavailable
-        with pytest.raises(expected, match="activity_lease_renewal"):
-            await client.renew_activity_task_lease(
-                task_id="task", activity_attempt_id="attempt", lease_owner="worker",
-            )
-        client._request.assert_not_awaited()
-    finally:
-        await client.aclose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["task_id", "activity_attempt_id", "lease_owner"])
 async def test_empty_claim_identity_is_refused_before_discovery(field: str) -> None:
     client = renewal_client()
@@ -102,8 +85,7 @@ async def test_invalid_window_cannot_disable_or_expand_the_bound(timeout: float)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["discovery", "renewal"])
-async def test_discovery_and_transport_share_one_bounded_request_window(phase: str) -> None:
+async def test_a_renewal_ends_with_its_window() -> None:
     client = renewal_client()
     cancelled = asyncio.Event()
 
@@ -113,11 +95,7 @@ async def test_discovery_and_transport_share_one_bounded_request_window(phase: s
         finally:
             cancelled.set()
 
-    if phase == "discovery":
-        client._runtime_discovery = AsyncMock(side_effect=held)
-        client._request = AsyncMock()
-    else:
-        client._request = AsyncMock(side_effect=held)
+    client._request = AsyncMock(side_effect=held)
     try:
         renewal = client.renew_activity_task_lease(
             task_id="task", activity_attempt_id="attempt", lease_owner="worker", timeout=0.02,
@@ -125,7 +103,5 @@ async def test_discovery_and_transport_share_one_bounded_request_window(phase: s
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(renewal, timeout=0.5)
         assert cancelled.is_set()
-        if phase == "discovery":
-            client._request.assert_not_awaited()
     finally:
         await client.aclose()

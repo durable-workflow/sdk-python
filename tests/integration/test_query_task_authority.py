@@ -109,10 +109,9 @@ async def test_installed_query_authority_http(server_url: str, server_token: str
             async with Client(server_url, token=server_token, namespace=namespace,
                               external_storage_cache=ExternalPayloadCache(max_bytes=1)) as client:
                 info = await client.get_cluster_info()
-                assert info["worker_protocol"]["server_capabilities"]["query_task_authority"] is True
                 assert info["namespace"]["external_payload_storage"]["status"] == "available"
                 worker = ObservedWorker(client, workflows=[QueryWorkflow], task_queue=namespace,
-                    poll_timeout=0.5, shutdown_timeout=10, require_query_task_authority=True,
+                    poll_timeout=0.5, shutdown_timeout=10,
                     delay_payload=mode == "loading-expiry")
                 runner = asyncio.create_task(worker.run())
                 handle = None

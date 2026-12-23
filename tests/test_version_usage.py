@@ -15,7 +15,7 @@ from durable_workflow import (
     WorkflowVersionUsageCounts,
     WorkflowVersionUsageRun,
 )
-from durable_workflow.errors import InvalidArgument, RuntimeCapabilityUnsupported
+from durable_workflow.errors import InvalidArgument
 from durable_workflow.sync import Client as SyncClient
 from durable_workflow.version_usage import read_page
 
@@ -203,18 +203,6 @@ async def test_options_are_checked_before_any_request(
         with pytest.raises(ValueError):
             await client.workflow_version_usage(*arguments, **options)
     assert server.paths == []
-
-
-@pytest.mark.parametrize("capability", [None, False, "true", {"supported": True}])
-async def test_an_unadvertised_capability_is_refused_before_the_read(
-    monkeypatch: pytest.MonkeyPatch, capability: object,
-) -> None:
-    server = Server(capability=capability)
-    serve(monkeypatch, server)
-    async with Client("https://server.test") as client:
-        with pytest.raises(RuntimeCapabilityUnsupported, match="workflow_version_usage"):
-            await client.workflow_version_usage("orders.checkout", "pricing-v2", 2)
-    assert server.paths == ["/api/cluster/info"]
 
 
 async def test_a_refused_cursor_is_the_servers_answer(monkeypatch: pytest.MonkeyPatch) -> None:

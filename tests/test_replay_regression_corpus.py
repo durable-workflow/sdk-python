@@ -40,7 +40,6 @@ from durable_workflow.worker import RECORD_PARALLEL_FAILURE_ORDER_ENV
 from durable_workflow.workflow import (
     ContinueAsNew,
     LocalActivityExecutionAborted,
-    ScheduleActivity,
     WorkflowContext,
     commands_to_server_commands,
     query_state,
@@ -59,6 +58,7 @@ from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval, FingerprintGenexpr, FingerprintTerminalDuplicate
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
 from tests.ended_workflow import EndedWorkflow
+from tests.fake_server import accepts_registration
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.integration.test_cancellation_scope_abandon import ABANDON as SCOPE_ABANDON
 from tests.integration.test_cancellation_scope_abandon import ScopeAbandonWorkflow
@@ -72,7 +72,7 @@ from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
 from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.now_workflows import ReminderWorkflow, StepsWorkflow
-from tests.query_task_helpers import query_task_delivery
+from tests.query_task_helpers import leased_query_task
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
 from tests.test_coalescing_signal_timer_replay import CoalescingRefresh
@@ -88,7 +88,6 @@ from tests.test_golden_history_replay import (
 )
 from tests.test_native_export_replay import Continued as NativeExportContinued
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
-from tests.test_nexus_capability_gate import FallbackCaller
 from tests.test_nexus_durable_wait import DurableNexusCaller
 from tests.test_ordered_condition_input import Approval as OrderedConditionApproval
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
@@ -124,7 +123,6 @@ from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
 from tests.test_staged_workflow_turn_replay import ConditionUpdateWorkflow, TurnTailWorkflow, claim_replay
-from tests.test_sticky_late_signal_sequence import AwaitedSelectionConditionWorkflow
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedOnboarding, TypedTerminalResult
 from tests.test_update_signal_condition_replay import (
@@ -664,7 +662,6 @@ WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.ordered-condition-input"] = OrderedConditionApproval
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 WORKFLOW_TYPES["tests.nexus.durable-wait"] = DurableNexusCaller
-WORKFLOW_TYPES["tests.nexus.gate.fallback"] = FallbackCaller
 
 
 BEHAVIOR_FLAG_TIMER_RUNS: list[None] = []
@@ -1112,7 +1109,6 @@ def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
             "history_events": events(list(range(1, last + 1))), "next_history_page_token": None,
         }
         worker = Worker(client, task_queue="queue", worker_id="holder", build_id="build", sticky_cache_capacity=1)
-        worker._sticky_history_suffix_supported = True
         assert worker._sticky_cache.remember(
             ("workflow", "run", "build"), events(list(range(1, scenario["cached_through"] + 1))),
         )
@@ -1126,57 +1122,6 @@ def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
         return {
             "type": "sticky_suffix_history",
             "history_sequences": [event["sequence"] for event in history],
-            "authoritative_fetch_tokens": [
-                call.kwargs["next_history_page_token"] for call in client.workflow_task_history.await_args_list
-            ],
-            "hit": metrics["hit"],
-            "forced_cold_replay": metrics["forced_cold_replay"],
-        }
-
-    return [asyncio.run(run(scenario)) for scenario in inputs]
-
-def _execute_sticky_late_signal_sequence(inputs: Any, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Retain the history a claim read before its signal was applied, without the late
-    ``workflow_sequence`` (Server #1878), then load the rest through the real worker and
-    replay what it loaded beside the authoritative read (sdk-python #573)."""
-    assert isinstance(inputs, list) and inputs and all(isinstance(item, dict) for item in inputs)
-
-    def activities(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        outcome = replay(AwaitedSelectionConditionWorkflow, deepcopy(events), [])
-        return [{"activity_type": command.activity_type, "arguments": command.arguments}
-                for command in outcome.commands if isinstance(command, ScheduleActivity)]
-
-    async def run(scenario: dict[str, Any]) -> dict[str, Any]:
-        through = scenario["cached_through"]
-        retained = deepcopy(history[:through])
-        for event in retained:
-            if event["event_type"] == "SignalReceived":
-                event["payload"].pop("workflow_sequence", None)
-        client = AsyncMock(spec=Client)
-        client.workflow_task_history.return_value = {"history_events": deepcopy(history),
-                                                      "next_history_page_token": None}
-        worker = Worker(client, task_queue="queue", worker_id="holder", build_id="build", sticky_cache_capacity=1)
-        worker._sticky_history_suffix_supported = scenario["path"] == "sticky_history_suffix"
-        assert worker._sticky_cache.remember(("workflow", "run", "build"), retained)
-        task = {
-            "task_id": "task", "workflow_id": "workflow", "run_id": "run", "workflow_task_attempt": 1,
-            "sticky_replay_mode": "sticky_hit_expected", "last_history_sequence": len(history),
-            "next_history_page_token": None,
-        }
-        if scenario["path"] == "sticky_history_suffix":
-            task.update(history_events=deepcopy(history[through:]), history_after_sequence=through,
-                        history_last_sequence=len(history))
-        else:
-            assert scenario["path"] == "full_history"
-            task["history_events"] = deepcopy(history)
-        loaded = await worker._load_workflow_claim_history(task)
-        metrics = worker.sticky_cache_metrics()
-        (receipt,) = [event for event in loaded if event["event_type"] == "SignalReceived"]
-        return {
-            "type": "sticky_late_signal_sequence",
-            "receipt_workflow_sequence": receipt["payload"].get("workflow_sequence"),
-            "sticky_commands": activities(loaded),
-            "cold_commands": activities(history),
             "authoritative_fetch_tokens": [
                 call.kwargs["next_history_page_token"] for call in client.workflow_task_history.await_args_list
             ],
@@ -1298,11 +1243,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
-    if workflow_type == "sdk.sticky-late-signal-sequence":
-        commands = _execute_sticky_late_signal_sequence(workflow.get("input"), fixture["history"])
-        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
-        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
-        return commands
     if workflow_type == "sdk.completion-size-limit":
         commands = _execute_completion_size_limit(workflow.get("input"))
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
@@ -1338,6 +1278,11 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
                 "workflow_arguments": serializer.envelope(inputs[0].get("workflow_arguments", []), codec="avro"),
                 "query_arguments": serializer.envelope([], codec="avro"),
                 "history_events": inputs[0].get("history_events", [])}
+        if workflow_type != "sdk.query-task-dispatch":
+            task = leased_query_task(worker, {
+                key: value for key, value in task.items()
+                if key not in ("lease_expires_at", "lease_owner", "task_queue")
+            })
         QueryAuthorityWorkflow.calls = 0
         CleanupSideEffect.calls = 0
         outcome = asyncio.run(worker._run_query_task(task))
@@ -1412,15 +1357,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
 
         observed = asyncio.run(observe_constructor_error_fault())
         commands = [{"type": "result_binding_constructor_error", "reported": observed}]
-        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
-        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
-        return commands
-    if workflow_type == "sdk.workflow-stream-directives-gate":
-        from tests.test_workflow_stream_directives import observe_stream_directive_gate
-
-        assert "history" not in fixture
-        observed = asyncio.run(observe_stream_directive_gate())
-        commands = [{"type": "workflow_stream_directives_gate", "observed": observed}]
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
@@ -1564,14 +1500,14 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         async def run_query(variant: dict[str, Any]) -> dict[str, Any]:
             client = AsyncMock(spec=Client)
             worker = Worker(client, task_queue="regression-corpus", workflows=[WORKFLOW_TYPES[workflow_type]])
-            task = query_task_delivery({
+            task = leased_query_task(worker, {
                 "query_task_id": f"query-{variant['label']}", "workflow_id": workflow["workflow_id"],
                 "run_id": workflow["run_id"], "workflow_type": workflow_type,
                 "query_name": worker_task["query_name"], "history_events": deepcopy(variant["history_events"]),
                 "workflow_arguments": serializer.envelope(start_input, codec=payload_codec),
                 "query_arguments": serializer.envelope([], codec=payload_codec), "payload_codec": payload_codec,
                 **({"replay_clock": deepcopy(variant["replay_clock"])} if "replay_clock" in variant else {}),
-            }, worker_id=worker.worker_id, task_queue=worker.task_queue)
+            })
             outcome = await worker._run_query_task(task)
             document: dict[str, Any] = {"type": "query_task", "label": variant["label"], "outcome": outcome}
             if client.complete_query_task.await_args is not None:
@@ -1622,7 +1558,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
             parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
-            service_operations_supported=workflow.get("service_operations_supported") is not False,
             cancellation_scopes=workflow.get("cancellation_scopes") is True,
         )
         commands = _command_documents(outcome.commands)
@@ -1764,7 +1699,6 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         "sdk.replay-conformance-report", "sdk.query-task-dispatch", "sdk.generator-query-task-dispatch",
         "sdk.generator-side-effect-query-task-dispatch", "sdk.observed-worker-replay", "sdk.local-activity-backoff",
         "sdk.sticky-suffix", "sdk.completion-size-limit", "sdk.refused-workflow-task-request",
-        "sdk.sticky-late-signal-sequence",
     }:
         _execute_fixture(fixture)
         return
@@ -1834,7 +1768,7 @@ async def test_workflow_only_driver_resumes_external_activity_without_activity_p
     )
     client = AsyncMock(spec=Client)
     client.get_cluster_info.return_value = compatible_cluster_info(worker_protocol={"version": PROTOCOL_VERSION})
-    client.register_worker.return_value = {"registered": True}
+    accepts_registration(client)
     client.deregister_worker_registration.return_value = {"outcome": "deregistered"}
     client.poll_activity_task.side_effect = AssertionError("workflow-only worker must not poll activities")
     client.poll_workflow_task.side_effect = [None, {

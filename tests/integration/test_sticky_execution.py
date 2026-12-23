@@ -102,30 +102,9 @@ async def test_warm_paged_history_skips_retained_middle_pages(server_url: str, s
                     "workflow_id": handle.workflow_id, "run_id": handle.run_id,
                 }))
                 assert retained is not None
-                if worker._sticky_history_suffix_supported:
-                    # Server #1017: a warm worker takes only the events after its cached
-                    # sequence, so it retains no page cursor to resume from.
-                    await assert_warm_suffix_replay(handle, worker, load, pages, before, retained)
-                    return
-                assert retained[2] >= 1000
-                await handle.signal("advance", [3])
-                assert await handle.result(timeout=60) == {"total": 359400, "stage": 3}
-                last_task = load.await_args.args[0]
-                differences = [(index, sorted(set(event) | set(retained[0][index])))
-                               for index, event in enumerate(last_task["history_events"])
-                               if index < len(retained[0]) and event != retained[0][index]]
-                assert pages.await_count - before == 1, json.dumps({
-                    "new_cursors": [call.kwargs["next_history_page_token"]
-                                    for call in pages.await_args_list[before:]],
-                    "retained_cursor": retained[1], "retained_offset": retained[2],
-                    "retained_events": len(retained[0]), "metrics": worker.sticky_cache_metrics(),
-                    "mode": last_task.get("sticky_replay_mode"),
-                    "last": last_task.get("last_history_sequence"), "count": last_task.get("total_history_events"),
-                    "inline_differences": differences[:1], "inline_first": last_task["history_events"][0]["event_type"],
-                })
-                assert pages.await_args.kwargs["next_history_page_token"] == retained[1]
-                assert worker.sticky_cache_metrics()["hit"] >= 3
-                assert worker.sticky_cache_metrics()["entries"] == 0
+                # Server #1017: a warm worker takes only the events after its cached
+                # sequence, so it retains no page cursor to resume from.
+                await assert_warm_suffix_replay(handle, worker, load, pages, before, retained)
             finally:
                 await stop_worker(worker, runner)
 

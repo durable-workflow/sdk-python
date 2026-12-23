@@ -112,12 +112,8 @@ def test_conflicting_history_is_rejected() -> None:
         replay(workflow({}), [event("ActivityScheduled", "try_cancel"), event("ActivityStarted", "abandon")], [])
 
 
-@pytest.mark.parametrize("protocol", ["1.19", "1.20"])
 @pytest.mark.parametrize("policy", list(CancellationPolicy))
-async def test_worker_without_opt_in_refuses_explicit_policy(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, policy: CancellationPolicy,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", protocol)
+async def test_worker_without_opt_in_refuses_explicit_policy(policy: CancellationPolicy) -> None:
     cls = workflow_module.defn(name="activity-policy-worker")(workflow({
         "cancellation_policy": policy, "schedule_to_close_timeout": 60,
     }))
@@ -133,4 +129,3 @@ async def test_worker_without_opt_in_refuses_explicit_policy(
     assert failure["failure_type"] == "RuntimeCapabilityUnsupported"
     assert "activity_cancellation_policy_not_supported" in failure["message"]
     assert "cooperative-worker" in failure["message"]
-    assert "1.20" in failure["message"]

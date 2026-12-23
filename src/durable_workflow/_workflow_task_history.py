@@ -10,14 +10,6 @@ TURN_PROTOCOL = "1.24"
 TURN_CAPABILITIES = ("workflow_task_turns", "staged_workflow_patches")
 
 
-def supports_staged_turns(capabilities: Any) -> bool:
-    return isinstance(capabilities, Mapping) and all(
-        isinstance(entry := capabilities.get(name), Mapping)
-        and entry.get("supported") is True
-        and entry.get("minimum_protocol_version") == TURN_PROTOCOL
-        for name in TURN_CAPABILITIES
-    )
-
 _PENDING_INPUT_TYPES = frozenset({
     "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
 })

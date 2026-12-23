@@ -28,7 +28,6 @@ def suffix_task(events: list[dict[str, Any]], *, after: int, last: int,
 
 def warm_worker(client: Any, cached: int = 4) -> Worker:
     worker = Worker(client, task_queue="q", worker_id="holder", build_id="build", sticky_cache_capacity=2)
-    worker._sticky_history_suffix_supported = True
     assert worker._sticky_cache.remember(KEY, history(cached))
     return worker
 
@@ -77,7 +76,6 @@ async def test_cold_suffix_without_a_cached_prefix_is_never_replayed_as_full_his
     client = AsyncMock(spec=Client)
     client.workflow_task_history.return_value = cold_reply(6)
     worker = Worker(client, task_queue="q", worker_id="replacement", build_id="build", sticky_cache_capacity=1)
-    worker._sticky_history_suffix_supported = True
     assert await worker._load_workflow_claim_history(suffix_task(history(6)[4:], after=4, last=6)) == history(6)
     assert client.workflow_task_history.await_args.kwargs["next_history_page_token"] == "MA=="
 
@@ -117,16 +115,6 @@ async def test_paged_suffix_is_assembled_before_it_is_checked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_without_suffix_support_never_uses_a_suffix() -> None:
-    client = AsyncMock(spec=Client)
-    client.workflow_task_history.return_value = cold_reply(6)
-    worker = warm_worker(client)
-    worker._sticky_history_suffix_supported = False
-    assert await worker._load_workflow_claim_history(suffix_task(history(6)[4:], after=4, last=6)) == history(6)
-    assert client.workflow_task_history.await_args.kwargs["next_history_page_token"] == "MA=="
-
-
-@pytest.mark.asyncio
 async def test_boundary_zero_keeps_the_full_history_path() -> None:
     client = AsyncMock(spec=Client)
     worker = warm_worker(client)
@@ -135,11 +123,8 @@ async def test_boundary_zero_keeps_the_full_history_path() -> None:
     client.workflow_task_history.assert_not_awaited()
 
 
-def test_claim_reports_the_cached_last_sequence_only_with_server_support() -> None:
+def test_claim_reports_the_cached_last_sequence() -> None:
     worker = Worker(AsyncMock(spec=Client), task_queue="q", build_id="build", sticky_cache_capacity=2)
     task = suffix_task(history(6), after=0, last=6)
-    claim = worker._sticky_cache_claim(task, history(6), [{"type": "start_timer"}])
-    assert claim is not None and "history_last_sequence" not in claim
-    worker._sticky_history_suffix_supported = True
     claim = worker._sticky_cache_claim(task, history(6), [{"type": "start_timer"}])
     assert claim is not None and claim["history_last_sequence"] == 6

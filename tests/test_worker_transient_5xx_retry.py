@@ -25,6 +25,7 @@ from durable_workflow.errors import ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy, parse_retry_after
 from durable_workflow.workflow import WorkflowContext
 
+from .fake_server import lifecycle_answer, server_time
 from .test_worker import compatible_cluster_info
 
 # The body the Server returns while its database is failing over (durable-workflow/cloud#752).
@@ -69,9 +70,7 @@ class FailoverServer:
         self.workflow_completion_sends: list[bytes] = []
         self.activity_polls = 0
         self.delivered = False
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"].pop("worker_deregistration_fencing", None)  # type: ignore[index]
-        self.info = info
+        self.info = compatible_cluster_info()
 
     def scripted(self, route: str) -> httpx.Response | None:
         script = self.scripts.get(route)
@@ -85,7 +84,8 @@ class FailoverServer:
         if path.endswith("/cluster/info"):
             return httpx.Response(200, json=self.info)
         if path.endswith("/worker/register"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True})
+            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True,
+                                             "registration_token": "a" * 32})
         if path.endswith("/activity-tasks/poll"):
             self.activity_polls += 1
             failure = self.scripted("activity_poll")
@@ -93,7 +93,7 @@ class FailoverServer:
                 return failure
             if not self.delivered:
                 self.delivered = True
-                return httpx.Response(200, json={"task": self.activity_task()})
+                return httpx.Response(200, json={"task": self.activity_task(), "server_time": server_time()})
             await asyncio.sleep(0.01)
             return httpx.Response(200, json={"task": None})
         if path.endswith("/activity-tasks/task-1/complete"):
@@ -109,16 +109,17 @@ class FailoverServer:
                 return failure
             self.completions.append(json.loads(request.content))
             return httpx.Response(200, json={"outcome": "completed"})
-        if path.endswith("/registrations/worker-1"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "outcome": "deregistered",
-                                             "recovered_workflow_task_count": 0})
+        answer = lifecycle_answer(request, self.activity_task())
+        if answer is not None:
+            return answer
         return httpx.Response(200, json={"worker_id": "worker-1", "acknowledged": True})
 
     @staticmethod
     def activity_task() -> dict[str, Any]:
         return {
             "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-            "activity_type": "failover.echo", "workflow_id": "wf-1", "run_id": "run-1",
+            "activity_execution_id": "execution-1", "activity_type": "failover.echo",
+            "workflow_id": "wf-1", "run_id": "run-1",
             "lease_owner": "worker-1", "task_queue": "q", "lease_expires_at": lease(300),
             "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",
         }

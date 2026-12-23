@@ -19,6 +19,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
+from tests.fake_server import accepts_registration
 from tests.test_activity_process import blocked_without_python_progress, wait_for_exit, wait_for_file, wait_for_release
 from tests.test_activity_retry_info import inspect_activity_context
 from tests.test_cancellation_context import delivery, request, snapshot
@@ -318,7 +319,7 @@ class PreparedServer:
                 "supported_workflow_task_commands": ["upsert_memo"],
             },
         })
-        self.client.register_worker.return_value = {"registered": True}
+        accepts_registration(self.client)
         self.client.prepared_local_activity_operation.side_effect = self.operation
         self.client.workflow_task_history.side_effect = self.page
         self.client.complete_workflow_task.return_value = {"outcome": "completed"}
@@ -380,8 +381,7 @@ class PreparedServer:
                 "workflow_run_id": "run-1", "recorded_at": timestamp(), "claim_released": False,
                 "created_task_ids": [], "history_refresh_page_token": "canonical-page"}
 
-    async def worker(self, monkeypatch: pytest.MonkeyPatch, *, handler: Any = typed_callback) -> Worker:
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
+    async def worker(self, *, handler: Any = typed_callback) -> Worker:
         worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[SequentialWorkflow],
                         capabilities=["cooperative_cancellation", "prepared_local_activities"])
         await worker._register()
@@ -397,13 +397,13 @@ class PreparedServer:
 
 @pytest.mark.parametrize("policy", [None, "try_cancel", "wait_cancellation_completed"])
 async def test_worker_runs_only_an_admitted_process_then_replays_canonical_result(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str | None,
+    tmp_path: Path, policy: str | None,
 ) -> None:
     server = PreparedServer()
     server.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"].update(
         prepared_local_activity_cancellation_policies=["try_cancel", "wait_cancellation_completed"],
     )
-    worker = await server.worker(monkeypatch)
+    worker = await server.worker()
     task = server.task(tmp_path / "callback")
     task["arguments"] = serializer.envelope([str(tmp_path / "callback"), False, policy])
     commands = await worker._run_workflow_task(task)
@@ -417,10 +417,10 @@ async def test_worker_runs_only_an_admitted_process_then_replays_canonical_resul
 
 
 async def test_prepared_local_activity_preserves_admitted_execution_and_parent_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     server = PreparedServer()
-    worker = await server.worker(monkeypatch, handler=inspect_activity_context)
+    worker = await server.worker(handler=inspect_activity_context)
     task = server.task(tmp_path / "unused")
     task["retry_policy"] = {"max_attempts": 9}
     task["activity_execution_id"] = "unrelated-parent-metadata"
@@ -439,11 +439,11 @@ async def test_prepared_local_activity_preserves_admitted_execution_and_parent_c
 
 
 async def test_bad_admission_never_spawns_and_never_completes_or_fails_a_claim(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     server = PreparedServer()
     server.bad_admission = True
-    worker = await server.worker(monkeypatch)
+    worker = await server.worker()
     assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
     assert not (tmp_path / "callback").exists()
     assert server.trace == ["prepare"]
@@ -452,10 +452,10 @@ async def test_bad_admission_never_spawns_and_never_completes_or_fails_a_claim(
 
 
 async def test_supervised_application_heartbeat_preserves_progress_in_canonical_history(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     server = PreparedServer()
-    worker = await server.worker(monkeypatch, handler=progress_callback)
+    worker = await server.worker(handler=progress_callback)
     marker = tmp_path / "callback"
     commands = await worker._run_workflow_task(server.task(marker))
     assert commands is not None and commands[0]["type"] == "complete_workflow"
@@ -468,11 +468,11 @@ async def test_supervised_application_heartbeat_preserves_progress_in_canonical_
 
 @pytest.mark.parametrize("failure", ["fail_outcome", "omit_outcome_history"])
 async def test_lost_or_noncanonical_outcome_abandons_without_reexecuting_callback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+    tmp_path: Path, failure: str,
 ) -> None:
     server = PreparedServer()
     setattr(server, failure, True)
-    worker = await server.worker(monkeypatch)
+    worker = await server.worker()
     assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
     assert server.trace.count("prepare") == 1 and server.trace.count("outcome") == 1
     server.client.complete_workflow_task.assert_not_awaited()
@@ -482,13 +482,13 @@ async def test_lost_or_noncanonical_outcome_abandons_without_reexecuting_callbac
 
 @pytest.mark.parametrize("policy", [None, "try_cancel", "wait_cancellation_completed"])
 async def test_control_stops_and_joins_a_gil_blocked_local_callback_without_application_heartbeats(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str | None,
+    tmp_path: Path, policy: str | None,
 ) -> None:
     server = PreparedServer()
     server.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"].update(
         prepared_local_activity_cancellation_policies=["try_cancel", "wait_cancellation_completed"],
     )
-    worker = await server.worker(monkeypatch, handler=blocked_without_python_progress)
+    worker = await server.worker(handler=blocked_without_python_progress)
     marker = tmp_path / "callback"
     task = server.task(marker)
     outcome = replay(SequentialWorkflow, [], [str(marker), False, policy], prepare_local_activities=True,
@@ -515,27 +515,21 @@ async def test_control_stops_and_joins_a_gil_blocked_local_callback_without_appl
         await asyncio.gather(pending, return_exceptions=True)
 
 
-async def test_prepared_capability_requires_actual_bridge_and_never_advertises_group_support(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_prepared_capability_never_advertises_group_support() -> None:
     server = PreparedServer()
-    worker = await server.worker(monkeypatch)
+    await server.worker()
     manifest = server.client.register_worker.await_args.kwargs["capability_manifest"]
     assert manifest["prepared_local_activities"]["implementation"] == "durable_sequential_admission"
     assert "prepared_local_activity_groups" not in manifest
-    info = server.client.get_cluster_info.return_value
-    del info["worker_protocol"]["server_capabilities"]["prepared_local_activities"]
-    with pytest.raises(RuntimeError, match="installed admission bridge"):
-        await worker._register()
     with pytest.raises(ValueError, match="require prepared_local_activities"):
         Worker(server.client, task_queue="queue", capabilities=["prepared_local_activity_groups"])
 
 
 async def test_descendant_stop_keeps_local_observation_time_and_canonical_root_time_distinct(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     server = PreparedServer()
-    worker = await server.worker(monkeypatch)
+    worker = await server.worker()
     task = server.task(tmp_path / "unused")
     root = snapshot()
     observed = {"request_id": root["request_id"], "requested_at": "2026-10-01T00:00:05Z",
@@ -568,10 +562,10 @@ async def test_descendant_stop_keeps_local_observation_time_and_canonical_root_t
 
 
 async def test_lost_prepared_supervisor_retains_workflow_capacity_and_never_reports_stop(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     server = PreparedServer()
-    worker = await server.worker(monkeypatch, handler=wait_for_release)
+    worker = await server.worker(handler=wait_for_release)
     worker.max_concurrent_workflow_tasks = 1
     worker._wf_semaphore = asyncio.Semaphore(1)
     marker = tmp_path / "callback"

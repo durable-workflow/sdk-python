@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,7 +19,7 @@ from durable_workflow.workflow import (
 )
 from tests.test_cancellation_context import delivery, request
 from tests.test_prepared_local_activity_groups import local_event
-from tests.test_prepared_local_activity_worker import PreparedServer, SequentialWorkflow
+from tests.test_prepared_local_activity_worker import PreparedServer
 from tests.test_updates import _update_accepted_event
 
 POLICIES = ("try_cancel", "wait_cancellation_completed")
@@ -149,48 +148,10 @@ def test_unsupported_policy_refuses_the_entire_call_before_callback_or_checkpoin
         RecordLocalActivity("prepared.callback", [], cancellation_policy="try_cancel").to_server_command("queue")
 
 
-@pytest.mark.parametrize("advertised,accepted", [(None, ()), (True, ()), ("try_cancel", ()),
-                                               (["abandon", "unknown"], ()),
-                                               (["try_cancel"], ("try_cancel",)), (list(POLICIES), POLICIES)])
-async def test_worker_registers_only_discovered_prepared_policies(monkeypatch: pytest.MonkeyPatch,
-                                                               advertised: Any, accepted: tuple[str, ...]) -> None:
-    server = PreparedServer()
-    capabilities = server.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"]
-    capabilities["prepared_local_activity_cancellation_policies"] = advertised
-    worker = await server.worker(monkeypatch)
-    assert worker._local_activity_cancellation_policies == accepted
-    registration = server.client.register_worker.await_args.kwargs
-    key = "prepared_local_activity_cancellation_policies"
-    assert (key in registration["capabilities"]) is bool(accepted)
-    assert (key in registration["capability_manifest"]) is bool(accepted)
-    if not accepted:
-        server.client.register_worker.reset_mock()
-        worker.capabilities = (*worker.capabilities, key)
-        with pytest.raises(RuntimeError, match="installed prepared policies"):
-            await worker._register()
-        server.client.register_worker.assert_not_awaited()
-
-
 def test_explicit_worker_policy_capability_requires_prepared_admission() -> None:
     with pytest.raises(ValueError, match="require prepared_local_activities"):
         Worker(PreparedServer().client, task_queue="queue",
                capabilities=["prepared_local_activity_cancellation_policies"])
-
-
-async def test_worker_refuses_undiscovered_policy_before_prefix_checkpoint_and_callback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    server = PreparedServer()
-    worker = await server.worker(monkeypatch)
-    marker = tmp_path / "callback"
-    task = server.task(marker)
-    task["arguments"] = serializer.envelope([str(marker), True, "wait_cancellation_completed"])
-    assert await worker._run_workflow_task(task) is None
-    assert not marker.exists() and server.trace == []
-    server.client.prepared_local_activity_operation.assert_not_awaited()
-    server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
-    assert worker.workflows["prepared.sequential"] is SequentialWorkflow
 
 
 @pytest.mark.parametrize("complete", [False, True])

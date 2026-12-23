@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from durable_workflow import CancellationScopeNotSupported, serializer, workflow
-from durable_workflow._cancellation_scope import CAPABILITY_V1, update_scope_requests, waited_scope
+from durable_workflow._cancellation_scope import update_scope_requests, waited_scope
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
 from durable_workflow.worker import Worker, _query_history_events
@@ -69,12 +69,12 @@ def accepted(history: list[dict[str, Any]], update_id: str, name: str, args: lis
 
 
 def apply(
-    cls: type, history: list[dict[str, Any]], update_id: str, *, capability: Any = CAPABILITY_V1,
+    cls: type, history: list[dict[str, Any]], update_id: str, *, scopes: bool = True,
     recorded: dict[str, Any] = CANCEL,
 ) -> CompleteUpdate | FailUpdate:
     return workflow.apply_update(
         cls, history, [], update_id, workflow_id=recorded["workflow"]["workflow_id"],
-        run_id=recorded["workflow"]["run_id"], payload_codec="avro", cancellation_scope_capability=capability,
+        run_id=recorded["workflow"]["run_id"], payload_codec="avro", allow_cancellation_scopes=scopes,
     )
 
 
@@ -189,7 +189,7 @@ def test_without_advertised_scopes_the_request_fails_the_task() -> None:
         }},
     ]
     with pytest.raises(CancellationScopeNotSupported) as refused:
-        apply(RootWorkflow, history, "update-one", capability=None)
+        apply(RootWorkflow, history, "update-one", scopes=False)
     assert refused.value.reason == "cancellation_scope_execution_not_supported"
 
 
@@ -204,12 +204,12 @@ def test_a_query_reads_the_waited_scope_and_stays_read_only() -> None:
     history = claim()
     query = workflow._prepare_query_state(
         ScopeUpdateWorkflow, history, [], "waiting_scope", workflow_id=WORKFLOW_ID, run_id=RUN_ID,
-        payload_codec="avro", cancellation_scope_capability=CAPABILITY_V1,
+        payload_codec="avro", allow_cancellation_scopes=True,
     )
     assert query() == SCOPE_ID
     refused = workflow._prepare_query_state(
         ProbeWorkflow, history, [], "cancel_from_query", workflow_id=WORKFLOW_ID, run_id=RUN_ID,
-        payload_codec="avro", cancellation_scope_capability=CAPABILITY_V1,
+        payload_codec="avro", allow_cancellation_scopes=True,
     )
     with pytest.raises(QueryFailed, match="query handlers are read-only"):
         refused()
@@ -242,8 +242,7 @@ def replay(
     return workflow.replay(
         cls, history, [], workflow_id=recorded["workflow"]["workflow_id"], run_id=recorded["workflow"]["run_id"],
         payload_codec="avro",
-        allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
-        cancellation_scope_capability=CAPABILITY_V1,
+        allow_cancellation_scopes=True,
     )
 
 
@@ -289,9 +288,7 @@ def scope_worker() -> tuple[Worker, AsyncMock]:
     client.complete_workflow_task = AsyncMock(return_value={"outcome": "completed"})
     client.fail_workflow_task = AsyncMock(return_value={"outcome": "failed"})
     worker = Worker(client, task_queue="queue", workflows=[ScopeUpdateWorkflow], activities=[])
-    worker._allow_cancellation_scope_authoring = True
-    worker._allow_cancellation_scope_delivery = True
-    worker._cancellation_scope_capability = CAPABILITY_V1
+    worker._cooperative_cancellation = True
     return worker, client
 
 
@@ -313,7 +310,7 @@ async def test_the_worker_sends_the_request_ahead_of_complete_update() -> None:
     await worker._run_workflow_task(update_task(history, update_id_of(history)))
     client.fail_workflow_task.assert_not_called()
     commands = client.complete_workflow_task.call_args.kwargs["commands"]
-    assert [command["type"] for command in commands] == ["request_scope_cancellation", "complete_update"]
+    assert [command["type"] for command in commands] == ["request_scope_cancellation", "complete_update"], commands
     assert commands[0]["scope_id"] == SCOPE_ID
 
 

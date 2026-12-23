@@ -7,10 +7,6 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      cooperative_qualification:
-        description: Run the connected cooperative cancellation cases on protocol 1.20
-        type: boolean
-        default: false
       published_activity_acceptance:
         description: Run the reviewed published SDK/Server activity identity tuple
         type: boolean
@@ -399,7 +395,6 @@ jobs:
     timeout-minutes: 25
     needs: [lint]
     env:
-      DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION: ${{ inputs.cooperative_qualification && '1' || '0' }}
       COMPOSE_FILE: docker-compose.test.yml
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
@@ -482,7 +477,7 @@ jobs:
             sdk-python/integration-server-provenance.json
             sdk-python/integration-images.json
           if-no-files-found: warn
-          retention-days: ${{ inputs.cooperative_qualification && 90 || 7 }}
+          retention-days: 7
       - name: Emit integration diagnostics
         if: failure()
         working-directory: sdk-python

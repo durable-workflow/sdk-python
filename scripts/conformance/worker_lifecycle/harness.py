@@ -39,7 +39,6 @@ WORKFLOW = "lifecycle.workflow"
 CANCEL_WORKFLOW = "lifecycle.cancel-workflow"
 SINGLE_ATTEMPT_WORKFLOW = "lifecycle.single-attempt-workflow"
 DELIVERY_CAPABILITY = "activity_delivery_release_v1"
-PROTOCOL = "1.20"
 # Each budget is an SDK default of durable-workflow 2.62.2, built from this
 # reviewed source commit. The receipt carries these citations.
 RELEASE_SOURCE = "05a1b2d146a74acf466c0b34835f7425cfa28c74"
@@ -272,7 +271,7 @@ class WorkerProcess:
     async def start(self, logs: Path, role: str, endpoint: str, token_file: str, queue: str, worker_id: str,
                     mode: str, control: Path) -> None:
         env = {key: value for key, value in os.environ.items() if not key.startswith("DURABLE_WORKFLOW_")}
-        env.update({"DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION": PROTOCOL, "LIFECYCLE_CONTROL": str(control),
+        env.update({"LIFECYCLE_CONTROL": str(control),
                     "PYTHONUNBUFFERED": "1"})
         stderr = (logs / f"{worker_id}.log").open("wb")
         self.process = await asyncio.create_subprocess_exec(
@@ -921,7 +920,6 @@ async def main() -> int:
     args = parser.parse_args()
     if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", args.endpoint):
         raise SystemExit("the runtime must be reached on loopback")
-    os.environ["DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION"] = PROTOCOL
     identity = json.loads(Path(args.identity).read_text())
     installed = metadata.version("durable-workflow")
     if installed != identity["sdk"]["version"] or not metadata.distribution("durable-workflow").files:

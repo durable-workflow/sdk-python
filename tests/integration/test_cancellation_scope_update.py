@@ -21,7 +21,6 @@ from durable_workflow.errors import UpdateFailed
 from tests.integration.test_cancellation_scopes import (
     AFTER,
     RecordingWorker,
-    advertised,
     after_activity,
     history_of,
     keep,
@@ -91,11 +90,6 @@ def kinds_of(history: list[dict[str, Any]]) -> list[str]:
     return [event["event_type"] for event in history]
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 async def until_waiting(handle: Any) -> None:
     for _ in range(120):
         if "TimerScheduled" in kinds_of(await history_of(handle)):
@@ -109,8 +103,6 @@ async def run_case(
 ) -> tuple[Any, list[dict[str, Any]], RecordingWorker, dict[str, Any]]:
     queue = f"py-scope-update-{case}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await advertised(client):
-            pytest.skip("Server does not advertise cancellation_scopes version 1")
         worker = update_worker(client, queue)
         running = asyncio.create_task(worker.run())
         evidence: dict[str, Any] = {}
@@ -179,7 +171,7 @@ def replay_claim(worker: RecordingWorker, handle: Any) -> Any:
 
 
 async def test_an_update_cancels_the_scope_the_workflow_waits_in(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, evidence = await run_case(server_url, server_token, "cancel")
     result = evidence["result"]
@@ -193,7 +185,7 @@ async def test_an_update_cancels_the_scope_the_workflow_waits_in(
 
 
 async def test_a_failed_update_leaves_the_scope_running(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, evidence = await run_case(server_url, server_token, "failed")
     result = evidence["result"]

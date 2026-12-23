@@ -19,6 +19,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
+from tests.fake_server import deregistration
 from tests.test_worker import compatible_cluster_info
 
 
@@ -76,7 +77,7 @@ class Runtime:
                         "version": "1.20", "server_capabilities": {"query_tasks": True},
                     })
                 elif path == "/worker/register":
-                    reply = {"registered": True, "worker_id": body["worker_id"]}
+                    reply = {"registered": True, "worker_id": body["worker_id"], "registration_token": "a" * 32}
                 elif path == "/worker/workflow-tasks/poll" and runtime.forget_at and not runtime.offered:
                     runtime.offered = True
                     reply = {"task": {
@@ -90,8 +91,7 @@ class Runtime:
                     time.sleep(0.02)
                     reply = {"task": None}
                 elif "/worker/registrations/" in path:
-                    reply = {"worker_id": path.rsplit("/", 1)[1], "outcome": "deregistered",
-                             "recovered_workflow_task_count": 0}
+                    reply = deregistration(path.split("/")[-2])
                 else:
                     reply = {"acknowledged": True}
                 sent = json.dumps(reply).encode()

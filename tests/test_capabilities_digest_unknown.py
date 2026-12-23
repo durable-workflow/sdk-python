@@ -19,6 +19,7 @@ from durable_workflow._capabilities_digest import HEADER, ServerCapabilitiesDige
 from durable_workflow.errors import ServerCapabilitiesDigestError, ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
 
+from .fake_server import REGISTRATION_TOKEN, activity_claim, lifecycle_answer, server_time
 from .test_worker import compatible_cluster_info
 
 D1, D2, GARBLED = "sha256:" + "1" * 64, "sha256:" + "2" * 64, "sha256:" + "f" * 64
@@ -55,7 +56,7 @@ class GarblingServer:
         if request.url.path.endswith("/cluster/info"):
             self.discovery += 1
             assert request.method == "GET" and HEADER not in request.headers
-            return httpx.Response(200, json={"worker_protocol": {"server_capabilities": DISCOVERED}})
+            return httpx.Response(200, json={"worker_protocol": {"answer_capabilities": DISCOVERED}})
         sent = request.headers.get(HEADER)
         self.sent.append((request.url.path, sent))
         capabilities: Any
@@ -234,9 +235,11 @@ class Runtime:
     """A worker runtime whose first poll and first completion answers are garbled."""
 
     def __init__(self, *, garble_poll: bool, garble_completion: bool) -> None:
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"].pop("worker_deregistration_fencing", None)  # type: ignore[index]
-        self.info = info
+        self.info = compatible_cluster_info()
+        self.task = activity_claim(
+            task_id="task-1", activity_attempt_id="attempt-1", activity_type="digest.echo", lease_owner="worker-1",
+            task_queue="q", arguments=serializer.envelope(["once"], codec="avro"),
+        )
         self.garble_poll, self.garble_completion = garble_poll, garble_completion
         self.polls: list[str | None] = []
         self.completions: list[str | None] = []
@@ -252,6 +255,7 @@ class Runtime:
             return httpx.Response(200, json=self.info)
         if path.endswith("/register"):
             return httpx.Response(200, json={"worker_id": "worker-1", "registered": True,
+                                             "registration_token": REGISTRATION_TOKEN,
                                              "server_capabilities": self.caps(sent)})
         if path.endswith("/activity-tasks/poll"):
             self.polls.append(sent)
@@ -263,13 +267,8 @@ class Runtime:
             task = None
             if not self.task_served and self.garble_completion and sent is not None and caps != GARBLED:
                 self.task_served = True
-                task = {
-                    "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-                    "activity_type": "digest.echo", "workflow_id": "wf-1", "run_id": "run-1",
-                    "lease_owner": "worker-1", "task_queue": "q",
-                    "arguments": serializer.envelope(["once"], codec="avro"), "payload_codec": "avro",
-                }
-            return httpx.Response(200, json={"task": task, "server_capabilities": caps})
+                task = self.task
+            return httpx.Response(200, json={"task": task, "server_time": server_time(), "server_capabilities": caps})
         if path.endswith("/complete"):
             self.completions.append(sent)
             if len(self.completions) == 1:
@@ -286,9 +285,9 @@ class Runtime:
         if path.endswith("/fail"):
             self.failures += 1
             return httpx.Response(200, json={"outcome": "failed", "recorded": True})
-        if path.endswith("/registrations/worker-1"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "outcome": "deregistered",
-                                             "recovered_workflow_task_count": 0})
+        answer = lifecycle_answer(request, self.task)
+        if answer is not None:
+            return answer
         return httpx.Response(200, json={"worker_id": "worker-1", "acknowledged": True,
                                          "server_capabilities": self.caps(sent)})
 

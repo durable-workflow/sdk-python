@@ -23,6 +23,7 @@ from durable_workflow.errors import ServerError
 from durable_workflow.metrics import NOOP_METRICS, PrometheusMetrics
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
+from tests.fake_server import activity_claim, lifecycle_answer, server_time
 from tests.test_worker import compatible_cluster_info
 
 CONTRACT_DIR = Path(__file__).parent / "fixtures/sdk_metrics"
@@ -269,29 +270,6 @@ async def test_malformed_ready_age_drops_only_the_sample_with_a_bounded_warning(
     ]
 
 
-@pytest.mark.parametrize("kind", ["workflow", "activity"])
-@pytest.mark.parametrize("value", [1250, "unsupported-private-value"])
-@pytest.mark.parametrize("info", [None, {}, {"worker_protocol": None}, {"worker_protocol": []},
-    *({"worker_protocol": {"server_capabilities": caps}} for caps in (
-        None, [], {}, {"claimed_task_ready_age": False}, {"claimed_task_ready_age": 1},
-        {"claimed_task_ready_age": "true"}, {"claimed_task_ready_age": {"supported": True}},
-    )),
-])
-async def test_ready_age_requires_explicit_boolean_discovery(
-    kind: str, value: object, info: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    recorder = Recorder()
-    client = Client("https://runtime.example", metrics=recorder)
-    client._cluster_info = info
-    worker = Worker(client, task_queue="orders")
-    monkeypatch.setattr(worker, f"_run_{kind}_task", AsyncMock(return_value=[] if kind == "workflow" else "completed"))
-    if kind == "activity":
-        await worker._act_semaphore.acquire()
-    await getattr(worker, f"_dispatch_{kind}_task")({"ready_age_ms": value})
-    assert assert_contract(recorder) == {"worker_task"}
-    assert not caplog.records
-
-
 @pytest.mark.parametrize("kind", ["workflow", "activity", "query", "update_validation"])
 async def test_missing_age_and_other_dispatch_kinds_emit_no_schedule_sample(
     kind: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -316,20 +294,21 @@ async def test_registration_discovery_and_retried_claim_record_once_at_dispatch(
 ) -> None:
     recorder = Recorder()
     info = compatible_cluster_info()
-    protocol = info["worker_protocol"]
-    assert isinstance(protocol, dict)
-    protocol["server_capabilities"] = {"claimed_task_ready_age": True}
+    claimed = activity_claim(task_queue="orders")
     attempts = 0
 
     def respond(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         if request.url.path == "/api/cluster/info":
             return httpx.Response(200, json=info)
-        if request.url.path == "/api/worker/register":
-            return httpx.Response(200, json={"worker_id": "worker", "registered": True})
+        answer = lifecycle_answer(request, claimed)
+        if answer is not None:
+            return answer
         assert request.url.path == f"/api/worker/{kind}-tasks/poll"
         attempts += 1
-        return httpx.Response(503 if attempts == 1 else 200, json={"task": {"ready_age_ms": 1250}})
+        return httpx.Response(503 if attempts == 1 else 200, json={
+            "task": {**claimed, "ready_age_ms": 1250}, "server_time": server_time(),
+        })
 
     client = Client("https://runtime.example", worker_token="synthetic-token", metrics=recorder,
                     retry_policy=TransportRetryPolicy(max_attempts=2, initial_backoff_seconds=0, jitter=False))

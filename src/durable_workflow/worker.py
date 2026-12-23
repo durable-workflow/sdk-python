@@ -66,13 +66,13 @@ from . import (
     _late_signal_sequence,
     _parallel_group_policy,
     _refused_token,
+    _server_version,
     _timeout_cleanup,
     serializer,
 )
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
     ActivityLeaseAuthority,
-    activity_lease_renewal_supported,
     current_activity_authority,
     release_worker_lost,
 )
@@ -89,8 +89,6 @@ from ._activity_process import (
     release_when_stopped,
     validate_spawn_readiness_timeout,
 )
-from ._cancellation_scope import CancellationScopeCapability
-from ._cancellation_scope import read_capability as read_cancellation_scope_capability
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
     CancellationScopeBudgetExceeded,
@@ -129,21 +127,16 @@ from ._workflow_task_history import (
     TURN_PROTOCOL,
     TrackedWorkflowTaskHistory,
     read_observation_history,
-    supports_staged_turns,
 )
 from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
 from .activity import ActivityContext, ActivityInfo, _set_context
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
-    MINIMUM_WORKER_PROTOCOL_VERSION,
     PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
-    PROTOCOL_VERSION,
     Client,
     WorkflowExecution,
     _ProtectedWorkerCompletion,
-    _protocol_version_from_env,
-    _supports_cooperative_cancellation_protocol,
     _worker_poll_http_timeout,
 )
 from .errors import (
@@ -155,7 +148,6 @@ from .errors import (
     ActivityWorkerLost,
     AvroNotInstalledError,
     CancellationScopeNotSupported,
-    ContinueAsNewTargetUnsupported,
     DuplicateRegistrationError,
     DurableWorkflowError,
     ExternalPayloadError,
@@ -216,12 +208,9 @@ from .workflow import (
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
-    RecordSideEffect,
     ReplayOutcome,
     ScheduleActivity,
-    SignalExternalWorkflow,
     StartChildWorkflow,
-    UpsertMemo,
     _prepare_query_state,
     _prepare_update_validation,
     _UpdateValidationReplayOptions,
@@ -263,22 +252,7 @@ LEASE_REGISTRATION_TOKEN_CAPABILITY = "lease_registration_token"
 ACTIVITY_DELIVERY_CAPABILITY = _activity_delivery.CAPABILITY
 
 
-def _server_supports_lease_registration_token(ack: Any) -> bool:
-    """Whether a registration acknowledgement advertises lease tokens."""
-    if not isinstance(ack, Mapping):
-        return False
-    capabilities = ack.get("server_capabilities")
-    if not isinstance(capabilities, Mapping):
-        return False
-    descriptor = capabilities.get(LEASE_REGISTRATION_TOKEN_CAPABILITY)
-    return (
-        isinstance(descriptor, Mapping)
-        and descriptor.get("supported") is True
-        and descriptor.get("field") == "registration_token"
-    )
-
 _WORKFLOW_WORK_TASK_KINDS = ("workflow", "update_validation")
-_MULTIPLEXED_WORKFLOW_POLL_ENDPOINT = "/worker/workflow-tasks/poll"
 
 _TERMINAL_WORKFLOW_STATUSES = {"completed", "failed", "terminated", "canceled", "cancelled"}
 
@@ -1048,23 +1022,6 @@ def _resolution_clock_refusal(error: BaseException | None) -> bool:
     return False
 
 
-# sdk-python#561: Native before 3.62.0 records a `record_side_effect` that
-# carries a `workflow_stream` directive and drops the directive (server#1870),
-# so stream items emitted from workflow code would be lost without an error.
-# Only a Server whose cluster info advertises `workflow_stream_directives`
-# applies them; on any other, the workflow task fails before the command is
-# sent and is retried once the Server is upgraded.
-WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE = (
-    "workflow_stream_directives_unavailable: the Server does not apply workflow stream directives; "
-    "upgrade it to a release that advertises workflow_stream_directives (Native 3.62.0 or later)"
-)
-
-
-def _supports_workflow_stream_directives(info: Mapping[str, Any]) -> bool:
-    capabilities = info.get("capabilities")
-    return isinstance(capabilities, Mapping) and capabilities.get("workflow_stream_directives") is True
-
-
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
     if _resolution_clock_refusal(error):
         return False
@@ -1732,175 +1689,6 @@ def _guard_worker_workflow_fingerprints(worker_id: str, fingerprints: dict[str, 
         _WORKER_WORKFLOW_FINGERPRINTS[key] = fingerprint
 
 
-def _manifest_version(manifest: Any) -> str:
-    if isinstance(manifest, dict):
-        value = manifest.get("version")
-        if isinstance(value, str | int):
-            return str(value)
-    return "missing"
-
-
-def _parse_protocol_version(value: str) -> tuple[int, int] | None:
-    """Parse "MAJOR.MINOR" into a tuple. Returns None for malformed inputs."""
-    if not isinstance(value, str):
-        return None
-    parts = value.split(".")
-    if len(parts) != 2:
-        return None
-    try:
-        return int(parts[0]), int(parts[1])
-    except ValueError:
-        return None
-
-
-def _server_protocol_compatible(server_version: str, sdk_version: str) -> bool:
-    """A server's worker_protocol.version is compatible with this SDK when
-    they share a major and the server's minor is at least the SDK's minor.
-
-    Per workflow:v2's WorkerProtocolVersion contract, MINOR bumps are
-    additive (new optional fields, new non-terminal command types) and
-    therefore safe for older SDKs to talk to newer servers — they just
-    will not exercise the new optional shapes. MAJOR bumps are breaking
-    and must always be rejected.
-    """
-    server = _parse_protocol_version(server_version)
-    sdk = _parse_protocol_version(sdk_version)
-    if server is None or sdk is None:
-        return server_version == sdk_version
-    if server[0] != sdk[0]:
-        return False
-    return server[1] >= sdk[1]
-
-
-def _validate_server_compatibility(info: dict[str, Any]) -> None:
-    """Refuse a Server only if this worker can't talk to it.
-
-    That depends on the worker protocol alone. The worker calls no control plane
-    route, so it doesn't look at what the Server says about that one.
-    """
-    requested_protocol = _protocol_version_from_env(
-        "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-    )
-    if requested_protocol not in (MINIMUM_WORKER_PROTOCOL_VERSION, PROTOCOL_VERSION):
-        raise RuntimeError(
-            "Server compatibility error: sdk-python supports worker protocol "
-            f"{MINIMUM_WORKER_PROTOCOL_VERSION} or protocol {PROTOCOL_VERSION}; "
-            f"requested {requested_protocol!r}."
-        )
-
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        raise RuntimeError(
-            "Server compatibility error: missing worker_protocol manifest; "
-            f"sdk-python requires worker_protocol.version {requested_protocol}."
-        )
-
-    worker_protocol_version = _manifest_version(worker_protocol)
-    if not _server_protocol_compatible(worker_protocol_version, requested_protocol):
-        raise RuntimeError(
-            "Server compatibility error: incompatible worker_protocol.version "
-            f"{worker_protocol_version!r}; sdk-python requires major-equal and "
-            f"minor>={requested_protocol!r}."
-        )
-
-
-def _server_supports_query_tasks(info: dict[str, Any]) -> bool:
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    return isinstance(capabilities, dict) and capabilities.get("query_tasks") is True
-
-
-def _server_supports_workflow_memo_updates(info: dict[str, Any]) -> bool:
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    if not isinstance(capabilities, dict):
-        return False
-    memo = capabilities.get("workflow_memo_updates")
-    supported_commands = capabilities.get("supported_workflow_task_commands")
-    return (
-        isinstance(memo, dict)
-        and memo.get("supported") is True
-        and isinstance(supported_commands, list)
-        and "upsert_memo" in supported_commands
-    )
-
-
-def _server_supports_signal_external_workflow(info: dict[str, Any]) -> bool:
-    """Whether the Server advertises the signal_external_workflow command (server#1134)."""
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    if not isinstance(capabilities, dict) or capabilities.get("signal_external_workflow") is not True:
-        return False
-    supported_commands = capabilities.get("supported_workflow_task_commands")
-    return supported_commands is None or (
-        isinstance(supported_commands, list) and "signal_external_workflow" in supported_commands
-    )
-
-
-def _server_supports_child_workflow_explicit_id(info: dict[str, Any]) -> bool:
-    """Whether the Server takes a child's explicit ``workflow_id`` (sdk-python#600).
-
-    Native advertises ``child_workflow_explicit_id`` in the worker
-    ``server_capabilities``.
-    """
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    if not isinstance(capabilities, dict):
-        return False
-    advertised = capabilities.get("child_workflow_explicit_id")
-    return advertised is True or (isinstance(advertised, dict) and advertised.get("supported") is True)
-
-
-def _server_supports_service_operations(info: dict[str, Any]) -> bool:
-    """Whether the Server runs authored Nexus calls (sdk-python#517).
-
-    Like the PHP SDK, read only the worker-protocol command list. Cluster-info
-    ``capabilities.nexus`` covers more than the workflow command.
-    """
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    if not isinstance(capabilities, dict):
-        return False
-    supported_commands = capabilities.get("supported_workflow_task_commands")
-    return isinstance(supported_commands, list) and "start_service_operation" in supported_commands
-
-
-def _server_supports_update_validation_tasks(info: dict[str, Any]) -> bool:
-    worker_protocol = info.get("worker_protocol")
-    if not isinstance(worker_protocol, dict):
-        return False
-    capabilities = worker_protocol.get("server_capabilities")
-    if not isinstance(capabilities, dict) or capabilities.get("update_validation_tasks") is not True:
-        return False
-    semantics = capabilities.get("synchronous_update_validation")
-    task_poll = semantics.get("task_poll") if isinstance(semantics, dict) else None
-    task_kinds = task_poll.get("task_kinds") if isinstance(task_poll, dict) else None
-    return (
-        isinstance(semantics, dict)
-        and semantics.get("supported") is True
-        and semantics.get("acceptance_boundary") == "validator_approved"
-        and semantics.get("worker_capability") == UPDATE_VALIDATION_TASKS_CAPABILITY
-        and semantics.get("workflow_contract_field") == "update_validators"
-        and isinstance(task_poll, dict)
-        and task_poll.get("strategy") == "multiplexed"
-        and task_poll.get("endpoint") == _MULTIPLEXED_WORKFLOW_POLL_ENDPOINT
-        and task_poll.get("request_field") == "task_kinds"
-        and task_poll.get("response_discriminator") == "task.task_kind"
-        and isinstance(task_kinds, list)
-        and all(task_kind in task_kinds for task_kind in _WORKFLOW_WORK_TASK_KINDS)
-    )
-
-
 RECORD_PARALLEL_FAILURE_ORDER_ENV = "DURABLE_WORKFLOW_RECORD_PARALLEL_FAILURE_ORDER"
 
 
@@ -1970,7 +1758,6 @@ class Worker:
         external_storage: ExternalStorageDriver | None = None,
         external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
-        require_query_task_authority: bool = False,
         record_parallel_failure_order: bool | None = None,
         parallel_group_policies: Iterable[_parallel_group_policy.ParallelFailurePolicy] = (),
         supported_patch_ids: Iterable[str] | None = None,
@@ -1988,14 +1775,12 @@ class Worker:
         recording off. Workers on 2.21.0 and later follow a marker that a run
         already recorded regardless of the setting.
 
-        ``parallel_group_policies`` enables the listed version 1 policies when
-        the server also advertises them. Workers with the same task queue and
+        ``parallel_group_policies`` enables the listed policies. Workers with the same task queue and
         workflow types should enable the same policies before those types
         author explicit groups.
 
         Supply staged patch IDs through ``supported_patch_ids`` to register
-        support for those decisions on servers that negotiate logical turns
-        and staged patches at protocol 1.24.
+        support for those decisions.
 
         ``refused_token_timeout`` is how many seconds the running worker keeps
         trying while the Server refuses one kind of its requests with 401 or
@@ -2021,13 +1806,8 @@ class Worker:
         self._server_link = _ServerLink()
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
-        self._staged_turns_registered = False
-        self._flag_reader_registered = False
-        self._requested_parallel_group_policies = _parallel_group_policy.canonical_policies(parallel_group_policies)
-        self._parallel_group_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
+        self._parallel_group_policies = _parallel_group_policy.canonical_policies(parallel_group_policies)
         self.record_parallel_failure_order = _record_parallel_failure_order(record_parallel_failure_order)
-        self.require_query_task_authority = require_query_task_authority
-        self._query_authority_supported = False
         self.task_queue = task_queue
         self.workflows: dict[str, type] = {}
         for definition in workflows:
@@ -2058,20 +1838,15 @@ class Worker:
         self._sticky_cache = StickyWorkflowCache(
             sticky_cache_capacity, sticky_cache_max_bytes, sticky_cache_ttl_seconds,
         )
-        # Registration turns this off if the Server doesn't support it.
-        self._sticky_execution_active = self._sticky_cache.enabled
-        self._warned_about_sticky_execution = False
         if "sticky_execution" in self.capabilities and not self._sticky_cache.enabled:
             raise ValueError("sticky_execution requires a positive sticky_cache_capacity")
-        self._cooperative_cancellation_supported = False
-        self._nexus_cooperative_cancellation_supported = False
-        self._workflow_stream_directives_supported = False
-        self._prepared_local_activities_supported = False
-        self._prepared_local_activity_groups_supported = False
-        self._allow_cancellation_scope_authoring = False
-        self._allow_cancellation_scope_delivery = False
-        self._cancellation_scope_capability: CancellationScopeCapability | None = None
-        self._local_activity_cancellation_policies: tuple[str, ...] = ()
+        # What the worker itself can do. The Server supports all of it.
+        self._cooperative_cancellation = "cooperative_cancellation" in self.capabilities
+        self._prepared_local_activities = "prepared_local_activities" in self.capabilities
+        self._prepared_local_activity_groups = "prepared_local_activity_groups" in self.capabilities
+        self._local_activity_cancellation_policies = (
+            ("try_cancel", "wait_cancellation_completed") if self._prepared_local_activities else ()
+        )
         if "prepared_local_activity_cancellation_policies" in self.capabilities and (
             "prepared_local_activities" not in self.capabilities
         ):
@@ -2137,9 +1912,6 @@ class Worker:
         self._poller_tasks: set[asyncio.Task[Any]] = set()
         self._activity_poller: asyncio.Task[Any] | None = None
         self._registered = False
-        self._deregistration_fenced = False
-        self._continue_as_new_target_build_supported = False
-        self._sticky_history_suffix_supported = False
         self._failure_cause_bounds: CauseChainBounds | None = None
         self._registration_token: str | None = None
         self._registration_worker_id: str | None = None
@@ -2147,14 +1919,7 @@ class Worker:
         self._run_started = False
         self._registration_done = asyncio.Event()
         self._shutdown_task: asyncio.Task[None] | None = None
-        self._query_tasks_supported = False
-        self._workflow_memo_updates_supported = False
-        self._signal_external_workflow_supported = False
-        self._child_workflow_explicit_id_supported = False
-        self._service_operations_supported = False
-        self._ordered_condition_inputs_supported = False
-        self._condition_deadlines_supported = False
-        self._update_validation_tasks_supported = False
+        self._update_validation_tasks = False
         self._query_thread_stop = threading.Event()
         self._query_thread: threading.Thread | None = None
         self._query_thread_loop: asyncio.AbstractEventLoop | None = None
@@ -2225,12 +1990,6 @@ class Worker:
         self.metrics.record(WORKER_TASK_DURATION_SECONDS, duration, tags=tags)
 
     def _record_task_schedule_to_start(self, task_kind: str, task: dict[str, Any]) -> None:
-        # Use discovery cached by registration, as activity lease renewal does.
-        info = getattr(self.client, "_cluster_info", None)
-        protocol = info.get("worker_protocol") if isinstance(info, Mapping) else None
-        capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
-        if not isinstance(capabilities, Mapping) or capabilities.get("claimed_task_ready_age") is not True:
-            return
         if "ready_age_ms" not in task:
             return
         ready_age_ms = task["ready_age_ms"]
@@ -2287,193 +2046,33 @@ class Worker:
         return None
 
     async def _register(self) -> None:
-        self._staged_turns_registered = False
-        self._flag_reader_registered = False
         try:
             info = await self.client.get_cluster_info()
         except Exception as e:
             problem = connection_problem(e, getattr(self.client, "base_url", None))
-            raise RuntimeError(
-                problem or f"Server compatibility error: unable to read /api/cluster/info: {e}"
-            ) from e
+            raise RuntimeError(problem or f"unable to read /api/cluster/info: {e}") from e
 
-        _validate_server_compatibility(info)
-        self._workflow_stream_directives_supported = _supports_workflow_stream_directives(info)
-        protocol = info.get("worker_protocol")
-        server_capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
-        offer_staged = self._supported_patch_ids is not None and supports_staged_turns(server_capabilities)
-        # sdk-python#516: read recorded SDK behaviour flags wherever this worker
-        # replays logical turns. Without turns it stays a non-reader, and the
-        # Server keeps flagged runs away from it.
-        offer_flag_reader = offer_staged and _behavior_flags.supports_reader(server_capabilities)
-        self._parallel_group_policies = ()
-        negotiated_policies: tuple[_parallel_group_policy.ParallelFailurePolicy, ...] = ()
-        group_capability = _parallel_group_policy.CAPABILITY
-        if (self._requested_parallel_group_policies and isinstance(server_capabilities, Mapping)
-            and group_capability in server_capabilities):
-            offered = _parallel_group_policy.read_descriptor(server_capabilities[group_capability])
-            negotiated_policies = tuple(policy for policy in self._requested_parallel_group_policies
-                                        if policy in offered)
-        deregistration = (
-            server_capabilities.get("worker_deregistration_fencing")
-            if isinstance(server_capabilities, Mapping) else None
-        )
-        self._deregistration_fenced = (
-            isinstance(deregistration, Mapping)
-            and deregistration.get("supported") is True
-            and deregistration.get("schema") == "durable-workflow.v2.worker-deregistration.v1"
-        )
-        sticky_support = (
-            server_capabilities.get("sticky_execution") if isinstance(server_capabilities, Mapping) else None
-        )
-        self._sticky_execution_active = (
-            self._sticky_cache.enabled
-            and isinstance(sticky_support, Mapping) and sticky_support.get("supported") is True
-        )
-        if self._sticky_cache.enabled and not self._sticky_execution_active and not self._warned_about_sticky_execution:
-            # A worker registers again after an outage. Once is enough.
-            self._warned_about_sticky_execution = True
-            log.warning(
-                "This Server doesn't support sticky execution. The worker runs without its workflow cache."
-            )
-        # Server #1017: a sticky worker may take only the history after its cached sequence.
-        suffix_support = (
-            server_capabilities.get("sticky_history_suffix") if isinstance(server_capabilities, Mapping) else None
-        )
-        self._sticky_history_suffix_supported = (
-            self._sticky_execution_active and isinstance(suffix_support, Mapping)
-            and suffix_support.get("supported") is True and suffix_support.get("version") == 1
-        )
-        self._cooperative_cancellation_supported = (
-            "cooperative_cancellation" in self.capabilities
-            and isinstance(protocol, Mapping)
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get("cooperative_cancellation") is True
-            and _supports_cooperative_cancellation_protocol(protocol.get("version"))
-            and _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-                "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-            ))
-        )
-        if "cooperative_cancellation" in self.capabilities and not self._cooperative_cancellation_supported:
-            raise RuntimeError("cooperative cancellation requires explicit compatible runtime and worker protocol 1.20")
-        # sdk-python#545: Native's cancellation_scopes v1 enables scope
-        # authoring and delivery on a cooperative registration. The private
-        # candidate switches still turn the preview on for qualification.
-        was_native = self._cancellation_scope_capability is not None
-        candidate_authoring = self._allow_cancellation_scope_authoring and not was_native
-        candidate_delivery = self._allow_cancellation_scope_delivery and not was_native
-        self._cancellation_scope_capability = (
-            read_cancellation_scope_capability(server_capabilities)
-            if self._cooperative_cancellation_supported else None
-        )
-        native_scopes = self._cancellation_scope_capability is not None
-        self._allow_cancellation_scope_authoring = candidate_authoring or native_scopes
-        self._allow_cancellation_scope_delivery = candidate_delivery or native_scopes
-        self._nexus_cooperative_cancellation_supported = (
-            self._cooperative_cancellation_supported
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get("nexus_cooperative_cancellation") is True
-            and isinstance(server_capabilities.get("nexus_cooperative_cancellation_binding_kinds"), list)
-            and "workflow_run" in server_capabilities["nexus_cooperative_cancellation_binding_kinds"]
-        )
-        if "nexus_cooperative_cancellation" in self.capabilities and not self._nexus_cooperative_cancellation_supported:
-            raise RuntimeError(
-                "nexus_cooperative_cancellation_not_supported: Server must advertise its installed workflow_run bridge",
-            )
-        self._prepared_local_activities_supported = (
-            "prepared_local_activities" in self.capabilities and self._cooperative_cancellation_supported
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get("prepared_local_activities") is True
-        )
-        if "prepared_local_activities" in self.capabilities and not self._prepared_local_activities_supported:
-            raise RuntimeError(
-                "prepared_local_activity_not_supported: Server must advertise its installed admission bridge",
-            )
-        self._prepared_local_activity_groups_supported = (
-            "prepared_local_activity_groups" in self.capabilities and self._prepared_local_activities_supported
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get("prepared_local_activity_groups") is True
-        )
-        if "prepared_local_activity_groups" in self.capabilities and not self._prepared_local_activity_groups_supported:
-            raise RuntimeError("prepared_local_group_not_supported: Server must advertise its installed atomic bridge")
-        policies = (
-            server_capabilities.get("prepared_local_activity_cancellation_policies")
-            if isinstance(server_capabilities, Mapping) else None
-        )
-        self._local_activity_cancellation_policies = tuple(
-            policy for policy in ("try_cancel", "wait_cancellation_completed")
-            if isinstance(policies, list) and policy in policies
-        ) if self._prepared_local_activities_supported else ()
-        if "prepared_local_activity_cancellation_policies" in self.capabilities and (
-            not self._local_activity_cancellation_policies
-        ):
-            raise RuntimeError(
-                "prepared_local_activity_cancellation_policy_not_supported: "
-                "Server must advertise installed prepared policies",
-            )
+        problem = _server_version.problem(info.get("version"), getattr(self.client, "base_url", None))
+        if problem is not None:
+            raise RuntimeError(problem)
         self._validate_cooperative_activity_handlers()
-        self._query_tasks_supported = _server_supports_query_tasks(info)
-        self._query_authority_supported = (
-            isinstance(server_capabilities, Mapping) and server_capabilities.get("query_task_authority") is True
-            and _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-                "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION))
-        )
-        if self.require_query_task_authority and not self._query_authority_supported:
-            raise RuntimeError("query_task_authority_unavailable: require worker protocol 1.20 and "
-                               "Server query_task_authority=true before registration")
-        self._workflow_memo_updates_supported = _server_supports_workflow_memo_updates(info)
-        self._signal_external_workflow_supported = _server_supports_signal_external_workflow(info)
-        self._child_workflow_explicit_id_supported = _server_supports_child_workflow_explicit_id(info)
-        self._service_operations_supported = _server_supports_service_operations(info)
-        self._ordered_condition_inputs_supported = (
-            isinstance(server_capabilities, Mapping) and _condition_input_order.marked(server_capabilities)
-        )
-        self._condition_deadlines_supported = (
-            isinstance(server_capabilities, Mapping)
-            and server_capabilities.get("condition_wait_occurrence_deadline") is True
-        )
         has_update_validators = any(
             contract["update_validators"] for contract in self.workflow_command_contracts.values()
         )
         has_updates = any(contract["updates"] for contract in self.workflow_command_contracts.values())
         protection = getattr(self.client, "_payload_protection", None)
         can_write_protected = isinstance(protection, PayloadProtection) and protection._active_key_id is not None
-        server_supports_update_validation_tasks = _server_supports_update_validation_tasks(info)
-        protected_updates = (
-            has_updates and can_write_protected and server_supports_update_validation_tasks
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get(_PROTECTED_UPDATE_TASKS_CAPABILITY) is True
+        protected_updates = has_updates and can_write_protected
+        protected_signals = can_write_protected and any(
+            contract["signal_contracts"] for contract in self.workflow_command_contracts.values()
         )
-        protected_signals = (
-            can_write_protected and server_supports_update_validation_tasks
-            and isinstance(server_capabilities, Mapping)
-            and server_capabilities.get(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY) is True
-            and any(contract["signal_contracts"] for contract in self.workflow_command_contracts.values())
-        )
-        self._update_validation_tasks_supported = (
-            has_update_validators and server_supports_update_validation_tasks
-            or protected_updates or protected_signals
-        )
-        if has_update_validators and not server_supports_update_validation_tasks:
-            raise RuntimeError(
-                "Server compatibility error: this worker declares update validators, but the "
-                "server does not advertise synchronous pre-accept update validation with atomic "
-                "multiplexed workflow/update-validation polling. Refusing registration so validated "
-                "updates cannot be accepted without validator approval or exceed worker capacity."
-            )
-        log.debug(
-            "server compatibility accepted: app_version=%s control_plane=%s worker_protocol=%s",
-            info.get("version", "unknown"),
-            _manifest_version(info.get("control_plane")),
-            _manifest_version(info.get("worker_protocol")),
-        )
+        self._update_validation_tasks = has_update_validators or protected_updates or protected_signals
 
         capabilities = list(_WORKFLOW_COMMAND_CAPABILITIES)
-        if self._query_tasks_supported:
-            capabilities.append(QUERY_TASKS_CAPABILITY)
-            if can_write_protected:
-                capabilities.append(_PROTECTED_QUERY_TASKS_CAPABILITY)
-        if self._update_validation_tasks_supported:
+        capabilities.append(QUERY_TASKS_CAPABILITY)
+        if can_write_protected:
+            capabilities.append(_PROTECTED_QUERY_TASKS_CAPABILITY)
+        if self._update_validation_tasks:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
         if protected_updates:
             capabilities.append(_PROTECTED_UPDATE_TASKS_CAPABILITY)
@@ -2482,18 +2081,15 @@ class Worker:
         if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
-        if self._ordered_condition_inputs_supported:
-            capabilities.append(_condition_input_order.CAPABILITY)
+        capabilities.append(_condition_input_order.CAPABILITY)
         # This worker authors, confirms and replays resolution clocks (server#1424).
         capabilities.append(_condition_resolution_clock.CAPABILITY)
-        # This worker proves its lease requests with its registration token
-        # when the server advertises support.
+        # This worker proves its lease requests with its registration token.
         capabilities.append(LEASE_REGISTRATION_TOKEN_CAPABILITY)
         if self.activities:
             # Provisional activity delivery (server activity-delivery-admission
             # contract): a reserved activity is admitted before it runs, and a
-            # draining worker releases it instead. It is in force only when the
-            # registration reply confirms it; other polls keep the old protocol.
+            # draining worker releases it instead.
             capabilities.append(ACTIVITY_DELIVERY_CAPABILITY)
         if self.workflows:
             # Workflow replay keeps exception.causes on retained activity
@@ -2506,11 +2102,10 @@ class Worker:
                 _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
             }
         )
-        if self._nexus_cooperative_cancellation_supported and "nexus_cooperative_cancellation" not in capabilities:
-            capabilities.append("nexus_cooperative_cancellation")
-        # Timeout cleanup is delivered through cooperative cancellation (server#1201).
-        if self._cooperative_cancellation_supported and _timeout_cleanup.CAPABILITY not in capabilities:
-            capabilities.append(_timeout_cleanup.CAPABILITY)
+        if self._cooperative_cancellation:
+            # Timeout cleanup is delivered through cooperative cancellation (server#1201).
+            capabilities.extend(name for name in ("nexus_cooperative_cancellation", _timeout_cleanup.CAPABILITY)
+                                if name not in capabilities)
         if (
             self._local_activity_cancellation_policies
             and "prepared_local_activity_cancellation_policies" not in capabilities
@@ -2521,9 +2116,7 @@ class Worker:
         affinity_manifest: dict[str, dict[str, Any]] = {
             name: dict(entry) for name, entry in PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST.items()
         }
-        if self._sticky_cache.enabled and not self._sticky_execution_active:
-            capabilities = [name for name in capabilities if not name.startswith("sticky_")]
-        if self._sticky_execution_active:
+        if self._sticky_cache.enabled:
             if "sticky_execution" not in capabilities:
                 capabilities.append("sticky_execution")
             affinity_manifest["sticky_execution"] = {
@@ -2537,13 +2130,12 @@ class Worker:
                 "supported": True, "minimum_protocol_version": "1.18", "version": 1,
             }
 
-        if negotiated_policies:
-            capabilities.append(group_capability)
-            affinity_manifest[group_capability] = {
-                "supported": True, "version": 1, "policies": list(negotiated_policies),
+        if self._parallel_group_policies:
+            capabilities.append(_parallel_group_policy.CAPABILITY)
+            affinity_manifest[_parallel_group_policy.CAPABILITY] = {
+                "supported": True, "version": 1, "policies": list(self._parallel_group_policies),
             }
 
-        self._continue_as_new_target_build_supported = False
         registration: dict[str, Any] = dict(
             worker_id=self.worker_id,
             task_queue=self.task_queue,
@@ -2565,99 +2157,47 @@ class Worker:
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "owned_workflow_run_canonical_delivery",
                     "binding_kinds": ["workflow_run"],
-                }} if self._nexus_cooperative_cancellation_supported else {}),
+                }} if self._cooperative_cancellation else {}),
                 **({_timeout_cleanup.CAPABILITY: _timeout_cleanup.manifest_entry()}
-                   if self._cooperative_cancellation_supported else {}),
+                   if self._cooperative_cancellation else {}),
                 **({"prepared_local_activities": {
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "durable_sequential_admission",
-                }} if self._prepared_local_activities_supported else {}),
+                }} if self._prepared_local_activities else {}),
                 **({"prepared_local_activity_groups": {
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "durable_atomic_all_admission",
-                }} if self._prepared_local_activity_groups_supported else {}),
+                }} if self._prepared_local_activity_groups else {}),
                 **({"prepared_local_activity_cancellation_policies": {
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "prepared_local_policy_admission_and_replay",
                 }} if self._local_activity_cancellation_policies else {}),
+                **({name: {"supported": True, "minimum_protocol_version": TURN_PROTOCOL}
+                    for name in (*TURN_CAPABILITIES, _behavior_flags.CAPABILITY)}
+                   if self._supported_patch_ids is not None else {}),
             },
             task_slots=self._current_task_slots(),
             process_metrics=self._current_process_metrics(),
         )
-        if offer_staged:
-            ack = await self.client.register_worker(**{
-                **registration,
-                "supported_patch_ids": list(self._supported_patch_ids or ()),
-                "capability_manifest": {
-                    **registration["capability_manifest"],
-                    **{
-                        name: {"supported": True, "minimum_protocol_version": TURN_PROTOCOL}
-                        for name in TURN_CAPABILITIES
-                    },
-                    **({_behavior_flags.CAPABILITY: {
-                        "supported": True, "minimum_protocol_version": _behavior_flags.PROTOCOL,
-                    }} if offer_flag_reader else {}),
-                },
-            })
-            namespace = ack.get("namespace") if isinstance(ack, Mapping) else None
-            if (
-                not isinstance(ack, Mapping) or ack.get("registered") is not True
-                or ack.get("worker_id") != self.worker_id or ack.get("task_queue") != self.task_queue
-                or ack.get("runtime") != "python" or not isinstance(namespace, str)
-                or namespace.lower() != self.client.namespace.lower()
-            ):
-                raise RuntimeError("Server returned an invalid acknowledgement for staged workflow registration")
-            staged_confirmed = (
-                ack.get("protocol_version") == TURN_PROTOCOL and supports_staged_turns(ack.get("server_capabilities"))
-            )
-            if not staged_confirmed:
-                log.warning("Server declined staged workflow patches; registering with the baseline worker protocol")
-                ack = await self.client.register_worker(**registration)
-            elif offer_flag_reader and not _behavior_flags.supports_reader(ack.get("server_capabilities")):
-                raise RuntimeError(
-                    "sdk_behavior_flags_reader_registration_mismatch: Server did not acknowledge the "
-                    "SDK behavior flag reader this worker offered"
-                )
-        else:
-            ack = await self.client.register_worker(**registration)
-            staged_confirmed = False
-        if negotiated_policies:
-            manifest = ack.get("capability_manifest") if isinstance(ack, Mapping) else None
-            flags = ack.get("capabilities") if isinstance(ack, Mapping) else None
-            if (not isinstance(ack, Mapping) or ack.get("registered") is not True
-                or ack.get("worker_id") != self.worker_id or ack.get("task_queue") != self.task_queue
-                or ack.get("namespace") != self.client.namespace or not isinstance(flags, list)
-                or group_capability not in flags or not isinstance(manifest, Mapping)
-                or _parallel_group_policy.read_descriptor(manifest.get(group_capability)) != negotiated_policies):
-                raise RuntimeError("server did not acknowledge negotiated parallel group policies")
-            self._parallel_group_policies = negotiated_policies
-        self._continue_as_new_target_build_supported = _continue_as_new.registration_supports_target(
-            ack, self.worker_id, getattr(self.client, "namespace", None), self.task_queue,
-        )
-        lease_token_supported = _server_supports_lease_registration_token(ack)
+        if self._supported_patch_ids is not None:
+            registration["supported_patch_ids"] = list(self._supported_patch_ids)
+        ack = await self.client.register_worker(**registration)
         # Producers send failure.causes only under the advertised v1 descriptor.
-        ack_capabilities = ack.get("server_capabilities") if isinstance(ack, Mapping) else None
         self._failure_cause_bounds = cause_chain_bounds(
-            ack_capabilities if isinstance(ack_capabilities, Mapping) else server_capabilities,
+            ack.get("server_capabilities") if isinstance(ack, Mapping) else None,
         )
-        if self._deregistration_fenced or staged_confirmed or lease_token_supported:
-            token = ack.get("registration_token") if isinstance(ack, dict) else None
-            if (
-                not isinstance(token, str) or len(token) != 32
-                or any(character not in "0123456789abcdef" for character in token)
-                or ack.get("worker_id") != self.worker_id or ack.get("registered") is not True
-            ):
-                raise RuntimeError(
-                    "Server returned an invalid registration_token acknowledgement; "
-                    "registration may remain active and unfenced cleanup is unsafe"
-                )
-            self._registration_token = token
-        self._set_client_lease_token(self._registration_token if lease_token_supported else None)
+        token = ack.get("registration_token") if isinstance(ack, dict) else None
+        if (
+            not isinstance(token, str) or len(token) != 32
+            or any(character not in "0123456789abcdef" for character in token)
+            or ack.get("worker_id") != self.worker_id or ack.get("registered") is not True
+        ):
+            raise RuntimeError("the Server answered the registration without a valid registration_token")
+        self._registration_token = token
+        self._set_client_lease_token(token)
         self._registration_worker_id = self.worker_id
         self._registration_namespace = getattr(self.client, "namespace", None)
         self._registered = True
-        self._staged_turns_registered = staged_confirmed
-        self._flag_reader_registered = staged_confirmed and offer_flag_reader
         # Adapt to the server-advertised cadence when present so a cluster
         # can pin the worker fleet's heartbeat beat without each worker
         # passing the cadence explicitly. Falls back to the constructor
@@ -2682,10 +2222,10 @@ class Worker:
             self._set_client_lease_token(None)
 
     def _workflow_protocol_options(self) -> _WorkflowProtocolOptions:
-        return {"worker_protocol_version": TURN_PROTOCOL} if self._staged_turns_registered else {}
+        return {"worker_protocol_version": TURN_PROTOCOL} if self._supported_patch_ids is not None else {}
 
     def _validation_protocol_options(self) -> dict[str, Any]:
-        if self._staged_turns_registered and self._registration_token is not None:
+        if self._supported_patch_ids is not None and self._registration_token is not None:
             return {"registration_token": self._registration_token}
         return {}
 
@@ -2694,7 +2234,7 @@ class Worker:
     ) -> WorkflowTurnReplay | None:
         if "workflow_task_turns" not in task and "workflow_task_turn_inputs" not in task:
             return None
-        if not self._staged_turns_registered:
+        if self._supported_patch_ids is None:
             raise ValueError("Tracked workflow observations require a negotiated staged registration")
         history = task.get("history_events")
         if not isinstance(history, list):
@@ -2733,7 +2273,7 @@ class Worker:
         """
         snapshot = task.get("_tracked_turn_history")
         if (
-            not self._flag_reader_registered or task.get("lease_owner") != self.worker_id
+            self._supported_patch_ids is None or task.get("lease_owner") != self.worker_id
             or self._registration_token is None or not isinstance(snapshot, TrackedWorkflowTaskHistory)
         ):
             log.warning("SDK behavior flag release for %s lacks this worker's reader claim fence", task_id)
@@ -2831,7 +2371,7 @@ class Worker:
             self._observe_workflow_cancellation(task, observation)
 
     async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> None:
-        if self._cooperative_cancellation_supported and self._local_activity_shutdown.is_set():
+        if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
         task_id = str(task["task_id"])
         attempt = int(task.get("workflow_task_attempt", 1))
@@ -2843,7 +2383,7 @@ class Worker:
             )
         except Exception as exc:
             raise LocalActivityExecutionAborted("workflow task lease renewal failed") from exc
-        if self._cooperative_cancellation_supported and self._local_activity_shutdown.is_set():
+        if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
         if not isinstance(response, Mapping) or any((
             response.get("task_id") != task_id,
@@ -2861,7 +2401,7 @@ class Worker:
                 raise _CooperativeCancellationObserved("cooperative request observed on the actual task heartbeat")
 
     def _observe_workflow_cancellation(self, task: dict[str, Any], observation: Any) -> CancellationRequest:
-        if not self._cooperative_cancellation_supported or not isinstance(observation, Mapping):
+        if not self._cooperative_cancellation or not isinstance(observation, Mapping):
             raise LocalActivityExecutionAborted("workflow cancellation observation is not negotiated")
         try:
             current = CancellationRequest.from_observation(observation)
@@ -2882,18 +2422,18 @@ class Worker:
         self, task: dict[str, Any], *, first_page_token: str | None = None,
     ) -> list[dict[str, Any]]:
         if "workflow_task_turn" in task:
-            if not self._staged_turns_registered:
+            if self._supported_patch_ids is None:
                 raise LocalActivityExecutionAborted("Tracked workflow claims require a negotiated registration")
             prefix: list[dict[str, Any]] = []
             key = self._sticky_cache_key(task)
             after = task.get("history_after_sequence", 0)
             if first_page_token is None and type(after) is int and after > 0:
                 cached = self._sticky_cache.lookup(key) if key is not None else None
-                if cached is None or len(cached[0]) != after:
+                if cached is None or len(cached) != after:
                     first_page_token = self._tracked_refresh_token(task)
                     self._sticky_cache.record_replay(hit=False, forced=True)
                 else:
-                    prefix = cached[0]
+                    prefix = cached
             try:
                 snapshot = await self.client.tracked_workflow_task_history(
                     task, cached_prefix=prefix, refresh_page_token=first_page_token,
@@ -2925,56 +2465,6 @@ class Worker:
         inline = list(task.get("history_events", []))
         key = self._sticky_cache_key(task)
         mode = task.get("sticky_replay_mode")
-        cached = self._sticky_cache.lookup(key) if key is not None and mode == "sticky_hit_expected" else None
-        if cached is not None and key is not None:
-            prefix, resume_token, resume_offset = cached
-            overlap = min(len(inline), len(prefix))
-            # Published Server responses also express the boundary as an event count.
-            # Retained histories are contiguous from sequence 1, so the two agree.
-            raw_last_sequence = task.get("last_history_sequence", task.get("total_history_events"))
-            last_sequence = raw_last_sequence if isinstance(raw_last_sequence, int) else -1
-            anchored = (
-                complete_history(inline) and _late_signal_sequence.same_events(prefix[:overlap], inline[:overlap])
-                and type(raw_last_sequence) is int and last_sequence >= len(prefix)
-            )
-            if anchored:
-                if resume_token is not None and resume_offset >= len(inline) and len(inline) < len(prefix):
-                    try:
-                        tail = await self._fetch_workflow_claim_history_pages(task, [], resume_token)
-                    except (InvalidArgument, LocalActivityExecutionAborted):
-                        tail = []
-                    except ServerError as error:
-                        if error.status != 400 or error.reason() != "invalid_page_token":
-                            raise
-                        tail = []
-                    refreshed = (
-                        # The tail starts at the resume offset: bring the cached
-                        # receipts before it up to date (Server #1878).
-                        _late_signal_sequence.refresh_retained(
-                            prefix[:resume_offset] + tail, retained=resume_offset, appended=len(prefix),
-                        )
-                        if _late_signal_sequence.same_events(prefix[resume_offset:], tail[:len(prefix) - resume_offset])
-                        else None
-                    )
-                    if refreshed is not None:
-                        history = refreshed
-                        if complete_history(history) and len(history) >= last_sequence:
-                            # Paging measured the offset within the tail; retain its absolute boundary.
-                            task["_sticky_resume_offset"] += resume_offset
-                            self._sticky_cache.record_replay(hit=True)
-                            return history
-                else:
-                    history = await self._fetch_workflow_claim_history_pages(
-                        task, inline, task.get("next_history_page_token"),
-                    )
-                    if (
-                        complete_history(history) and _late_signal_sequence.same_events(prefix, history[:len(prefix)])
-                        and len(history) >= last_sequence
-                    ):
-                        self._sticky_cache.record_replay(hit=True)
-                        return history
-            # A cached prefix must never replace an inconsistent authoritative page.
-            self._sticky_cache.discard(key)
         if key is not None:
             self._sticky_cache.record_replay(
                 hit=False, forced=mode in {"sticky_hit_expected", "forced_cold_replay"},
@@ -3006,25 +2496,19 @@ class Worker:
         if token is not None:
             suffix = await self._fetch_workflow_claim_history_pages(task, suffix, token)
         last = task.get("history_last_sequence")
-        cached = (
+        prefix = (
             self._sticky_cache.lookup(key)
-            if key is not None and self._sticky_history_suffix_supported
-            and task.get("sticky_replay_mode") == "sticky_hit_expected" else None
+            if key is not None and task.get("sticky_replay_mode") == "sticky_hit_expected" else None
         )
-        if cached is not None:
-            prefix = cached[0]
-            if prefix and prefix[-1].get("sequence") == after and _suffix_continues(suffix, after, last):
-                # The suffix starts after the cache: bring the cached receipts
-                # up to date with it (Server #1878).
-                refreshed = _late_signal_sequence.refresh_retained(
-                    prefix + suffix, retained=len(prefix), appended=len(prefix),
-                )
-                if refreshed is not None and complete_history(refreshed):
-                    history = refreshed
-                    task["_sticky_resume_token"] = None
-                    task["_sticky_resume_offset"] = 0
-                    self._sticky_cache.record_replay(hit=True)
-                    return history
+        if prefix and prefix[-1].get("sequence") == after and _suffix_continues(suffix, after, last):
+            # The suffix starts after the cache: bring the cached receipts
+            # up to date with it (Server #1878).
+            refreshed = _late_signal_sequence.refresh_retained(
+                prefix + suffix, retained=len(prefix), appended=len(prefix),
+            )
+            if refreshed is not None and complete_history(refreshed):
+                self._sticky_cache.record_replay(hit=True)
+                return refreshed
         if key is not None:
             self._sticky_cache.discard(key)
             self._sticky_cache.record_replay(hit=False, forced=True)
@@ -3036,8 +2520,6 @@ class Worker:
     async def _fetch_workflow_claim_history_pages(
         self, task: dict[str, Any], history: list[dict[str, Any]], token: Any,
     ) -> list[dict[str, Any]]:
-        task["_sticky_resume_token"] = None
-        task["_sticky_resume_offset"] = 0
         seen: set[str] = set()
         while token is not None:
             if not isinstance(token, str) or not token or token in seen:
@@ -3054,14 +2536,12 @@ class Worker:
                 raise LocalActivityExecutionAborted("workflow history page was not acknowledged")
             if any(not isinstance(event, dict) for event in page["history_events"]):
                 raise LocalActivityExecutionAborted("workflow history page contains a malformed event")
-            task["_sticky_resume_token"] = token
-            task["_sticky_resume_offset"] = len(history)
             history.extend(page["history_events"])
             token = page.get("next_history_page_token")
         return history
 
     def _sticky_cache_key(self, task: dict[str, Any]) -> CacheKey | None:
-        if not self._sticky_execution_active:
+        if not self._sticky_cache.enabled:
             return None
         workflow_id, run_id = task.get("workflow_id"), task.get("run_id")
         if not isinstance(workflow_id, str) or not workflow_id or not isinstance(run_id, str) or not run_id:
@@ -3078,10 +2558,7 @@ class Worker:
                for command in commands):
             self._sticky_cache.discard(key)
             return None
-        if not self._sticky_cache.remember(
-            key, history, resume_token=task.get("_sticky_resume_token"),
-            resume_offset=task.get("_sticky_resume_offset", 0),
-        ):
+        if not self._sticky_cache.remember(key, history):
             return None
         claim: dict[str, Any] = {
             "worker_id": self.worker_id, "workflow_id": key[0], "run_id": key[1], "build_id": key[2],
@@ -3089,9 +2566,8 @@ class Worker:
             "metrics": {name: self._sticky_cache.metrics()[name]
                         for name in ("hit", "miss", "eviction", "forced_cold_replay")},
         }
-        if self._sticky_history_suffix_supported:
-            # sticky_history_suffix v1: the Server sends the next suffix after exactly this sequence.
-            claim["history_last_sequence"] = history[-1]["sequence"]
+        # The Server sends the next suffix after exactly this sequence.
+        claim["history_last_sequence"] = history[-1]["sequence"]
         return claim
 
     def sticky_cache_metrics(self) -> dict[str, int]:
@@ -3135,7 +2611,7 @@ class Worker:
             state = read_cancellation_history(
                 history, run_id=task.get("run_id", ""), observation=task.get("cancellation_request"),
             )
-            if state.request is not None and not self._cooperative_cancellation_supported:
+            if state.request is not None and not self._cooperative_cancellation:
                 raise LocalActivityExecutionAborted("canonical cancellation requires a negotiated capable worker")
             if state.delivery is not None:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
@@ -3154,26 +2630,22 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    prepare_local_activities=self._prepared_local_activities_supported and not inline_local,
+                    prepare_local_activities=self._prepared_local_activities and not inline_local,
                     prepare_local_activity_groups=(
-                        self._prepared_local_activity_groups_supported and not inline_local
+                        self._prepared_local_activity_groups and not inline_local
                     ),
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     parallel_group_policies=self._parallel_group_policies,
-                    allow_cancellation_scope_authoring=self._allow_cancellation_scope_authoring,
-                    allow_cancellation_scope_delivery=self._allow_cancellation_scope_delivery,
-                    cancellation_scope_capability=self._cancellation_scope_capability,
                     record_parallel_failure_order=self.record_parallel_failure_order,
-                    allow_continue_as_new_target_build=self._continue_as_new_target_build_supported,
-                    allow_ordered_condition_inputs=self._ordered_condition_inputs_supported,
-                    allow_condition_deadlines=self._condition_deadlines_supported,
+                    allow_ordered_condition_inputs=True,
+                    allow_condition_deadlines=True,
                     author_ordered_condition_inputs=task.get(_condition_input_order.AUTHORING) is True,
                     pending_condition_input=pending_condition_input,
                     replay_clock_entry=task.get("replay_clock"),
                     condition_resolution_task=task,
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
-                    service_operations_supported=self._service_operations_supported,
+                    allow_cancellation_scopes=self._cooperative_cancellation,
                     history_budget_task=task,
                     argument_check=self._argument_check(task, payload_protection),
                 )
@@ -3194,7 +2666,7 @@ class Worker:
                     history = committed_prefix
                     continue
                 if outcome.cancellation_scope_delivery is not None:
-                    if not self._cooperative_cancellation_supported:
+                    if not self._cooperative_cancellation:
                         raise LocalActivityExecutionAborted("scope delivery requires a negotiated original 1.20 claim")
                     scope_intent = outcome.cancellation_scope_delivery
                     key = scope_intent.context.scope_id
@@ -3242,7 +2714,7 @@ class Worker:
                     scope_claims[key] = (budget, receipt, prepared is not None)
                     continue
                 if outcome.cancellation_scope_opening is not None:
-                    if not self._cooperative_cancellation_supported:
+                    if not self._cooperative_cancellation:
                         raise LocalActivityExecutionAborted(
                             "candidate scope opening requires an original protocol 1.20 claim",
                         )
@@ -3317,11 +2789,6 @@ class Worker:
                 # Earlier authored commands must commit on this claim first.
                 # Completion releases the claim; a successor replays their durable results.
                 return outcome, history
-            if intent.call_kind == "service_operation" and not self._nexus_cooperative_cancellation_supported:
-                raise LocalActivityExecutionAborted(
-                    "nexus_cooperative_cancellation_not_supported: "
-                    "delivery requires installed Server discovery and a cooperative protocol 1.20 worker",
-                )
             delivery_attempts += 1
             if delivery_attempts > 3:
                 raise LocalActivityExecutionAborted("cancellation replay did not converge on its canonical delivery")
@@ -3471,13 +2938,7 @@ class Worker:
         belong to a completion, whose own follow-up task goes on.
         """
         commands = list(outcome.commands)[:100]
-        if (outcome.condition_wait_resolution_clock_wait_id is not None
-                or any(isinstance(command, UpsertMemo) for command in commands)
-                and not self._workflow_memo_updates_supported
-                or any(isinstance(command, StartChildWorkflow) and command.workflow_id is not None
-                       for command in commands) and not self._child_workflow_explicit_id_supported
-                or any(isinstance(command, RecordSideEffect) and command.workflow_stream is not None
-                       for command in commands) and not self._workflow_stream_directives_supported):
+        if outcome.condition_wait_resolution_clock_wait_id is not None:
             return None
         wire = commands_to_server_commands(
             commands, self.task_queue,
@@ -3519,16 +2980,12 @@ class Worker:
             "record_side_effect", "record_version_marker", "upsert_memo", "upsert_search_attributes",
         } for command in wire):
             raise LocalActivityExecutionAborted("prepared prefix has no supported authored sequence range")
-        if any(command["type"] == "upsert_memo" for command in wire) and not self._workflow_memo_updates_supported:
-            raise LocalActivityExecutionAborted("prepared memo prefix requires negotiated workflow memo updates")
         receipt = await self._checkpoint_prepared_commands(task, wire, next_sequence)
         return await self._refresh_prepared_local_history(task, receipt)
 
     async def _checkpoint_prepared_commands(
         self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int, *, group: bool = False,
     ) -> dict[str, Any]:
-        if not self._workflow_stream_directives_supported and any("workflow_stream" in command for command in commands):
-            raise LocalActivityExecutionAborted(WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE)
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
         start = next_sequence - len(commands)
@@ -3603,7 +3060,7 @@ class Worker:
         self, task: dict[str, Any], history: list[dict[str, Any]], outcome: ReplayOutcome,
     ) -> list[dict[str, Any]]:
         group = outcome.prepared_local_activity_group
-        if group is None or not self._prepared_local_activity_groups_supported:
+        if group is None or not self._prepared_local_activity_groups:
             raise LocalActivityExecutionAborted("prepared group lacks negotiated atomic admission")
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
         members: list[tuple[PreparedLocalRunner, CallbackInvocation]] = []
@@ -3901,10 +3358,10 @@ class Worker:
                 now = time.monotonic()
                 if state["lease_aborted"]:
                     raise LocalActivityExecutionAborted("local activity lost its workflow task lease")
-                if self._cooperative_cancellation_supported and self._local_activity_shutdown.is_set():
+                if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
                     state["lease_aborted"] = True
                     raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
-                if (self._stop.is_set() and not self._cooperative_cancellation_supported) or (
+                if (self._stop.is_set() and not self._cooperative_cancellation) or (
                     task.get("cancel_requested") is True and task.get("cancellation_request") is None
                     and task.get("_delivered_cancellation_request_id") is None
                 ):
@@ -3971,7 +3428,7 @@ class Worker:
                 )
                 _set_context(ActivityContext(info=info, client=self.client, heartbeat_callback=heartbeat))
                 try:
-                    if self._cooperative_cancellation_supported:
+                    if self._cooperative_cancellation:
                         result = await self._execute_cooperative_local_callable(task, command, handler, attempt_state)
                     else:
                         result = await self._execute_activity_callable(
@@ -3979,7 +3436,7 @@ class Worker:
                         )
                 finally:
                     _set_context(None)
-                if self._cooperative_cancellation_supported:
+                if self._cooperative_cancellation:
                     await self._renew_local_workflow_lease(task)
                 check_boundary()
                 attempts.append({
@@ -4261,15 +3718,14 @@ class Worker:
                     external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
                     payload_protection=payload_protection,
-                    prepare_local_activities=self._prepared_local_activities_supported,
-                    prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                    prepare_local_activities=self._prepared_local_activities,
+                    prepare_local_activity_groups=self._prepared_local_activity_groups,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     parallel_group_policies=self._parallel_group_policies,
                     replay_clock_entry=task.get("replay_clock"),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
-                    service_operations_supported=self._service_operations_supported,
-                    cancellation_scope_capability=self._cancellation_scope_capability,
+                    allow_cancellation_scopes=self._cooperative_cancellation,
                     argument_check=self._argument_check(task, payload_protection),
                 )
             except UnsupportedStagedWorkflowPatch as error:
@@ -4389,9 +3845,6 @@ class Worker:
         except UnsupportedSdkBehaviorFlag as error:
             await self._release_behavior_flag(task, task_id, attempt, error)
             return None
-        except ContinueAsNewTargetUnsupported as error:
-            log.info("workflow task %s left on its original claim: %s", task_id, error)
-            return None
         except LocalActivityExecutionAborted as e:
             log.warning("abandoning workflow task %s before local activity commit: %s", task_id, e)
             return None
@@ -4496,7 +3949,7 @@ class Worker:
             return None
 
         workflow_commands = list(outcome.commands)
-        if not self._cooperative_cancellation_supported:
+        if not self._cooperative_cancellation:
             # Only a worker that advertised timeout_cleanup may send its marker (server#1201).
             workflow_commands = [
                 dataclasses.replace(command, interruption=None)
@@ -4514,80 +3967,13 @@ class Worker:
             )
             return None
 
-        if (
-            any(isinstance(command, UpsertMemo) for command in workflow_commands)
-            and not self._workflow_memo_updates_supported
-        ):
-            message = (
-                "workflow_memo_updates_unavailable: the connected runtime did not advertise "
-                "workflow memo update support"
-            )
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=message,
-                    failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report workflow memo capability failure: %s", failure_error)
-            return None
-
-        if (
-            any(isinstance(command, SignalExternalWorkflow) for command in workflow_commands)
-            and not self._signal_external_workflow_supported
-        ):
-            # Refuse before submitting: a Server without the command fails the
-            # task anyway, and the signal must never be sent outside history.
-            message = (
-                "signal_external_workflow_unavailable: the connected runtime did not advertise "
-                "signal_external_workflow support; run this workflow against a Server that does"
-            )
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=message,
-                    failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report signal_external_workflow capability failure: %s", failure_error)
-            return None
-
-        if (
-            any(
-                isinstance(command, StartChildWorkflow) and command.workflow_id is not None
-                for command in workflow_commands
-            )
-            and not self._child_workflow_explicit_id_supported
-        ):
-            # A Server without the capability would start the child under an
-            # ID of its own, so refuse before submitting (sdk-python#600).
-            message = (
-                "child_workflow_explicit_id_unavailable: the connected runtime did not advertise "
-                "child_workflow_explicit_id, so a child workflow cannot be given a workflow_id"
-            )
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=message,
-                    failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report child_workflow_explicit_id capability failure: %s", failure_error)
-            return None
-
-        if not self._cooperative_cancellation_supported and any(
+        if not self._cooperative_cancellation and any(
             isinstance(command, ScheduleActivity) and command.cancellation_policy is not None
             for command in workflow_commands
         ):
             message = (
                 f"activity_cancellation_policy_not_supported: Python worker {self.worker_id} requires "
-                "cooperative_cancellation capability, worker protocol 1.20 and a compatible Server/Native backend"
+                "the cooperative_cancellation capability"
             )
             try:
                 await self._fail_workflow_task(
@@ -4598,7 +3984,7 @@ class Worker:
                 log.warning("failed to report activity cancellation policy capability failure: %s", failure_error)
             return None
 
-        if not self._cooperative_cancellation_supported and any(
+        if not self._cooperative_cancellation and any(
             isinstance(command, StartChildWorkflow) and (
                 command.parent_close_policy == "request_cancellation"
                 or command.cancellation_policy in ("try_cancel", "wait_cancellation_completed")
@@ -4607,7 +3993,7 @@ class Worker:
         ):
             message = (
                 f"child_cancellation_policy_not_supported: Python worker {self.worker_id} requires "
-                "cooperative_cancellation capability, worker protocol 1.20 and a compatible Server/Native backend"
+                "the cooperative_cancellation capability"
             )
             try:
                 await self._fail_workflow_task(
@@ -4616,19 +4002,6 @@ class Worker:
                 )
             except Exception as failure_error:
                 log.warning("failed to report child cancellation policy capability failure: %s", failure_error)
-            return None
-
-        if not self._workflow_stream_directives_supported and any(
-            isinstance(command, RecordSideEffect) and command.workflow_stream is not None
-            for command in workflow_commands
-        ):
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
-                    message=WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE, failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report workflow stream directives capability failure: %s", failure_error)
             return None
 
         def serialize_commands(source: list[Command]) -> list[dict[str, Any]]:
@@ -4685,9 +4058,6 @@ class Worker:
                 payload_protection=payload_protection,
                 condition_wait_resolution_clock_wait_id=outcome.condition_wait_resolution_clock_wait_id,
             )
-        except ContinueAsNewTargetUnsupported as error:
-            log.info("workflow task %s left on its original claim: %s", task_id, error)
-            return None
         except Exception as e:
             if _registration_unknown(e):
                 raise
@@ -4953,7 +4323,7 @@ class Worker:
             )
 
     def _validate_cooperative_activity_handlers(self) -> None:
-        if not self._cooperative_cancellation_supported:
+        if not self._cooperative_cancellation:
             return
         for activity_type, handler in self.activities.items():
             try:
@@ -5207,11 +4577,9 @@ class Worker:
 
     async def _run_claimed_activity_task(self, task: dict[str, Any]) -> str:
         authority = current_activity_authority.get()
-        if authority is None and not activity_lease_renewal_supported(self.client):
+        if authority is None:  # a client that doesn't follow leases, such as one in a test
             return await self._run_activity_task_body(task)
-        if authority is None or not authority.matches(
-            self.client, self.client.namespace, task, self.worker_id, self.task_queue,
-        ):
+        if not authority.matches(self.client, self.client.namespace, task, self.worker_id, self.task_queue):
             log.warning("activity task %s has no original lease authority", task.get("task_id"))
             return "claim_aborted"
         try:
@@ -5720,7 +5088,7 @@ class Worker:
 
     async def _invoke_remote_activity(self, task: dict[str, Any], activity_type: str,
                                       fn: Callable[..., Any], args: list[Any], info: ActivityInfo) -> Any:
-        if self._cooperative_cancellation_supported:
+        if self._cooperative_cancellation:
             return await self._execute_cooperative_remote_callable(task, fn, tuple(args), info)
         claim = current_activity_authority.get()
         if claim is not None and not inspect.iscoroutinefunction(fn):
@@ -5825,10 +5193,9 @@ class Worker:
             authority = current_query_authority.get()
             if authority is None:
                 authority = QueryTaskAuthority.delivery(client, namespace, task, owner=self.worker_id,
-                    task_queue=self.task_queue, observed=self._query_authority_supported)
-                if authority.observed:
-                    authority.observer = lambda: client.query_task_status(query_task_id=authority.task_id,
-                        lease_owner=authority.owner, query_task_attempt=authority.attempt)
+                    task_queue=self.task_queue)
+                authority.observer = lambda: client.query_task_status(query_task_id=authority.task_id,
+                    lease_owner=authority.owner, query_task_attempt=authority.attempt)
                 token = current_query_authority.set(authority)
             if not authority.matches(client, namespace, task, self.worker_id):
                 raise QueryTaskAuthorityLost(str(task.get("query_task_id", "")), "invalid_query_claim")
@@ -5975,15 +5342,14 @@ class Worker:
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
                 payload_protection=payload_protection,
-                prepare_local_activities=self._prepared_local_activities_supported,
-                prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                prepare_local_activities=self._prepared_local_activities,
+                prepare_local_activity_groups=self._prepared_local_activity_groups,
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                 parallel_group_policies=self._parallel_group_policies,
                 replay_clock_entry=task.get("replay_clock"),
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
-                service_operations_supported=self._service_operations_supported,
-                cancellation_scope_capability=self._cancellation_scope_capability,
+                allow_cancellation_scopes=self._cooperative_cancellation,
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -6346,11 +5712,11 @@ class Worker:
         self._wf_semaphore.release()
 
     def _workflow_poll_task_kinds(self) -> tuple[str, ...] | None:
-        return _WORKFLOW_WORK_TASK_KINDS if self._update_validation_tasks_supported else None
+        return _WORKFLOW_WORK_TASK_KINDS if self._update_validation_tasks else None
 
     def _polled_workflow_task_kind(self, task: dict[str, Any]) -> Literal["workflow", "update_validation"]:
         task_kind = task.get("task_kind")
-        if task_kind is None and not self._update_validation_tasks_supported:
+        if task_kind is None and not self._update_validation_tasks:
             return "workflow"
         if task_kind == "workflow":
             return "workflow"
@@ -6794,15 +6160,14 @@ class Worker:
                         external_storage=self.external_storage,
                         external_storage_cache=self.external_storage_cache,
                         payload_protection=payload_protection,
-                        prepare_local_activities=self._prepared_local_activities_supported,
-                        prepare_local_activity_groups=self._prepared_local_activity_groups_supported,
+                        prepare_local_activities=self._prepared_local_activities,
+                        prepare_local_activity_groups=self._prepared_local_activity_groups,
                         local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                         parallel_group_policies=self._parallel_group_policies,
                         replay_clock_entry=task.get("replay_clock"),
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
-                        service_operations_supported=self._service_operations_supported,
-                        cancellation_scope_capability=self._cancellation_scope_capability,
+                        allow_cancellation_scopes=self._cooperative_cancellation,
                     ),
                 )
                 result = invoke()
@@ -7141,7 +6506,7 @@ class Worker:
                 self._say_started()
                 return
             except Exception as error:
-                # Discovery failures arrive wrapped as a compatibility error;
+                # Discovery failures arrive wrapped;
                 # a cluster-info read is transient on any 5xx or connection error.
                 cause = error.__cause__ if isinstance(error, RuntimeError) else None
                 if not (_transient_runtime_error(error) or cause is not None and _transient_discovery_error(cause)):
@@ -7238,7 +6603,7 @@ class Worker:
         if self.activities:
             roles.append(("activity_poll", self._poll_activity_tasks()))
         query_thread = False
-        if self.workflows and self._query_tasks_supported:
+        if self.workflows:
             query_thread = self._can_clone_client_for_query_tasks()
             roles.append(("query_poll", None if query_thread else self._poll_query_tasks()))
         self._status.roles_started(role for role, _ in roles)
@@ -7456,7 +6821,7 @@ class Worker:
             self._registration_done.set()
 
     def _start_run_until_background(self) -> list[asyncio.Task[None]]:
-        query_tasks = bool(self.workflows and self._query_tasks_supported)
+        query_tasks = bool(self.workflows)
         query_thread = query_tasks and self._can_clone_client_for_query_tasks()
         self._status.roles_started(("heartbeat", "query_poll") if query_tasks else ("heartbeat",))
         tasks = [self._start_status_role("heartbeat", self._heartbeat_loop())]
@@ -8019,7 +7384,7 @@ class Worker:
         return max(0.0, deadline - asyncio.get_running_loop().time())
 
     def _check_deregistration_identity(self) -> None:
-        if self._deregistration_fenced and self._registration_token is None:
+        if self._registration_token is None:
             raise RuntimeError("worker registration token is missing; registration removal is unconfirmed")
         if self._registration_worker_id is not None and (
             self.worker_id != self._registration_worker_id
@@ -8028,9 +7393,7 @@ class Worker:
             raise RuntimeError("worker registration identity changed; registration removal is unconfirmed")
 
     async def _deregistration_attempt(self, remaining: float) -> tuple[float | None, Exception] | None:
-        kwargs: dict[str, Any] = {}
-        if self._deregistration_fenced:
-            kwargs = {"registration_token": self._registration_token, "timeout": remaining}
+        kwargs: dict[str, Any] = {"registration_token": self._registration_token, "timeout": remaining}
         if isinstance(self._registration_namespace, str):
             kwargs["expected_namespace"] = self._registration_namespace
         try:
@@ -8045,14 +7408,12 @@ class Worker:
         except ServerError as error:
             retry_delay = (
                 error.worker_deregistration_retry_delay(self.worker_id, self._registration_token)
-                if self._deregistration_fenced and self._registration_token is not None else None
+                if self._registration_token is not None else None
             )
             if retry_delay is None:
                 raise
             return float(retry_delay), error
         except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError) as error:
-            if not self._deregistration_fenced:
-                raise
             return None, error
         return None
 

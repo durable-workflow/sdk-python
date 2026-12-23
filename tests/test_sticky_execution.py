@@ -70,10 +70,10 @@ def test_cache_snapshot_is_independent_of_input_and_replayed_mutation() -> None:
     original[0]["payload"]["value"]["number"] = 999
     first = cache.lookup(key)
     assert first is not None
-    first[0][0]["payload"]["value"]["number"] = 888
+    first[0]["payload"]["value"]["number"] = 888
     second = cache.lookup(key)
     assert second is not None
-    assert second[0] == history()
+    assert second == history()
 
 
 def test_expiry_disabled_cache_and_malformed_history_are_not_retained() -> None:
@@ -95,69 +95,6 @@ def test_expiry_disabled_cache_and_malformed_history_are_not_retained() -> None:
 
 
 @pytest.mark.asyncio
-async def test_warm_history_reuses_server_cursor_on_current_lease_and_advances_boundary() -> None:
-    client = AsyncMock(spec=Client)
-    client.workflow_task_history.side_effect = [
-        {"history_events": history()[2:4], "next_history_page_token": "server-cursor-four"},
-        {"history_events": history()[4:], "next_history_page_token": None},
-    ]
-    worker = Worker(client, task_queue="q", worker_id="holder", build_id="build", sticky_cache_capacity=2)
-    first = task(history()[:2], mode="cold_replay", token="server-cursor-two")
-    loaded = await worker._load_workflow_claim_history(first)
-    claim = worker._sticky_cache_claim(first, loaded, [{"type": "start_timer"}])
-    assert claim is not None
-    assert claim["build_id"] == "build"
-    assert claim["metrics"]["miss"] == 1
-    client.workflow_task_history.reset_mock(side_effect=True)
-    client.workflow_task_history.side_effect = [
-        {"history_events": history(8)[4:6], "next_history_page_token": "server-cursor-six"},
-        {"history_events": history(8)[6:], "next_history_page_token": None},
-    ]
-    current = task(history(8)[:2], last=8, token="server-cursor-two")
-    current["total_history_events"] = current.pop("last_history_sequence")
-    assert await worker._load_workflow_claim_history(current) == history(8)
-    assert [call.kwargs["next_history_page_token"] for call in client.workflow_task_history.await_args_list] == [
-        "server-cursor-four", "server-cursor-six",
-    ]
-    assert all(call.kwargs["task_id"] == "current-task" and call.kwargs["lease_owner"] == "holder"
-               and call.kwargs["workflow_task_attempt"] == 3 for call in client.workflow_task_history.await_args_list)
-    worker._sticky_cache_claim(current, history(8), [{"type": "start_timer"}])
-    retained = worker._sticky_cache.lookup(("workflow", "run", "build"))
-    assert retained is not None
-    assert retained[1:] == ("server-cursor-six", 6)
-    assert worker.sticky_cache_metrics()["hit"] == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["prefix", "tail", "shorter", "cursor"])
-async def test_changed_history_or_rejected_cursor_fetches_complete_authoritative_history(change: str) -> None:
-    client = AsyncMock(spec=Client)
-    worker = Worker(client, task_queue="q", build_id="build", sticky_cache_capacity=1)
-    worker._sticky_cache.remember(("workflow", "run", "build"), history(),
-                                 resume_token="old-cursor", resume_offset=4)
-    authoritative = history()
-    inline = authoritative[:2]
-    last = 6
-    if change == "prefix":
-        authoritative[1]["payload"] = {"changed": True}
-    elif change == "shorter":
-        authoritative = history(4)
-        inline, last = authoritative[:2], 4
-    replies: list[Any] = [{"history_events": authoritative[2:], "next_history_page_token": None}]
-    if change == "tail":
-        authoritative[5]["payload"] = {"changed": True}
-        replies.insert(0, {"history_events": authoritative[4:], "next_history_page_token": None})
-    if change == "cursor":
-        replies.insert(0, ServerError(400, {"reason": "invalid_page_token"}))
-    client.workflow_task_history.side_effect = replies
-    loaded = await worker._load_workflow_claim_history(task(inline, last=last, token="current-cursor"))
-    assert loaded == authoritative
-    assert client.workflow_task_history.await_args_list[-1].kwargs["next_history_page_token"] == "current-cursor"
-    assert worker.sticky_cache_metrics()["hit"] == 0
-    assert worker.sticky_cache_metrics()["forced_cold_replay"] == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sticky_hit_expected", "forced_cold_replay"])
 async def test_suffix_without_matching_prefix_uses_lease_scoped_cold_fetch(mode: str) -> None:
     client = AsyncMock(spec=Client)
@@ -175,8 +112,7 @@ async def test_build_mismatch_forced_replay_and_replacement_do_not_use_retained_
     client = AsyncMock(spec=Client)
     client.workflow_task_history.return_value = {"history_events": history()[2:], "next_history_page_token": None}
     worker = Worker(client, task_queue="q", build_id="new-build", sticky_cache_capacity=1)
-    worker._sticky_cache.remember(("workflow", "run", "old-build"), history(),
-                                 resume_token="old-cursor", resume_offset=4)
+    worker._sticky_cache.remember(("workflow", "run", "old-build"), history())
     assert await worker._load_workflow_claim_history(task(history()[:2], token="current-cursor")) == history()
     assert client.workflow_task_history.await_args.kwargs["next_history_page_token"] == "current-cursor"
     assert worker.sticky_cache_metrics()["hit"] == 0

@@ -88,8 +88,6 @@ durable-workflow-workflow-updates-conformance = "durable_workflow.workflow_updat
 [tool.durable-workflow]
 product-train = "2.63.0"
 registry-version = "2.63.0"
-supported-server-versions = "2.8.0"
-supported-server-release-baselines = { "2" = "2.8.0", "3" = "3.0.0" }
 worker-protocol-version = "1.20"
 control-plane-version = "2"
 durable-selection = true
@@ -113,9 +111,6 @@ saga-cancellation = "cooperative"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-durable_workflow = ["server_compatibility.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

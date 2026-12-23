@@ -34,7 +34,7 @@ async def test_callback_reports_portable_failure_identity(
     monkeypatch: pytest.MonkeyPatch, non_retryable: bool, supervised: bool,
 ) -> None:
     if supervised:
-        worker, client = await make_owner(monkeypatch)
+        worker, client = await make_owner()
     else:
         client = AsyncMock(spec=Client)
         worker = Worker(client, task_queue="queue", worker_id="owner")
@@ -61,7 +61,7 @@ async def test_callback_failure_reports_a_nonempty_message_with_original_authori
     monkeypatch: pytest.MonkeyPatch, message: str, kind: str, supervised: bool,
 ) -> None:
     if supervised:
-        worker, client = await make_owner(monkeypatch)
+        worker, client = await make_owner()
     else:
         client = AsyncMock(spec=Client)
         worker = Worker(client, task_queue="queue", worker_id="owner")

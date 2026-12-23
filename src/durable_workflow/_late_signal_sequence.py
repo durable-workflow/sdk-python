@@ -6,7 +6,7 @@ recorded event never changes, but a worker's view adds
 Its value is the sequence of the ``SignalApplied`` or ``ConditionWaitSatisfied``
 that applied the signal, and it never changes once present.
 
-A sticky suffix, a resumed tail and a tracked prefix all start after the
+A sticky suffix and a tracked prefix both start after the
 events the worker already holds, so a retained receipt keeps the form it had
 when it was read. Replay binds a receipt whose ``workflow_sequence`` names a
 selection-group condition wait to that wait, so a retained receipt must be
@@ -25,33 +25,6 @@ MEMBER = "workflow_sequence"
 
 def _sequence(value: Any) -> int | None:
     return value if type(value) is int else None
-
-
-def same_event(retained: Any, fresh: Any) -> bool:
-    """Whether ``fresh`` is ``retained`` read again, allowing only the late member.
-
-    A retained ``SignalReceived`` without ``workflow_sequence`` and a fresh copy
-    that adds an integer ``workflow_sequence`` are the same event. Any other
-    difference is a changed history.
-    """
-    if retained == fresh:
-        return True
-    if not isinstance(retained, Mapping) or not isinstance(fresh, Mapping):
-        return False
-    if retained.get("event_type") != "SignalReceived" or retained.keys() != fresh.keys():
-        return False
-    before, after = retained.get("payload"), fresh.get("payload")
-    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
-        return False
-    if MEMBER in before or _sequence(after.get(MEMBER)) is None:
-        return False
-    if {name: value for name, value in after.items() if name != MEMBER} != before:
-        return False
-    return all(retained[name] == fresh[name] for name in retained if name != "payload")
-
-
-def same_events(retained: Sequence[Any], fresh: Sequence[Any]) -> bool:
-    return len(retained) == len(fresh) and all(map(same_event, retained, fresh))
 
 
 def _strings(*values: Any) -> set[str]:

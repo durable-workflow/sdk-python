@@ -146,12 +146,6 @@ def waits_worker(client: Client, queue: str) -> HoldingWorker:
     return worker
 
 
-async def lists_condition_waits(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    block = info["worker_protocol"]["server_capabilities"].get("cancellation_scopes")
-    return isinstance(block, dict) and "condition_wait" in (block.get("member_kinds") or [])
-
-
 async def until(handle: Any, kind: str, timeout: float = 60) -> list[dict[str, Any]]:
     for _ in range(int(timeout / 0.25)):
         history = await history_of(handle)
@@ -169,17 +163,10 @@ def payloads(history: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [event["payload"] for event in history if event["event_type"] == kind]
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 async def run_case(server_url: str, server_token: str, case: str) -> tuple[Any, list[dict[str, Any]], HoldingWorker,
                                                                            Any]:
     queue = f"py-scope-wait-{case}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await lists_condition_waits(client):
-            pytest.skip("Server does not list condition_wait as a cancellation scope member")
         worker = waits_worker(client, queue)
         held, release = asyncio.Event(), asyncio.Event()
         if case == "kept":
@@ -292,7 +279,7 @@ def replay_claim(worker: HoldingWorker, handle: Any, case: str) -> Any:
 
 @pytest.mark.parametrize("case", ["direct", "handle", "timer"])
 async def test_a_cancelled_scope_cancels_its_open_condition_wait_and_fences_its_timeout(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, worker, result = await run_case(server_url, server_token, case)
     scope_id = result["scope_id"]
@@ -316,7 +303,7 @@ async def test_a_cancelled_scope_cancels_its_open_condition_wait_and_fences_its_
 
 
 async def test_cancelling_a_scope_reaches_a_condition_wait_in_its_inner_scope(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, result = await run_case(server_url, server_token, "nested")
     outer = result["scope_id"]
@@ -342,7 +329,7 @@ async def test_cancelling_a_scope_reaches_a_condition_wait_in_its_inner_scope(
 
 
 async def test_a_condition_wait_resolved_before_the_cancellation_keeps_its_result(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, result = await run_case(server_url, server_token, "resolved")
     scope_id = result["scope_id"]
@@ -363,7 +350,7 @@ async def test_a_condition_wait_resolved_before_the_cancellation_keeps_its_resul
 
 
 async def test_a_signal_received_before_the_fence_is_applied_by_a_later_task(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, result = await run_case(server_url, server_token, "kept")
     scope_id = result["scope_id"]
@@ -387,7 +374,7 @@ async def test_a_signal_received_before_the_fence_is_applied_by_a_later_task(
 
 
 async def test_a_run_cancellation_reaches_a_scoped_condition_wait(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, _ = await run_case(server_url, server_token, "run")
     kinds = kinds_of(history)

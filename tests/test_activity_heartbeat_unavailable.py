@@ -29,6 +29,7 @@ from durable_workflow.errors import (
 )
 from durable_workflow.retry_policy import TransportRetryPolicy
 
+from .fake_server import server_time
 from .test_worker_transient_5xx_retry import SERVER_ERROR, FailoverServer, failover_worker, lease
 
 HEARTBEAT_PATH = "/api/worker/activity-tasks/t1/heartbeat"
@@ -232,14 +233,19 @@ class FailoverHeartbeatServer(FailoverServer):
             failure = self.scripted("heartbeat")
             if failure is not None:
                 return failure
-            return httpx.Response(200, json={"can_continue": True, "cancel_requested": False})
+            return httpx.Response(200, json={
+                "task_id": "task-1", "activity_attempt_id": "attempt-1", "lease_owner": "worker-1",
+                "heartbeat_recorded": True, "can_continue": True, "cancel_requested": False, "reason": None,
+                "last_heartbeat_at": server_time(), "lease_expires_at": server_time(400),
+            })
         return await super().respond(request)
 
     @staticmethod
     def activity_task() -> dict[str, Any]:
         return {
             "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-            "activity_type": "heartbeat.failover.export", "workflow_id": "wf-1", "run_id": "run-1",
+            "activity_execution_id": "execution-1", "activity_type": "heartbeat.failover.export",
+            "workflow_id": "wf-1", "run_id": "run-1",
             "lease_owner": "worker-1", "task_queue": "q", "lease_expires_at": lease(300),
             "arguments": serializer.envelope([3], codec="avro"), "payload_codec": "avro",
         }

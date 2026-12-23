@@ -137,12 +137,6 @@ def abandon_worker(client: Client, queue: str) -> HoldingWorker:
     return worker
 
 
-async def lists_abandon(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    block = info["worker_protocol"]["server_capabilities"].get("cancellation_scopes")
-    return isinstance(block, dict) and "abandon" in (block.get("activity_cancellation_policies") or [])
-
-
 async def until(handle: Any, kind: str, timeout: float = 60) -> list[dict[str, Any]]:
     for _ in range(int(timeout / 0.25)):
         history = await history_of(handle)
@@ -160,18 +154,11 @@ def payloads(history: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [event["payload"] for event in history if event["event_type"] == kind]
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 async def run_case(server_url: str, server_token: str, case: str) -> tuple[Any, list[dict[str, Any]],
                                                                            HoldingWorker, Any, str]:
     queue = f"py-scope-abandon-{case}-{uuid.uuid4().hex[:8]}"
     key = queue
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await lists_abandon(client):
-            pytest.skip("Server does not list abandon for scoped activities")
         worker = abandon_worker(client, queue)
         held, release = asyncio.Event(), asyncio.Event()
         if case == "finished":
@@ -247,7 +234,7 @@ def finish(worker: HoldingWorker, handle: Any, case: str, key: str, history: lis
 
 @pytest.mark.parametrize("case", ["handle", "direct"])
 async def test_an_abandoned_scoped_activity_that_finishes_after_the_delivery_raises_the_cancellation(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, worker, result, key = await run_case(server_url, server_token, case)
     scope_id = result["scope_id"]
@@ -268,7 +255,7 @@ async def test_an_abandoned_scoped_activity_that_finishes_after_the_delivery_rai
 
 
 async def test_an_abandoned_scoped_activity_that_finishes_before_the_delivery_keeps_its_result(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, result, key = await run_case(server_url, server_token, "finished")
     scope_id = result["scope_id"]

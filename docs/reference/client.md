@@ -54,9 +54,6 @@ continue-as-new and never admit another update.
 | No retained update with this id | `UpdateNotFound`, including after pruning |
 | Response does not identify the requested update or a recognized status | `UnrecognizedUpdateOutcome` |
 
-Both read methods require Server discovery to advertise
-`capabilities.update_outcome_reads`. An unsupported Server raises
-`RuntimeCapabilityUnsupported`; it does not fall back to resubmitting the update.
 `WorkflowHandle` and `durable_workflow.sync.Client` provide the same methods.
 See [signals, updates and queries](../guides/messages.md) for examples.
 

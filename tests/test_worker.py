@@ -8,7 +8,6 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -43,6 +42,7 @@ from durable_workflow.worker import (
     _query_history_with_export_signal_arguments,
     _should_fail_workflow_task_after_completion_error,
 )
+from tests.fake_server import REGISTRATION_TOKEN, SERVER_VERSION, accepts_registration, deregistration, query_status
 from tests.query_task_helpers import leased_query_task
 from tests.test_activity_retry_info import inspect_activity_context
 
@@ -285,7 +285,7 @@ _MISSING_TASK_CODEC = object()
 @pytest.fixture
 def mock_client() -> AsyncMock:
     client = AsyncMock(spec=Client)
-    client.register_worker = AsyncMock(return_value={"worker_id": "w1", "registered": True})
+    accepts_registration(client)
     client.deregister_worker_registration = AsyncMock(
         return_value={
             "worker_id": "w1",
@@ -314,7 +314,7 @@ def mock_client() -> AsyncMock:
 
 def compatible_cluster_info(**overrides: object) -> dict[str, object]:
     info: dict[str, object] = {
-        "version": "not-authoritative",
+        "version": SERVER_VERSION,
         "control_plane": {
             "version": CONTROL_PLANE_VERSION,
             "request_contract": {
@@ -359,33 +359,18 @@ class TestWorkflowTaskCompletionErrorClassification:
 
 class TestWorkerRegistration:
     @pytest.mark.asyncio
-    async def test_staged_registration_requires_the_exact_server_acknowledgement(self, mock_client: AsyncMock) -> None:
-        descriptors = {
-            name: {"supported": True, "minimum_protocol_version": "1.24"}
-            for name in ("workflow_task_turns", "staged_workflow_patches")
-        }
-        mock_client.namespace = "default"
-        mock_client.get_cluster_info.return_value = compatible_cluster_info(
-            worker_protocol={"version": "1.24", "server_capabilities": descriptors},
-        )
-        mock_client.register_worker.return_value = {
-            "registered": True, "worker_id": "w-test", "task_queue": "q1", "runtime": "python",
-            "namespace": "default", "registration_token": "a" * 32, "protocol_version": "1.20",
-            "server_capabilities": descriptors,
-        }
+    async def test_staged_registration_offers_turns_and_patches(self, mock_client: AsyncMock) -> None:
         worker = Worker(mock_client, task_queue="q1", worker_id="w-test",
                         workflows=[TestWorkflow], supported_patch_ids=["rate"])
         await worker._register()
-        assert worker._workflow_protocol_options() == {}
-        assert mock_client.register_worker.await_count == 2
-        assert "supported_patch_ids" not in mock_client.register_worker.call_args.kwargs
-
-        mock_client.register_worker.return_value["protocol_version"] = "1.24"
-        await worker._register()
         assert worker._workflow_protocol_options() == {"worker_protocol_version": "1.24"}
+        mock_client.register_worker.assert_awaited_once()
         sent = mock_client.register_worker.call_args.kwargs
         assert sent["supported_patch_ids"] == ["rate"]
-        assert all(sent["capability_manifest"][name] == descriptor for name, descriptor in descriptors.items())
+        assert all(
+            sent["capability_manifest"][name] == {"supported": True, "minimum_protocol_version": "1.24"}
+            for name in ("workflow_task_turns", "staged_workflow_patches")
+        )
 
     @pytest.mark.asyncio
     async def test_register(self, mock_client: AsyncMock) -> None:
@@ -436,6 +421,7 @@ class TestWorkerRegistration:
                 "activity_heartbeat_resume",
                 "query_tasks",
                 MESSAGE_STREAMS_CAPABILITY,
+                "condition_wait_input_order",
                 "condition_wait_resolution_clock",
                 "lease_registration_token",
                 "activity_delivery_release_v1",
@@ -474,7 +460,7 @@ class TestWorkerRegistration:
         await worker.stop()
 
         assert worker._registered is False
-        mock_client.deregister_worker_registration.assert_awaited_once_with("w-test")
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_register_advertises_typed_workflow_command_contracts(
@@ -594,6 +580,7 @@ class TestWorkerRegistration:
             "query_tasks",
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
+            "condition_wait_input_order",
             "condition_wait_resolution_clock",
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
@@ -601,7 +588,7 @@ class TestWorkerRegistration:
         ]
 
     @pytest.mark.asyncio
-    async def test_validator_worker_requires_and_advertises_preaccept_capability(self, mock_client: AsyncMock) -> None:
+    async def test_validator_worker_advertises_preaccept_capability(self, mock_client: AsyncMock) -> None:
         @workflow.defn(name="validated-registration-wf")
         class ValidatedWorkflow:
             @workflow.update("approve")
@@ -623,55 +610,6 @@ class TestWorkerRegistration:
             worker_id="w-validated-contract",
         )
 
-        with pytest.raises(RuntimeError, match="synchronous pre-accept update validation"):
-            await worker._register()
-        mock_client.register_worker.assert_not_awaited()
-
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(
-                worker_protocol={
-                    "version": PROTOCOL_VERSION,
-                    "server_capabilities": {
-                        "query_tasks": True,
-                        "update_validation_tasks": True,
-                        "synchronous_update_validation": {
-                            "supported": True,
-                            "acceptance_boundary": "validator_approved",
-                            "worker_capability": UPDATE_VALIDATION_TASKS_CAPABILITY,
-                            "workflow_contract_field": "update_validators",
-                        },
-                    },
-                }
-            )
-        )
-        with pytest.raises(RuntimeError, match="synchronous pre-accept update validation"):
-            await worker._register()
-        mock_client.register_worker.assert_not_awaited()
-
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(
-                worker_protocol={
-                    "version": PROTOCOL_VERSION,
-                    "server_capabilities": {
-                        "query_tasks": True,
-                        "update_validation_tasks": True,
-                        "synchronous_update_validation": {
-                            "supported": True,
-                            "acceptance_boundary": "validator_approved",
-                            "worker_capability": UPDATE_VALIDATION_TASKS_CAPABILITY,
-                            "workflow_contract_field": "update_validators",
-                            "task_poll": {
-                                "strategy": "multiplexed",
-                                "endpoint": "/worker/workflow-tasks/poll",
-                                "request_field": "task_kinds",
-                                "task_kinds": ["workflow", "update_validation"],
-                                "response_discriminator": "task.task_kind",
-                            },
-                        },
-                    },
-                }
-            )
-        )
         await worker._register()
 
         registered = mock_client.register_worker.await_args.kwargs
@@ -687,6 +625,7 @@ class TestWorkerRegistration:
             UPDATE_VALIDATION_TASKS_CAPABILITY,
             WORKFLOW_UPDATES_CAPABILITY,
             MESSAGE_STREAMS_CAPABILITY,
+            "condition_wait_input_order",
             "condition_wait_resolution_clock",
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
@@ -728,7 +667,7 @@ class TestWorkerRegistration:
 
         await worker._register()
 
-        assert worker._update_validation_tasks_supported is False
+        assert worker._update_validation_tasks is False
         assert UPDATE_VALIDATION_TASKS_CAPABILITY not in (
             mock_client.register_worker.await_args.kwargs["capabilities"]
         )
@@ -772,39 +711,6 @@ class TestWorkerRegistration:
         await getattr(worker, poll_loop)()
 
         assert getattr(mock_client, poll_method).call_args.kwargs["timeout"] == 0.01
-
-    @pytest.mark.asyncio
-    async def test_register_keeps_baseline_capabilities_when_server_does_not_support_query_tasks(
-        self, mock_client: AsyncMock
-    ) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": PROTOCOL_VERSION})
-        )
-        worker = Worker(
-            mock_client,
-            task_queue="q1",
-            workflows=[TestWorkflow],
-            activities=[echo_activity],
-            worker_id="w-without-query-capability",
-        )
-
-        await worker._register()
-
-        call_kwargs = mock_client.register_worker.call_args.kwargs
-        assert call_kwargs["capabilities"] == [
-            MEMO_UPSERTS_CAPABILITY,
-            TYPED_SEARCH_ATTRIBUTES_CAPABILITY,
-            DURABLE_SELECTION_CAPABILITY,
-            "local_activities",
-            "workflow_entry_arguments_validation",
-            "activity_heartbeat_resume",
-            MESSAGE_STREAMS_CAPABILITY,
-            "condition_wait_resolution_clock",
-            "lease_registration_token",
-            "activity_delivery_release_v1",
-            "activity_failure_cause_chain_reader",
-            "worker_sessions",
-        ]
 
     @pytest.mark.asyncio
     async def test_register_advertises_custom_concurrency_limits(self, mock_client: AsyncMock) -> None:
@@ -1097,147 +1003,36 @@ class TestWorkerRegistration:
         mock_client.get_cluster_info.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_register_uses_protocol_manifests_not_top_level_app_version(
-        self, mock_client: AsyncMock
+    @pytest.mark.parametrize("version", ["3.77.0", "3.77.1", "3.100.0", "4.0.0", "3.78.0-rc.1", "0.0.0"])
+    async def test_register_accepts_the_minimum_server_or_a_later_one(
+        self, mock_client: AsyncMock, version: str,
     ) -> None:
-        mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(version="3.0.0"))
+        mock_client.get_cluster_info = AsyncMock(return_value={"version": version})
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
         await worker._register()
         mock_client.register_worker.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_register_looks_only_at_the_worker_protocol(self, mock_client: AsyncMock) -> None:
-        info = {"worker_protocol": {"version": PROTOCOL_VERSION}}
+    @pytest.mark.parametrize(("info", "found"), [
+        ({"version": "3.76.0"}, "is 3.76.0."),
+        ({"version": "2.99.9"}, "is 2.99.9."),
+        ({"version": "latest"}, "didn't say which version it is."),
+        ({"version": 377}, "didn't say which version it is."),
+        ({}, "didn't say which version it is."),
+    ])
+    async def test_a_worker_does_not_start_with_an_older_server(
+        self, mock_client: AsyncMock, info: dict[str, object], found: str,
+    ) -> None:
         mock_client.get_cluster_info = AsyncMock(return_value=info)
+        mock_client.base_url = "http://localhost:8080"
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        await worker._register()
-        mock_client.register_worker.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_register_goes_on_without_a_workflow_cache(
-        self, mock_client: AsyncMock, caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        worker = Worker(
-            mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[],
-            capabilities=["sticky_execution"], sticky_cache_capacity=10,
+        with pytest.raises(RuntimeError) as refused:
+            await asyncio.wait_for(worker.run(), timeout=5)
+        assert str(refused.value) == (
+            "This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 " + found
         )
-        with caplog.at_level("WARNING", logger="durable_workflow.worker"):
-            await worker._register()
-            await worker._register()
-        assert caplog.text.count("doesn't support sticky execution") == 1
-        registration = mock_client.register_worker.await_args.kwargs
-        assert "sticky_execution" not in registration["capabilities"]
-        assert "sticky_execution" not in registration["capability_manifest"] or not (
-            registration["capability_manifest"]["sticky_execution"]["supported"]
-        )
-        assert worker._sticky_cache_key({"workflow_id": "w", "run_id": "r"}) is None
-
-    @pytest.mark.asyncio
-    async def test_register_ignores_a_deregistration_that_it_does_not_know(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(worker_protocol={
-            "version": PROTOCOL_VERSION,
-            "server_capabilities": {"worker_deregistration_fencing": {"supported": True, "schema": "another.v2"}},
-        }))
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        await worker._register()
-        assert worker._deregistration_fenced is False
-
-    @pytest.mark.asyncio
-    async def test_register_rejects_worker_protocol_major_mismatch(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": "2.0"})
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="incompatible worker_protocol.version"):
-            await worker._register()
+        mock_client.get_cluster_info.assert_awaited_once()
         mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_register_accepts_explicit_previous_protocol(
-        self, mock_client: AsyncMock, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": "1.19"})
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        await worker._register()
-        mock_client.register_worker.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_default_protocol_refuses_previous_server_before_registration(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": "1.19"})
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="minor>='1.20'"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("version", ["1.18", "1.21", "2.0"])
-    async def test_register_rejects_unsupported_protocol_override(
-        self, mock_client: AsyncMock, monkeypatch: pytest.MonkeyPatch, version: str,
-    ) -> None:
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", version)
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match="supports worker protocol 1.19 or protocol 1.20"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_register_accepts_higher_compatible_minor_protocol(self, mock_client: AsyncMock) -> None:
-        # Server is one minor ahead of the SDK. MINOR bumps in workflow:v2's
-        # WorkerProtocolVersion are documented as additive (new optional
-        # fields, new non-terminal command types) so the SDK must talk to a
-        # newer server happily — the test pins that contract.
-        major, minor = (int(p) for p in PROTOCOL_VERSION.split("."))
-        future_version = f"{major}.{minor + 1}"
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": future_version})
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        await worker._register()
-        mock_client.register_worker.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_register_rejects_worker_protocol_below_current_command_floor(
-        self, mock_client: AsyncMock
-    ) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": "1.0"})
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        with pytest.raises(RuntimeError, match=rf"minor>='{PROTOCOL_VERSION}'"):
-            await worker._register()
-        mock_client.register_worker.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_register_accepts_current_protocol_when_optional_feature_is_unavailable(
-        self, mock_client: AsyncMock
-    ) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(
-                worker_protocol={
-                    "version": PROTOCOL_VERSION,
-                    "server_capabilities": {
-                        "query_tasks": True,
-                        "worker_session_verbs": [],
-                        "worker_sessions": {
-                            "feature": "worker_sessions",
-                            "supported": False,
-                            "minimum_protocol_version": "1.2",
-                            "unavailable_reason": "worker_protocol_version_below_worker_session_minimum",
-                        },
-                    },
-                }
-            )
-        )
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-
-        await worker._register()
-
-        mock_client.register_worker.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_register_fails_closed_when_cluster_info_fails(self, mock_client: AsyncMock) -> None:
@@ -1251,9 +1046,6 @@ class TestWorkerRegistration:
 class TestStickyWorkerRegistration:
     @pytest.mark.asyncio
     async def test_only_enabled_worker_advertises_sticky_support(self, mock_client: AsyncMock) -> None:
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"]["sticky_execution"] = {"supported": True}  # type: ignore[index]
-        mock_client.get_cluster_info.return_value = info
         worker = Worker(mock_client, task_queue="q", sticky_cache_capacity=2)
         await worker._register()
         registration = mock_client.register_worker.await_args.kwargs
@@ -1264,21 +1056,7 @@ class TestStickyWorkerRegistration:
         await worker.stop()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("server_entry", "expected"), [
-        ({"supported": True, "version": 1}, True),
-        ({"supported": True, "version": 2}, False),
-        ({"supported": False, "version": 1}, False),
-        (None, False),
-    ])
-    async def test_enabled_worker_advertises_history_suffix_and_reads_server_support(
-        self, mock_client: AsyncMock, server_entry: dict[str, Any] | None, expected: bool,
-    ) -> None:
-        info = compatible_cluster_info()
-        capabilities = info["worker_protocol"]["server_capabilities"]  # type: ignore[index]
-        capabilities["sticky_execution"] = {"supported": True}
-        if server_entry is not None:
-            capabilities["sticky_history_suffix"] = server_entry
-        mock_client.get_cluster_info.return_value = info
+    async def test_enabled_worker_advertises_history_suffix(self, mock_client: AsyncMock) -> None:
         worker = Worker(mock_client, task_queue="q", sticky_cache_capacity=2)
         await worker._register()
         registration = mock_client.register_worker.await_args.kwargs
@@ -1286,22 +1064,15 @@ class TestStickyWorkerRegistration:
         assert registration["capability_manifest"]["sticky_history_suffix"] == {
             "supported": True, "minimum_protocol_version": "1.18", "version": 1,
         }
-        assert worker._sticky_history_suffix_supported is expected
         await worker.stop()
 
     @pytest.mark.asyncio
     async def test_disabled_cache_does_not_advertise_history_suffix(self, mock_client: AsyncMock) -> None:
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"]["sticky_history_suffix"] = {  # type: ignore[index]
-            "supported": True, "version": 1,
-        }
-        mock_client.get_cluster_info.return_value = info
         worker = Worker(mock_client, task_queue="q")
         await worker._register()
         registration = mock_client.register_worker.await_args.kwargs
         assert "sticky_history_suffix" not in registration["capabilities"]
         assert "sticky_history_suffix" not in registration["capability_manifest"]
-        assert worker._sticky_history_suffix_supported is False
         await worker.stop()
 
     def test_manual_capability_cannot_advertise_disabled_cache(self, mock_client: AsyncMock) -> None:
@@ -1523,7 +1294,6 @@ class TestWorkflowTaskExecution:
             mock_client, task_queue="q1", worker_id="local-worker",
             workflows=[LocalThenNexusWorkflow], activities=[local_echo],
         )
-        worker._service_operations_supported = True  # a Server that runs authored Nexus calls
         commands = await worker._run_workflow_task({
             "task_id": "local-task", "workflow_type": "local-then-nexus-wf",
             "workflow_task_attempt": 1, "history_events": [],
@@ -1608,39 +1378,6 @@ class TestWorkflowTaskExecution:
         assert commands[0]["type"] == "upsert_memo"
         assert set(commands[0]["entries"]) == {"codec", "blob"}
         assert serializer.decode_envelope(commands[0]["entries"]) == {"stage": "processing"}
-
-    @pytest.mark.asyncio
-    async def test_memo_command_fails_before_completion_without_runtime_capability(
-        self, mock_client: AsyncMock
-    ) -> None:
-        info = compatible_cluster_info()
-        worker_protocol = dict(info["worker_protocol"])  # type: ignore[arg-type]
-        capabilities = dict(worker_protocol["server_capabilities"])
-        capabilities.update({
-            "workflow_memo_updates": {"supported": False, "minimum_protocol_version": "1.14"},
-            "supported_workflow_task_commands": ["complete_workflow"],
-        })
-        worker_protocol["server_capabilities"] = capabilities
-        info["worker_protocol"] = worker_protocol
-        mock_client.get_cluster_info = AsyncMock(return_value=info)
-        worker = Worker(mock_client, task_queue="q1", workflows=[MemoWorkflow], activities=[])
-        await worker._register()
-        mock_client.complete_workflow_task.reset_mock()
-        mock_client.fail_workflow_task.reset_mock()
-
-        await worker._run_workflow_task({
-            "task_id": "memo-task-unsupported",
-            "workflow_type": "memo-wf",
-            "workflow_task_attempt": 1,
-            "history_events": [],
-            "arguments": serializer.encode([], codec="avro"),
-            "payload_codec": "avro",
-        })
-
-        mock_client.complete_workflow_task.assert_not_called()
-        assert "workflow_memo_updates_unavailable" in (
-            mock_client.fail_workflow_task.await_args.kwargs["message"]
-        )
 
     @pytest.mark.asyncio
     async def test_schedule_activity_on_first_replay(self, mock_client: AsyncMock) -> None:
@@ -1966,7 +1703,6 @@ class TestWorkflowTaskExecution:
         self, mock_client: AsyncMock, target: str | None,
     ) -> None:
         worker = Worker(mock_client, task_queue="q1", workflows=[NexusWorkerWorkflow], activities=[])
-        worker._service_operations_supported = True  # a Server that runs authored Nexus calls
         task = {
             "task_id": "t-nexus",
             "workflow_id": "wf-caller",
@@ -3085,7 +2821,7 @@ class TestUpdateValidationTaskExecution:
             workflows=[ValidatedUpdateWorkflow],
             max_concurrent_workflow_tasks=1,
         )
-        worker._update_validation_tasks_supported = True
+        worker._update_validation_tasks = True
         if task_kind == "workflow":
             worker._run_workflow_task = run_work  # type: ignore[method-assign]
         else:
@@ -3180,7 +2916,7 @@ class TestUpdateValidationTaskExecution:
             workflows=[BlockedValidationWorkflow],
             max_concurrent_workflow_tasks=2,
         )
-        worker._update_validation_tasks_supported = True
+        worker._update_validation_tasks = True
         poller = asyncio.create_task(worker._poll_workflow_tasks())
 
         try:
@@ -3258,7 +2994,7 @@ class TestUpdateValidationTaskExecution:
             workflows=[ValidatedUpdateWorkflow],
             max_concurrent_workflow_tasks=1,
         )
-        worker._update_validation_tasks_supported = True
+        worker._update_validation_tasks = True
         poller = asyncio.create_task(worker._poll_workflow_tasks())
         worker._poller_tasks.add(poller)
 
@@ -4495,13 +4231,12 @@ class TestWorkerShutdown:
             if path == "/api/cluster/info":
                 payload: dict[str, object] = compatible_cluster_info(worker_protocol={"version": PROTOCOL_VERSION})
             elif path in {"/api/worker/register", "/api/worker/heartbeat"}:
-                payload = {"worker_id": "worker-only", "acknowledged": True}
-            elif path == "/api/worker/registrations/worker-only":
                 payload = {
-                    "worker_id": "worker-only",
-                    "outcome": "deregistered",
-                    "recovered_workflow_task_count": 0,
+                    "worker_id": "worker-only", "registered": True, "acknowledged": True,
+                    "registration_token": REGISTRATION_TOKEN,
                 }
+            elif path == "/api/worker/registrations/worker-only/deregister":
+                payload = deregistration("worker-only")
             else:
                 payload = {"task": None, "poll_status": "timeout"}
 
@@ -4536,7 +4271,7 @@ class TestWorkerShutdown:
             await run_task
 
         observed_paths = {path for _, path, _ in requests}
-        expected_paths = active_paths | {"/api/worker/registrations/worker-only"}
+        expected_paths = active_paths | {"/api/worker/registrations/worker-only/deregister"}
         assert expected_paths <= observed_paths
         for _, _, headers in requests:
             assert headers["Authorization"] == "Bearer worker-token"
@@ -4578,7 +4313,7 @@ class TestWorkerShutdown:
 
         assert tracked_task.done()
         assert all(task.done() for task in worker._poller_tasks)
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_run_drains_accepted_work_before_deregistering(self, mock_client: AsyncMock) -> None:
@@ -4611,7 +4346,7 @@ class TestWorkerShutdown:
             events.append("workflow_completion_finished")
             return {"outcome": "completed"}
 
-        async def deregister_worker(_: str) -> dict[str, object]:
+        async def deregister_worker(_: str, **__: object) -> dict[str, object]:
             events.append("deregister")
             return {"outcome": "deregistered"}
 
@@ -4636,7 +4371,7 @@ class TestWorkerShutdown:
         await run_task
 
         assert events[-2:] == ["workflow_completion_finished", "deregister"]
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_shutdown_deadline_cancels_work_without_sending_late_deregistration(
@@ -4652,7 +4387,7 @@ class TestWorkerShutdown:
             finally:
                 events.append("work_cancelled")
 
-        async def deregister_worker(_: str) -> dict[str, object]:
+        async def deregister_worker(_: str, **__: object) -> dict[str, object]:
             events.append("deregister")
             return {"outcome": "deregistered"}
 
@@ -4689,7 +4424,7 @@ class TestWorkerShutdown:
         await asyncio.gather(worker.stop(), worker.stop())
         await worker.stop()
 
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_deregistration_403_is_propagated_without_retrying(self, mock_client: AsyncMock) -> None:
@@ -4710,7 +4445,7 @@ class TestWorkerShutdown:
             assert exc_info.value.status == 403
             assert exc_info.value.reason() == "worker_registration_forbidden"
 
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_worker_loop_error_remains_primary_when_deregistration_fails(self, mock_client: AsyncMock) -> None:
@@ -4732,7 +4467,7 @@ class TestWorkerShutdown:
 
         assert exc_info.value.__cause__ is cleanup_error
         assert cleanup_error.reason() == "worker_registration_forbidden"
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_query_returned_during_shutdown_is_not_dispatched_before_deregistering(
@@ -4767,7 +4502,8 @@ class TestWorkerShutdown:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     events.append("query_returned_during_shutdown")
-                    return leased_query_task(worker, query_task)
+                    self.task = leased_query_task(worker, query_task)
+                    return self.task
 
             async def complete_query_task(self, **_: object) -> dict[str, str]:
                 events.append("query_dispatched")
@@ -4777,7 +4513,7 @@ class TestWorkerShutdown:
                 events.append("query_dispatched")
                 return {"outcome": "failed"}
 
-        async def deregister_worker(_: str) -> dict[str, object]:
+        async def deregister_worker(_: str, **__: object) -> dict[str, object]:
             assert events[-1] == "query_thread_exited"
             events.append("deregister")
             return {"outcome": "deregistered"}
@@ -4803,7 +4539,7 @@ class TestWorkerShutdown:
             "query_thread_exited",
             "deregister",
         ]
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_live_query_thread_blocks_deregistration_with_actionable_failure(
@@ -4877,7 +4613,7 @@ class TestPollLoops:
         assert bool(mock_client.poll_activity_task.await_count) is has_activities
         assert bool(mock_client.poll_query_task.await_count) is has_workflows
         mock_client.register_worker.assert_awaited_once()
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_run_starts_both_loops(self, mock_client: AsyncMock) -> None:
@@ -4898,29 +4634,6 @@ class TestPollLoops:
         assert mock_client.poll_workflow_task.call_count >= 1
         assert mock_client.poll_activity_task.call_count >= 1
         assert mock_client.poll_query_task.call_count >= 1
-
-    @pytest.mark.asyncio
-    async def test_run_skips_query_loop_without_query_task_capability(self, mock_client: AsyncMock) -> None:
-        mock_client.get_cluster_info = AsyncMock(
-            return_value=compatible_cluster_info(worker_protocol={"version": PROTOCOL_VERSION})
-        )
-        worker = Worker(
-            mock_client,
-            task_queue="q1",
-            workflows=[TestWorkflow],
-            activities=[echo_activity],
-            poll_timeout=0.01,
-        )
-        run_task = asyncio.create_task(worker.run())
-        await asyncio.sleep(0.05)
-        await worker.stop()
-        run_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await run_task
-        assert mock_client.register_worker.call_count == 1
-        assert mock_client.poll_workflow_task.call_count >= 1
-        assert mock_client.poll_activity_task.call_count >= 1
-        mock_client.poll_query_task.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_query_thread_processes_tasks_while_event_loop_is_blocked(
@@ -4954,9 +4667,13 @@ class TestPollLoops:
             async def poll_query_task(self, **_: object) -> dict[str, object] | None:
                 if not self.polled:
                     self.polled = True
-                    return leased_query_task(worker, query_task)
+                    self.task = leased_query_task(worker, query_task)
+                    return self.task
                 await asyncio.sleep(0.01)
                 return None
+
+            async def query_task_status(self, **_: object) -> dict[str, object]:
+                return query_status(self.task)
 
             async def complete_query_task(self, **kwargs: object) -> dict[str, str]:
                 self.completed_kwargs = kwargs
@@ -5033,13 +4750,7 @@ class TestWorkerHeartbeats:
     async def test_register_adopts_server_advertised_heartbeat_cadence(
         self, mock_client: AsyncMock
     ) -> None:
-        mock_client.register_worker = AsyncMock(
-            return_value={
-                "worker_id": "w1",
-                "registered": True,
-                "heartbeat_interval_seconds": 7,
-            }
-        )
+        accepts_registration(mock_client, {"heartbeat_interval_seconds": 7})
         worker = Worker(
             mock_client,
             task_queue="q1",
@@ -5252,7 +4963,7 @@ class TestRunUntil:
 
         async def register(**kwargs: object) -> dict[str, object]:
             await asyncio.sleep(registration_delay)
-            return {"worker_id": "w1", "registered": True}
+            return {"worker_id": "w1", "registered": True, "registration_token": "a" * 32}
 
         mock_client.register_worker.side_effect = register
         started = asyncio.get_running_loop().time()
@@ -5264,7 +4975,7 @@ class TestRunUntil:
         assert 0.55 <= elapsed < 1.5
         poll.assert_awaited_once()
         assert worker._stop.is_set()
-        mock_client.deregister_worker_registration.assert_awaited_once_with("w1", expected_namespace="default")
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["workflow", "activity"])
@@ -5289,7 +5000,7 @@ class TestRunUntil:
         poll.assert_awaited_once()
         mock_client.complete_workflow_task.assert_not_awaited()
         mock_client.complete_activity_task.assert_not_awaited()
-        mock_client.deregister_worker_registration.assert_awaited_once_with("w1", expected_namespace="default")
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["workflow", "activity"])
@@ -5347,7 +5058,7 @@ class TestRunUntil:
         assert all(call.kwargs["worker_id"] == "w1" for call in poll.await_args_list)
         assert all(call.kwargs["task_queue"] == "orders" for call in poll.await_args_list)
         mock_client.register_worker.assert_awaited_once()
-        mock_client.deregister_worker_registration.assert_awaited_once_with("w1", expected_namespace="default")
+        mock_client.deregister_worker_registration.assert_awaited_once()
         mock_client.complete_workflow_task.assert_not_awaited()
         mock_client.complete_activity_task.assert_not_awaited()
 
@@ -5383,7 +5094,7 @@ class TestRunUntil:
 
         assert observed.value is refusal
         poll.assert_awaited_once()
-        mock_client.deregister_worker_registration.assert_awaited_once_with("w1", expected_namespace="default")
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("has_workflows,has_activities", [(True, False), (False, True), (False, False)])
@@ -5410,7 +5121,7 @@ class TestRunUntil:
         assert bool(mock_client.poll_activity_task.await_count) is has_activities
         if not has_workflows:
             mock_client.poll_query_task.assert_not_awaited()
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_run_until_returns_terminal_description(self, mock_client: AsyncMock) -> None:
@@ -5525,7 +5236,7 @@ class TestRunUntil:
             events.append("workflow_completion_finished")
             return {"outcome": "completed"}
 
-        async def deregister_worker(_: str) -> dict[str, object]:
+        async def deregister_worker(_: str, **__: object) -> dict[str, object]:
             events.append("deregister")
             return {"outcome": "deregistered"}
 
@@ -5567,7 +5278,7 @@ class TestRunUntil:
             mock_client.poll_workflow_task.await_count,
             mock_client.complete_workflow_task.await_count,
         )
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_external_stop_drains_inline_activity_completion_before_deregistering(
@@ -5613,7 +5324,7 @@ class TestRunUntil:
             events.append("activity_completion_finished")
             return {"outcome": "completed"}
 
-        async def deregister_worker(_: str) -> dict[str, object]:
+        async def deregister_worker(_: str, **__: object) -> dict[str, object]:
             events.append("deregister")
             return {"outcome": "deregistered"}
 
@@ -5645,7 +5356,7 @@ class TestRunUntil:
             "activity_completion_finished",
             "deregister",
         ]
-        mock_client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+        mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_run_until_processes_query_tasks_while_waiting(self, mock_client: AsyncMock) -> None:

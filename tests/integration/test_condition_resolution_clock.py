@@ -102,8 +102,7 @@ async def _open_marked_wait(client: Client, queue: str) -> tuple[Any, dict[str, 
     finally:
         await stop_and_drain([worker], [runner])
     (opening,) = opened
-    if opening["payload"].get("condition_wait_resolution_clock_policy") != "task_start_v1":
-        pytest.skip("Server did not grant condition_wait_resolution_clock authoring")
+    assert opening["payload"]["condition_wait_resolution_clock_policy"] == "task_start_v1"
     assert opening["payload"]["condition_wait_occurrence_id"] == "python:condition-wait:0"
     return handle, opening
 
@@ -224,9 +223,8 @@ async def test_a_marked_ordered_wait_records_its_candidate_on_the_positive_resol
         finally:
             await stop_and_drain([first], [runner])
         (opening,) = opened
-        if (opening["payload"].get("condition_wait_input_order") != "durable_receipt_order"
-                or opening["payload"].get("condition_wait_resolution_clock_policy") != "task_start_v1"):
-            pytest.skip("Server did not grant ordered and resolution clock authoring")
+        assert opening["payload"]["condition_wait_input_order"] == "durable_receipt_order"
+        assert opening["payload"]["condition_wait_resolution_clock_policy"] == "task_start_v1"
 
         await handle.signal("approval", [True])
         completed = await worker("cold").run_until(workflow_id=handle.workflow_id, timeout=90.0, poll_interval=0.1)
@@ -293,8 +291,7 @@ async def test_a_wake_with_no_new_commands_confirms_and_records_the_instant(
                     break
                 await asyncio.sleep(0.1)
             (opening,) = _of_type(events, "ConditionWaitOpened")
-            if opening["payload"].get("condition_wait_resolution_clock_policy") != "task_start_v1":
-                pytest.skip("Server did not grant condition_wait_resolution_clock authoring")
+            assert opening["payload"]["condition_wait_resolution_clock_policy"] == "task_start_v1"
             await handle.signal("approve")
             # The wake has nothing new to send while the loser timer runs; it
             # still confirms, so the satisfaction is recorded before the fire.

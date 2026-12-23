@@ -72,15 +72,6 @@ class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
         self.limit = limit
 
 
-class ContinueAsNewTargetUnsupported(DurableWorkflowError):
-    """The current worker registration cannot send a continue-as-new target."""
-
-    reason = "unsupported_target_build"
-
-    def __init__(self) -> None:
-        super().__init__(f"{self.reason}: the Server did not advertise build selection for this worker session")
-
-
 class ActivityHeartbeatResumeUnavailable(DurableWorkflowError):
     """This claim did not supply the supported heartbeat-resume contract."""
 
@@ -521,8 +512,8 @@ WORKFLOW_TASK_COMPLETION_BYTES = "workflow_task_completion_bytes"
 class WorkflowTaskCompletionTooLarge(ServerError):
     """The Server refused a workflow-task completion as too large (typed 413).
 
-    Server 3.6.0 and later accept a workflow-task completion of up to 16
-    payload limits (32 MiB by default) and refuse a larger one with ``413
+    The Server accepts a workflow-task completion of up to 16
+    payload limits (32 MiB by default) and refuses a larger one with ``413
     payload_too_large`` and ``limit_kind: workflow_task_completion_bytes``.
     The worker may re-encode the same commands once under a refreshed payload
     policy. If the current policy still cannot fit the completion, the worker
@@ -665,42 +656,6 @@ class NexusOperationFailed(DurableWorkflowError):
         self.caller_observed_error_type = caller_observed_error_type
         self.typed_error_message = typed_error_message
         self.body = body
-
-
-class ServiceOperationsUnavailable(DurableWorkflowError):
-    """The connected Server cannot run a Nexus call from workflow code.
-
-    Raised at the ``yield`` of
-    :meth:`~durable_workflow.workflow.WorkflowContext.call_nexus_service` or
-    ``start_nexus_operation`` when the Server does not list
-    ``start_service_operation`` in its worker
-    ``supported_workflow_task_commands``. Nothing is sent and nothing is
-    recorded. Uncaught, it fails the workflow run with this type and the same
-    ``service_operations_unavailable`` message the PHP SDK uses. Native Server
-    releases through 3.56.0 do not run authored Nexus calls (server#1746).
-
-    The refusal is not in history. If workflow code catches it and continues,
-    that run replays differently once the Server runs the command.
-    """
-
-    reason = "service_operations_unavailable"
-    non_retryable = True
-
-    def __init__(
-        self,
-        message: str = (
-            "service_operations_unavailable: the connected runtime did not advertise "
-            "start_service_operation support."
-        ),
-        *,
-        endpoint_name: str | None = None,
-        service_name: str | None = None,
-        operation_name: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.endpoint_name = endpoint_name
-        self.service_name = service_name
-        self.operation_name = operation_name
 
 
 class UnsupportedSdkBehaviorFlag(DurableWorkflowError):
@@ -1629,18 +1584,10 @@ class CancellationScopeNotSupported(DurableWorkflowError):
 
     ``reason`` is the portable refusal code:
 
-    - ``cancellation_scope_execution_not_supported``: the Server did not
-      advertise ``cancellation_scopes`` version 1, or the worker did not
-      register ``cooperative_cancellation``;
-    - ``cancellation_scope_member_not_supported``: a signal wait, condition
-      wait or local activity was started inside a scope, or the Server does not
-      list the member kind;
-    - ``cancellation_scope_activity_abandon_not_supported``: a scoped activity
-      uses ``cancellation_policy="abandon"`` and the Server does not list
-      ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 lists
-      it);
-    - ``cancellation_scope_policy_not_supported``: a scoped activity or child
-      uses another cancellation policy the Server does not list.
+    - ``cancellation_scope_execution_not_supported``: the worker doesn't have
+      the ``cooperative_cancellation`` capability;
+    - ``cancellation_scope_member_not_supported``: a local activity was
+      started inside a scope.
 
     This worker can't run the step, so the workflow task fails with this error,
     and the workflow's code doesn't get it. The Server retries the task, and a

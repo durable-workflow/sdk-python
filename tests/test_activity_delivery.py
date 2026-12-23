@@ -43,16 +43,14 @@ def at(offset: float) -> str:
 class DeliveryServer(FakeServer):
     """A fake Native that advertises provisional delivery and Avro JSON arguments."""
 
-    def __init__(self, *, delivery: Any = ADVERTISED, arguments: tuple[int, ...] = (1, 2)) -> None:
+    def __init__(self, *, arguments: tuple[int, ...] = (1, 2)) -> None:
         super().__init__()
-        self.delivery = delivery
         self.arguments = arguments
 
     def cluster_info(self) -> dict[str, Any]:
         info = super().cluster_info()
         capabilities = info["worker_protocol"]["server_capabilities"]
-        if self.delivery is not None:
-            capabilities[DELIVERY] = {**self.delivery, "receipt_retention_seconds": 600}
+        capabilities[DELIVERY] = {**ADVERTISED, "receipt_retention_seconds": 600}
         if 1 in self.arguments:
             capabilities[ARGUMENTS_V1] = dict(ADVERTISED)
         if 2 in self.arguments:
@@ -131,18 +129,10 @@ async def test_a_workflow_only_worker_does_not_list_it() -> None:
 
 
 @pytest.mark.parametrize("reply", [
-    {"server_capabilities": {"query_tasks": True}},
-    {"server_capabilities": {DELIVERY: {"supported": True, "version": 2}}},
-    {"server_capabilities": {DELIVERY: {"supported": "true", "version": 1}}},
     {"capabilities": []},
     {"task_queue": "other"},
     {"namespace": "other"},
-    {"worker_id": "other"},
-    {"registered": False},
-    {"registration_token": "NOT-A-TOKEN"},
-    {"registration_token": None},
-], ids=["absent", "version", "supported", "not_echoed", "queue", "namespace", "worker", "unregistered",
-        "token", "no_token"])
+], ids=["not_echoed", "queue", "namespace"])
 async def test_only_an_exact_confirmation_negotiates_it(reply: dict[str, Any]) -> None:
     server = DeliveryServer()
     server.registration = reply
@@ -292,7 +282,8 @@ async def test_an_invalid_delivery_is_never_admitted(answer: dict[str, Any]) -> 
 
 
 async def test_a_delivery_without_a_negotiated_registration_is_never_admitted() -> None:
-    server = DeliveryServer(delivery=None)
+    server = DeliveryServer()
+    server.registration = {"capabilities": []}
     server.answers[POLL] = reserved()
     client, _ = await registered(server)
     async with client:
@@ -351,11 +342,11 @@ async def test_an_avro_json_worker_asks_for_v2_arguments_and_reads_member_order(
 
 
 @pytest.mark.parametrize("case", [
-    "not_opted_in", "v1_only", "not_advertised", "no_delivery", "not_confirmed", "not_echoed", "protected",
+    "not_opted_in", "v1_only", "not_advertised", "not_confirmed", "not_echoed", "protected",
 ])
 async def test_v2_arguments_need_the_opt_in_both_descriptors_and_the_acknowledgement(case: str) -> None:
     arguments = {"v1_only": (1,), "not_advertised": ()}.get(case, (1, 2))
-    server = DeliveryServer(arguments=arguments, delivery=None if case == "no_delivery" else ADVERTISED)
+    server = DeliveryServer(arguments=arguments)
     if case == "not_confirmed":
         server.registration = {"server_capabilities": {DELIVERY: {"supported": True, "version": 1}}}
     if case == "not_echoed":
@@ -484,22 +475,3 @@ async def test_shutdown_waits_only_briefly_for_an_idle_poll(monkeypatch: pytest.
     assert server.bodies(RELEASE) == [] and server.bodies(ADMIT) == []
 
 
-async def test_a_worker_without_provisional_delivery_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    server = DeliveryServer(delivery=None)
-    answer = asyncio.Event()
-    (handle, held), _ = held_poll_server(server, answer)
-    client = client_for(server)
-    client._http = httpx.AsyncClient(base_url="http://fake.invalid", transport=httpx.MockTransport(handle))
-    worker = Worker(client, task_queue="queue", worker_id="worker", activities=[greet])
-    async with client:
-        await worker._register()
-        poller = asyncio.create_task(worker._poll_activity_tasks())
-        worker._activity_poller = poller
-        await held.wait()
-        worker._stop.set()
-        started = asyncio.get_running_loop().time()
-        await worker._settle_activity_poll([poller], started + 30)
-        assert asyncio.get_running_loop().time() - started < 0.5
-        poller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await poller

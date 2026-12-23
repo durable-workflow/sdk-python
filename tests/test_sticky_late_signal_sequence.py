@@ -2,7 +2,7 @@
 
 Native presents ``workflow_sequence`` on a worker's ``SignalReceived`` once the
 view holds the signal's application (Server #1878,
-``docs/contracts/signal-received-late-sequence.md``). A sticky suffix or tail
+``docs/contracts/signal-received-late-sequence.md``). A sticky suffix
 starts after the events the worker already holds, so the cached receipt keeps
 its earlier form. Replay binds a receipt that names a selection-group
 condition wait to that wait, so a stale receipt replays differently from a
@@ -25,7 +25,7 @@ from durable_workflow import (
     serializer,
     workflow,
 )
-from durable_workflow._late_signal_sequence import refresh_retained, same_event, same_events
+from durable_workflow._late_signal_sequence import refresh_retained
 from durable_workflow._workflow_task_history import (
     TrackedWorkflowTaskHistory,
     WorkflowTaskInput,
@@ -156,9 +156,9 @@ def _commands(history: list[dict[str, Any]]) -> list[tuple[str, Any]]:
             if isinstance(command, ScheduleActivity)]
 
 
-def _warm_worker(client: Any, *, suffixes: bool = True) -> Worker:
-    worker = Worker(client, task_queue="q", worker_id="holder", build_id="build", sticky_cache_capacity=2)
-    worker._sticky_history_suffix_supported = suffixes
+def _warm_worker(client: Any, *, turns: bool = False) -> Worker:
+    worker = Worker(client, task_queue="q", worker_id="holder", build_id="build", sticky_cache_capacity=2,
+                    supported_patch_ids=[] if turns else None)
     assert worker._sticky_cache.remember(KEY, _first_claim())
     return worker
 
@@ -201,39 +201,9 @@ async def test_a_sticky_suffix_takes_the_signal_applied_sequence() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_full_history_read_keeps_the_later_copy_on_a_sticky_hit() -> None:
-    client = AsyncMock(spec=Client)
-    worker = _warm_worker(client, suffixes=False)
-    cold = _presented(_applied(_condition_satisfied()), 1)
-    task = _suffix_task(cold, len(cold))
-    del task["history_after_sequence"], task["history_last_sequence"]
-    loaded = await worker._load_workflow_claim_history(task)
-    client.workflow_task_history.assert_not_awaited()
-    assert worker.sticky_cache_metrics()["hit"] == 1
-    assert worker.sticky_cache_metrics()["forced_cold_replay"] == 0
-    assert loaded == cold
-
-
-@pytest.mark.asyncio
-async def test_a_resumed_tail_fills_in_the_receipt_before_its_offset() -> None:
-    client = AsyncMock(spec=Client)
-    worker = _warm_worker(client, suffixes=False)
-    assert worker._sticky_cache.remember(KEY, _first_claim(), resume_token="cached-cursor", resume_offset=RECEIPT)
-    cold = _presented(_applied(_condition_satisfied()), 1)
-    client.workflow_task_history.return_value = {"history_events": cold[RECEIPT:], "next_history_page_token": None}
-    task = _suffix_task(cold[:2], len(cold))
-    del task["history_after_sequence"], task["history_last_sequence"]
-    loaded = await worker._load_workflow_claim_history(task)
-    assert client.workflow_task_history.await_args.kwargs["next_history_page_token"] == "cached-cursor"
-    assert worker.sticky_cache_metrics()["hit"] == 1
-    assert loaded == cold
-
-
-@pytest.mark.asyncio
 async def test_a_tracked_sticky_prefix_fills_in_the_cached_receipt() -> None:
     client = AsyncMock(spec=Client)
-    worker = _warm_worker(client)
-    worker._staged_turns_registered = True
+    worker = _warm_worker(client, turns=True)
     cold = _presented(_applied(_condition_satisfied()), 1)
     turn = WorkflowTaskTurn(1, 1, None)
     client.tracked_workflow_task_history.return_value = TrackedWorkflowTaskHistory(
@@ -266,8 +236,7 @@ async def test_an_undetermined_member_on_a_selection_condition_rereads_the_histo
 @pytest.mark.asyncio
 async def test_a_tracked_prefix_rereads_a_snapshot_it_cannot_bring_up_to_date() -> None:
     client = AsyncMock(spec=Client)
-    worker = _warm_worker(client)
-    worker._staged_turns_registered = True
+    worker = _warm_worker(client, turns=True)
     cold = _presented(_applied(_signal_applied(None), _condition_satisfied()), 1)
     turn = WorkflowTaskTurn(1, 1, None)
     inputs = (WorkflowTaskInput(RECEIPT + 1, 1),)
@@ -340,26 +309,3 @@ def test_a_marked_selection_condition_can_consume_a_signal_without_naming_it(mar
     assert refresh_retained(history, retained=RECEIPT, appended=RECEIPT) is None
     unmarked = _applied()
     assert refresh_retained(unmarked, retained=RECEIPT, appended=RECEIPT) == unmarked
-
-
-def test_a_fresh_read_may_add_only_the_late_member() -> None:
-    retained = _first_claim()[RECEIPT - 1]
-    fresh = _presented(_first_claim(), 1)[RECEIPT - 1]
-    assert same_event(retained, fresh)
-    assert same_events([retained], [fresh])
-    assert not same_event(fresh, retained)
-    assert not same_events([retained], [])
-    for change in (
-        lambda event: event["payload"].update(workflow_sequence="1"),
-        lambda event: event["payload"].update(workflow_sequence=True),
-        lambda event: event["payload"].update(workflow_sequence=None),
-        lambda event: event["payload"].update(signal_name="other"),
-        lambda event: event.update(workflow_command_id="other"),
-        lambda event: event.update(recorded_at="2026-12-18T00:00:00Z"),
-        lambda event: event.update(event_type="SignalApplied"),
-    ):
-        changed = copy.deepcopy(fresh)
-        change(changed)
-        assert not same_event(retained, changed)
-    opened = _first_claim()[1]
-    assert not same_event(opened, {**opened, "payload": {**opened["payload"], "workflow_sequence": 1}})

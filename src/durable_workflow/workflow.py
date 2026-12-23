@@ -52,16 +52,13 @@ from . import (
     replay_clock,
     serializer,
 )
-from ._cancellation_scope import DEFAULT_DELIVERY_CALL_KINDS as _SCOPE_DELIVERY_CALL_KINDS
 from ._cancellation_scope import (
-    CancellationScopeCapability,
     CancellationScopeHistory,
     opened_scopes,
     scope_identity,
     update_scope_requests,
     waited_scope,
 )
-from ._cancellation_scope import offline_capability as _offline_scope_capability
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
@@ -110,7 +107,6 @@ from .errors import (
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
     ChildWorkflowTerminated,
-    ContinueAsNewTargetUnsupported,
     DuplicateRegistrationError,
     DurableOperationCancelled,
     InvalidWorkflowDefinition,
@@ -120,7 +116,6 @@ from .errors import (
     PayloadTypeMismatch,
     QueryFailed,
     SagaCompensationFailed,
-    ServiceOperationsUnavailable,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
     TypedValueError,
@@ -379,11 +374,6 @@ def query(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     mutate ``self`` or perform I/O. The server-routed worker query path uses
     this decorator's receiver metadata and :func:`query_state` to select and
     invoke the handler after replaying durable history.
-
-    Workers advertise ``query_tasks`` only after Server discovery reports
-    ``worker_protocol.server_capabilities.query_tasks: true``. Clients check
-    the same capability before dispatch and raise a typed capability or
-    discovery error when the query path is unavailable.
     """
 
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -403,10 +393,6 @@ def update(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 
         @approve.validator
         def validate_approve(self, approved: bool) -> None: ...
-
-    The worker advertises validator metadata during registration and refuses
-    to register validator-bearing workflows against a server that cannot
-    enforce synchronous validation before acceptance.
     """
 
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -1284,9 +1270,6 @@ class ContinueAsNew:
     def __post_init__(self) -> None:
         if self.target_build is not None and not _valid_continue_as_new_target(self.target_build):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        context = _ACTIVE_WORKFLOW_REPLAY.get()
-        if self.target_build is not None and context is not None and not context._allow_continue_as_new_target_build:
-            raise ContinueAsNewTargetUnsupported()
 
     def to_server_command(
         self,
@@ -3014,10 +2997,9 @@ class WorkflowContext:
         external_storage_cache: ExternalPayloadCache | None = None,
         workflow_command_id: str | None = None,
         cancel_requested: bool = False,
-        allow_cancellation_scope_authoring: bool = False,
+        allow_cancellation_scopes: bool = False,
         _allow_wall_clock: bool = True,
         _protected_payloads: bool = False,
-        allow_continue_as_new_target_build: bool = False,
     ) -> None:
         self._workflow_id = workflow_id
         self._run_id = run_id
@@ -3042,10 +3024,7 @@ class WorkflowContext:
         self._cancellation_shield_depth = 0
         # The depth at which the current scope opened. Shields above it are the scope's own.
         self._cancellation_scope_shield_depth = 0
-        self._allow_cancellation_scope_authoring = allow_cancellation_scope_authoring
-        # Native's discovered scope contract; None in candidate replay tests.
-        self._cancellation_scope_capability: CancellationScopeCapability | None = None
-        self._allow_continue_as_new_target_build = allow_continue_as_new_target_build
+        self._allow_cancellation_scopes = allow_cancellation_scopes
         self._cancellation_scope_id = "root"
         # Set while an update or query handler runs (sdk-python#548).
         self._handler_scope_access: _HandlerScopeAccess | None = None
@@ -3124,8 +3103,7 @@ class WorkflowContext:
         after the delivery returns a result recorded before the delivery, and
         otherwise raises the scoped cancellation.
 
-        Scopes need a Server that advertises ``cancellation_scopes`` version 1
-        and a worker registered with ``cooperative_cancellation``. Otherwise the
+        Scopes need a worker with the ``cooperative_cancellation`` capability. Otherwise the
         workflow task fails with
         :class:`~durable_workflow.errors.CancellationScopeNotSupported`, which
         the workflow's code can't catch: the Server retries the task, and a worker
@@ -3220,9 +3198,8 @@ class WorkflowContext:
 
         ``reason`` and ``cleanup_timeout_seconds`` (1 to 3600) are validated as
         :meth:`CancellationScope.cancel` validates them. A scope the run did
-        not open raises ``ValueError``. Without a Server that advertises
-        ``cancellation_scopes`` version 1 to a worker registered with
-        ``cooperative_cancellation``, the workflow task fails with
+        not open raises ``ValueError``. On a worker without the
+        ``cooperative_cancellation`` capability, the workflow task fails with
         :class:`~durable_workflow.errors.CancellationScopeNotSupported`, and
         the Server retries it. Query handlers
         are read-only and get ``RuntimeError``, as do ``run()`` and signal
@@ -3234,11 +3211,10 @@ class WorkflowContext:
                 "only an update handler can request a cancellation scope's cancellation; query handlers are "
                 "read-only, and workflow code yields scope.cancel()",
             )
-        if self._cancellation_scope_capability is None:
+        if not self._allow_cancellation_scopes:
             access.refusal = CancellationScopeNotSupported(
                 "cancellation_scope_execution_not_supported",
-                "cancelling a scope needs a Server that advertises cancellation_scopes version 1 and a worker "
-                "registered with cooperative_cancellation",
+                "cancelling a scope needs a worker with the cooperative_cancellation capability",
             )
             raise access.refusal
         request = RequestScopeCancellation(scope_id, reason, cleanup_timeout_seconds)
@@ -3749,9 +3725,6 @@ class WorkflowContext:
         runs in the parent's namespace and keeps the ID across retries and
         continue-as-new.
 
-        The Server must advertise ``child_workflow_explicit_id``, as Native
-        does. Otherwise the Worker fails the workflow task with
-        ``child_workflow_explicit_id_unavailable`` before submitting anything.
         An ID that already names a workflow in the namespace, open or closed,
         is refused with HTTP 409 ``child_workflow_id_unavailable``: the
         Server rolls back the whole workflow task completion, so nothing is
@@ -3912,9 +3885,6 @@ class WorkflowContext:
         recorded once in this run's history; replay returns the recorded
         outcome and never sends it again.
 
-        The connected Server must advertise ``signal_external_workflow``.
-        Otherwise the Worker fails the workflow task with
-        ``signal_external_workflow_unavailable`` before submitting the command.
         The command must be yielded on its own, not in a parallel group or
         selection.
         """
@@ -3984,8 +3954,6 @@ class WorkflowContext:
         """Start the successor on the inherited build or opt into the promotion."""
         if target_build is not None and not _valid_continue_as_new_target(target_build):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        if target_build is not None and not self._allow_continue_as_new_target_build:
-            raise ContinueAsNewTargetUnsupported()
         return ContinueAsNew(
             workflow_type=workflow_type, arguments=list(args), task_queue=task_queue, target_build=target_build,
         )
@@ -4245,18 +4213,13 @@ class Replayer:
         replay_clock_entry: Mapping[str, Any] | None = None,
         signing_key: str | None = None,
         staged_patch_ids: Iterable[str] = (),
-        service_operations_supported: bool = True,
         cancellation_scopes: bool = False,
     ) -> ReplayOutcome:
         """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads.
 
-        Pass ``service_operations_supported=False`` for a run recorded against a
-        Server without ``start_service_operation``, so a refused Nexus call
-        raises at its yield as it did live (sdk-python#517).
-
-        Pass ``cancellation_scopes=True`` to replay a run recorded by a worker
-        whose Server advertised ``cancellation_scopes`` version 1. Without it,
-        a history with cancellation scopes is refused.
+        Pass ``cancellation_scopes=True`` to replay a run of a worker with the
+        ``cooperative_cancellation`` capability. Without it, a history with
+        cancellation scopes is refused.
         """
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
@@ -4333,10 +4296,7 @@ class Replayer:
             replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scopes,
-            allow_cancellation_scope_delivery=cancellation_scopes,
-            cancellation_scope_capability=_offline_scope_capability(events) if cancellation_scopes else None,
+            allow_cancellation_scopes=cancellation_scopes,
         )
         if tracked_turns is not None:
             try:
@@ -4976,11 +4936,8 @@ def replay(
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
-    allow_cancellation_scope_authoring: bool = False,
-    allow_cancellation_scope_delivery: bool = False,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
+    allow_cancellation_scopes: bool = False,
     record_parallel_failure_order: bool = False,
-    allow_continue_as_new_target_build: bool = False,
     allow_ordered_condition_inputs: bool = False,
     allow_condition_deadlines: bool = False,
     author_ordered_condition_inputs: bool = False,
@@ -4989,7 +4946,6 @@ def replay(
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> ReplayOutcome:
@@ -5016,13 +4972,6 @@ def replay(
     ``tracked_turns`` binds the replay to the validated claim that supplied the
     history, its durable input applications, and its frozen patch decisions.
 
-    ``service_operations_supported`` is false when the connected Server does
-    not list ``start_service_operation`` in ``supported_workflow_task_commands``.
-    A Nexus call with no recorded history then raises
-    :class:`~durable_workflow.errors.ServiceOperationsUnavailable` at its yield
-    instead of authoring a command the Server would refuse (sdk-python#517).
-    Offline replay keeps the default.
-
     ``history_budget_task`` is the workflow task whose history budget figures
     a new :meth:`WorkflowContext.history_budget` reading records. Without it,
     a new reading counts ``history_events``. Recorded readings always replay
@@ -5046,11 +4995,8 @@ def replay(
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
         parallel_group_policies=parallel_group_policies,
-        allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
-        allow_cancellation_scope_delivery=allow_cancellation_scope_delivery,
-        cancellation_scope_capability=cancellation_scope_capability,
+        allow_cancellation_scopes=allow_cancellation_scopes,
         record_parallel_failure_order=record_parallel_failure_order,
-        allow_continue_as_new_target_build=allow_continue_as_new_target_build,
         allow_ordered_condition_inputs=allow_ordered_condition_inputs,
         allow_condition_deadlines=allow_condition_deadlines,
         author_ordered_condition_inputs=author_ordered_condition_inputs,
@@ -5059,7 +5005,6 @@ def replay(
         condition_resolution_task=condition_resolution_task,
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
-        service_operations_supported=service_operations_supported,
         history_budget_task=history_budget_task,
         argument_check=argument_check,
     ).outcome
@@ -5109,8 +5054,7 @@ def _prepare_query_state(
     replay_clock_entry: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
+    allow_cancellation_scopes: bool = False,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     history_events = list(history_events)
@@ -5134,10 +5078,7 @@ def _prepare_query_state(
             replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
-            cancellation_scope_capability=cancellation_scope_capability,
+            allow_cancellation_scopes=allow_cancellation_scopes,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -5239,8 +5180,7 @@ def apply_update(
     replay_clock_entry: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
+    allow_cancellation_scopes: bool = False,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> CompleteUpdate | FailUpdate:
     """Replay current workflow state and run one accepted update handler.
@@ -5271,10 +5211,7 @@ def apply_update(
             replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
-            cancellation_scope_capability=cancellation_scope_capability,
+            allow_cancellation_scopes=allow_cancellation_scopes,
             argument_check=argument_check,
         )
     except (
@@ -5385,8 +5322,7 @@ class _UpdateValidationReplayOptions:
     replay_clock_entry: Mapping[str, Any] | None = None
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
-    service_operations_supported: bool = True
-    cancellation_scope_capability: CancellationScopeCapability | None = None
+    allow_cancellation_scopes: bool = False
 
 
 def validate_update(
@@ -5464,10 +5400,7 @@ def _prepare_update_validation(
             replay_clock_entry=replay_options.replay_clock_entry,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
-            service_operations_supported=replay_options.service_operations_supported,
-            allow_cancellation_scope_authoring=replay_options.cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=replay_options.cancellation_scope_capability is not None,
-            cancellation_scope_capability=replay_options.cancellation_scope_capability,
+            allow_cancellation_scopes=replay_options.allow_cancellation_scopes,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -5657,7 +5590,6 @@ def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = No
         exception_type=exception_type,
         exception_class=exception_class,
         exception=exception,
-        non_retryable=isinstance(exc, ServiceOperationsUnavailable),
         failed_step_sequence=failed_step_sequence,
         failed_activity_execution_id=failed_activity_execution_id,
     )
@@ -6810,24 +6742,20 @@ def _selection_operation_cancelled(event: Mapping[str, Any], sequence: int) -> b
     return type(base) is int and type(size) is int and base >= 1 and base <= sequence < base + size
 
 
-def _assert_cancellation_scope_replay_supported(
-    events: list[dict[str, Any]], *, allow_authoring: bool = False, allow_delivery: bool = False,
-) -> None:
-    """Refuse unqualified scope execution before constructing application code."""
+def _assert_no_cancellation_scopes(events: list[dict[str, Any]]) -> None:
+    """Refuse a history with scopes before constructing application code."""
     for event in events:
-        unsupported = not allow_delivery and _history_event_type(event) in {
-            "CancellationScopeRequested",
-            "CancellationScopeDeliveryPrepared",
-            "CancellationScopeDelivered",
-            "CancellationScopeRequestConflicted",
-        }
-        unsupported = unsupported or (_history_event_type(event) == "CancellationScopeOpened" and not allow_authoring)
         payload = event.get("payload")
-        if isinstance(payload, Mapping):
-            for container in (payload, *(payload.get(name) for name in ("activity", "timer", "child_workflow"))):
-                if isinstance(container, Mapping) and "cancellation_scope_id" in container:
-                    unsupported = unsupported or (container["cancellation_scope_id"] != "root" and not allow_authoring)
-        if unsupported:
+        containers = (
+            payload, *(payload.get(name) for name in ("activity", "timer", "child_workflow")),
+        ) if isinstance(payload, Mapping) else ()
+        if _history_event_type(event) in {
+            "CancellationScopeOpened", "CancellationScopeRequested", "CancellationScopeDeliveryPrepared",
+            "CancellationScopeDelivered", "CancellationScopeRequestConflicted",
+        } or any(
+            isinstance(container, Mapping) and container.get("cancellation_scope_id", "root") != "root"
+            for container in containers
+        ):
             raise LocalActivityExecutionAborted(
                 "cancellation_scope_execution_not_supported: Python worker cannot replay scoped cancellation history",
             )
@@ -6857,12 +6785,9 @@ def _replay_state(
     local_activity_cancellation_policies: tuple[str, ...] = (),
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
-    allow_cancellation_scope_authoring: bool = False,
-    allow_cancellation_scope_delivery: bool = False,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
+    allow_cancellation_scopes: bool = False,
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
-    allow_continue_as_new_target_build: bool = False,
     allow_ordered_condition_inputs: bool = False,
     allow_condition_deadlines: bool = False,
     author_ordered_condition_inputs: bool = False,
@@ -6871,7 +6796,6 @@ def _replay_state(
     condition_resolution_task: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
     condition_reading: _condition_reading.ConditionReading | None = None,
     passed_local_activity: bool = False,
@@ -6884,8 +6808,6 @@ def _replay_state(
         argument_check.start()
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
-    if allow_cancellation_scope_delivery and not allow_cancellation_scope_authoring:
-        raise LocalActivityExecutionAborted("scope delivery requires canonical scope authoring")
     if prepare_local_activity_groups and not prepare_local_activities:
         raise LocalActivityExecutionAborted("prepared groups require prepared local activity admission")
     if payload_codec is not None and payload_codec != serializer.AVRO_CODEC:
@@ -6918,9 +6840,6 @@ def _replay_state(
             detail="SDK behavior flag history requires recorded workflow turns",
         )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
-    can_author_target = (
-        allow_continue_as_new_target_build or recorded_continuation is not None or reconstruction_only
-    )
     recorded_group_policies = _read_parallel_group_policies(retained_events, parallel_group_policies)
     # A run-close cancellation never resolves a select() member, never fails
     # an all() group and never supplies replay time: the workflow had closed
@@ -6941,12 +6860,11 @@ def _replay_state(
     # A malformed delivery span refuses replay before any history parser can
     # read it more permissively.
     _assert_delivery_spans(events)
-    _assert_cancellation_scope_replay_supported(
-        events, allow_authoring=allow_cancellation_scope_authoring, allow_delivery=allow_cancellation_scope_delivery,
-    )
+    if not allow_cancellation_scopes:
+        _assert_no_cancellation_scopes(events)
     try:
         scope_history = (
-            CancellationScopeHistory.read(physical_events, run_id) if allow_cancellation_scope_authoring
+            CancellationScopeHistory.read(physical_events, run_id) if allow_cancellation_scopes
             else CancellationScopeHistory({}, {})
         )
     except ValueError as error:
@@ -6954,11 +6872,6 @@ def _replay_state(
     cancellation = read_cancellation_history(
         events, run_id=run_id, observation=cancellation_request, passed_local_activity=passed_local_activity,
     )
-    if (allow_cancellation_scope_authoring and cancellation.request is not None
-        and not allow_cancellation_scope_delivery):
-        raise LocalActivityExecutionAborted(
-            "cancellation_scope_execution_not_supported: candidate authoring lacks scope delivery",
-        )
     cancellation_consumed = False
     cancellation_intent: CancellationDelivery | None = None
     condition_resolution_offer = _condition_resolution_clock.offer(condition_resolution_task)
@@ -6972,7 +6885,7 @@ def _replay_state(
     try:
         committed_scopes = (
             CommittedCancellationScopeHistory.read(physical_events, run_id, workflow_id or "", scope_history)
-            if allow_cancellation_scope_delivery else CommittedCancellationScopeHistory({}, {}, {})
+            if allow_cancellation_scopes else CommittedCancellationScopeHistory({}, {}, {})
         )
     except (ValueError, TypeError, KeyError) as error:
         raise LocalActivityExecutionAborted(str(error)) from error
@@ -7259,15 +7172,11 @@ def _replay_state(
         external_storage_cache=external_storage_cache,
         workflow_command_id=workflow_command_id,
         cancel_requested=cancel_requested,
-        allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
+        allow_cancellation_scopes=allow_cancellation_scopes,
         _allow_wall_clock=not events,
         _protected_payloads=payload_protection is not None,
-        allow_continue_as_new_target_build=can_author_target,
     )
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
-    ctx._cancellation_scope_capability = (
-        cancellation_scope_capability if allow_cancellation_scope_authoring else None
-    )
     ctx._schedule_origin = _schedule_origin(events)
     ctx._task_history_budget = HistoryBudget._from_task(history_budget_task or {}, events)
     if tracked_turns is not None:
@@ -7779,7 +7688,7 @@ def _replay_state(
         if step_index >= len(recorded_steps):
             return
         if (
-            (cancellation.request is not None or prepare_local_activities or allow_cancellation_scope_authoring)
+            (cancellation.request is not None or prepare_local_activities or allow_cancellation_scopes)
             and recorded_steps[step_index].workflow_sequence != current_call_sequence + offset
         ):
             raise NonDeterministicReplayError(
@@ -7806,17 +7715,11 @@ def _replay_state(
             return None
         return candidates[0]
 
-    def _service_call_unrecorded() -> bool:
-        # A recorded call (or a legacy side-effect result) replays as before;
-        # only a call with nothing recorded at its position can be refused.
-        step = _next_unconsumed_recorded_step()
-        return step is None or step.shape not in {"service operation", "side effect"}
-
     def _assert_pending_step_matches(command: Any, offset: int = 0) -> None:
         candidates = _unconsumed_recorded_steps()
         if offset >= len(candidates):
             return
-        if (allow_cancellation_scope_authoring
+        if (allow_cancellation_scopes
                 and candidates[offset].workflow_sequence != current_call_sequence + offset):
             raise NonDeterministicReplayError(
                 current_call_sequence + offset, _command_diagnostic_shape(command), candidates[offset].event_types,
@@ -8477,7 +8380,7 @@ def _replay_state(
             _invoke_workflow_handler(bound, args, workflow_cls, method_name)
         except (
             NonDeterministicReplayError, InvalidWorkflowDefinition, LocalActivityExecutionAborted,
-            ContinueAsNewTargetUnsupported, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
+            PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
             SignalHandlerFailed,
         ):
             raise
@@ -8829,8 +8732,6 @@ def _replay_state(
         target = command.target_build
         if target is not None and not _valid_continue_as_new_target(target):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        if target is not None and not can_author_target:
-            raise ContinueAsNewTargetUnsupported()
         if recorded_continuation is None:
             return pending_commands + [command]
         if (target or "inherited") != recorded_continuation:
@@ -8878,7 +8779,7 @@ def _replay_state(
         SignalHandlerFailed,
     ):
         raise
-    except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
+    except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
         return _state([_fail_workflow_from_exception(exc)])
@@ -9202,7 +9103,7 @@ def _replay_state(
         candidates = _unconsumed_recorded_steps()
         if base_sequence_override is not None:
             base_sequence = base_sequence_override
-        elif cancellation.request is not None or allow_cancellation_scope_authoring:
+        elif cancellation.request is not None or allow_cancellation_scopes:
             base_sequence = current_call_sequence
         elif candidates:
             base_sequence = candidates[0].workflow_sequence
@@ -9565,7 +9466,7 @@ def _replay_state(
                     "SelectionResolved with a positive group base sequence",
                     ["SelectionResolved"],
                 )
-        elif cancellation.request is not None or allow_cancellation_scope_authoring:
+        elif cancellation.request is not None or allow_cancellation_scopes:
             base_sequence = current_call_sequence
         elif candidates:
             base_sequence = candidates[0].workflow_sequence
@@ -9702,7 +9603,7 @@ def _replay_state(
 
     def _cancellation_boundary(command: Any) -> CancellationDelivery | None:
         nonlocal authored_sequence, current_call_sequence
-        if cancellation.request is None and not prepare_local_activities and not allow_cancellation_scope_authoring:
+        if cancellation.request is None and not prepare_local_activities and not allow_cancellation_scopes:
             return None
         _skip_update_requests()
         current_call_sequence = authored_sequence
@@ -9758,7 +9659,7 @@ def _replay_state(
             | SignalExternalWorkflow | _OpenCancellationScope | RequestScopeCancellation,
         )):
             authored_sequence += span
-        if kind is None or span == 0 or cancellation.request is None and not allow_cancellation_scope_delivery:
+        if kind is None or span == 0 or cancellation.request is None and not allow_cancellation_scopes:
             return None
         return CancellationDelivery(
             cancellation.request.request_id if cancellation.request is not None else "candidate-scope-boundary",
@@ -9811,22 +9712,16 @@ def _replay_state(
         return ctx._scope_cancellation_states[cancelled]
 
     def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
-        """Refuse what Native's scope contract cannot cancel, at the call that starts it."""
-        if isinstance(operation, _OpenCancellationScope) and not allow_cancellation_scope_authoring:
-            return CancellationScopeNotSupported(
+        """Refuse what can't be part of a scope, at the call that starts it."""
+        if isinstance(operation, _OpenCancellationScope):
+            return None if allow_cancellation_scopes else CancellationScopeNotSupported(
                 "cancellation_scope_execution_not_supported",
-                "cancellation scopes need a Server that advertises cancellation_scopes version 1 and a worker "
-                "registered with the cooperative_cancellation capability",
+                "cancellation scopes need a worker with the cooperative_cancellation capability",
             )
-        capability = ctx._cancellation_scope_capability
-        if capability is None:
-            return None
-        if isinstance(operation, list):
-            members: list[Any] = list(operation)
-        elif isinstance(operation, SelectGroup):
+        if isinstance(operation, SelectGroup):
             members = [member for _, member in operation.operations]
         else:
-            members = [operation]
+            members = operation if isinstance(operation, list) else [operation]
         for member in members:
             if isinstance(member, list | SelectGroup | _ParallelGroup):
                 refusal = _scope_member_refusal(
@@ -9834,55 +9729,11 @@ def _replay_state(
                 )
                 if refusal is not None:
                     return refusal
-                continue
-            scope_id = getattr(member, "_cancellation_scope_id", "root")
-            if scope_id == "root":
-                continue
-            kind: str | None = None
-            policy: str | None = None
-            policies: frozenset[str] = frozenset()
-            if isinstance(member, WaitCondition) and "condition_wait" not in capability.member_kinds:
-                # Native 3.63.0 lists condition_wait (Server #1808).
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_member_not_supported",
-                    "a condition wait can join a cancellation scope only when the Server lists condition_wait "
-                    "as a scope member; wait outside the scope",
-                )
-            if isinstance(member, RecordLocalActivity):
+            elif isinstance(member, RecordLocalActivity) and member._cancellation_scope_id != "root":
                 return CancellationScopeNotSupported(
                     "cancellation_scope_member_not_supported",
                     "a local activity cannot join a cancellation scope; use a remote activity or call it "
                     "outside the scope",
-                )
-            if isinstance(member, ScheduleActivity):
-                kind, policies = "activity", capability.activity_cancellation_policies
-                policy = _canonical_activity_policy(member.cancellation_policy) or "try_cancel"
-                if policy == "abandon" and "abandon" not in policies:
-                    # Native 3.67.0 lists abandon (Server #1808). Its
-                    # schedule_to_close_timeout is required when the call
-                    # is made.
-                    return CancellationScopeNotSupported(
-                        "cancellation_scope_activity_abandon_not_supported",
-                        "a scoped activity can use the abandon cancellation policy only when the Server lists "
-                        "abandon in activity_cancellation_policies; use try_cancel or wait_cancellation_completed, "
-                        "or start it outside the scope",
-                    )
-            elif isinstance(member, StartTimer):
-                kind = "timer"
-            elif isinstance(member, StartChildWorkflow):
-                kind, policies = "child_workflow", capability.child_cancellation_policies
-                policy = _canonical_child_policies({"cancellation_policy": member.cancellation_policy}).get(
-                    "cancellation_policy", "abandon",
-                )
-            if kind is not None and kind not in capability.member_kinds:
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_member_not_supported",
-                    f"the Server does not list {kind} as a cancellation scope member",
-                )
-            if policy is not None and policy not in policies:
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_policy_not_supported",
-                    f"the Server does not list the {policy} policy for a scoped {kind}",
                 )
         return None
 
@@ -10075,7 +9926,7 @@ def _replay_state(
                       for leaf in (_parallel_leaves(operation) if isinstance(operation, list) else [operation])]
             if all(getattr(leaf, "_cancellation_scope_id", "root") == "root" for leaf in leaves):
                 return "root"
-            if ctx._cancellation_scope_capability is None:
+            if not allow_cancellation_scopes:
                 raise LocalActivityExecutionAborted(
                     "cancellation_scope_execution_not_supported: scoped selection requires its qualified consumer",
                 )
@@ -10365,7 +10216,7 @@ def _replay_state(
     def _pending_scope_delivery(cmd: Any, boundary: CancellationDelivery) -> bool:
         """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
         nonlocal scope_intent
-        if not allow_cancellation_scope_delivery:
+        if not allow_cancellation_scopes:
             return False
         request = committed_scopes.pending_request_for_scope(
             _scope_call_membership(cmd), scope_history,
@@ -10402,12 +10253,9 @@ def _replay_state(
                     for event in events[:request.history_index]
                 )
             if not resolved_before_request:
-                capability = ctx._cancellation_scope_capability
-                delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
-                    capability.delivery_call_kinds if capability is not None
-                    else _SCOPE_DELIVERY_CALL_KINDS
-                )
-                if boundary.call_kind not in delivers:
+                if boundary.call_kind not in {
+                    "activity", "timer", "condition", "child", "parallel", "selection_handle",
+                }:
                     raise LocalActivityExecutionAborted(
                         "cancellation_scope_execution_not_supported: this boundary needs its scope consumer",
                     )
@@ -10772,7 +10620,7 @@ def _replay_state(
                     detail="root cancellation cannot replace a scoped operation",
                 )
             if isinstance(cmd, _OpenCancellationScope):
-                if not allow_cancellation_scope_authoring:
+                if not allow_cancellation_scopes:
                     raise LocalActivityExecutionAborted(
                         "cancellation_scope_execution_not_supported: candidate authoring is disabled",
                     )
@@ -11247,20 +11095,6 @@ def _replay_state(
             if isinstance(cmd, ContinueAsNew):
                 return _terminal_state(cmd, include_pending=True)
             if isinstance(cmd, NexusServiceCall):
-                if not service_operations_supported and _service_call_unrecorded():
-                    # sdk-python#517: the Server would refuse the command on every
-                    # attempt. Nothing is authored, so the call keeps no sequence.
-                    authored_sequence = authored_sequence_before_call
-                    _set_replaying(False)
-                    try:
-                        _refresh_replay_logging()
-                        advanced_cmd = _resume_business(gen.throw, ServiceOperationsUnavailable(
-                            endpoint_name=cmd.endpoint_name, service_name=cmd.service_name,
-                            operation_name=cmd.operation_name,
-                        ))
-                        continue
-                    except StopIteration as stop:
-                        return _terminal_state(stop.value, include_pending=True)
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     recorded_value = resolved_results[result_cursor]
@@ -11347,7 +11181,7 @@ def _replay_state(
                     next_value = HistoryBudget._from_record(cmd.result)
                 continue
             if isinstance(cmd, RequestScopeCancellation):
-                if not allow_cancellation_scope_authoring:
+                if not allow_cancellation_scopes:
                     raise LocalActivityExecutionAborted(
                         "cancellation_scope_execution_not_supported: scope cancellation needs scope authoring",
                     )
@@ -11383,7 +11217,7 @@ def _replay_state(
                     next_value = True
                     continue
                 next_opened = wait_opened[wait_yield_count] if wait_yield_count < len(wait_opened) else None
-                if next_opened is not None and allow_cancellation_scope_authoring:
+                if next_opened is not None and allow_cancellation_scopes:
                     scope_wait_step = recorded_wait_steps[wait_yield_count]
                     if scope_wait_step.workflow_sequence != current_call_sequence:
                         raise NonDeterministicReplayError(
@@ -11435,7 +11269,7 @@ def _replay_state(
                     opened: dict[str, Any] | None = None
                     if wait_yield_count < len(wait_opened):
                         previous_sequence = current_call_sequence
-                        if allow_cancellation_scope_authoring:
+                        if allow_cancellation_scopes:
                             scope_wait_step = recorded_wait_steps[wait_yield_count]
                             _assert_step_matches(cmd, scope_wait_step)
                             current_call_sequence = max(current_call_sequence, scope_wait_step.workflow_sequence)
@@ -11695,7 +11529,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
             if exc is refused_step or isinstance(exc, (
-                NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
+                NonDeterministicReplayError, InvalidWorkflowDefinition,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
@@ -11711,7 +11545,7 @@ def _replay_state(
         raise
     except InvalidWorkflowDefinition:
         raise
-    except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
+    except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
         return _state(pending + [ctx._workflow_failure(exc)])

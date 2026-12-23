@@ -10,7 +10,6 @@ import httpx
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow._cancellation_scope import CAPABILITY_V1_WAITS
 from durable_workflow._cancellation_scope_history import (
     CancellationScopeBudgetExceeded,
     CancellationScopeDeliveryReceipt,
@@ -42,10 +41,7 @@ def scope_worker(*workflows: type) -> tuple[Worker, AsyncMock]:
     client.complete_workflow_task = AsyncMock(return_value={"outcome": "completed"})
     client.fail_workflow_task = AsyncMock(return_value={"outcome": "failed"})
     worker = Worker(client, task_queue="queue", workflows=list(workflows), activities=[], worker_id="worker")
-    worker._cooperative_cancellation_supported = True
-    worker._allow_cancellation_scope_authoring = True
-    worker._allow_cancellation_scope_delivery = True
-    worker._cancellation_scope_capability = CAPABILITY_V1_WAITS
+    worker._cooperative_cancellation = True
     return worker, client
 
 

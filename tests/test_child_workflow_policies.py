@@ -198,16 +198,14 @@ def test_selection_handle_keeps_the_loser_policy_after_the_winner_and_during_can
         assert captured.value.workflow_sequence == 2
 
 
-@pytest.mark.parametrize("protocol", ["1.19", "1.20"])
 @pytest.mark.parametrize("policies", [
     {"parent_close_policy": ParentClosePolicy.REQUEST_CANCELLATION},
     {"cancellation_policy": CancellationPolicy.TRY_CANCEL},
     {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED},
 ])
 async def test_worker_without_opt_in_refuses_cooperative_child_commands(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, policies: dict[str, Any],
+    policies: dict[str, Any],
 ) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", protocol)
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", policies))
     server = ClaimServer(history=[])
     worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[cls])
@@ -221,16 +219,14 @@ async def test_worker_without_opt_in_refuses_cooperative_child_commands(
     assert failure["failure_type"] == "RuntimeCapabilityUnsupported"
     assert "child_cancellation_policy_not_supported" in failure["message"]
     assert "cooperative-worker" in failure["message"]
-    assert "1.20" in failure["message"]
 
 
 @pytest.mark.parametrize("parent", [
     ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCEL, ParentClosePolicy.TERMINATE,
 ])
-async def test_legacy_child_policies_remain_available_without_cooperation(
-    monkeypatch: pytest.MonkeyPatch, parent: ParentClosePolicy,
+async def test_a_worker_without_cooperative_cancellation_sends_the_parent_close_policy(
+    parent: ParentClosePolicy,
 ) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", {
         "parent_close_policy": parent, "cancellation_policy": CancellationPolicy.ABANDON,
     }))
@@ -244,10 +240,10 @@ async def test_legacy_child_policies_remain_available_without_cooperation(
     server.client.fail_workflow_task.assert_not_awaited()
 
 
-async def test_capable_worker_transmits_both_typed_child_policies(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_capable_worker_transmits_both_typed_child_policies() -> None:
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", options()))
     server = ClaimServer(history=[])
-    worker = await server.worker(monkeypatch, workflows=[cls])
+    worker = await server.worker(workflows=[cls])
     result = await worker._run_workflow_task({
         **claimed_task(observed=False), "workflow_type": "child-policy-worker", "arguments": serializer.envelope([]),
     })

@@ -20,10 +20,6 @@ DURABLE_WORKFLOW_SERVER_URL="http://127.0.0.1:$SERVER_PORT" DURABLE_WORKFLOW_AUT
 docker compose -f docker-compose.test.yml down -v
 ```
 
-The cancellation cases among them run only with
-`DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION=1`. See
-[tests/integration/COOPERATIVE.md](tests/integration/COOPERATIVE.md).
-
 The TLS tests use the OpenSSL CLI to create a throwaway private CA and run a
 local HTTPS endpoint. Install `openssl` to run those controls locally; the
 supported-version CI requires it before running tests.
@@ -36,8 +32,9 @@ in `tests/fixtures/codec_regressions/` and copy it to every applicable official
 binding.
 
 Fixtures preserve the value and type, framing, and stable failure policy.
-Existing evidence is append-only; protocol evolution adds a new fixture with a
-`supersedes` identity. Run:
+A recorded replay case may be removed, whole, when the release that recorded it
+is older than the previous release; it may never be changed. Codec cases stay. A
+new fixture can replace an older one with a `supersedes` identity. Run:
 
 ```bash
 python scripts/ci/validate-regression-corpus.py --base-ref <target>

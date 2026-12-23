@@ -14,11 +14,6 @@ from durable_workflow.errors import ExternalPayloadError, ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
 
 
-@pytest.fixture(autouse=True)
-def candidate_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 @pytest.mark.parametrize("operation", ["checkpoint", "checkpoint-group", "prepare", "recover",
                                      "control", "heartbeat", "outcome", "acknowledge-cancellation"])
 async def test_operation_keeps_original_claim_and_encoded_backend_identity(operation: str) -> None:
@@ -63,16 +58,6 @@ async def test_invalid_claim_or_authority_never_starts_transport(change: dict[st
         with patch.object(client, "_request", new_callable=AsyncMock) as send:
             with pytest.raises((ValueError, TypeError)):
                 await client.prepared_local_activity_operation(**arguments)
-            send.assert_not_awaited()
-
-
-async def test_previous_protocol_refuses_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-    async with Client("http://server") as client:
-        with patch.object(client, "_request", new_callable=AsyncMock) as send:
-            with pytest.raises(ValueError, match="1.20"):
-                await client.prepared_local_activity_operation(task_id="task", lease_owner="original",
-                    workflow_task_attempt=4, operation="prepare")
             send.assert_not_awaited()
 
 

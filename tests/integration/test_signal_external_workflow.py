@@ -12,8 +12,6 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
 from durable_workflow import Client, Worker, workflow
 from durable_workflow.workflow import CompleteWorkflow, SignalExternalWorkflow, WorkflowContext, replay
 from tests.worker_observation import stop_and_drain
@@ -98,13 +96,6 @@ WORKFLOWS = [
 ]
 
 
-async def _advertised(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    protocol = info.get("worker_protocol") if isinstance(info, dict) else None
-    capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-    return isinstance(capabilities, dict) and capabilities.get("signal_external_workflow") is True
-
-
 async def _events(client: Client, workflow_id: str, run_id: str) -> list[dict[str, Any]]:
     return [event async for event in client.iter_history(workflow_id, run_id)]
 
@@ -137,8 +128,6 @@ async def _run_sender(client: Client, queue: str, target: str) -> tuple[Any, dic
 async def test_signal_is_delivered_once_and_cold_replay_never_resends(server_url: str, server_token: str) -> None:
     queue = f"signal-external-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise signal_external_workflow")
         receiver = await client.start_workflow(
             workflow_type="tests.signal-external.receiver", task_queue=queue,
             workflow_id=f"{queue}-receiver", input=[],
@@ -209,8 +198,6 @@ async def test_signal_is_delivered_once_and_cold_replay_never_resends(server_url
 async def test_later_commands_take_the_sequences_after_each_signal(server_url: str, server_token: str) -> None:
     queue = f"signal-external-twice-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise signal_external_workflow")
         receiver = await client.start_workflow(
             workflow_type="tests.signal-external.counting-receiver", task_queue=queue,
             workflow_id=f"{queue}-receiver", input=[],
@@ -254,8 +241,6 @@ async def test_later_commands_take_the_sequences_after_each_signal(server_url: s
 async def test_missing_target_is_a_recorded_outcome(server_url: str, server_token: str) -> None:
     queue = f"signal-external-missing-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise signal_external_workflow")
         handle, result = await _run_sender(client, queue, f"{queue}-nobody")
         assert result == {"outcome": "target_not_found", "reason": "instance_not_found",
                           "target_run_id": None, "target_command_id": None}
@@ -268,8 +253,6 @@ async def test_missing_target_is_a_recorded_outcome(server_url: str, server_toke
 async def test_closed_target_is_a_recorded_outcome(server_url: str, server_token: str) -> None:
     queue = f"signal-external-closed-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise signal_external_workflow")
         closed_id = f"{queue}-closed"
         closed = await client.start_workflow(
             workflow_type="tests.signal-external.closed-target", task_queue=queue,
@@ -293,45 +276,8 @@ async def test_closed_target_is_a_recorded_outcome(server_url: str, server_token
 async def test_self_target_is_rejected(server_url: str, server_token: str) -> None:
     queue = f"signal-external-self-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise signal_external_workflow")
         _, result = await _run_sender(client, queue, SELF)
         assert result["outcome"] == "rejected"
         assert result["reason"] == "self_target"
 
 
-async def test_worker_refuses_before_submitting_without_the_capability(server_url: str, server_token: str) -> None:
-    queue = f"signal-external-gate-{uuid.uuid4().hex[:10]}"
-    async with Client(server_url, token=server_token, namespace="default") as client:
-        if await _advertised(client):
-            pytest.skip("Server advertises signal_external_workflow")
-        failures: list[dict[str, Any]] = []
-        original = client.fail_workflow_task
-
-        async def record(**kwargs: Any) -> Any:
-            failures.append(kwargs)
-            return await original(**kwargs)
-
-        client.fail_workflow_task = record  # type: ignore[method-assign]
-        sender_id = f"{queue}-sender"
-        handle = await client.start_workflow(
-            workflow_type="tests.signal-external.integration-sender", task_queue=queue,
-            workflow_id=sender_id, input=[f"{queue}-target", False],
-        )
-        worker = Worker(client, task_queue=queue, workflows=WORKFLOWS, worker_id=f"{queue}-worker",
-                        poll_timeout=1.0, shutdown_timeout=5.0)
-        runner = asyncio.create_task(worker.run())
-        try:
-            async def refused() -> bool:
-                return bool(failures)
-
-            await _eventually(refused)
-        finally:
-            await stop_and_drain([worker], [runner])
-        try:
-            assert failures[0]["message"].startswith("signal_external_workflow_unavailable:")
-            assert failures[0]["failure_type"] == "RuntimeCapabilityUnsupported"
-            events = await _events(client, sender_id, handle.run_id or "")
-            assert not _of_type(events, "ExternalSignalRequested")
-        finally:
-            await handle.terminate(reason="capability gate checked")

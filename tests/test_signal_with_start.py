@@ -16,11 +16,9 @@ import pytest
 
 from durable_workflow import SignalFailed, SignalWithStartFailed, serializer
 from durable_workflow.client import Client
-from durable_workflow.errors import InvalidArgument, RuntimeCapabilityUnsupported
+from durable_workflow.errors import InvalidArgument
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.sync import Client as SyncClient
-
-CLUSTER = {"version": "3.15.0", "capabilities": {"signal_with_start": True}}
 
 
 def _receipt(**fields: Any) -> dict[str, Any]:
@@ -84,7 +82,7 @@ async def connect() -> AsyncIterator[Any]:
 
 
 async def test_one_request_carries_the_start_and_the_signal(connect: Any) -> None:
-    server = Server((200, CLUSTER), (201, _receipt()))
+    server = Server((201, _receipt()))
     client = await connect(server)
 
     receipt = await client.signal_with_start(
@@ -111,7 +109,7 @@ async def test_one_request_carries_the_start_and_the_signal(connect: Any) -> Non
 
 
 async def test_a_generated_key_is_sent_once_and_returned(connect: Any) -> None:
-    server = Server((200, CLUSTER), (202, _receipt(request_id=None, start_outcome="returned_existing_active")))
+    server = Server((202, _receipt(request_id=None, start_outcome="returned_existing_active")))
     client = await connect(server)
 
     receipt = await client.signal_with_start("order 1", "changed", workflow_type="orders.entity", task_queue="orders")
@@ -135,7 +133,7 @@ async def test_a_generated_key_is_sent_once_and_returned(connect: Any) -> None:
     ],
 )
 async def test_every_refusal_is_typed_and_atomic(connect: Any, status: int, reason: str) -> None:
-    server = Server((200, CLUSTER), (status, _refusal(reason, run_id="run-1")))
+    server = Server((status, _refusal(reason, run_id="run-1")))
     client = await connect(server)
 
     with pytest.raises(SignalWithStartFailed) as excinfo:
@@ -154,7 +152,7 @@ async def test_a_key_conflict_carries_the_retained_command(connect: Any) -> None
         "request_id_conflict", retained=True, intent_verified=True, retained_command_id="cmd-2",
         retained_outcome="signal_received", conflict=["arguments"],
     )
-    server = Server((200, CLUSTER), (409, body))
+    server = Server((409, body))
     client = await connect(server)
 
     with pytest.raises(SignalWithStartFailed) as excinfo:
@@ -172,32 +170,11 @@ async def test_a_validation_failure_stays_invalid_argument(connect: Any) -> None
         "reason": "validation_failed", "message": "bad", "errors": {"closed_run_policy": ["bad"]},
         "control_plane": {"operation": "signal_with_start"},
     }
-    server = Server((200, CLUSTER), (422, body))
+    server = Server((422, body))
     client = await connect(server)
 
     with pytest.raises(InvalidArgument):
         await client.signal_with_start("order 1", "changed", workflow_type="orders.entity", task_queue="orders")
-
-
-@pytest.mark.parametrize(
-    "cluster",
-    [
-        {"version": "3.14.0", "capabilities": {}},
-        {"version": "3.14.0", "capabilities": {"signal_with_start": False}},
-        {"version": "2.11.8"},
-    ],
-)
-async def test_a_runtime_without_the_capability_is_refused_before_any_write(
-    connect: Any, cluster: dict[str, Any],
-) -> None:
-    server = Server((200, cluster))
-    client = await connect(server)
-
-    with pytest.raises(RuntimeCapabilityUnsupported) as excinfo:
-        await client.signal_with_start("order 1", "changed", workflow_type="orders.entity", task_queue="orders")
-
-    assert excinfo.value.capability == "capabilities.signal_with_start"
-    assert [(request.method, request.url.path) for request in server.requests] == [("GET", "/api/cluster/info")]
 
 
 async def test_an_unknown_closed_run_policy_is_refused_locally(connect: Any) -> None:

@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -19,6 +18,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import ServerError, Unauthorized
 from durable_workflow.retry_policy import TransportRetryPolicy, _worker_storage_admission_stop
 from durable_workflow.worker import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST, Worker
+from tests.fake_server import activity_claim, lifecycle_answer, server_time
 from tests.test_runtime_external_payload_transport import FakeRuntimePayloadServer, runtime_client
 from tests.test_worker import ValidatedUpdateWorkflow, compatible_cluster_info
 
@@ -114,16 +114,21 @@ async def test_poll_keeps_identity_after_ambiguous_response_and_pressure(
 
     requests: list[bytes] = []
     response_task = (query_task_delivery({"query_task_id": "same-claim"}, worker_id="storage-worker",
-                                        task_queue="orders") if kind == "query" else {"task_id": "same-claim"})
+                                         task_queue="orders")
+                     if kind == "query" else
+                     activity_claim(task_id="same-claim", lease_owner="storage-worker", task_queue="orders"))
 
     def handler(request: httpx.Request) -> httpx.Response:
+        answer = lifecycle_answer(request, response_task)
+        if answer is not None:
+            return answer
         requests.append(request.content)
         body = json.loads(request.content)
         if len(requests) == 1:
             raise httpx.ReadTimeout("Response lost after a possible claim.", request=request)
         if len(requests) < 7:
             return httpx.Response(503, json=pressure(body["poll_request_id"], reason=reason, entry=entry))
-        return httpx.Response(200, json={"task": response_task})
+        return httpx.Response(200, json={"task": response_task, "server_time": server_time()})
 
     async with client_for(handler) as client:
         with worker_scope():
@@ -149,15 +154,20 @@ async def test_backend_outage_preserves_logical_poll_after_transport_budget(
 
     requests: list[bytes] = []
     response_task = (query_task_delivery({"query_task_id": "reconciled-claim"}, worker_id="backend-worker",
-                                        task_queue="orders") if kind == "query" else {"task_id": "reconciled-claim"})
+                                         task_queue="orders")
+                     if kind == "query" else
+                     activity_claim(task_id="reconciled-claim", lease_owner="backend-worker", task_queue="orders"))
 
     def handler(request: httpx.Request) -> httpx.Response:
+        answer = lifecycle_answer(request, response_task)
+        if answer is not None:
+            return answer
         requests.append(request.content)
         if len(requests) == 1:
             raise httpx.ReadTimeout("Response lost after a possible claim.", request=request)
         if len(requests) <= 5:
             return httpx.Response(503, json=backend_unavailable(request))
-        return httpx.Response(200, json={"task": response_task})
+        return httpx.Response(200, json={"task": response_task, "server_time": server_time()})
 
     async with client_for(handler) as client:
         with worker_scope():
@@ -528,6 +538,10 @@ async def test_running_worker_preserves_activity_outcome_without_reexecution(
     heartbeats = 0
     acks: list[bytes] = []
     completed = asyncio.Event()
+    claimed = activity_claim(
+        task_id="storage-task", activity_type="storage.activity", activity_attempt_id="attempt-7", attempt_number=7,
+        lease_owner="storage-worker", task_queue="orders", arguments=serializer.envelope([]),
+    )
 
     @activity.defn(name="storage.activity")
     async def receipt() -> dict[str, bool]:
@@ -545,26 +559,22 @@ async def test_running_worker_preserves_activity_outcome_without_reexecution(
             info = compatible_cluster_info()
             info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
             return httpx.Response(200, json=info)
-        if request.method == "DELETE":
-            return httpx.Response(200, json={
-                "worker_id": unquote(path.rsplit("/", 1)[-1]),
-                "outcome": "deregistered", "recovered_workflow_task_count": 0,
-            })
-        if path.endswith("/register"):
-            return httpx.Response(200, json={"registered": True})
+        answer = lifecycle_answer(request, claimed)
+        if answer is not None:
+            return answer
         if path.endswith("/activity-tasks/poll"):
             claims += 1
             if claims == 1:
-                return httpx.Response(200, json={"task": {
-                    "task_id": "storage-task", "activity_type": "storage.activity",
-                    "activity_attempt_id": "attempt-7", "attempt_number": 7,
-                    "payload_codec": "avro", "arguments": serializer.envelope([]),
-                }})
+                return httpx.Response(200, json={"task": claimed, "server_time": server_time()})
         if path.endswith("/storage-task/heartbeat"):
             heartbeats += 1
             if heartbeats <= 3:
                 return httpx.Response(503, json=pressure())
-            return httpx.Response(200, json={"cancel_requested": False})
+            return httpx.Response(200, json={
+                "task_id": "storage-task", "activity_attempt_id": "attempt-7", "lease_owner": "storage-worker",
+                "heartbeat_recorded": True, "can_continue": True, "cancel_requested": False, "reason": None,
+                "last_heartbeat_at": server_time(), "lease_expires_at": server_time(400),
+            })
         if path.endswith("/storage-task/fail" if fails else "/storage-task/complete"):
             acks.append(request.content)
             if len(acks) <= 4:
@@ -575,7 +585,8 @@ async def test_running_worker_preserves_activity_outcome_without_reexecution(
         return httpx.Response(200, json={"task": None})
 
     async with client_for(handler) as client:
-        worker = Worker(client, task_queue="orders", activities=[receipt], max_concurrent_activity_tasks=1)
+        worker = Worker(client, task_queue="orders", worker_id="storage-worker", activities=[receipt],
+                        max_concurrent_activity_tasks=1)
         run = asyncio.create_task(worker.run())
         try:
             await asyncio.wait_for(completed.wait(), 2)
@@ -595,6 +606,7 @@ async def test_query_thread_uses_pressure_retries(retry_sleeps: list[float]) -> 
     completed = threading.Event()
     calls = 0
     claims = 0
+    claimed: dict[str, Any] = {}
     acks: list[bytes] = []
 
     @workflow.defn(name="storage.query")
@@ -609,18 +621,22 @@ async def test_query_thread_uses_pressure_retries(retry_sleeps: list[float]) -> 
             return "waiting"
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal claims
+        nonlocal claims, claimed
         path = request.url.path
         if path.endswith("/query-tasks/poll"):
             claims += 1
             if claims == 1:
-                return httpx.Response(200, json={"task": leased_query_task(worker, {
+                claimed = leased_query_task(worker, {
                     "query_task_id": "query-task", "query_task_attempt": 7,
                     "workflow_type": "storage.query", "workflow_id": "workflow", "run_id": "run",
                     "query_name": "status", "payload_codec": "avro", "history_events": [],
                     "arguments": serializer.envelope([]),
-                })})
+                })
+                return httpx.Response(200, json={"task": claimed})
             return httpx.Response(200, json={"task": None})
+        answer = lifecycle_answer(request, claimed)
+        if answer is not None:
+            return answer
         if path.endswith("/query-task/complete"):
             acks.append(request.content)
             if len(acks) <= 4:
@@ -660,12 +676,8 @@ async def test_run_until_timeout_interrupts_storage_pressure(phase: str) -> None
             info = compatible_cluster_info()
             info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
             return httpx.Response(200, json=info)
-        if request.method == "DELETE":
+        if path.endswith("/deregister"):
             deregistered += 1
-            return httpx.Response(200, json={
-                "worker_id": unquote(path.rsplit("/", 1)[-1]),
-                "outcome": "deregistered", "recovered_workflow_task_count": 0,
-            })
         if (
             (phase == "registration" and path.endswith("/register"))
             or (phase == "poll" and path.endswith("/poll"))
@@ -674,8 +686,9 @@ async def test_run_until_timeout_interrupts_storage_pressure(phase: str) -> None
             refused += 1
             poll_id = json.loads(request.content)["poll_request_id"] if phase == "poll" else None
             return httpx.Response(503, json=pressure(poll_id))
-        if path.endswith("/register"):
-            return httpx.Response(200, json={})
+        answer = lifecycle_answer(request)
+        if answer is not None:
+            return answer
         if path.endswith("/workflows/storage-timeout"):
             return httpx.Response(200, json={"status": "running"})
         if path.endswith("/workflow-tasks/poll"):
@@ -822,13 +835,9 @@ async def test_cold_replay_completion_retries_only_its_prepared_acknowledgement(
             info = compatible_cluster_info()
             info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
             return httpx.Response(200, json=info)
-        if request.method == "DELETE":
-            return httpx.Response(200, json={
-                "worker_id": unquote(path.rsplit("/", 1)[-1]),
-                "outcome": "deregistered", "recovered_workflow_task_count": 0,
-            })
-        if path.endswith("/register"):
-            return httpx.Response(200, json={})
+        answer = lifecycle_answer(request)
+        if answer is not None:
+            return answer
         if path.endswith("/workflows/cold-replay"):
             return httpx.Response(200, json={"status": "completed" if completed else "running"})
         if path.endswith("/workflow-tasks/poll"):

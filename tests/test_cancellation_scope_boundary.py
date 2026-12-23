@@ -20,11 +20,6 @@ from durable_workflow.workflow import CompleteWorkflow, WorkflowContext
 from tests.test_committed_cancellation_scope_history import fixture
 
 
-@pytest.fixture(autouse=True)
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 def fence_waits(
     history: list[dict[str, Any]], run_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -353,9 +348,7 @@ async def test_actual_worker_replays_proved_preparation_before_delivery_and_clea
 
     async with Client("http://server", namespace=history[0]["namespace"]) as client:
         worker = Worker(client, task_queue="queue", workflows=[Probe], worker_id="original")
-        worker._cooperative_cancellation_supported = True
-        worker._allow_cancellation_scope_authoring = True
-        worker._allow_cancellation_scope_delivery = True
+        worker._cooperative_cancellation = True
         with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[
             receipt, page(history), delivered_receipt, page(delivered_history),
         ]) as send:
@@ -434,9 +427,7 @@ async def test_worker_completes_without_commands_while_a_waited_child_holds_deli
 
     async with Client("http://server", namespace=history[0]["namespace"]) as client:
         worker = Worker(client, task_queue="queue", workflows=[WaitingProbe], worker_id="original")
-        worker._cooperative_cancellation_supported = True
-        worker._allow_cancellation_scope_authoring = True
-        worker._allow_cancellation_scope_delivery = True
+        worker._cooperative_cancellation = True
         waiting = ServerError(409, {"delivered": False, "reason": reason})
         with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[
             receipt, page(history), waiting,

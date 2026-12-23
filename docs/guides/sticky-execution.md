@@ -1,7 +1,5 @@
 # Sticky execution
 
-Use Python SDK 2.5.0 and Server 2.5.10 or newer for this feature.
-
 Sticky execution keeps a bounded, process-local copy of durable workflow history.
 Enable it for a worker with `sticky_cache_capacity`. The default of zero leaves
 the cache disabled. Workflow code still replays from durable history.

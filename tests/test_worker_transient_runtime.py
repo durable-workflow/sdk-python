@@ -13,6 +13,7 @@ from durable_workflow.errors import ServerError, Unauthorized
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import _transient_retry_delay, _transient_runtime_error
 
+from .fake_server import lifecycle_answer
 from .test_worker import compatible_cluster_info
 
 STORAGE_UNAVAILABLE = {"reason": "storage_unavailable", "message": "storage_unavailable"}
@@ -73,9 +74,7 @@ class FlakyRuntime:
         self.served = 0
         self.polls = 0
         self.discovery = 0
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"].pop("worker_deregistration_fencing", None)  # type: ignore[index]
-        self.info = info
+        self.info = compatible_cluster_info()
 
     async def respond(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -90,14 +89,15 @@ class FlakyRuntime:
         if path.endswith("/cluster/info"):
             return httpx.Response(200, json=self.info)
         if path.endswith("/register"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True})
+            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True,
+                                             "registration_token": "a" * 32})
         if path.endswith("/poll"):
             self.polls += 1
             await asyncio.sleep(0.01)
             return httpx.Response(200, json={"task": None})
-        if path.endswith("/registrations/worker-1"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "outcome": "deregistered",
-                                             "recovered_workflow_task_count": 0})
+        answer = lifecycle_answer(request, activity_task())
+        if answer is not None:
+            return answer
         return httpx.Response(200, json={"worker_id": "worker-1", "acknowledged": True})
 
 
@@ -199,7 +199,8 @@ def activity_task(lease_seconds: float = 300.0) -> dict[str, Any]:
     expires = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
     return {
         "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-        "activity_type": "transient.echo", "workflow_id": "wf-1", "run_id": "run-1",
+        "activity_execution_id": "execution-1", "activity_type": "transient.echo",
+        "workflow_id": "wf-1", "run_id": "run-1",
         "lease_owner": "worker-1", "task_queue": "q",
         "lease_expires_at": expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
         "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",

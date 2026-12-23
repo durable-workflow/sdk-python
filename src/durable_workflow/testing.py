@@ -46,7 +46,6 @@ from pathlib import Path
 from typing import Any
 
 from . import _clock_warning, serializer
-from ._cancellation_scope import CAPABILITY_V1_ABANDON
 from ._failure_reporting import classify_activity_failure, require_matching_arguments
 from ._parallel_group_policy import POLICIES
 from ._test_run import Input, RunHistory
@@ -402,9 +401,7 @@ class WorkflowEnvironment:
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
                     parallel_group_policies=POLICIES,
-                    allow_cancellation_scope_authoring=True,
-                    allow_cancellation_scope_delivery=True,
-                    cancellation_scope_capability=CAPABILITY_V1_ABANDON,
+                    allow_cancellation_scopes=True,
                     read_open_conditions=True,
                 )
                 if state.held_conditions:

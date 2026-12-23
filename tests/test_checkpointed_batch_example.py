@@ -144,7 +144,7 @@ def test_actual_handler_survives_cooperative_preflight_and_callback_serializatio
     store = ReceiptStore.create(tmp_path / "provider")
     handler = BatchActivity(store).execute
     worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[handler])
-    worker._cooperative_cancellation_supported = True
+    worker._cooperative_cancellation = True
     worker._validate_cooperative_activity_handlers()
     assert worker.activities[ACTIVITY] == handler
     invocation = CallbackInvocation(
@@ -163,7 +163,7 @@ def test_nested_handler_is_refused_by_the_same_preflight_and_serializer() -> Non
         pass
 
     worker = Worker(AsyncMock(spec=Client), task_queue="queue", activities=[legacy_nested_handler])
-    worker._cooperative_cancellation_supported = True
+    worker._cooperative_cancellation = True
     with pytest.raises(RuntimeError, match="spawn-compatible"):
         worker._validate_cooperative_activity_handlers()
     invocation = CallbackInvocation(

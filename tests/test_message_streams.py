@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.client import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST, Client
+from durable_workflow.client import Client
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.worker import MESSAGE_STREAMS_CAPABILITY, _workflow_command_contract
 from durable_workflow.workflow import (
@@ -206,34 +206,3 @@ async def test_worker_completion_sends_cursor_and_wait_metadata() -> None:
     assert body["message_stream_waits"] == [{"stream_name": "approval", "after_position": 0}]
 
 
-@pytest.mark.asyncio
-async def test_prefeature_worker_protocol_cannot_advertise_message_streams(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.14")
-    client = Client("http://localhost:8080", token="token", namespace="default")
-
-    with pytest.raises(ValueError, match="require worker protocol 1.15"):
-        await client.register_worker(
-            worker_id="worker-1",
-            task_queue="queue",
-            capabilities=[MESSAGE_STREAMS_CAPABILITY],
-            capability_manifest=PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
-        )
-
-
-@pytest.mark.asyncio
-async def test_prefeature_worker_protocol_cannot_submit_message_stream_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.14")
-    client = Client("http://localhost:8080", token="token", namespace="default")
-
-    with pytest.raises(ValueError, match="requires worker protocol 1.15"):
-        await client.complete_workflow_task(
-            task_id="task-1",
-            lease_owner="worker-1",
-            workflow_task_attempt=1,
-            commands=[{"type": "complete_workflow"}],
-            message_stream_cursors=[{"stream_name": "orders", "through_position": 2}],
-        )

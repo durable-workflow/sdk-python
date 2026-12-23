@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,31 +14,8 @@ from durable_workflow import (
     Replayer,
     workflow,
 )
-from durable_workflow._cancellation_scope import CAPABILITY_V1, read_capability
-from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
-from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted
-
-ADVERTISED: dict[str, Any] = {
-    "supported": True,
-    "version": 1,
-    "minimum_protocol_version": "1.20",
-    "worker_capability": "cooperative_cancellation",
-    "request_command": "request_scope_cancellation",
-    "routes": ["open", "checkpoint", "prepare", "deliver"],
-    "member_kinds": ["activity", "timer", "child_workflow"],
-    "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
-    "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
-    "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
-    "child_request_context": "durable-workflow.cancellation-context/v1",
-    "competing_roots": "conflict_recorded",
-}
-
-
-def capabilities(**change: Any) -> dict[str, Any]:
-    block = {**deepcopy(ADVERTISED), **change}
-    return {"cancellation_scopes": block, "supported_workflow_task_commands": ["request_scope_cancellation"]}
 
 
 def event(kind: str, payload: dict[str, Any], index: int) -> dict[str, Any]:
@@ -67,47 +43,8 @@ def requested(sequence: int, scope_id: str = "scope-one", index: int = 3) -> dic
 
 def native(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
-        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scope_authoring=True,
-        allow_cancellation_scope_delivery=True, cancellation_scope_capability=CAPABILITY_V1,
+        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scopes=True,
     )
-
-
-def test_reads_only_a_complete_version_one_capability() -> None:
-    capability = read_capability(capabilities())
-    assert capability == CAPABILITY_V1
-    assert read_capability({}) is None
-    assert read_capability(None) is None
-    for change in ({"supported": False}, {"version": 2}, {"version": True}, {"minimum_protocol_version": "1.21"},
-                   {"worker_capability": "other"}, {"request_command": "other"}, {"routes": ["open"]},
-                   {"member_kinds": "activity"}, {"child_cancellation_policies": None}):
-        assert read_capability(capabilities(**change)) is None, change
-    refused = capabilities()
-    refused["supported_workflow_task_commands"] = ["start_timer"]
-    assert read_capability(refused) is None
-    narrower = read_capability(capabilities(member_kinds=["timer"]))
-    assert narrower is not None and narrower.member_kinds == frozenset({"timer"})
-
-
-@pytest.mark.parametrize("server", [capabilities(), {}])
-async def test_worker_enables_scopes_only_from_discovery(
-    server: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-    monkeypatch.setattr("durable_workflow.worker._validate_server_compatibility", lambda info: None)
-    client = AsyncMock(spec=Client)
-    client.get_cluster_info.return_value = {
-        "version": "3.58.0", "worker_protocol": {"version": "1.20", "server_capabilities": {
-            "cooperative_cancellation": True, **server,
-        }},
-    }
-    worker = Worker(client, task_queue="queue", worker_id="worker", capabilities=["cooperative_cancellation"])
-    client.register_worker.side_effect = RuntimeError("stop after discovery")
-    with pytest.raises(RuntimeError, match="stop after discovery"):
-        await worker._register()
-    enabled = bool(server)
-    assert worker._allow_cancellation_scope_authoring is enabled
-    assert worker._allow_cancellation_scope_delivery is enabled
-    assert (worker._cancellation_scope_capability is not None) is enabled
 
 
 def test_request_command_validates_its_fields_and_encodes_only_given_ones() -> None:
@@ -183,15 +120,11 @@ def test_workflow_code_cannot_catch_a_refused_scope() -> None:
     assert refused.value.reason == "cancellation_scope_execution_not_supported"
 
 
-@pytest.mark.parametrize("factory,reason", [
-    (lambda ctx: ctx.wait_condition(lambda: False, key="never"), "cancellation_scope_member_not_supported"),
-    (lambda ctx: ctx.local_activity("local", []), "cancellation_scope_member_not_supported"),
-    (lambda ctx: ctx.schedule_activity("remote", [], cancellation_policy="abandon", schedule_to_close_timeout=60),
-     "cancellation_scope_activity_abandon_not_supported"),
-    (lambda ctx: [ctx.start_timer(1), ctx.wait_condition(lambda: False, key="never")],
-     "cancellation_scope_member_not_supported"),
+@pytest.mark.parametrize("factory", [
+    lambda ctx: ctx.local_activity("local", []),
+    lambda ctx: [ctx.start_timer(1), ctx.local_activity("local", [])],
 ])
-def test_unsupported_members_are_refused_at_their_call(factory: Any, reason: str) -> None:
+def test_a_scoped_local_activity_is_refused_at_its_call(factory: Any) -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             def body():  # type: ignore[no-untyped-def]
@@ -204,7 +137,7 @@ def test_unsupported_members_are_refused_at_their_call(factory: Any, reason: str
 
     with pytest.raises(CancellationScopeNotSupported) as refused:
         native(Probe, [started(), opening()])
-    assert refused.value.reason == reason
+    assert refused.value.reason == "cancellation_scope_member_not_supported"
 
 
 def test_supported_members_and_policies_are_admitted_and_root_calls_are_unchanged() -> None:
@@ -230,27 +163,6 @@ def test_supported_members_and_policies_are_admitted_and_root_calls_are_unchange
 
     root = native(Root, [started()])
     assert [type(command).__name__ for command in root.commands] == ["ScheduleActivity"]
-
-
-def test_a_policy_the_server_does_not_list_is_refused() -> None:
-    from durable_workflow._cancellation_scope import CancellationScopeCapability
-
-    class Probe:
-        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-            def body():  # type: ignore[no-untyped-def]
-                yield ctx.start_child_workflow("child", cancellation_policy="abandon")
-            return (yield from ctx.cancellation_scope(body))
-
-    narrower = CancellationScopeCapability(
-        CAPABILITY_V1.member_kinds, CAPABILITY_V1.activity_cancellation_policies, frozenset({"try_cancel"}),
-    )
-    with pytest.raises(CancellationScopeNotSupported) as refused:
-        workflow.replay(
-            Probe, [started(), opening()], [], run_id="run-one", payload_codec="avro",
-            allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
-            cancellation_scope_capability=narrower,
-        )
-    assert refused.value.reason == "cancellation_scope_policy_not_supported"
 
 
 def test_scope_cancellation_is_a_workflow_cancellation_with_its_scope() -> None:

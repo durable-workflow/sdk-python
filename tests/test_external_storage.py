@@ -33,6 +33,8 @@ from durable_workflow.workflow import (
     WorkflowContext,
     commands_to_server_commands,
 )
+from tests.fake_server import query_status
+from tests.query_task_helpers import leased_query_task
 
 
 @workflow.defn(name="external-storage-replay")
@@ -393,9 +395,7 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
             external_storage=storage,
             external_storage_threshold_bytes=1,
         )
-        from tests.query_task_helpers import leased_query_task
-
-        outcome = await worker._run_query_task(leased_query_task(worker,
+        task = leased_query_task(worker,
             {
                 "query_task_id": "query-external-result",
                 "query_task_attempt": 1,
@@ -414,7 +414,9 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
                 "query_arguments": serializer.envelope(["!"], codec="avro"),
                 "payload_codec": "avro",
             }
-        ))
+        )
+        client.query_task_status = AsyncMock(return_value=query_status(task))  # type: ignore[method-assign]
+        outcome = await worker._run_query_task(task)
     finally:
         await client.aclose()
 

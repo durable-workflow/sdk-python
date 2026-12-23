@@ -5,9 +5,7 @@ values before sending them to Server. A `Worker` uses its client's key ring to
 open task inputs and seal results. Both clients must use the same namespace.
 Keep a separate client for workloads that use ordinary Avro payloads.
 
-Use Python SDK 2.27.0 or later and Native Server 3.33.0 or later. The example
-uses `protected_signal_validation_v1`, advertised in Native Server's cluster
-info. Start a Server on your machine, unless one is already running, and install
+Start a Server on your machine, unless one is already running, and install
 the SDK with its `protection` extra.
 
 ```bash

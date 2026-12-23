@@ -17,6 +17,7 @@ from durable_workflow.errors import ServerError
 from durable_workflow.telemetry import ExecutionTelemetry, current_log_context
 from durable_workflow.telemetry_carrier import CAPABILITY
 from durable_workflow.worker import Worker
+from tests.fake_server import lifecycle_answer, server_time
 
 ORIGIN = "00-12345678901234567890123456789012-1234567890123456-01"
 DISPATCH = "00-abcdef78901234567890123456789012-abcdef7890123456-01"
@@ -51,7 +52,12 @@ async def fixture(task: dict[str, Any], *, refuse_history: bool = False) -> tupl
             return httpx.Response(200, json={"worker_protocol": {
                 "server_capabilities": {"observability_context": CAPABILITY}}})
         if request.url.path.endswith("/poll"):
-            return httpx.Response(200, json={"task": task, "poll_status": "leased"})
+            return httpx.Response(200, json={
+                "task": task, "poll_status": "leased", "server_time": server_time(),
+            })
+        answer = lifecycle_answer(request, task)
+        if answer is not None:
+            return answer
         if "/history" in request.url.path and refuse_history:
             return httpx.Response(403, json={"reason": "original_claim_refused", "message": "original refusal"})
         if request.url.path.endswith("/complete"):
@@ -143,7 +149,7 @@ async def test_remote_activity_uses_real_attempt_and_task_parent_without_extra_a
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     task = original_task()
     task.update(activity_type="wire.activity", activity_execution_id="execution", activity_attempt_id="attempt",
-                attempt_number=3, arguments=serializer.envelope([]))
+                attempt_number=3, lease_expires_at=server_time(300), arguments=serializer.envelope([]))
     client, requests = await fixture(task)
     worker = Worker(client, worker_id="worker", task_queue="orders", workflows=[], activities=[wire_activity],
                     interceptors=[ExecutionTelemetry(tracer_provider=provider)])
@@ -158,7 +164,9 @@ async def test_remote_activity_uses_real_attempt_and_task_parent_without_extra_a
         assert observed[0][0]["activity_attempt_id"] == "attempt"
         assert observed[0][0]['activity_attempt_number'] == 3
         assert not observed[0][1]
-        assert len(requests) == 3
+        assert [request.url.path.rsplit("/", 1)[1] for request in requests] == [
+            "info", "poll", "renew-lease", "complete",
+        ]
         assert serializer.decode_envelope(json.loads(requests[-1].content)["result"]) == "original-activity-result"
         assert current_log_context() == {}
     finally:

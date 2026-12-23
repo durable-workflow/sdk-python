@@ -32,6 +32,7 @@ from durable_workflow.workflow import (
     replay,
 )
 from tests.business_clock_workflows import ResolutionClockProbe, SelectionThenWait, clock_text
+from tests.fake_server import accepts_registration
 from tests.test_durable_selection import _activity_completed, _activity_scheduled, _winner_marker
 
 RUN = "resolution-clock-run"
@@ -477,7 +478,7 @@ def test_the_worker_registers_the_capability_and_sends_the_confirmation() -> Non
     async def run() -> tuple[list[str], dict[str, Any], dict[str, Any]]:
         client = AsyncMock(spec=Client)
         client.get_cluster_info.return_value = compatible_cluster_info()
-        client.register_worker.return_value = {"registered": True}
+        accepts_registration(client)
         worker = Worker(client, task_queue="clock", workflows=[ResolutionClockProbe], worker_id="w-clock")
         await worker._register()
         capabilities = client.register_worker.call_args.kwargs["capabilities"]
@@ -686,7 +687,7 @@ def test_a_refused_local_preparation_runs_inline_and_completes_with_the_confirma
         )
         worker = Worker(client, task_queue="clock", workflows=[LocalAfterWait], activities=[local_echo],
                         worker_id="w-local")
-        worker._prepared_local_activities_supported = True
+        worker._prepared_local_activities = True
         client.heartbeat_workflow_task.return_value = {
             "task_id": "task-local", "lease_owner": "w-local", "workflow_task_attempt": 1, "renewed": True,
         }
@@ -720,7 +721,7 @@ def test_a_refusal_from_claim_work_is_abandoned_not_reported_as_a_replay_failure
         )
         worker = Worker(client, task_queue="clock", workflows=[LocalAfterWait], activities=[local_echo],
                         worker_id="w-claim-work")
-        worker._prepared_local_activities_supported = True
+        worker._prepared_local_activities = True
         assert await worker._run_workflow_task({
             "task_id": "task-claim-work", "workflow_type": "tests.condition-resolution-clock-local",
             "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": RUN,
@@ -758,8 +759,7 @@ def _scope_worker(refusal: Exception) -> tuple[AsyncMock, Worker]:
     client = AsyncMock(spec=Client)
     client.open_cancellation_scope_on_claim.side_effect = refusal
     worker = Worker(client, task_queue="clock", workflows=[ScopeAfterWait], worker_id="w-scope")
-    worker._allow_cancellation_scope_authoring = True
-    worker._cooperative_cancellation_supported = True
+    worker._cooperative_cancellation = True
     return client, worker
 
 

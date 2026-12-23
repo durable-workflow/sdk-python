@@ -16,8 +16,6 @@ import uuid
 import pytest
 
 from durable_workflow import Client, Worker, workflow
-from durable_workflow._behavior_flags import supports_reader
-from durable_workflow._workflow_task_history import supports_staged_turns
 from durable_workflow.workflow import WorkflowContext
 from tests.worker_observation import stop_and_drain
 
@@ -35,11 +33,6 @@ class LiveFlagTimer:
 async def test_turn_worker_reads_an_unflagged_run(server_url: str, server_token: str) -> None:
     queue = f"behavior-flags-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        info = await client.get_cluster_info()
-        protocol = info.get("worker_protocol") if isinstance(info, dict) else None
-        capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-        if not (supports_staged_turns(capabilities) and supports_reader(capabilities)):
-            pytest.skip("Server does not advertise logical turns and the SDK behavior flag reader")
         handle = await client.start_workflow(
             workflow_type="tests.behavior-flags.live-timer", task_queue=queue,
             workflow_id=f"{queue}-run", input=[],
@@ -49,6 +42,5 @@ async def test_turn_worker_reads_an_unflagged_run(server_url: str, server_token:
         runner = asyncio.create_task(worker.run())
         try:
             assert await handle.result(timeout=30.0, poll_interval=0.1) == [False, False]
-            assert worker._flag_reader_registered is True
         finally:
             await stop_and_drain([worker], [runner])

@@ -69,7 +69,6 @@ errors, and `worker_lost`, `lease_expired` or `worker_deregistered` otherwise.
 | `QueryFailed`, `SignalFailed`, `UpdateFailed`, `UpdateRejected` | The workflow didn't take the message |
 | `Unauthorized` | The token is wrong, or it isn't allowed to do this |
 | `InvalidArgument` | The Server refused the values you sent |
-| `RuntimeCapabilityUnsupported` | The Server is too old for this function |
 | `ServerError` | Any other answer of the Server |
 
 `WorkflowCancelled` and `ActivityCancelled` aren't an `Exception`. Catch them by name.

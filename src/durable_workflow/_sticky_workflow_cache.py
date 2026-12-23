@@ -25,8 +25,6 @@ def complete_history(history: list[dict[str, Any]]) -> bool:
 class _Entry:
     encoded: bytes
     expires_at: float
-    resume_token: str | None
-    resume_offset: int
 
 
 class StickyWorkflowCache:
@@ -59,7 +57,7 @@ class StickyWorkflowCache:
         if entry is not None:
             self._bytes -= len(entry.encoded)
 
-    def lookup(self, key: CacheKey) -> tuple[list[dict[str, Any]], str | None, int] | None:
+    def lookup(self, key: CacheKey) -> list[dict[str, Any]] | None:
         self._expire()
         entry = self._entries.get(key)
         if entry is None:
@@ -67,10 +65,9 @@ class StickyWorkflowCache:
         self._entries.move_to_end(key)
         # Decoding isolates the retained snapshot from replay and handler mutation.
         history: list[dict[str, Any]] = json.loads(entry.encoded)
-        return history, entry.resume_token, entry.resume_offset
+        return history
 
-    def remember(self, key: CacheKey, history: list[dict[str, Any]], *,
-                 resume_token: str | None = None, resume_offset: int = 0) -> bool:
+    def remember(self, key: CacheKey, history: list[dict[str, Any]]) -> bool:
         self._expire()
         self.discard(key)
         if not self.enabled or not complete_history(history):
@@ -85,7 +82,7 @@ class StickyWorkflowCache:
             oldest = next(iter(self._entries))
             self.discard(oldest)
             self._metrics["eviction"] += 1
-        self._entries[key] = _Entry(encoded, time.monotonic() + self.ttl_seconds, resume_token, resume_offset)
+        self._entries[key] = _Entry(encoded, time.monotonic() + self.ttl_seconds)
         self._bytes += len(encoded)
         return True
 

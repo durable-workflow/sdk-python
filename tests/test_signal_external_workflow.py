@@ -300,18 +300,7 @@ class TestReplay:
             )
 
 
-def _capabilities(**overrides: Any) -> dict[str, object]:
-    info = compatible_cluster_info()
-    worker_protocol = dict(info["worker_protocol"])  # type: ignore[call-overload]
-    capabilities = dict(worker_protocol["server_capabilities"])
-    capabilities.update(overrides)
-    worker_protocol["server_capabilities"] = capabilities
-    info["worker_protocol"] = worker_protocol
-    return info
-
-
-async def _run_first_task(client: AsyncMock, info: dict[str, object]) -> Worker:
-    client.get_cluster_info = AsyncMock(return_value=info)
+async def _run_first_task(client: AsyncMock) -> Worker:
     worker = Worker(client, task_queue="q1", workflows=[SenderWorkflow], activities=[])
     await worker._register()
     client.complete_workflow_task.reset_mock()
@@ -328,43 +317,19 @@ async def _run_first_task(client: AsyncMock, info: dict[str, object]) -> Worker:
     return worker
 
 
-class TestCapabilityGate:
+class TestWorkerCommand:
     @pytest.mark.asyncio
-    async def test_submits_when_the_server_advertises_the_command(
-        self, mock_client: AsyncMock,  # noqa: F811
-    ) -> None:
-        await _run_first_task(mock_client, _capabilities(
-            signal_external_workflow=True,
-            supported_workflow_task_commands=["signal_external_workflow", "complete_workflow"],
-        ))
+    async def test_submits_the_command(self, mock_client: AsyncMock) -> None:  # noqa: F811
+        await _run_first_task(mock_client)
         mock_client.fail_workflow_task.assert_not_called()
         [command] = mock_client.complete_workflow_task.await_args.kwargs["commands"]
         assert command["type"] == "signal_external_workflow"
         assert command["workflow_id"] == "order-42"
 
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {},
-            {"signal_external_workflow": False},
-            {"signal_external_workflow": True, "supported_workflow_task_commands": ["complete_workflow"]},
-        ],
-    )
     @pytest.mark.asyncio
-    async def test_refuses_before_submitting_without_the_capability(
-        self, mock_client: AsyncMock, overrides: dict[str, Any],  # noqa: F811
-    ) -> None:
-        await _run_first_task(mock_client, _capabilities(**overrides))
-        mock_client.complete_workflow_task.assert_not_called()
-        kwargs = mock_client.fail_workflow_task.await_args.kwargs
-        assert kwargs["message"].startswith("signal_external_workflow_unavailable:")
-        assert kwargs["failure_type"] == "RuntimeCapabilityUnsupported"
-
-    @pytest.mark.asyncio
-    async def test_replayed_outcome_needs_no_capability(
+    async def test_a_recorded_outcome_is_not_sent_again(
         self, mock_client: AsyncMock,  # noqa: F811
     ) -> None:
-        mock_client.get_cluster_info = AsyncMock(return_value=_capabilities())
         worker = Worker(mock_client, task_queue="q1", workflows=[SenderWorkflow], activities=[])
         await worker._register()
         mock_client.complete_workflow_task.reset_mock()

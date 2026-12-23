@@ -128,12 +128,6 @@ def pairs_worker(client: Client, queue: str, name: str = "worker") -> RecordingW
     return worker
 
 
-async def lists_new_pairs(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    pairs = info["worker_protocol"]["server_capabilities"].get("selection_member_pairs") or []
-    return all(pair in pairs or pair[::-1] in pairs for pair in NEW_PAIRS)
-
-
 async def until(handle: Any, kind: str, timeout: float = 60) -> list[dict[str, Any]]:
     for _ in range(int(timeout / 0.25)):
         history = await history_of(handle)
@@ -149,11 +143,6 @@ def kinds_of(history: list[dict[str, Any]]) -> list[str]:
 
 def payloads(history: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [event["payload"] for event in history if event["event_type"] == kind]
-
-
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
 
 
 async def start_worker(worker: RecordingWorker) -> asyncio.Task[None]:
@@ -178,8 +167,6 @@ async def run_case(
     """Run one case; returns the handle, the public history, the last claim's history and the result."""
     queue = f"py-pairs-{case}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await lists_new_pairs(client):
-            pytest.skip("Server does not list the child/timer, group/timer and timer/condition selection pairs")
         worker = pairs_worker(client, queue)
         running = await start_worker(worker)
         claims = worker.histories
@@ -188,10 +175,9 @@ async def run_case(
                                                  input=[case])
             if case.startswith("ordered-"):
                 opened = await until(handle, "ConditionWaitOpened")
-                if payloads(opened, "ConditionWaitOpened")[0].get("condition_wait_input_order") != (
+                assert payloads(opened, "ConditionWaitOpened")[0]["condition_wait_input_order"] == (
                     "durable_receipt_order"
-                ):
-                    pytest.skip("Server did not grant receipt-ordered condition authoring")
+                )
                 # Hold the run with no worker, so the signal and the timer
                 # fire both reach the next task.
                 await stop_worker(worker, running)
@@ -238,7 +224,7 @@ def finish(case: str, handle: Any, history: list[dict[str, Any]], claimed: list[
 
 @pytest.mark.parametrize("case", ["child-beats-timer", "group-beats-timer", "condition-beats-timer"])
 async def test_a_timer_that_loses_to_a_child_a_group_or_a_condition_is_cancelled(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, claimed, result = await run_case(server_url, server_token, case)
     winner = winner_of(history)
@@ -257,7 +243,7 @@ async def test_a_timer_that_loses_to_a_child_a_group_or_a_condition_is_cancelled
 
 @pytest.mark.parametrize("case", ["timer-beats-child", "timer-beats-group", "timer-beats-condition"])
 async def test_a_timer_can_win_while_its_child_group_or_condition_keeps_running(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, claimed, result = await run_case(server_url, server_token, case)
     winner = winner_of(history)
@@ -277,7 +263,7 @@ async def test_a_timer_can_win_while_its_child_group_or_condition_keeps_running(
 
 @pytest.mark.parametrize("case", ["ordered-condition-wins", "ordered-timer-wins"])
 async def test_a_receipt_ordered_condition_decides_before_a_racing_timer(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, claimed, result = await run_case(server_url, server_token, case)
     kinds = kinds_of(history)
@@ -304,7 +290,7 @@ async def test_a_receipt_ordered_condition_decides_before_a_racing_timer(
     "scoped-timer-beats-condition",
 ])
 async def test_a_scope_cancels_the_loser_of_a_new_pair_at_its_handle(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, claimed, result = await run_case(server_url, server_token, case)
     scope_id = result["scope_id"]

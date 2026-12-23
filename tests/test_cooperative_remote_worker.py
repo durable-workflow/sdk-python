@@ -22,6 +22,7 @@ from durable_workflow.errors import ActivityCancelled, NonRetryableError, Server
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
 from tests import slow_import_activity
+from tests.fake_server import accepts_registration
 from tests.test_activity_process import wait_for_exit, wait_for_file
 from tests.test_activity_retry_info import inspect_activity_context
 from tests.test_worker import compatible_cluster_info
@@ -97,13 +98,12 @@ async def application_failure(kind: str) -> None:
     raise ActivityCancelled()
 
 
-async def make_owner(monkeypatch: pytest.MonkeyPatch) -> tuple[Worker, AsyncMock]:
-    monkeypatch.delenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", raising=False)
+async def make_owner() -> tuple[Worker, AsyncMock]:
     client = AsyncMock(spec=Client)
     client.get_cluster_info.return_value = compatible_cluster_info(worker_protocol={
         "version": "1.20", "server_capabilities": {"cooperative_cancellation": True},
     })
-    client.register_worker.return_value = {"registered": True}
+    accepts_registration(client)
     client.activity_task_status.return_value = status()
     client.heartbeat_activity_task.return_value = status()
     client.acknowledge_activity_cancellation.return_value = stop_receipt()
@@ -115,7 +115,7 @@ async def make_owner(monkeypatch: pytest.MonkeyPatch) -> tuple[Worker, AsyncMock
 
 @pytest_asyncio.fixture
 async def owner(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
-    worker, client = await make_owner(monkeypatch)
+    worker, client = await make_owner()
     try:
         yield worker, client
     finally:
@@ -165,7 +165,7 @@ async def test_authority_loss_stops_and_joins_the_actual_callback_before_reporti
 async def test_shutdown_timeout_joins_the_remote_callback_before_returning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    worker, client = await make_owner(monkeypatch)
+    worker, client = await make_owner()
     worker._shutdown_timeout = 0.01
     marker = tmp_path / "callback"
     worker.activities["remote"] = blocked_async
@@ -393,8 +393,7 @@ async def test_registration_refuses_nonimportable_cooperative_handler_before_cla
     client.poll_activity_task.assert_not_awaited()
 
 
-async def test_client_observation_keeps_worker_credentials_namespace_and_fence(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
+async def test_client_observation_keeps_worker_credentials_namespace_and_fence() -> None:
     async with Client("http://runtime.test", control_token="control", worker_token="worker", namespace="ns") as client:
         reply = httpx.Response(200, json=status(), request=httpx.Request("POST", "http://runtime.test"))
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=reply) as send:
@@ -408,17 +407,7 @@ async def test_client_observation_keeps_worker_credentials_namespace_and_fence(m
         assert send.await_args.kwargs["json"] == {"activity_attempt_id": "attempt", "lease_owner": "owner"}
 
 
-async def test_client_observation_refuses_previous_protocol_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-    async with Client("http://runtime.test") as client:
-        with (patch.object(client._http, "request", new_callable=AsyncMock) as send,
-              pytest.raises(ValueError, match="1.20")):
-            await client.activity_task_status(task_id="task", activity_attempt_id="attempt", lease_owner="owner")
-        send.assert_not_awaited()
-
-
-async def test_client_observation_bounds_the_total_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
+async def test_client_observation_bounds_the_total_retry_budget() -> None:
     retry = TransportRetryPolicy(initial_backoff_seconds=100, max_backoff_seconds=100, jitter=False)
     async with Client("http://runtime.test", retry_policy=retry) as client:
         refused = httpx.Response(503, json={"reason": "backend_unavailable"},
@@ -471,7 +460,7 @@ async def test_missed_spawn_readiness_releases_the_claim_as_retryable_worker_los
 ) -> None:
     # sdk-python#388: a callback that misses the readiness wait on a busy host
     # is stopped and joined. The claim is released for a retry, not failed.
-    worker, client = await make_owner(monkeypatch)
+    worker, client = await make_owner()
     worker.activity_spawn_timeout = 0.001
     marker = tmp_path / "ran"
     worker.activities["remote"] = write_ran_marker
@@ -538,7 +527,7 @@ async def test_an_accepted_outcome_needs_no_acknowledgement(owner: Any) -> None:
 async def test_shutdown_during_a_slow_start_aborts_without_waiting_for_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    worker, client = await make_owner(monkeypatch)
+    worker, client = await make_owner()
     worker.activity_spawn_timeout = 120
     worker.activities["remote"] = slow_import_activity.stalled_import_activity
     # Only spawned children import the handler module after this, and stall.

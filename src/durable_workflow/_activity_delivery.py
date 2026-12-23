@@ -24,39 +24,20 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 CAPABILITY = "activity_delivery_release_v1"
-CAPABILITY_VERSION = 1
 
 _TOKEN = re.compile(r"[a-f0-9]{32}")
 # Each admit or release attempt is bounded, and never outlives the reservation.
 ADMIT_TIMEOUT_SECONDS = 10.0
 
 
-def advertised(server_capabilities: Any) -> bool:
-    """Whether ``server_capabilities`` advertise version 1 provisional delivery."""
-    descriptor = server_capabilities.get(CAPABILITY) if isinstance(server_capabilities, Mapping) else None
-    return (
-        isinstance(descriptor, Mapping)
-        and descriptor.get("supported") is True
-        and type(descriptor.get("version")) is int
-        and descriptor["version"] == CAPABILITY_VERSION
-    )
-
-
-def discovery_advertised(info: Any) -> bool:
-    protocol = info.get("worker_protocol") if isinstance(info, Mapping) else None
-    return advertised(protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None)
-
-
 def confirmed_token(ack: Any, *, worker_id: str, namespace: str, task_queue: str) -> str | None:
     """The token of a registration that negotiated provisional delivery.
 
-    The reply must advertise the version 1 descriptor for this exact
-    registration: the same worker, namespace and task queue, with a
-    registration token. When the reply echoes the flags, they must list the
-    capability. Anything else means the server will not reserve deliveries
-    for this registration, and every poll keeps the ordinary protocol.
+    The reply must be for this exact registration: the same worker, namespace
+    and task queue, with a registration token. When the reply echoes the
+    flags, they must list the capability.
     """
-    if not isinstance(ack, Mapping) or not advertised(ack.get("server_capabilities")):
+    if not isinstance(ack, Mapping):
         return None
     if (
         ack.get("registered") is not True or ack.get("worker_id") != worker_id

@@ -143,7 +143,7 @@ async def test_remote_activity_reports_fixture_classification(
 ) -> None:
     expected = CASES[case_id]["expected"]
     if supervised:
-        worker, client = await make_owner(monkeypatch)
+        worker, client = await make_owner()
     else:
         client = AsyncMock(spec=Client)
         worker = Worker(client, task_queue="queue", worker_id="owner")
