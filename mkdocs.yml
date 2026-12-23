@@ -1,5 +1,5 @@
 site_name: Durable Workflow Python SDK
-site_description: Build durable Python workflows with the async-first SDK for self-hosted Server.
+site_description: Write a process with many steps as ordinary Python code. After a crash or a deploy, it carries on where it stopped.
 site_url: https://python.durable-workflow.com/
 repo_url: https://github.com/durable-workflow/sdk-python
 repo_name: durable-workflow/sdk-python
@@ -95,7 +95,6 @@ nav:
   - PyPI: https://pypi.org/project/durable-workflow/
   - API reference:
       - Client: reference/client.md
-      - Auth composition: reference/auth_composition.md
       - Environment configuration: reference/env_config.md
       - Worker: reference/worker.md
       - Workflow: reference/workflow.md

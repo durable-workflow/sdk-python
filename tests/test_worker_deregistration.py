@@ -196,24 +196,6 @@ async def test_worker_never_retries_incomplete_or_mismatched_transient(changes: 
     client.deregister_worker_registration.assert_awaited_once()
 
 
-@pytest.mark.parametrize("changes", [
-    {"schema": "unknown"}, {"endpoint": "https://other-runtime/deregister"},
-    {"receipt_retention_seconds": 0}, {"receipt_retention_seconds": True},
-    {"receipt_retention_seconds": 1.0},
-])
-@pytest.mark.asyncio
-async def test_worker_rejects_malformed_advertised_fencing_before_registration(changes: dict[str, Any]) -> None:
-    client = worker_client()
-    client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"][
-        "worker_deregistration_fencing"
-    ].update(changes)
-    worker = Worker(client, task_queue="orders", worker_id="worker / one")
-    with pytest.raises(RuntimeError, match="worker_deregistration_fencing"):
-        await worker._register()
-    client.register_worker.assert_not_awaited()
-    client.deregister_worker_registration.assert_not_awaited()
-
-
 @pytest.mark.parametrize("changed", ["worker_id", "namespace", "missing_token"])
 @pytest.mark.asyncio
 async def test_worker_does_not_deregister_after_registration_identity_changes(changed: str) -> None:

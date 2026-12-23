@@ -11,6 +11,7 @@ from durable_workflow._cooperative_cancellation import CancellationDelivery
 from durable_workflow.errors import ActivityFailed, DurableOperationCancelled, WorkflowCancelled
 from durable_workflow.workflow import (
     CompleteWorkflow,
+    FailWorkflow,
     ScheduleActivity,
     StartChildWorkflow,
     StartTimer,
@@ -246,3 +247,15 @@ def test_a_cancellation_that_is_due_goes_before_a_decided_race() -> None:
     history.append({"event_type": "TimerFired", "payload": {"sequence": 5}})
     done = replay(CleanupAfterRace, history, [], run_id="run-1").commands[0]
     assert isinstance(done, CompleteWorkflow) and done.result == "go"
+
+
+def test_a_member_of_an_earlier_selection_cannot_race_again() -> None:
+    @workflow.defn(name="tests.raced-twice")
+    class RacedTwice:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            first = yield ctx.select([ctx.wait_condition(lambda: True, key="ready"), ctx.start_timer(60)])
+            yield ctx.select([first.handles[1], ctx.schedule_activity("charge", [])])
+
+    outcome = replay(RacedTwice, [], [])
+    assert isinstance(outcome.commands[-1], FailWorkflow)
+    assert "can't be a member again" in outcome.commands[-1].message

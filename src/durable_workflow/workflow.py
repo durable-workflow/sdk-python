@@ -3560,7 +3560,9 @@ class WorkflowContext:
         workflows, timers, conditions, and nested ordinary parallel lists.
 
         A condition that already holds wins at once, the first one in the list,
-        and no member is started. Awaiting the handle of such a member starts it.
+        and no member is started: when the signal has already arrived, the
+        activity doesn't start. If it has to run in any case, call it after the
+        race. Awaiting the handle of such a member starts it too.
         """
         entries = tuple(operations.items()) if isinstance(operations, Mapping) else tuple(enumerate(operations))
         if not entries:
@@ -9116,6 +9118,11 @@ def _replay_state(
             return "condition"
         if isinstance(command, NexusServiceCall):
             raise TypeError("Nexus service calls must be yielded one at a time")
+        if isinstance(command, DurableOperationHandle):
+            raise TypeError(
+                f"member {command.key!r} of an earlier selection can't be a member again: "
+                "await its handle, or pass a new operation"
+            )
         if isinstance(command, SignalExternalWorkflow):
             raise TypeError("external workflow signals must be yielded one at a time")
         raise TypeError(

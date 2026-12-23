@@ -98,7 +98,6 @@ if missing_exports:
 
 reference_modules = [
     "durable_workflow.activity",
-    "durable_workflow.auth_composition",
     "durable_workflow.client",
     "durable_workflow.errors",
     "durable_workflow.external_storage",
