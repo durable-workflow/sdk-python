@@ -839,6 +839,18 @@ class ApprovalBetweenSteps:
         return f"{first}, {in_time}, {self.by}, {last}"
 
 
+@workflow.defn(name="tests.replay.changed-side-effect-value")
+class ChangedSideEffectValue:
+    """The workflow changes what a side effect gave it, in the same workflow task."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        cart = yield ctx.side_effect(lambda: {"items": ["book"]})
+        cart["items"].append("pen")
+        yield ctx.start_timer(1)
+        return cart["items"]
+
+
+WORKFLOW_TYPES["tests.replay.changed-side-effect-value"] = ChangedSideEffectValue
 WORKFLOW_TYPES["tests.replay.approval-between-steps"] = ApprovalBetweenSteps
 WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
 WORKFLOW_TYPES["tests.replay.race-then-step"] = RaceThenStep

@@ -421,6 +421,22 @@ def test_what_needs_a_server_says_so() -> None:
         run(body, lambda env: env.cancel(after=5))
 
 
+# -- Values that the workflow changes later -------------------------------
+
+
+def test_history_keeps_a_value_as_it_was_at_the_step() -> None:
+    def body(state: Any, ctx: WorkflowContext) -> Any:
+        drawn = yield ctx.side_effect(lambda: {"items": ["book"]})
+        drawn["items"].append("pen")
+        tags = {"Tags": ["new"]}
+        yield ctx.upsert_search_attributes(tags)
+        tags["Tags"].append("open")
+        yield ctx.start_timer(1)
+        return drawn["items"], tags["Tags"]
+
+    assert run(body)[0] == (["book", "pen"], ["new", "open"])
+
+
 # -- Options of a step ----------------------------------------------------
 
 
