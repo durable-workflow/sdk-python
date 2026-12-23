@@ -38,7 +38,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import wraps
-from types import FunctionType
+from types import FunctionType, TracebackType
 from typing import (
     Annotated,
     Any,
@@ -86,6 +86,7 @@ from ._activity_process import (
     CallbackSpawnTimeout,
     SupervisedCallback,
     refuse_in_starting_process,
+    release_when_stopped,
     validate_spawn_readiness_timeout,
 )
 from ._cancellation_scope import CancellationScopeCapability
@@ -494,6 +495,15 @@ def _with_storage_admission_retries(
         finally:
             _worker_storage_admission_stop.reset(token)
     return run
+
+
+def _from_application(trace: TracebackType | None) -> TracebackType | None:
+    """The traceback from the first frame outside the SDK on, or all of it if there is none."""
+    sdk = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    frame = trace
+    while frame is not None and os.path.abspath(frame.tb_frame.f_code.co_filename).startswith(sdk):
+        frame = frame.tb_next
+    return frame or trace
 
 
 def _is_storage_admission_error(error: BaseException) -> bool:
@@ -4948,7 +4958,7 @@ class Worker:
                 ) from error
 
     async def _acknowledge_stopped_remote_activity(self, task: dict[str, Any]) -> None:
-        # The caller has joined both the callback and its supervisor. Observation
+        # The callback's processes have ended. Observation
         # binds only this original claim to canonical cancellation metadata.
         task_id = task["task_id"]
         attempt_id = task.get("activity_attempt_id") or task.get("attempt_id", "")
@@ -5166,8 +5176,13 @@ class Worker:
                     await self._acknowledge_stopped_remote_activity(task)
                 else:
                     self._returned_remote_callbacks[info.activity_attempt_id] = False
-            # An unconfirmed callback retains its capacity and never emits a
-            # stop receipt, result or failure. Owner shutdown closes its channel.
+            else:
+                # An unconfirmed callback keeps its slot and reports nothing
+                # until its processes have ended.
+                async def acknowledge() -> None:
+                    await self._acknowledge_stopped_remote_activity(task)
+
+                release_when_stopped(self._remote_activity_processes, callback, acknowledge)
 
     @_protected_diagnostics_scope
     async def _run_activity_task(self, task: dict[str, Any]) -> str:
@@ -5398,7 +5413,7 @@ class Worker:
             "activity %s failed in attempt %s (%s)", claim.get("activity_type", task_id),
             claim.get("attempt_number", "?"),
             "non-retryable" if non_retryable else "it runs again if its retry policy allows it",
-            exc_info=(type(error), error, error.__traceback__),
+            exc_info=(type(error), error, _from_application(error.__traceback__)),
         )
         failure: dict[str, Any] = {}
         details = self._activity_failure_details(classification.details)
