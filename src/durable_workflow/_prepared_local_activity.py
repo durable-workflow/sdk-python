@@ -17,7 +17,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from . import serializer
-from ._activity_process import DEFAULT_SPAWN_READINESS_TIMEOUT, CallbackInvocation, SupervisedCallback
+from ._activity_process import (
+    DEFAULT_SPAWN_READINESS_TIMEOUT,
+    CallbackInvocation,
+    SupervisedCallback,
+    release_when_stopped,
+)
 from .cancellation import CancellationContext
 from .client import Client
 from .workflow import LocalActivityExecutionAborted
@@ -342,9 +347,13 @@ class PreparedLocalRunner:
                     if not pending.done():
                         pending.cancel()
                 await asyncio.gather(*background, return_exceptions=True)
-                if not callback.stopped:
-                    await callback.stop()
-                _require(callback.stopped, "prepared callback stop remains unconfirmed")
+                try:
+                    if not callback.stopped:
+                        await callback.stop()
+                    _require(callback.stopped, "prepared callback stop remains unconfirmed")
+                except BaseException:
+                    release_when_stopped(processes, callback, self.acknowledge_stop)
+                    raise
                 processes.discard(callback)
                 await self.acknowledge_stop()
 

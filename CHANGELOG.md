@@ -6,19 +6,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [2.62.1]
 
-- A workflow that uses a step as if it were its result failed for good, for example with
-  `TypeError: 'ScheduleActivity' object is not subscriptable`:
+Two fixes. Upgrade the workers for both.
+
+**A workflow that uses a step as if it were its result no longer fails for good.**
+
+- **Who is affected:** workflows, with every release, that forget `yield` before a step whose
+  result they use. 2.62.0 already handles this if `run` has no `yield` at all:
 
   ```python
+  yield ctx.sleep(60)
   receipt = ctx.schedule_activity("charge", [order])  # `yield` is missing
   return receipt["id"]
   ```
 
-  Now the workflow task fails with `StepNeverYielded`, which names the step and its line, and
-  the run goes on after you correct the code. The error also says what the workflow raised
+- **How to recognize it:** the run is `failed`, with an error such as
+  `TypeError: 'ScheduleActivity' object is not subscriptable`.
+- **What to do after the upgrade:** such a run now stays open, and the worker logs
+  `StepNeverYielded` with the step, its line and the correct code. Write `yield` there and
+  restart the worker, and the run goes on. Runs that have already failed stay as they are.
+  If they matter, start them again.
+
+**A busy computer no longer costs a finished activity its result.**
+
+- **Who is affected:** workers with `capabilities=["cooperative_cancellation"]`, which run
+  each activity in a process of its own. If such a process took more than 5 seconds to exit,
+  the worker dropped the finished result. It also kept the activity's slot until its restart.
+  After `max_concurrent_activity_tasks` such cases it took no more activities.
+- **How to recognize it:** the worker logs `callback stop remains unconfirmed`, and the
+  activity runs again or times out, although it had finished.
+- **What to do after the upgrade:** nothing. The restart for the upgrade frees the slots.
+
+### Changed
+
+- If a workflow forgets a step and then raises an exception, the text of `StepNeverYielded`
+  names both. Until now it named only the step, and the exception was only in the log
   ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
+- The log of a failed activity starts its traceback at your code. The SDK's own lines above
+  it are gone.
 
 ## [2.62.0]
 

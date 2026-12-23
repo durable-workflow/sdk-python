@@ -19,10 +19,16 @@ Start a Server on your machine. Clients and workers identify themselves with its
 token, here `dev-token`.
 
 ```sh
-docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
-  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true \
-  -e DW_WATERLINE_COOKIE_SECURE=false durableworkflow/server:3
-until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
+docker rm -f durable-workflow-server >/dev/null 2>&1 || true
+docker run -d --name durable-workflow-server \
+  -p 127.0.0.1:8080:8080 \
+  -v durable-workflow-quickstart:/app/database \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DW_WATERLINE_ENABLED=true \
+  -e DW_WATERLINE_COOKIE_SECURE=false \
+  durableworkflow/server:3 &&
+until curl -sf http://localhost:8080/api/ready >/dev/null; do sleep 1; done &&
+echo "The Server is ready."
 ```
 
 Create a project with the SDK.

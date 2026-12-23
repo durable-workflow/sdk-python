@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,8 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from durable_workflow import activity, serializer
+from durable_workflow import _activity_process, activity, serializer
+from durable_workflow._activity_process import SupervisedCallback
 from durable_workflow.client import Client
 from durable_workflow.errors import ActivityCancelled, NonRetryableError, ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
@@ -321,6 +323,58 @@ async def test_dead_supervisor_retains_capacity_and_never_reports_stop(owner: An
         # The test performs external recovery after proving the worker cannot
         # confirm stop. Release this synthetic state only after the process dies.
         worker._remote_activity_processes.discard(callback)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process signals")
+async def test_a_result_survives_a_supervisor_that_exits_late(owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, client = owner
+    worker.activities["remote"] = typed_async
+    monkeypatch.setattr(_activity_process, "_CLOSE_JOIN_TIMEOUT", 0.1)
+    send = SupervisedCallback._send
+    supervisors: list[int] = []
+
+    async def busy_host(self: SupervisedCallback, message: bytes) -> None:
+        if message == b"F":
+            supervisors.append(self._supervisor.pid or 0)
+            os.kill(supervisors[0], signal.SIGSTOP)
+        await send(self, message)
+
+    monkeypatch.setattr(SupervisedCallback, "_send", busy_host)
+    try:
+        assert await asyncio.wait_for(worker._run_activity_task(task()), timeout=10.0) == "completed"
+        client.complete_activity_task.assert_awaited_once()
+        assert worker._current_task_slots()["activity_available"] == 1
+    finally:
+        os.kill(supervisors[0], signal.SIGCONT)
+    await wait_for_exit(supervisors[0])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process signals")
+async def test_a_late_stop_gives_the_slot_back(owner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    worker, client = owner
+    marker = tmp_path / "callback"
+    worker.activities["remote"] = blocked_async
+    monkeypatch.setattr(_activity_process, "_CLOSE_JOIN_TIMEOUT", 0.1)
+    monkeypatch.setattr(_activity_process, "_STOP_TIMEOUT", 0.1)
+    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    await wait_for_file(marker)
+    supervisor = next(iter(worker._remote_activity_processes))._supervisor.pid
+    os.kill(supervisor, signal.SIGSTOP)
+    try:
+        client.activity_task_status.return_value = cancellation_status()
+        assert await asyncio.wait_for(execution, timeout=10.0) == "claim_aborted"
+        assert worker._current_task_slots()["activity_available"] == 0
+        client.acknowledge_activity_cancellation.assert_not_awaited()
+    finally:
+        os.kill(supervisor, signal.SIGCONT)
+    await wait_for_exit(int(marker.read_text()))
+    for _ in range(100):
+        if client.acknowledge_activity_cancellation.await_count:
+            break
+        await asyncio.sleep(0.05)
+    assert worker._current_task_slots()["activity_available"] == 1
+    client.acknowledge_activity_cancellation.assert_awaited_once()
+    client.complete_activity_task.assert_not_awaited()
 
 
 async def test_registration_refuses_nonimportable_cooperative_handler_before_claiming(owner: Any) -> None:

@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -50,6 +50,7 @@ ACTIVITY_SPAWN_TIMEOUT_ENV = "DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT"
 # worker_lost release cause when a callback misses spawn readiness.
 ACTIVITY_SPAWN_READINESS_TIMEOUT = "activity_spawn_readiness_timeout"
 _CLOSE_JOIN_TIMEOUT = 5.0
+_STOP_TIMEOUT = 5.0
 
 
 def validate_spawn_readiness_timeout(value: float, name: str = "activity_spawn_timeout") -> float:
@@ -319,6 +320,28 @@ def _supervise(directory: str, owner: socket.socket) -> None:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+_background: set[asyncio.Task[Any]] = set()
+
+
+def _in_background(work: Coroutine[Any, Any, Any]) -> None:
+    task = asyncio.create_task(work)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+def release_when_stopped(
+    processes: set[SupervisedCallback], callback: SupervisedCallback, then: Callable[[], Awaitable[None]],
+) -> None:
+    """Give the slot of an unconfirmed callback back once its processes have ended."""
+    async def release() -> None:
+        if await callback.wait_until_stopped():
+            processes.discard(callback)
+            with contextlib.suppress(Exception):  # The Server may have ended the attempt.
+                await then()
+
+    _in_background(release())
+
+
 class SupervisedCallback:
     """One owner, one supervisor and one isolated application callback.
 
@@ -415,14 +438,32 @@ class SupervisedCallback:
         async def wait_for_stop() -> None:
             while await self._receive() not in (b"D", b"X"):
                 pass
-            await self._finish()
 
         try:
             await self._send(b"S")
-            await asyncio.wait_for(wait_for_stop(), timeout=5.0)
+            await asyncio.wait_for(wait_for_stop(), timeout=_STOP_TIMEOUT)
         except BaseException:
             await self.close()
             raise
+        await self._finish()
+
+    async def wait_until_stopped(self) -> bool:
+        """After a stop that took too long: wait for the supervisor's exit.
+
+        The closed channel tells the supervisor to end the callback and exit. A
+        clean exit proves that the callback ended.
+        """
+        if not self.stopped:
+            await self._reap()
+            self.stopped = self._exitcode == 0
+        return self.stopped
+
+    async def _reap(self) -> None:
+        # Another close() may finish the join while this one sleeps.
+        while not self._joined and self._supervisor.is_alive():
+            await asyncio.sleep(0.1)
+        if not self._joined:
+            await self.close()
 
     async def _finish(self) -> None:
         # Once stop evidence arrives, cancellation cannot interrupt the OS
@@ -439,15 +480,22 @@ class SupervisedCallback:
             raise asyncio.CancelledError
 
     async def _confirm_join(self) -> None:
-        await self._send(b"F")
-        await self.close()
-        if self._exitcode != 0:
-            raise CallbackProcessLost("callback supervisor did not confirm a clean join")
+        # The supervisor sends D and X after it has joined the callback, so they
+        # prove the stop. Its own exit can take long on a busy host, and must
+        # not cost a finished result.
+        try:
+            with contextlib.suppress(OSError):
+                await self._send(b"F")
+            await self.close()
+        except CallbackProcessLost:
+            _in_background(self._reap())
         self.stopped = True
 
-    async def close(self, *, join_timeout: float = _CLOSE_JOIN_TIMEOUT) -> None:
+    async def close(self, *, join_timeout: float | None = None) -> None:
         if self._joined:
             return
+        if join_timeout is None:
+            join_timeout = _CLOSE_JOIN_TIMEOUT
         if not self._closed:
             self._closed = True
             self._owner.close()
