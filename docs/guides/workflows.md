@@ -20,7 +20,7 @@ The Server records each step. When a worker restarts, `run` starts again from th
 and gets the recorded results, until it reaches the step that's still open. So write
 `run` as `def`, not `async def`, and make it take the same steps each time:
 
-- Use `ctx.random()`, `ctx.uuid4()` and `ctx.replay_now()` instead of `random`, `uuid` and
+- Use `ctx.random()`, `ctx.uuid4()` and `ctx.now()` instead of `random`, `uuid` and
   `datetime`. The worker warns you when it finds one of those.
 - Put everything that touches the outside world into an [activity](activities.md).
 - Use `yield ctx.side_effect(fn)` for a small value that `fn` computes and that may
@@ -114,10 +114,8 @@ More about this: [child workflows](https://durable-workflow.com/docs/features/ch
 
 ## The time
 
-- `ctx.replay_now()` is the workflow's current time: the time the last step ended. After
-  `ctx.wait_condition`, it's the time the condition became true or its `timeout` was up. It
-  raises `ReplayClockUnavailable` after a step without a recorded time, for example a side
-  effect.
+- `ctx.now()` is the workflow's current time: the time the last step ended. After
+  `ctx.wait_condition`, it's the time the condition became true or its `timeout` was up.
 - `ctx.start_time` is the time the run started.
 
 To wait, use `yield ctx.start_timer(seconds)`.

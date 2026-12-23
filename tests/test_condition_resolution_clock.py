@@ -253,12 +253,6 @@ def test_an_unmarked_wait_is_never_confirmed() -> None:
     assert echo.arguments == [ACTIVITY_TEXT, ACTIVITY_TEXT]
 
 
-def test_a_candidate_older_than_the_opening_is_unavailable_as_replay_would_find_it() -> None:
-    echo, confirmation = _live(_task(condition_wait_resolution_clock=_clock("2026-11-01T00:00:01.000000Z")))
-    assert confirmation == "wait-1"
-    assert echo.arguments == [ACTIVITY_TEXT, None]
-
-
 def test_a_failing_signal_handler_faults_the_task_without_confirmation() -> None:
     # The signal's first application raised: a task fault at its SignalReceived
     # sequence that leaves the run open, never a workflow failure or a confirmation.
@@ -402,79 +396,6 @@ def test_a_recorded_clock_needs_no_policy_on_the_opening() -> None:
     assert _recorded(_satisfied(_clock()), prefix=_prefix(marked=False))["after"] == CANDIDATE_TEXT
 
 
-@pytest.mark.parametrize("variant", [
-    "null", "string", "list", "unknown-version", "missing-instant", "second-precision", "offset",
-    "extra-digit", "millisecond-precision", "unpadded-day", "unpadded-hour", "predates-opening", "other-wait",
-    "duplicate-opening", "reused-opening", "reused-settlement", "ordered-unmarked-opening", "duplicate-settlement",
-    "settlement-sequence-before-opening", "missing-history-sequence",
-])
-def test_invalid_clock_evidence_makes_portable_time_unavailable(variant: str) -> None:
-    prefix = _prefix()
-    clock: Any = _clock()
-    extra: dict[str, Any] = {}
-    wait = "wait-1"
-    trailing: list[dict[str, Any]] = []
-    if variant == "null":
-        clock = None
-    elif variant == "string":
-        clock = CANDIDATE
-    elif variant == "list":
-        clock = [SCHEMA, CANDIDATE]
-    elif variant == "unknown-version":
-        clock = {"schema": "durable-workflow.condition-wait-resolution-clock/v2", "resolved_at": CANDIDATE}
-    elif variant == "missing-instant":
-        clock = {"schema": SCHEMA}
-    elif variant == "second-precision":
-        clock = _clock("2026-11-01T00:00:03Z")
-    elif variant == "offset":
-        clock = _clock("2026-11-01T01:00:03.500100+01:00")
-    elif variant == "extra-digit":
-        clock = _clock("2026-11-01T00:00:03.5001000Z")
-    elif variant == "millisecond-precision":
-        clock = _clock("2026-11-01T00:00:03.123Z")
-    elif variant == "unpadded-day":
-        clock = _clock("2026-11-1T00:00:03.500100Z")
-    elif variant == "unpadded-hour":
-        clock = _clock("2026-11-01T0:00:03.500100Z")
-    elif variant == "predates-opening":
-        clock = _clock("2026-11-01T00:00:01.000000Z")
-    elif variant == "other-wait":
-        wait = "other-wait"
-    elif variant == "duplicate-opening":
-        prefix.insert(4, deepcopy(prefix[3]))
-    elif variant == "reused-opening":
-        prefix[3]["payload"]["reused_from_run_id"] = "prior-run"
-    elif variant == "reused-settlement":
-        extra["reused_recorded_at"] = SATISFIED_AT
-    elif variant == "ordered-unmarked-opening":
-        prefix = _prefix(marked=False)
-        prefix[3]["payload"]["condition_wait_input_order"] = "durable_receipt_order"
-    elif variant == "duplicate-settlement":
-        trailing.append(_event("ConditionWaitTimedOut", SATISFIED_AT, sequence=2, condition_wait_id="wait-1"))
-    from durable_workflow.replay_clock import BusinessReplayClock
-
-    events = _numbered(prefix + [_satisfied(clock, wait=wait, **extra)] + trailing)
-    if variant == "settlement-sequence-before-opening":
-        events[len(prefix)]["sequence"] = 3
-    elif variant == "missing-history-sequence":
-        del events[len(prefix)]["sequence"]
-    replay_clock = BusinessReplayClock(events, "", RUN, sequence_claim=lambda payload: payload.get("sequence"))
-    marker = object()
-    replay_clock._yielded = ((2, marker), False)  # type: ignore[assignment]
-    assert replay_clock.observe_condition_resolution(3) is True
-    assert replay_clock._pending == (None, None)
-    # Removing the field restores the legacy rule.
-    del events[len(prefix)]["payload"]["condition_wait_resolution_clock"]
-    replay_clock.observe_condition_resolution(3)
-    assert replay_clock._pending == (2, marker)
-
-
-def test_invalid_clock_evidence_through_replay_is_unavailable_after_the_wait() -> None:
-    result = _recorded(_satisfied(_clock("2026-11-01T00:00:01.000000Z")))
-    assert result["before"] == ACTIVITY_TEXT and result["after"] is None
-    assert _recorded(_satisfied(None))["after"] is None
-
-
 # Ordered input --------------------------------------------------------------
 
 
@@ -538,18 +459,13 @@ def test_a_marked_ordered_wait_reads_its_candidate_on_its_positive_resolution() 
     recorded.close()
 
 
-def test_an_unmarked_ordered_wait_keeps_the_value_and_rejects_a_recorded_clock() -> None:
-    history, opened = _ordered_history(marked=False)
+def test_an_unmarked_ordered_wait_keeps_the_value() -> None:
+    history, _ = _ordered_history(marked=False)
     outcome = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro",
                      allow_ordered_condition_inputs=True, pending_condition_input=(None,),
                      condition_resolution_task=_task(resume_source_kind="condition_input"))
     assert outcome.commands[-1].result == {"satisfied": True, "after": ACTIVITY_TEXT}
     outcome.close()
-    history.append({"sequence": 8, "event_type": "ConditionWaitSatisfied", "recorded_at": SATISFIED_AT,
-                    "payload": {**opened, "input_receipt_sequence": 6, "condition_wait_resolution_clock": _clock()}})
-    recorded = replay(OrderedResolutionClockProbe, deepcopy(history), [], payload_codec="avro")
-    assert recorded.commands[-1].result == {"satisfied": True, "after": None}
-    recorded.close()
 
 
 # Worker ---------------------------------------------------------------------

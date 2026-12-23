@@ -298,20 +298,6 @@ def _late(event_type: str) -> Any:
     return change
 
 
-@pytest.mark.parametrize("event_type", ["ActivityCompleted", "TimerFired"])
-def test_a_reused_time_after_the_delivery_does_not_reach_the_budget(event_type: str) -> None:
-    original = redrive_fixture(CANCELLATION)["history"]
-    retimed = changed(CANCELLATION, _late(event_type))
-    # The probe would see the reused event: 00:05:31 - 00:05:20.
-    assert leaking_clock_remaining(original) == 29.0
-    assert leaking_clock_remaining(retimed) == 11.0
-    # The SDK does not: the budget is the delivery's.
-    assert commands(CANCELLATION, retimed) == commands(CANCELLATION) == [CompleteWorkflow(29.0)]
-    # Redrive cannot write this probe history.
-    with pytest.raises(AssertionError):
-        check(CANCELLATION, retimed)
-
-
 def test_positive_control_the_delivery_time_reaches_the_budget() -> None:
     retimed = changed(CANCELLATION, _late("CooperativeCancellationDelivered"))
     assert commands(CANCELLATION, retimed) == [CompleteWorkflow(11.0)]

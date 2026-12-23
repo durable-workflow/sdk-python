@@ -35,6 +35,7 @@ from ._failure_reporting import (
     exception_message,
     failure_cause_candidates,
     protected_decoder_text,
+    require_matching_arguments,
 )
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
 from .activity import ActivityContext, ActivityInfo, _set_context
@@ -200,6 +201,7 @@ def _callback(directory: str, channel: socket.socket) -> None:
         )
 
         async def call(ctx: ActivityInterceptorContext) -> Any:
+            require_matching_arguments(ctx.activity_type, invocation.handler, ctx.args)
             value = (invocation.handler(*ctx.args) if inspect.iscoroutinefunction(invocation.handler)
                      else await asyncio.to_thread(invocation.handler, *ctx.args))
             return await value if inspect.isawaitable(value) else value

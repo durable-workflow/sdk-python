@@ -6,14 +6,14 @@ the Server fixed when it created the task, bound to one physical wait. The
 task that first runs past a satisfied marked wait confirms it, whatever
 resumed it and even with no new commands. The Server records the bound
 object on ``ConditionWaitSatisfied``, or no clock when none is bound.
-``replay_now()`` reads it after the wait on the first execution and on every
+``now()`` reads it after the wait on the first execution and on every
 replay; an absent clock keeps the prior value.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -97,3 +97,14 @@ def authorable(command: Any) -> bool:
         and getattr(command, "_cancellation_scope_id", "root") == "root"
         and not getattr(command, "_parallel_group_path", None)
     )
+
+
+def recorded(events: Sequence[Mapping[str, Any]], wait_id: Any) -> datetime | None:
+    """When this wait ended, as its ``ConditionWaitSatisfied`` names it."""
+    for event in events:
+        payload = event.get("payload")
+        if (event.get("event_type") or event.get("type")) == "ConditionWaitSatisfied" and isinstance(
+            payload, Mapping,
+        ) and payload.get("condition_wait_id") == wait_id:
+            return instant(payload.get(CLOCK))
+    return None

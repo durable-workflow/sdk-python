@@ -6,6 +6,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.63.0]
+
+**`ctx.now()` is the workflow's current time.** Until now it was the time the run started, for
+as long as the run lasted. A workflow that compared it with a deadline never saw the time pass.
+
+- **Who is affected:** workflows that call `ctx.now()`. Since 2.62.0 the worker warns about them
+  when it starts.
+- **What changes:** `ctx.now()` is the time the last step ended, on the first run and on every
+  replay. `ctx.replay_now()` gives the same. `ctx.start_time` is still the start of the run.
+- **Runs that are open during the upgrade** continue without a repair. If such a run has already
+  taken a different path because of the old time, it keeps the old time until it ends. If it
+  only passed the time to an activity, the worker can warn once about a changed argument; the
+  recorded result stays valid.
+- **What to do:** upgrade all workers of a task queue together. An older worker can't go on with
+  a run that took a new path because of the time.
+
+### Changed
+
+- The time is available after every step. `ctx.replay_now()` no longer raises
+  `ReplayClockUnavailable`, for example inside a cancellation scope, after a side effect or
+  after a group of activities. The exception is gone: remove it from imports.
+- After a side effect or a local activity, the time stays as it was.
+- The cleanup time left in `WorkflowCancelled.context.remaining()` follows the same clock.
+- An activity called with the wrong number of arguments fails for good, and the failure names the
+  activity and the number of arguments. It was retried like any other error before.
+
+### Fixed
+
+- `ActivityRetryPolicy(max_attempts=...)` works with any number of attempts. From 45 attempts
+  without `maximum_interval_seconds`, or 1,002 with it, the Server refused the activity with
+  `invalid_activity_retry_policy`, and the run stood still. Such a run goes on after the upgrade.
+  Without `maximum_interval_seconds`, the wait between two attempts now grows up to a year.
+
 ## [2.62.2]
 
 **In `ctx.select()`, a signal made a condition win although it was false.** A workflow could

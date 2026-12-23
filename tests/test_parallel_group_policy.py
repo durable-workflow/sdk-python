@@ -30,7 +30,7 @@ from durable_workflow.workflow import (
     replay,
     validate_update,
 )
-from tests.business_clock_workflows import ParallelFailureBusinessClockWorkflow, clock_text
+from tests.business_clock_workflows import clock_text
 from tests.test_parallel_completion_order_replay import ParallelCompletionOrderMixed, _terminal_event
 
 FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/legacy-parallel-failure-remains-pending.json"
@@ -109,12 +109,6 @@ def test_explicit_propagate_raises_while_the_other_member_is_open() -> None:
 def test_enabling_draft_support_does_not_change_absent_policy_history() -> None:
     history = json.loads(FIXTURE.read_text())["history"]
     assert draft_replay(history).commands == replay(ParallelFailurePolicyWorkflow, history, []).commands
-
-
-def test_enabling_draft_support_keeps_the_legacy_failure_clock_gap() -> None:
-    fixture = json.loads(FIXTURE.with_name("business-clock-parallel-failure-selection-gap.json").read_text())
-    outcome = draft_replay(fixture["history"], ParallelFailureBusinessClockWorkflow)
-    assert outcome.commands[0].result == fixture["expected"]["command_sequence"][0]["result"]
 
 
 def test_capable_workers_keep_plain_lists_legacy_and_explicit_groups_default_to_propagate() -> None:
@@ -321,7 +315,6 @@ def test_draft_consumer_does_not_resolve_a_group_from_run_close_settlement() -> 
     state = _replay_state(ParallelFailurePolicyWorkflow, iter(history), [], parallel_group_policies=("propagate",))
     assert state.instance.caught is None
     assert not any(isinstance(command, CompleteWorkflow) for command in state.outcome.commands)
-    assert state.context._business_clock.snapshot() is None
     state.outcome.close()
 
 

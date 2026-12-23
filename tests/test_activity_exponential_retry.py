@@ -16,13 +16,13 @@ def test_generated_default_cap_is_finite_without_changing_total_attempts():
     assert policy.maximum_interval_seconds == 60
     assert policy.to_dict() == {
         "max_attempts": 9,
-        "backoff_seconds": [1, 2, 4, 8, 16, 32, 60, 60],
+        "backoff_seconds": [1, 2, 4, 8, 16, 32, 60],
         "non_retryable_error_types": [],
     }
 
 
 @pytest.mark.parametrize("maximum,expected", [
-    (4, [1, 2, 4, 4]), (2.5, [1, 2, 3, 3]), (0, [0, 0, 0, 0]),
+    (4, [1, 2, 4]), (2.5, [1, 2, 3]), (0, [0]),
 ])
 def test_explicit_cap_retains_whole_second_command_resolution(maximum, expected):
     policy = ActivityRetryPolicy.exponential(max_attempts=5, maximum_interval_seconds=maximum)
@@ -68,6 +68,16 @@ def test_one_total_attempt_has_no_retry_and_error_types_are_copied():
     }
 
 
+@pytest.mark.parametrize("policy", [
+    ActivityRetryPolicy(max_attempts=50), ActivityRetryPolicy(max_attempts=5000, backoff_coefficient=1),
+    ActivityRetryPolicy(max_attempts=5000, backoff_coefficient=1.0001),
+    ActivityRetryPolicy.exponential(max_attempts=5000),
+])
+def test_the_server_can_take_the_waits_of_any_number_of_attempts(policy: ActivityRetryPolicy) -> None:
+    waits = policy.to_dict()["backoff_seconds"]
+    assert len(waits) <= 1000 and max(waits) <= 365 * 24 * 3600
+
+
 def test_legacy_constructor_and_explicit_lists_keep_their_original_schedules():
     assert ActivityRetryPolicy(max_attempts=20).to_dict()["backoff_seconds"] == [2 ** power for power in range(19)]
     explicit_none = ActivityRetryPolicy(max_attempts=20, maximum_interval_seconds=None).to_dict()
@@ -84,7 +94,7 @@ def test_new_authoring_caps_the_published_long_schedule_without_rewriting_it():
     legacy = json.loads(LEGACY["samples"][0]["command_json"])["retry_policy"]["backoff_seconds"]
     current = ActivityRetryPolicy.exponential(max_attempts=20).to_dict()["backoff_seconds"]
     assert legacy[-1] == 262144
-    assert current == [*legacy[:6], *([60] * 13)]
+    assert current == [*legacy[:6], 60]
 
 
 @workflow.defn(name="tests.retry.legacy-remote")

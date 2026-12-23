@@ -47,7 +47,7 @@ from typing import Any
 
 from . import _clock_warning, serializer
 from ._cancellation_scope import CAPABILITY_V1_ABANDON
-from ._failure_reporting import classify_activity_failure
+from ._failure_reporting import classify_activity_failure, require_matching_arguments
 from ._parallel_group_policy import POLICIES
 from ._test_run import Input, RunHistory
 from ._typed_values import to_payload_value
@@ -141,9 +141,8 @@ class WorkflowEnvironment:
         mock attempts. A larger scheduled budget fails loudly at this cap;
         it is not reported to workflow code as exhausted durable retries.
     :param start_time: when the run starts, with a time zone. The default is
-        now. ``ctx.now()`` returns this time, and ``ctx.replay_now()`` moves on
-        from it when a timer fires. As on a worker, it does not move on when a
-        signal ends a ``ctx.wait_condition()``.
+        now. ``ctx.now()`` moves on from it when a timer fires. It does not move
+        on when a signal ends a ``ctx.wait_condition()``.
     """
 
     def __init__(
@@ -402,7 +401,6 @@ class WorkflowEnvironment:
                 self._drain_inputs_into(run)
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
-                    replay_clock_entry=run.replay_clock(),
                     parallel_group_policies=POLICIES,
                     allow_cancellation_scope_authoring=True,
                     allow_cancellation_scope_delivery=True,
@@ -565,7 +563,7 @@ class WorkflowEnvironment:
         for attempt in range(1, min(max_attempts, self._mock_attempt_limit) + 1):
             record.attempt_count = attempt
             try:
-                result, error = _invoke_mock(fn, arguments)
+                result, error = _invoke_mock(kind, name, fn, arguments)
             except BaseException:
                 record.status = "interrupted"
                 raise
@@ -589,8 +587,10 @@ def _canned_mock(result: Any) -> Callable[..., Any]:
     return lambda *args: result
 
 
-def _invoke_mock(fn: Callable[..., Any], arguments: list[Any]) -> tuple[Any, Exception | None]:
+def _invoke_mock(kind: str, name: str, fn: Callable[..., Any], arguments: list[Any]) -> tuple[Any, Exception | None]:
     try:
+        if kind == "activity":
+            require_matching_arguments(name, fn, arguments)
         result = fn(*arguments)
     except Exception as error:
         return None, error
@@ -776,9 +776,8 @@ def replay_history(
     real production traffic: dump the history from ``Client.get_history``,
     save the JSON, and replay it on every PR.
 
-    A workflow that reads ``ctx.replay_now()`` at entry needs the workflow
-    task's ``replay_clock`` object as ``replay_clock_entry``; history alone
-    does not carry that instant.
+    ``replay_clock_entry`` is the workflow task's ``replay_clock`` object. Only
+    the history of a run that 2.62 or an earlier release began can need it.
     """
     return replay(
         workflow_cls,
