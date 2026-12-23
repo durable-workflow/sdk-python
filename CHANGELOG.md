@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `durable-workflow-history-bundle-verify`, `verify_bundle` and `verify_bundle_json` accept the
+  history files that Server 3.76.0 exports. They reported `integrity.checksum_mismatch` for every
+  file with an empty map, although nobody had changed it. Verify such a file again; it needs no
+  new export. The files of Server 3.77.0, which writes an empty memo as `{}`, verify too.
+
 ## [2.63.0]
 
 **`ctx.now()` is the workflow's current time.** Until now it was the time the run started, for
