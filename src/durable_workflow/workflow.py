@@ -43,6 +43,7 @@ from . import (
     _condition_input_order,
     _condition_reading,
     _condition_resolution_clock,
+    _signal_view,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -4552,16 +4553,7 @@ def _validated_replay_payload_codec(
 
 def _history_event_time(event: Mapping[str, Any]) -> datetime | None:
     """The recorded time of a history event, or None if it has none."""
-    value = event.get("timestamp")
-    if value is None:
-        value = event.get("recorded_at")
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+    return _signal_view.event_time(event)
 
 
 def _typed_activity_result(command: Any, value: Any) -> Any:
@@ -6816,6 +6808,7 @@ def _assert_cancellation_scope_replay_supported(
 
 
 @replay_clock.isolated
+@_signal_view.choose_view
 @_condition_reading.choose_delivery
 @_condition_reading.choose_reading
 def _replay_state(
@@ -6856,6 +6849,7 @@ def _replay_state(
     history_budget_task: Mapping[str, Any] | None = None,
     condition_reading: _condition_reading.ConditionReading | None = None,
     passed_local_activity: bool = False,
+    signals_by_lease: bool = True,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> _ReplayState:
     if argument_check is not None:
@@ -7863,6 +7857,9 @@ def _replay_state(
             else None
         )
 
+    def _seen_by_opening_task(receiver_index: int, opened: Mapping[str, Any]) -> bool:
+        return signals_by_lease and _signal_view.seen_by_opening_task(events[receiver_index], opened)
+
     def _receiver_condition_wait_bindings() -> dict[int, str | None]:
         bindings: dict[int, str | None] = {}
         active_ordered_waits: dict[str, None] = {}
@@ -7887,7 +7884,8 @@ def _replay_state(
 
                 if current_wait_id is None:
                     for receiver_index in prefix_receivers:
-                        bindings[receiver_index] = wait_id if prefix_can_bind_to_first_wait else None
+                        late = prefix_can_bind_to_first_wait and not _seen_by_opening_task(receiver_index, payload)
+                        bindings[receiver_index] = wait_id if late else None
                 else:
                     # When multiple signals arrive while the task woken by the
                     # first signal is still leased, the server records those
@@ -7897,7 +7895,8 @@ def _replay_state(
                     # the wait that was open when the signal was accepted.
                     for receiver_index in receivers_since_wait[1:]:
                         if receiver_index is not None:
-                            bindings[receiver_index] = wait_id
+                            seen = _seen_by_opening_task(receiver_index, payload)
+                            bindings[receiver_index] = current_wait_id if seen else wait_id
 
                 prefix_receivers = []
                 prefix_can_bind_to_first_wait = True
