@@ -140,6 +140,47 @@ async def test_a_heartbeat_finds_it_too(runtime: Runtime, roles: dict[str, Any])
         assert await worker._send_heartbeat() == {"acknowledged": True}
 
 
+async def test_it_waits_longer_each_time(runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture) -> None:
+    waits: list[float] = []
+
+    async def wait_for(waited: Any, timeout: float) -> None:
+        waited.close()
+        waits.append(timeout)
+        raise asyncio.TimeoutError
+
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        await worker._register()
+        forgotten = ServerError(409, {"reason": "worker_not_registered"})
+        monkeypatch.setattr("durable_workflow.worker.asyncio.wait_for", wait_for)
+        for _ in range(9):
+            assert await worker._registered_again(forgotten, time.perf_counter())
+        # A refusal of a request from before the registration changes nothing.
+        assert await worker._registered_again(forgotten, 0.0)
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60]
+    assert runtime.registrations == 10
+    assert caplog.text.count("registers again") == 9
+
+
+async def test_only_an_unknown_registration_counts(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        for reason in ("stale_worker_registration", "worker_registration_superseded", "unsupported_protocol_version"):
+            assert not await worker._registered_again(ServerError(409, {"reason": reason}), time.perf_counter())
+    assert runtime.registrations == 0
+
+
+async def test_the_cached_runs_are_thrown_away(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client, sticky_cache_capacity=10)
+        await worker._register()
+        worker._sticky_cache._entries["run"] = object()
+        forgotten = ServerError(409, {"reason": "worker_not_registered"})
+        assert await worker._registered_again(forgotten, time.perf_counter())
+        assert not worker._sticky_cache._entries
+
+
 async def test_a_refused_registration_ends_the_worker(runtime: Runtime, caplog: pytest.LogCaptureFixture) -> None:
     async with runtime.client() as client:
         running = asyncio.ensure_future(make_worker(client).run())
@@ -149,3 +190,9 @@ async def test_a_refused_registration_ends_the_worker(runtime: Runtime, caplog: 
         with pytest.raises(ServerError):
             await asyncio.wait_for(running, 20)
     assert caplog.text.count("the Server refused to register it again") == 1
+
+
+def test_an_error_text_leaves_the_capability_list_out() -> None:
+    error = ServerError(404, {"reason": "task_not_found", "server_capabilities": {"a_long_list": True}})
+    assert str(error) == "server returned 404: {'reason': 'task_not_found'}"
+    assert error.body == {"reason": "task_not_found", "server_capabilities": {"a_long_list": True}}

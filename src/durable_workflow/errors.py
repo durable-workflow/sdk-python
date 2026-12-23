@@ -358,11 +358,15 @@ class ServerError(DurableWorkflowError):
     """A server response was an error that does not map to a typed subclass.
 
     The HTTP status is on :attr:`status`, and the parsed JSON body is on
-    :attr:`body` when the server returned one.
+    :attr:`body` when the server returned one. The text leaves out the
+    ``server_capabilities`` that the Server adds to every worker answer.
     """
 
     def __init__(self, status: int, body: object) -> None:
-        super().__init__(f"server returned {status}: {body!r}")
+        said = body
+        if isinstance(body, dict):
+            said = {name: value for name, value in body.items() if name != "server_capabilities"}
+        super().__init__(f"server returned {status}: {said!r}")
         self.status = status
         self.body = body
 

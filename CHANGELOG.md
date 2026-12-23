@@ -4,7 +4,18 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.61.0]
+
+**A worker registers again when the Server no longer knows it.**
+
+- **Who is affected:** every release, if the Server starts with an empty database while a
+  worker runs, for example after `docker compose down -v`, or if a computer sleeps for more
+  than a day.
+- **How to recognize it:** the worker runs, but takes no tasks. It logs
+  `worker heartbeat failed: server returned 404` with `worker_not_registered` every minute.
+- **What to do:** restart the worker, and upgrade it. From this release on it registers
+  again by itself and logs one line. An activity that runs at that moment finishes
+  ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
 
 **`WorkflowEnvironment` runs every kind of workflow step.** Until now it stopped with
 `unsupported command` or waited until the iteration limit for steps that our own guides
@@ -35,11 +46,8 @@ recommend ([#694](https://github.com/durable-workflow/sdk-python/issues/694)).
 
 ### Fixed
 
-- A worker registers again when the Server no longer knows it. Before, it stayed without
-  work until somebody restarted it, and logged a long `worker heartbeat failed:` line every
-  minute. That happens when the Server starts with an empty database, for example after
-  `docker compose down -v`, and when a computer sleeps for more than a day
-  ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+- The text of a `ServerError` no longer contains the Server's whole capability list, which
+  made log lines of about 20 KB. `error.body` still has it.
 - An `ActivityFailure` that a mock raises keeps its type, and `non_retryable=True` stops
   the retries. It arrived as the type `ActivityFailure` and was tried again.
 

@@ -528,8 +528,10 @@ _COMPLETION_ONLY_COMMANDS = frozenset({
     "record_local_activity", "open_condition_wait", "open_signal_wait", "complete_workflow", "fail_workflow",
     "continue_as_new", "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
 })
-# The shortest time between two registrations of a worker that the Server doesn't know.
-_REGISTER_AGAIN_EVERY_SECONDS = 5.0
+# If the Server forgets a worker again this soon after it registered, the worker waits
+# before it registers once more: 1 s, then twice as long each time, up to the maximum.
+_REGISTER_AGAIN_MEMORY_SECONDS = 180.0
+_REGISTER_AGAIN_MAX_SECONDS = 60.0
 _TRANSIENT_UNAVAILABLE_REASONS = ("storage_unavailable", "backend_unavailable")
 
 
@@ -686,6 +688,10 @@ def _committed_own_activity_completion(error: BaseException, task_id: str, attem
             and body.get("outcome") == "completed" and body.get("task_id") == task_id
             and body.get("activity_attempt_id") == attempt_id and body.get("lease_owner") == worker_id
             and all(body.get(key) == "completed" for key in ("activity_status", "attempt_status", "task_status")))
+
+
+def _registration_unknown(error: BaseException) -> bool:
+    return isinstance(error, ServerError) and error.reason() == "worker_not_registered"
 
 
 def _closed_activity_attempt(error: BaseException, attempt_id: str) -> bool:
@@ -1945,6 +1951,9 @@ class Worker:
         self._refused_token_seen = asyncio.Event()
         self._register_again_lock = asyncio.Lock()
         self._registered_again_at: float | None = None
+        self._register_again_waits = 0
+        self._registration_refused = False
+        self._said_started = False
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
         self._staged_turns_registered = False
@@ -6332,7 +6341,7 @@ class Worker:
                     await asyncio.sleep(delay)
                     continue
                 self._record_poll_metrics("workflow", "error", time.perf_counter() - poll_start)
-                if await self._registered_again(e):
+                if await self._registered_again(e, poll_start):
                     failures.reset()
                     continue
                 await self._sleep_before_retry(
@@ -6470,7 +6479,7 @@ class Worker:
                     await asyncio.sleep(delay)
                     continue
                 self._record_poll_metrics("activity", "error", time.perf_counter() - poll_start)
-                if await self._registered_again(e):
+                if await self._registered_again(e, poll_start):
                     failures.reset()
                     continue
                 await self._sleep_before_retry(
@@ -6580,6 +6589,10 @@ class Worker:
                     await asyncio.sleep(delay)
                     continue
                 self._record_poll_metrics("query", "error", time.perf_counter() - poll_start)
+                if _registration_unknown(e):
+                    # The workflow poll or the heartbeat registers the worker again.
+                    await self._sleep_before_retry(1.0)
+                    continue
                 await self._sleep_before_retry(
                     failures.retry_delay(e, "query", minimum_delay=_retry_after_delay(e)),
                 )
@@ -7074,34 +7087,43 @@ class Worker:
                 if self._stop.is_set():
                     raise
 
-    async def _registered_again(self, error: Exception) -> bool:
+    async def _registered_again(self, error: Exception, asked_at: float) -> bool:
         """Whether this worker is registered again, if `error` says that the Server doesn't know it.
 
         That happens when the Server starts with another database, or deletes a registration
         without heartbeats, for example of a computer that slept for a day. No other process
         holds the worker ID then. A Server that refuses the new registration ends the worker,
-        as it does at the start.
+        as it does at the start. `asked_at` is the refused request's `time.perf_counter()`.
         """
-        if not isinstance(error, ServerError) or error.reason() != "worker_not_registered" or self._stop.is_set():
+        if not _registration_unknown(error):
             return False
         async with self._register_again_lock:
             last = self._registered_again_at
-            if last is not None and time.monotonic() - last < _REGISTER_AGAIN_EVERY_SECONDS:
-                # Another poll has just done it. Its refusal can be older than that.
+            if last is not None and asked_at <= last:
+                return True  # Another request of this worker has done it since.
+            again = last is not None and time.perf_counter() - last < _REGISTER_AGAIN_MEMORY_SECONDS
+            self._register_again_waits = self._register_again_waits + 1 if again else 0
+            delay = min(_REGISTER_AGAIN_MAX_SECONDS, 2.0 ** (self._register_again_waits - 1)) if again else 0.0
+            if self._stop.is_set() or self._registration_refused:
                 return False
-            if self._stop.is_set():
-                return False
-            log.warning("the Server no longer knows worker %s; the worker registers again", self.worker_id)
-            self._registered_again_at = time.monotonic()
+            log.warning("the Server no longer knows worker %s; the worker registers again%s",
+                        self.worker_id, f" in {delay:.0f} s" if delay else "")
+            if delay:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    return False
+            # The Server can have an empty database, and then none of the runs.
+            self._sticky_cache.clear()
             try:
                 await self._register_through_transients()
             except Exception as refusal:
                 if self._stop.is_set():
                     return False
+                self._registration_refused = True
                 log.error("worker %s stopping: the Server refused to register it again: %s",
                           self.worker_id, _poll_error_summary(refusal))
                 raise
-            self._registered_again_at = time.monotonic()
+            self._registered_again_at = time.perf_counter()
         return True
 
     async def _register_for_run(self) -> None:
@@ -7125,6 +7147,9 @@ class Worker:
 
     def _say_started(self) -> None:
         """Tell the person who starts this worker that it runs, and for what."""
+        if self._said_started:
+            return
+        self._said_started = True
         message = (
             f"worker {self.worker_id} started and waits for tasks: task queue {self.task_queue}, "
             f"workflows {sorted(self.workflows)}, activities {sorted(self.activities)}"
@@ -7180,6 +7205,7 @@ class Worker:
     async def _send_heartbeat(self) -> Any:
         """Send one heartbeat; return its acknowledgement, or ``None`` after a logged failure."""
         self._status.request_started("heartbeat")
+        asked_at = time.perf_counter()
         try:
             ack = await self.client.heartbeat_worker(
                 worker_id=self.worker_id,
@@ -7196,7 +7222,7 @@ class Worker:
                 self._status.request_failed("heartbeat", e)
             if _is_storage_admission_error(e) and not self._stop.is_set():
                 raise
-            if await self._registered_again(e):
+            if await self._registered_again(e, asked_at):
                 return None
             log.log(logging.ERROR if _auth_refusal(e) else logging.WARNING,
                     "worker heartbeat failed: %s", _poll_error_summary(e))
