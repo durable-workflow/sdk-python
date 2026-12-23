@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -11,7 +12,8 @@ import pytest
 
 from durable_workflow import Client, _waiting
 from durable_workflow.client import WorkflowExecution, WorkflowHandle
-from durable_workflow.errors import ServerError, Unauthorized, WorkflowNotFound
+from durable_workflow.errors import RuntimeDiscoveryUnavailable, ServerError, Unauthorized, WorkflowNotFound
+from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
 from tests.test_poll_failure_backoff import RecoveredWorkflow
 from tests.test_worker import mock_client  # noqa: F401  (shared fixture)
@@ -91,3 +93,13 @@ async def test_run_until_outlasts_the_outage(mock_client: AsyncMock) -> None:  #
     mock_client.describe_workflow.side_effect = [_run("running"), refused, refused, _run("running"), _run("completed")]
     worker = Worker(mock_client, task_queue="q1", workflows=[RecoveredWorkflow])
     assert (await worker.run_until(workflow_id="order", timeout=20)).status == "completed"
+
+
+async def test_an_unreachable_server_shows_no_frames_of_the_http_client() -> None:
+    async with Client("http://127.0.0.1:1", token="t", retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        with pytest.raises(RuntimeDiscoveryUnavailable, match="is it running there") as raised:
+            await client.start_workflow(workflow_type="x", workflow_id="x", task_queue="x", input=[])
+    assert isinstance(raised.value.__cause__, httpx.ConnectError)
+    text = "".join(traceback.format_exception(raised.value))
+    assert "httpx.ConnectError" in text
+    assert "/httpx/" not in text and "/httpcore/" not in text

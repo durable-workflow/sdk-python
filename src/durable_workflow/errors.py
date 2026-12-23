@@ -814,6 +814,21 @@ class Unauthorized(DurableWorkflowError):
         super().__init__(message)
 
 
+def without_frames(error: BaseException) -> BaseException:
+    """``error`` and its causes without their tracebacks, so Python prints one line for each.
+
+    For errors whose text already says what is wrong. The frames would all be
+    inside the HTTP client.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+    return error
+
+
 def connection_problem(error: BaseException, base_url: object) -> str | None:
     """What to do about a Server that can't be reached or refuses the token.
 

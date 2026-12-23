@@ -116,6 +116,7 @@ from .errors import (
     _raise_for_status,
     _raise_for_update_outcome_read,
     connection_problem,
+    without_frames,
 )
 from .external_storage import (
     RUNTIME_EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,
@@ -2823,6 +2824,7 @@ class Client:
                 except DurableWorkflowError as typed:
                     if retry_after is not None:
                         typed.retry_after = retry_after
+                    without_frames(exc)
                     raise
                 raise  # unreachable, but keeps type checker happy
 
@@ -3827,7 +3829,7 @@ class Client:
                         "Server availability before retrying."
                     ),
                     cause=error,
-                ) from error
+                ) from (without_frames(error) if problem else error)
 
     async def _require_query_support(self) -> None:
         info = await self._runtime_discovery(
