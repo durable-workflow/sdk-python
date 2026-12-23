@@ -2,10 +2,10 @@
 
 There are two ways to stop a run:
 
-- `handle.cancel()` and `handle.terminate()` end it at once. The workflow can't clean up.
-- `handle.request_cancellation()` asks the workflow to stop and lets it clean up.
+- `handle.cancel()` asks the workflow to stop and lets it clean up.
+- `handle.terminate()` ends it at once. The workflow can't clean up.
 
-After the second one, the step that the workflow waits for raises `WorkflowCancelled`:
+After `cancel()`, the step that the workflow waits for raises `WorkflowCancelled`:
 
 ```python
 from durable_workflow import workflow
@@ -29,6 +29,10 @@ shield, a step in the cleanup is cancelled too. `WorkflowCancelled` isn't an `Ex
 so `except Exception` doesn't swallow it by accident.
 
 A local activity runs to its end first, and the next step raises the error.
+
+The cleanup may take ten minutes. `handle.cancel(cleanup_timeout_seconds=60)` sets another
+time, up to an hour. When it is over, the Server closes the run: its status is `cancelled` and
+its `closed_reason` is `cleanup_timed_out`. A run that no worker has picked up closes at once.
 
 ## Clean up before a deadline
 

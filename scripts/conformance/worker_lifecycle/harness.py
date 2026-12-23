@@ -742,7 +742,8 @@ async def cancellation_latency(life: Lifecycle) -> dict[str, Any]:
     watcher = asyncio.create_task(watch())
     handle = life.client.get_workflow_handle(run["workflow_id"], run_id=run["run_id"])
     try:
-        request = await handle.request_cancellation(cleanup_timeout_seconds=60)
+        cancel = getattr(handle, "request_cancellation", None) or handle.cancel  # the name up to 2.63
+        request = await cancel(cleanup_timeout_seconds=60)
         accepted_at = now()
         request_id = request["cancellation_request"]["request_id"]
         delivered_at, delivery = await until("the driver's canonical cancellation reply", lambda: next((

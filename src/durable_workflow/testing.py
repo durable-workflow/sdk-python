@@ -316,7 +316,7 @@ class WorkflowEnvironment:
     def cancel(
         self, reason: str | None = None, *, run: int | None = None, after: float = 0, cleanup_timeout: float = 600,
     ) -> None:
-        """Request the run's cancellation, as ``Client.request_workflow_cancellation`` does.
+        """Request the run's cancellation, as ``Client.cancel_workflow`` does.
 
         The step that the workflow waits for raises
         :class:`~durable_workflow.errors.WorkflowCancelled`, the workflow can

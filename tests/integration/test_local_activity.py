@@ -11,7 +11,7 @@ import pytest
 
 from durable_workflow import Client, Worker, activity, workflow
 from durable_workflow.client import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST
-from durable_workflow.errors import NonRetryableError, ServerError, WorkflowCancelled, WorkflowFailed
+from durable_workflow.errors import NonRetryableError, ServerError, WorkflowFailed, WorkflowTerminated
 from durable_workflow.workflow import replay
 
 from .manual_worker import poll_workflow_task
@@ -743,17 +743,17 @@ async def test_cancelled_run_fences_in_flight_local_activity(
             execution = asyncio.create_task(worker._run_workflow_task(task))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=10.0)
-                await handle.cancel(reason="cancel during local activity")
+                await handle.terminate(reason="terminate during local activity")
             finally:
                 release.set()
             assert await asyncio.wait_for(execution, timeout=10.0) is None
-            with pytest.raises(WorkflowCancelled):
+            with pytest.raises(WorkflowTerminated):
                 await handle.result(timeout=10.0)
 
             history = await handle.get_history()
             events = history.get("events", history.get("history_events", []))
             event_types = [event["event_type"] for event in events]
-            assert event_types.count("WorkflowCancelled") == 1
+            assert event_types.count("WorkflowTerminated") == 1
             assert event_types.count("ActivityCompleted") == 0
         finally:
             await client.deregister_worker_registration(worker.worker_id)

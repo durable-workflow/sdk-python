@@ -1070,7 +1070,10 @@ class TestWebhookBridgeAdapters:
 class TestCancelWorkflow:
     @pytest.mark.asyncio
     async def test_cancel(self, client: Client) -> None:
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled", "workflow_id": "wf-1", "run_id": "run-1",
+            "cancellation_request": None,
+        })
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
             await client.cancel_workflow("wf-1", reason="test")
             call_args = mock.call_args
@@ -1084,7 +1087,11 @@ class TestCancelWorkflow:
         fixture = json.loads(fixture_path.read_text())
         sdk = fixture["sdk_python"]
 
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled",
+            "workflow_id": "wf-polyglot-231", "run_id": "run-1",
+            "cancellation_request": None,
+        })
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
             await client.cancel_workflow(**sdk["args"])
 

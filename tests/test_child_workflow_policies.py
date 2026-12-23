@@ -93,7 +93,7 @@ def test_policy_enum_types_are_not_interchangeable() -> None:
 
 
 def test_existing_positional_constructor_and_omitted_wire_fields_are_preserved() -> None:
-    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancel", None, 60, 30)
+    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancellation", None, 60, 30)
     assert child.execution_timeout_seconds == 60
     assert child.run_timeout_seconds == 30
     assert child.cancellation_policy is None
@@ -119,6 +119,23 @@ def test_a_changed_policy_leaves_the_recorded_child_open(mode: str, field: str, 
     for current in (policies, {**policies, field: "abandon"}, {}):
         outcome = replay(workflow(mode, current), history, [], run_id="run-1")
         assert outcome.commands == ([CompleteWorkflow("request-1")] if delivered else [])
+
+
+def test_a_child_recorded_with_request_cancel_goes_on() -> None:
+    # Up to 2.63, this policy closed the child without cleanup.
+    history = scheduled(replay(workflow("sequential", options()), [], []).commands)
+    history[0]["payload"]["parent_close_policy"] = "request_cancel"
+    history += [
+        {"event_type": "ChildRunStarted", "payload": {
+            "sequence": 1, "child_workflow_type": "child", "parent_close_policy": "request_cancel",
+        }},
+        {"event_type": "ChildRunCompleted", "payload": {"sequence": 1, "result": serializer.envelope("done")}},
+    ]
+    author = workflow("sequential", {**options(), "parent_close_policy": "request_cancellation"})
+    assert replay(author, history[:-1], []).commands == []
+    assert replay(author, history, []).commands == [CompleteWorkflow("done")]
+    with pytest.raises(ValueError, match="parent_close_policy"):
+        StartChildWorkflow("child", parent_close_policy="request_cancel")
 
 
 @pytest.mark.parametrize("event", [
@@ -181,7 +198,7 @@ def test_a_changed_policy_of_a_loser_leaves_the_recorded_child_open() -> None:
 
 
 @pytest.mark.parametrize("parent", [
-    ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCEL, ParentClosePolicy.TERMINATE,
+    ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCELLATION, ParentClosePolicy.TERMINATE,
 ])
 async def test_a_worker_sends_the_parent_close_policy(
     parent: ParentClosePolicy,

@@ -194,7 +194,7 @@ async def run_case(server_url: str, server_token: str, case: str) -> tuple[Any, 
                 release.set()
             elif case == "run":
                 await until(handle, "ConditionWaitOpened")
-                await handle.request_cancellation(reason="stop the run", cleanup_timeout_seconds=120)
+                await handle.cancel(reason="stop the run", cleanup_timeout_seconds=120)
             if case in {"direct", "handle", "timer", "nested"}:
                 # A late signal: sent after the fence, it stays buffered for
                 # the next wait.

@@ -227,7 +227,7 @@ async def test_a_scope_still_cancels_a_race_after_a_refusal(
 ) -> None:
     async def act(run: Run) -> None:
         await run.signal("approve", False)
-        await run.handle.request_cancellation(cleanup_timeout_seconds=30)
+        await run.handle.cancel(cleanup_timeout_seconds=30)
         await until(run.handle, "WorkflowCancelled")
 
     _, history = await finished(server_url, server_token, "scope", 600, act)

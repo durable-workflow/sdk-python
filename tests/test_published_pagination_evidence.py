@@ -125,8 +125,12 @@ async def test_complete_fixture_uses_timestamp_sequence_public_shape_without_wor
             runs[item["workflow_id"]] = item
             return httpx.Response(202, json=item)
         if request.method == "POST" and path.endswith("/cancel"):
-            runs[path.split("/")[3]]["status"] = "cancelled"
-            return httpx.Response(200, json={})
+            run = runs[path.split("/")[3]]
+            run["status"] = "cancelled"
+            return httpx.Response(200, json={
+                "accepted": True, "duplicate": False, "outcome": "cancelled", "cancellation_request": None,
+                "workflow_id": run["workflow_id"], "run_id": run["run_id"],
+            })
         size = int(request.url.params["page_size"])
         token = request.url.params.get("next_page_token")
         start = 0 if token is None else {"opaque+/=1": 1, "opaque+/=2": 2, "opaque+/=4": 4}[token]

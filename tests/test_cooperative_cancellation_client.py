@@ -18,6 +18,7 @@ from durable_workflow.retry_policy import TransportRetryPolicy
 def request_response(*, duplicate: bool = False, run_id: str = "run-1") -> dict[str, Any]:
     return {
         "accepted": True, "duplicate": duplicate, "workflow_id": "wf/1", "run_id": run_id,
+        "outcome": "cancellation_requested", "run_status": "running",
         "cancellation_request": {
             "request_id": "original-request", "requested_at": "2026-09-30T12:00:00Z",
             "cleanup_deadline_at": "2026-09-30T12:10:00Z", "history_refresh_page_token": "opaque-first-page",
@@ -72,11 +73,11 @@ async def client() -> AsyncIterator[Client]:
 async def test_request_uses_control_credential_and_exact_run_route(client: Client, run_id: str | None) -> None:
     expected = request_response(run_id=run_id or "run-1")
     with patch.object(client._http, "request", new_callable=AsyncMock, return_value=response(expected, 202)) as send:
-        result = await client.request_workflow_cancellation(
+        result = await client.cancel_workflow(
             "wf/1", run_id=run_id, reason="stop", cleanup_timeout_seconds=30,
         )
     suffix = "/runs/run%2F1" if run_id is not None else ""
-    assert send.call_args.args[:2] == ("POST", f"/api/workflows/wf%2F1{suffix}/request-cancellation")
+    assert send.call_args.args[:2] == ("POST", f"/api/workflows/wf%2F1{suffix}/cancel")
     assert send.call_args.kwargs["headers"]["Authorization"] == "Bearer control-token"
     assert send.call_args.kwargs["headers"]["X-Namespace"] == "ns1"
     assert send.call_args.kwargs["headers"]["X-Durable-Workflow-Control-Plane-Version"] == "2"
@@ -90,8 +91,8 @@ async def test_duplicate_returns_original_server_identity_and_deadline(client: C
     duplicate = request_response(duplicate=True)
     with patch.object(client._http, "request", new_callable=AsyncMock,
                       side_effect=[response(first, 202), response(duplicate)]) as send:
-        accepted = await client.request_workflow_cancellation("wf/1")
-        repeated = await client.request_workflow_cancellation("wf/1", cleanup_timeout_seconds=3600)
+        accepted = await client.cancel_workflow("wf/1")
+        repeated = await client.cancel_workflow("wf/1", cleanup_timeout_seconds=3600)
     assert accepted["cancellation_request"] == repeated["cancellation_request"]
     assert repeated["duplicate"] is True
     assert send.await_args_list[0].kwargs["json"] == {}
@@ -100,9 +101,9 @@ async def test_duplicate_returns_original_server_identity_and_deadline(client: C
 
 @pytest.mark.asyncio
 async def test_run_bound_handle_preserves_selection(client: Client) -> None:
-    with patch.object(client, "request_workflow_cancellation", new_callable=AsyncMock,
+    with patch.object(client, "cancel_workflow", new_callable=AsyncMock,
                       return_value=request_response()) as send:
-        result = await WorkflowHandle(client, "wf/1", "run-1").request_cancellation(
+        result = await WorkflowHandle(client, "wf/1", "run-1").cancel(
             reason="stop", cleanup_timeout_seconds=20,
         )
     send.assert_awaited_once_with("wf/1", run_id="run-1", reason="stop", cleanup_timeout_seconds=20)
@@ -113,14 +114,21 @@ async def test_run_bound_handle_preserves_selection(client: Client) -> None:
 @pytest.mark.parametrize("timeout", [True, 0, -1, 3601, 1.5])
 async def test_invalid_cleanup_timeout_is_rejected_before_io(client: Client, timeout: Any) -> None:
     with patch.object(client._http, "request", new_callable=AsyncMock) as send, pytest.raises(ValueError):
-        await client.request_workflow_cancellation("wf/1", cleanup_timeout_seconds=timeout)
+        await client.cancel_workflow("wf/1", cleanup_timeout_seconds=timeout)
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_no_worker_picked_up_closes_at_once(client: Client) -> None:
+    closed = {**request_response(), "outcome": "cancelled", "run_status": "cancelled", "cancellation_request": None}
+    with patch.object(client._http, "request", new_callable=AsyncMock, return_value=response(closed)):
+        assert await client.get_workflow_handle("wf/1", run_id="run-1").cancel() == closed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", [
     {"workflow_id": "other"}, {"run_id": "other"}, {"accepted": 1}, {"duplicate": None},
-    {"cancellation_request": None},
+    {"cancellation_request": None}, {"outcome": "cancelled"},
     {"cancellation_request": {"request_id": "original-request"}},
     {"cancellation_request": {
         **request_response()["cancellation_request"], "cleanup_deadline_at": "2026-09-30T11:00:00Z",
@@ -132,8 +140,8 @@ async def test_malformed_or_mismatched_request_ack_is_rejected(client: Client, c
                      return_value=response({**request_response(), **change}, 202)),
         pytest.raises(ServerError) as error,
     ):
-        await client.request_workflow_cancellation("wf/1", run_id="run-1")
-    assert error.value.reason() == "invalid_cooperative_cancellation_response"
+        await client.cancel_workflow("wf/1", run_id="run-1")
+    assert error.value.reason() == "invalid_cancellation_response"
 
 
 @pytest.mark.asyncio
@@ -268,20 +276,6 @@ async def test_delivery_retries_identical_request_after_acknowledgment_loss(
         )
     assert send.await_count == 2
     assert send.await_args_list[0] == send.await_args_list[1]
-
-
-@pytest.mark.asyncio
-async def test_active_claim_refusal_does_not_fall_back_to_immediate_cancel(client: Client) -> None:
-    reason = "active_claim_cancellation_not_supported"
-    with (
-        patch.object(client._http, "request", new_callable=AsyncMock,
-                     return_value=response({"reason": reason}, 409)) as send,
-        pytest.raises(ServerError) as error,
-    ):
-        await client.request_workflow_cancellation("wf/1")
-    assert error.value.reason() == reason
-    assert send.await_count == 1
-    assert send.call_args.args[1].endswith("/request-cancellation")
 
 
 @pytest.mark.asyncio

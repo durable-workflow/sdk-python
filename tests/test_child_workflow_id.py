@@ -66,7 +66,7 @@ def test_the_longest_id_is_accepted() -> None:
 
 
 def test_the_positional_constructor_is_preserved() -> None:
-    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancel", None, 60, 30)
+    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancellation", None, 60, 30)
     assert child.workflow_id is None
 
 

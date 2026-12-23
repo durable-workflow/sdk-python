@@ -46,7 +46,7 @@ def probe(value: dict[str, Any], contexts: list[ScopedCancellationContext], *, c
                 child = ctx.start_child_workflow(
                     "changed" if change == "child-type" else "original-child", [],
                     cancellation_policy="abandon" if change == "child-policy" else "wait_cancellation_completed",
-                    parent_close_policy="abandon" if change == "parent-policy" else "request_cancel",
+                    parent_close_policy="abandon" if change == "parent-policy" else "request_cancellation",
                 )
                 # The shared Native fixture has the original PHP predicate identity.
                 # Supply that durable identity explicitly while probing portable replay.

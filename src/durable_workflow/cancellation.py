@@ -20,10 +20,9 @@ class CancellationPolicy(str, Enum):
 
 
 class ParentClosePolicy(str, Enum):
-    """Open-child behavior after parent closure. REQUEST_CANCEL is legacy terminal cancellation."""
+    """What happens to an open child when its parent closes. ``REQUEST_CANCELLATION`` lets it clean up."""
 
     ABANDON = "abandon"
-    REQUEST_CANCEL = "request_cancel"
     REQUEST_CANCELLATION = "request_cancellation"
     TERMINATE = "terminate"
 

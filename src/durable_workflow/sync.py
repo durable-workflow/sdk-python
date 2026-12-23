@@ -146,8 +146,13 @@ class SyncWorkflowHandle:
     def query(self, query_name: str, args: list[Any] | None = None) -> Any:
         return self._runner.run(self._handle.query(query_name, args=args))
 
-    def cancel(self, *, reason: str | None = None) -> None:
-        self._runner.run(self._handle.cancel(reason=reason))
+    def cancel(
+        self, *, reason: str | None = None, cleanup_timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = self._runner.run(
+            self._handle.cancel(reason=reason, cleanup_timeout_seconds=cleanup_timeout_seconds)
+        )
+        return result
 
     def terminate(self, *, reason: str | None = None) -> None:
         self._runner.run(self._handle.terminate(reason=reason))
@@ -739,8 +744,18 @@ class Client:
     def query_workflow(self, workflow_id: str, query_name: str, *, args: list[Any] | None = None) -> Any:
         return self._runner.run(self._async.query_workflow(workflow_id, query_name, args=args))
 
-    def cancel_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
-        self._runner.run(self._async.cancel_workflow(workflow_id, reason=reason))
+    def cancel_workflow(
+        self,
+        workflow_id: str,
+        *,
+        run_id: str | None = None,
+        reason: str | None = None,
+        cleanup_timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = self._runner.run(self._async.cancel_workflow(
+            workflow_id, run_id=run_id, reason=reason, cleanup_timeout_seconds=cleanup_timeout_seconds,
+        ))
+        return result
 
     def terminate_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
         self._runner.run(self._async.terminate_workflow(workflow_id, reason=reason))

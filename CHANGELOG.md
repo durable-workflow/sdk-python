@@ -25,6 +25,8 @@ These public names are gone:
 | `ContinueAsNewTargetUnsupported`, `ServiceOperationsUnavailable` | Nothing. The Server has these features, so nothing raises them. Remove the imports |
 | `Worker(require_query_task_authority=...)` | Leave it out. The worker always requires it |
 | `workflow.apply_update()` | `workflow.replay()`. It runs every update that history has applied, and `update_answers` holds the answers that are still missing |
+| `Client.request_workflow_cancellation()`, `WorkflowHandle.request_cancellation()` | `Client.cancel_workflow()`, `WorkflowHandle.cancel()`. To close a run at once, as `cancel()` did before, use `terminate_workflow()` or `terminate()` |
+| `ParentClosePolicy.REQUEST_CANCEL`, `parent_close_policy="request_cancel"` | `REQUEST_CANCELLATION`, which lets the child clean up, or `TERMINATE` |
 | `Worker(capabilities=["cooperative_cancellation"])`, also with `"timeout_cleanup"` or `"nexus_cooperative_cancellation"` | Leave them out: every worker can do it. If activities that send no heartbeats must stop when they are cancelled, set `activity_processes=True` |
 | `workflow.replay()` with `allow_cancellation_scopes`, `allow_cancellation_scope_authoring`, `allow_cancellation_scope_delivery` or `cancellation_scope_capability`, and `Replayer.replay()` with `cancellation_scopes` | Leave them out |
 | `workflow.replay()` with `replay_clock_entry` or `condition_resolution_task` | `task_started_at`, the start of the workflow task as a timestamp |
@@ -38,7 +40,16 @@ These public names are gone:
 
 ### Changed
 
-- **A cancelled workflow can clean up, without a setting.** After `request_cancellation()`, the step
+- **`cancel()` lets the workflow clean up.** It closed the run at once before. That is what
+  `terminate()` does, and the run's status is then `terminated`. `cancel()` takes `cleanup_timeout_seconds`
+  and returns the Server's answer. If the cleanup takes longer, the Server closes the run with the
+  status `cancelled` and the `closed_reason` `cleanup_timed_out`. The synchronous client has it too.
+- **`handle.cancel()` cancels the handle's own run.** If the workflow has gone on in a later run, the
+  Server refuses it with `selected_run_not_current`. `client.cancel_workflow(workflow_id)` cancels
+  whichever run is current.
+- **Update the programs that cancel workflows together with the workers.** With Server 3.77.0,
+  `request_cancellation()` of an earlier SDK gets a 404.
+- **A cancelled workflow can clean up, without a setting.** After `cancel()`, the step
   that the workflow waits for raises `WorkflowCancelled`, and scopes, cancellation policies and
   `timeout_cleanup_seconds` work with every worker. A workflow without an `except` for it is
   closed as cancelled.

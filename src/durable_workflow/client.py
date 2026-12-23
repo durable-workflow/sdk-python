@@ -1828,21 +1828,17 @@ class WorkflowHandle:
         """Execute a read-only query against this workflow. See :meth:`Client.query_workflow`."""
         return await self._client.query_workflow(self.workflow_id, query_name, args=args)
 
-    async def cancel(self, *, reason: str | None = None) -> None:
-        """Close this workflow's current run as cancelled. See :meth:`Client.cancel_workflow`."""
-        await self._client.cancel_workflow(self.workflow_id, reason=reason)
-
-    async def request_cancellation(
+    async def cancel(
         self, *, reason: str | None = None, cleanup_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Request bounded cleanup for this run. See :meth:`Client.request_workflow_cancellation`."""
-        return await self._client.request_workflow_cancellation(
+        """Ask this run to stop and let it clean up. See :meth:`Client.cancel_workflow`."""
+        return await self._client.cancel_workflow(
             self.workflow_id, run_id=self.run_id, reason=reason,
             cleanup_timeout_seconds=cleanup_timeout_seconds,
         )
 
     async def terminate(self, *, reason: str | None = None) -> None:
-        """Forcefully stop this workflow. See :meth:`Client.terminate_workflow`."""
+        """Close this workflow at once, without cleanup. See :meth:`Client.terminate_workflow`."""
         await self._client.terminate_workflow(self.workflow_id, reason=reason)
 
     async def repair(self) -> WorkflowCommandResult:
@@ -1958,10 +1954,10 @@ class StandaloneActivityHandle:
         )
 
     async def cancel(self, *, reason: str | None = None) -> None:
-        """Request graceful cancellation of this standalone activity.
+        """Cancel this standalone activity.
 
-        Cancellation flows through the host run's workflow cancellation
-        path; the next heartbeat or attempt boundary observes the request.
+        It is closed at once. If a worker is running it, the function gets
+        ``ActivityCancelled`` from its next heartbeat.
         """
         await self._client.cancel_workflow(self.activity_id, reason=reason)
 
@@ -6142,7 +6138,7 @@ class Client:
             return self._open_control_result(response, "query_result")
         return response
 
-    async def request_workflow_cancellation(
+    async def cancel_workflow(
         self,
         workflow_id: str,
         *,
@@ -6150,11 +6146,23 @@ class Client:
         reason: str | None = None,
         cleanup_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Request cancellation with bounded workflow-authored cleanup.
+        """Ask a workflow to stop and let it clean up.
 
-        Repeated requests return Server's original request ID and cleanup
-        deadline. No client-generated identity or deadline replaces them.
-        ``run_id`` fences the request to that current run when supplied.
+        The step that it waits for raises ``WorkflowCancelled``, and the run
+        then closes as cancelled. It has ``cleanup_timeout_seconds`` for this,
+        from 1 to 3600. Without it, the Server allows ten minutes. When the
+        time is over, the Server closes the run, and ``closed_reason`` is
+        ``cleanup_timed_out``.
+
+        The answer has ``cancellation_request`` with the request's ID and the
+        end of the cleanup time. Another call changes neither, and its
+        ``duplicate`` is true. If no worker has ever picked up the run, it
+        closes at once: ``outcome`` is ``cancelled`` and
+        ``cancellation_request`` is ``None``.
+
+        With ``run_id``, the Server refuses the request if the workflow has
+        gone on in a later run. :meth:`terminate_workflow` closes a run
+        without cleanup.
         """
         if not isinstance(workflow_id, str) or not workflow_id.strip():
             raise ValueError("workflow_id must be a non-empty string")
@@ -6172,44 +6180,30 @@ class Client:
             body["reason"] = reason
         if cleanup_timeout_seconds is not None:
             body["cleanup_timeout_seconds"] = cleanup_timeout_seconds
-        result = await self._request("POST", f"{path}/request-cancellation", json=body, context=workflow_id)
+        result = await self._request(
+            "POST", f"{path}/cancel", json=self._with_observability_context(body), context=workflow_id,
+        )
         if (
             not isinstance(result, dict) or result.get("accepted") is not True
             or type(result.get("duplicate")) is not bool or result.get("workflow_id") != workflow_id
             or not isinstance(result.get("run_id"), str) or not result["run_id"].strip()
             or (run_id is not None and result["run_id"] != run_id)
-            or not isinstance(result.get("cancellation_request"), dict)
+            or "cancellation_request" not in result
+            or (result["cancellation_request"] is None) != (result.get("outcome") == "cancelled")
         ):
-            raise ServerError(200, {"reason": "invalid_cooperative_cancellation_response"})
+            raise ServerError(200, {"reason": "invalid_cancellation_response"})
+        if result["cancellation_request"] is None:
+            return result
         try:
             CancellationRequest.from_observation(result["cancellation_request"])
         except NonDeterministicReplayError as error:
-            raise ServerError(200, {"reason": "invalid_cooperative_cancellation_response"}) from error
+            raise ServerError(200, {"reason": "invalid_cancellation_response"}) from error
         return result
 
-    async def cancel_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
-        """Close the current run as cancelled immediately.
-
-        Server cancels open tasks and timers; it does not resume workflow code
-        to run saga or ``finally`` cleanup. :meth:`terminate_workflow` also
-        closes immediately, with a distinct terminal outcome.
-        For capable runtimes, :meth:`request_workflow_cancellation` separately
-        requests bounded workflow-authored cleanup.
-        """
-        body: dict[str, Any] = {}
-        if reason is not None:
-            body["reason"] = reason
-        await self._request(
-            "POST", f"/workflows/{_path_segment(workflow_id)}/cancel",
-            json=self._with_observability_context(body), context=workflow_id,
-        )
-
     async def terminate_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
-        """Close the current run as terminated immediately.
+        """Close the current run at once. The workflow can't clean up.
 
-        Like :meth:`cancel_workflow`, this does not resume workflow code for
-        cleanup. Use the distinct terminal outcome when termination is the
-        appropriate operator action.
+        :meth:`cancel_workflow` lets it clean up first.
         """
         body: dict[str, Any] = {}
         if reason is not None:

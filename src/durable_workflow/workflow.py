@@ -5743,7 +5743,6 @@ def _recorded_step_details(payload: Mapping[str, Any]) -> dict[str, Any]:
     for key in (
         "workflow_type",
         "child_workflow_type",
-        "parent_close_policy",
         "cancellation_policy",
         "timer_kind",
         "change_id",
@@ -6408,7 +6407,10 @@ def _replay_state(
             "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
         ):
             try:
-                incoming_policies = _canonical_child_policies(payload)
+                # The parent close policy concerns only the Server.
+                incoming_policies = _canonical_child_policies({
+                    "cancellation_policy": payload.get("cancellation_policy"),
+                })
             except ValueError as error:
                 raise NonDeterministicReplayError(
                     sequence, "child workflow", [event_type],
@@ -6422,7 +6424,7 @@ def _replay_state(
                         detail=f"child_workflow_policy_history_conflict: {field} changed between history events.",
                     )
             child_policies_by_sequence[sequence] = {
-                "parent_close_policy": "abandon", "cancellation_policy": "abandon",
+                "cancellation_policy": "abandon",
                 **(previous_policies or {}), **incoming_policies,
             }
             details_by_sequence[sequence].update(child_policies_by_sequence[sequence])

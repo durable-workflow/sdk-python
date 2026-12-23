@@ -62,7 +62,7 @@ def probe(
                             cancellation_policy="abandon"
                             if change == "child-policy"
                             else "wait_cancellation_completed",
-                            parent_close_policy="request_cancel",
+                            parent_close_policy="request_cancellation",
                         )
                         condition = workflow.WaitCondition(
                             predicate=lambda: False,

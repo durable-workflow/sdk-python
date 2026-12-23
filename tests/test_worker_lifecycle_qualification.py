@@ -190,7 +190,7 @@ async def test_delayed_history_does_not_change_the_callback_stop_measurement(mon
             event("ActivityCancelled", "original"),
         ]
 
-    handle = SimpleNamespace(request_cancellation=request_cancellation)
+    handle = SimpleNamespace(cancel=request_cancellation)
     client = SimpleNamespace(get_workflow_handle=lambda *_args, **_kwargs: handle, activity_task_status=activity_status)
     life = SimpleNamespace(proxy=proxy, worker=worker, start=start, settled=settled, client=client)
     monkeypatch.setattr(harness, "now", lambda: tick)
