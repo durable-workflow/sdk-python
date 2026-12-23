@@ -129,6 +129,14 @@ def test_a_changed_v2_predicate_is_refused() -> None:
         replay(KeylessApproval, history, [])
 
 
+def test_a_changed_key_is_refused() -> None:
+    (command,) = replay(KeylessApproval, [START], []).commands
+    opened = _opened("w1", 1, command.condition_definition_fingerprint, 1)
+    opened["payload"]["condition_key"] = "old-key"
+    with pytest.raises(NonDeterministicReplayError, match="condition_key_changed"):
+        replay(KeylessApproval, [START, opened], [])
+
+
 def test_two_lambdas_on_one_line_get_their_own_fingerprints() -> None:
     # A conditional choice between predicates on one line (as in the
     # condition-recovery integration test) must still detect drift. Each

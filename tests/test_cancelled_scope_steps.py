@@ -38,7 +38,7 @@ def go_on(after: Callable[[workflow.WorkflowContext], Generator[Any, Any, Any]])
     scopes: list[str] = []
     outcome = workflow.replay(
         Late, deepcopy(value["history"]), [], workflow_id=run["workflow_id"], run_id=run["run_id"],
-        payload_codec="avro", allow_cancellation_scopes=True,
+        payload_codec="avro",
     )
     opened = next(event["payload"]["scope_id"] for event in value["history"]
                   if event["event_type"] == "CancellationScopeOpened")

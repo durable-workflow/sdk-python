@@ -43,11 +43,12 @@ def test_the_wait_after_a_finished_local_activity_takes_the_cancellation() -> No
     assert outcome.commands == []
 
 
-def test_a_local_activity_that_ended_before_the_workflow_went_on_still_takes_it() -> None:
-    # A prepared outcome is recorded at once. Without a later step, the workflow is still there.
+def test_a_local_activity_has_passed_even_if_the_workflow_has_done_nothing_since() -> None:
+    # A prepared outcome is recorded at once.
     value = recorded("timer")
     outcome = replay(value, until(value["history"], "SideEffectRecorded"), prepare_local_activities=True)
     assert outcome.cancellation_delivery is not None
-    assert (outcome.cancellation_delivery.sequence, outcome.cancellation_delivery.call_kind) == (1, "local_activity")
+    assert (outcome.cancellation_delivery.sequence, outcome.cancellation_delivery.call_kind) == (3, "timer")
+    assert [type(command).__name__ for command in outcome.commands] == ["RecordSideEffect"]
 
 

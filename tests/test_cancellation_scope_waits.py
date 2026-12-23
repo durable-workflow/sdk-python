@@ -37,7 +37,7 @@ def replay(value: dict[str, Any], cls: type = ScopeWaitsWorkflow) -> workflow.Re
     run = value["workflow"]
     return Replayer(workflows=[cls]).replay(
         deepcopy(value["history"]), run["input"], workflow_type=WAITS, workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
 
 
@@ -66,7 +66,7 @@ class ScopedWait:
 
 def author(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
-        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scopes=True,
+        cls, history, [], run_id="run-one", payload_codec="avro",
     )
 
 
@@ -309,7 +309,7 @@ def test_awaiting_a_condition_that_lost_its_race_is_a_scope_boundary() -> None:
     run = value["workflow"]
     current = workflow.replay(
         ScopeWaitsWorkflow, deepcopy(history[:cut]), run["input"], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", allow_cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
     intent = current.cancellation_scope_delivery
     assert intent is not None

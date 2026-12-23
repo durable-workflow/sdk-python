@@ -80,7 +80,7 @@ class ScopeUpdateWorkflow:
 def update_worker(client: Client, queue: str) -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=queue + "-worker", workflows=[ScopeUpdateWorkflow],
-        activities=[after_activity], capabilities=["cooperative_cancellation"],
+        activities=[after_activity],
     )
     worker.histories = {}
     return worker

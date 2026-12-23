@@ -47,7 +47,7 @@ def test_the_shared_run_goes_on(events: int) -> None:
     ]
     outcome = replay(
         ChangedOptions, history, [], workflow_id=export["workflow"]["instance_id"],
-        run_id=export["workflow"]["run_id"], allow_cancellation_scopes=True,
+        run_id=export["workflow"]["run_id"],
     )
     assert outcome.commands == ([CompleteWorkflow("done")] if events == 14 else [])
 

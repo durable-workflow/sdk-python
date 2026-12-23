@@ -43,7 +43,7 @@ class Run:
     async def work(self) -> None:
         self.worker = Worker(
             self.client, task_queue=self.queue, workflows=WORKFLOWS, activities=[work], poll_timeout=1.0,
-            worker_id=f"{self.queue}-{uuid.uuid4().hex[:6]}", capabilities=["cooperative_cancellation"],
+            worker_id=f"{self.queue}-{uuid.uuid4().hex[:6]}",
         )
         self.running = asyncio.create_task(self.worker.run())
 

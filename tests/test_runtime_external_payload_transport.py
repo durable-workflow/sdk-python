@@ -461,9 +461,8 @@ def runtime_envelope(server: FakeRuntimePayloadServer, value: Any) -> dict[str, 
     return {"codec": "avro", "external_payload": server.seed(blob)}
 
 
-def payload_worker(client: Client, *, capabilities: list[str] | None = None) -> Worker:
-    worker = Worker(client, task_queue="billing", worker_id="worker-1", workflows=[RuntimePayloadReplayWorkflow],
-                    capabilities=capabilities or [])
+def payload_worker(client: Client) -> Worker:
+    worker = Worker(client, task_queue="billing", worker_id="worker-1", workflows=[RuntimePayloadReplayWorkflow])
     worker._begin_run()
     worker._registration_done.set()
     return worker
@@ -537,8 +536,7 @@ async def test_payload_renewal_preserves_new_cancellation_for_canonical_delivery
 
     server = FakeRuntimePayloadServer()
     client = runtime_client(server)
-    worker = payload_worker(client, capabilities=["cooperative_cancellation"])
-    worker._cooperative_cancellation = True
+    payload_worker(client)
     original = observation()
     server.responses[("POST", "/api/worker/workflow-tasks/poll")] = {"task": {
         "task_id": "task-1", "lease_owner": "worker-1", "workflow_task_attempt": 3,

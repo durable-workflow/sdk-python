@@ -4684,8 +4684,7 @@ class Client:
         run timeout, and must be shorter than each one that is set; anything
         else raises :class:`ValueError` before a request. It is sent only
         when set. If no live worker on ``task_queue`` advertises timeout
-        cleanup (a worker with ``cooperative_cancellation`` enabled does),
-        the Server starts nothing and the call raises
+        cleanup (every worker with workflows does), the Server starts nothing and the call raises
         :class:`~durable_workflow.errors.TimeoutCleanupNotSupported` naming
         the queue.
         """

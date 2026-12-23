@@ -136,29 +136,37 @@ class CancellationDelivery:
 
 
 @dataclass(frozen=True)
-class PassedConditions:
-    """The conditions, and the races they won, that the workflow has left behind.
+class PassedSteps:
+    """What ended inside a workflow task: conditions, the races they won, and local activities.
 
-    The worker that finds a condition true goes on in the same task. A
-    cancellation that is requested while it does so stands before the
-    condition's end in history, and still belongs to a later call.
+    The workflow goes on in the same task. A cancellation that is requested
+    while it does so stands before the end of the step in history, and still
+    belongs to a later call.
     """
 
     sequences: frozenset[int]
+    failed: frozenset[int]
     races: frozenset[tuple[int, int]]
 
     @classmethod
-    def read(cls, events: Sequence[Mapping[str, Any]]) -> PassedConditions:
+    def read(cls, events: Sequence[Mapping[str, Any]]) -> PassedSteps:
         sequences: set[int] = set()
+        failed: set[int] = set()
         races: set[tuple[int, int]] = set()
         for event in events:
             kind = event.get("event_type") or event.get("type")
             payload = event.get("payload") or {}
-            if kind == "ConditionWaitSatisfied" and type(payload.get("sequence")) is int:
+            if type(payload.get("sequence")) is int and (
+                kind == "ConditionWaitSatisfied"
+                or payload.get("execution_mode") == "local"
+                and kind in ("ActivityCompleted", "ActivityFailed", "ActivityTimedOut")
+            ):
                 sequences.add(payload["sequence"])
+                if kind in ("ActivityFailed", "ActivityTimedOut"):
+                    failed.add(payload["sequence"])
             elif kind == "SelectionResolved" and payload.get("resolution_event_type") == "ConditionWaitSatisfied":
                 races.add((payload["selection_group_base_sequence"], payload["selection_group_size"]))
-        return cls(frozenset(sequences), frozenset(races))
+        return cls(frozenset(sequences), frozenset(failed), frozenset(races))
 
 
 @dataclass(frozen=True)
@@ -170,16 +178,16 @@ class CancellationHistory:
     resolved_before_request: frozenset[int]
     failed_before_request: frozenset[int]
     selected_before_request: frozenset[tuple[int, int]]
-    passed_conditions: PassedConditions
+    passed: PassedSteps
 
     def eligible(self, sequence: int, span: int = 1) -> bool:
         if self.request is None or self.delivery is not None:
             return False
         sequences = set(range(sequence, sequence + span))
         return (
-            not sequences <= self.resolved_before_request | self.passed_conditions.sequences
-            and not sequences & self.failed_before_request
-            and (sequence, span) not in self.selected_before_request | self.passed_conditions.races
+            not sequences <= self.resolved_before_request | self.passed.sequences
+            and not sequences & (self.failed_before_request | self.passed.failed)
+            and (sequence, span) not in self.selected_before_request | self.passed.races
         )
 
 
@@ -306,7 +314,7 @@ def read_cancellation_history(
                 failed.add(sequence)
     state = CancellationHistory(
         request, delivery, request_index, delivery_index, frozenset(resolved), frozenset(failed), frozenset(selected),
-        PassedConditions.read(events),
+        PassedSteps.read(events),
     )
     if delivery is not None:
         base = delivery.operation_sequence or delivery.sequence

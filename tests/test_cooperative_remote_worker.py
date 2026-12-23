@@ -107,7 +107,7 @@ async def make_owner() -> tuple[Worker, AsyncMock]:
     client.activity_task_status.return_value = status()
     client.heartbeat_activity_task.return_value = status()
     client.acknowledge_activity_cancellation.return_value = stop_receipt()
-    worker = Worker(client, task_queue="queue", worker_id="owner", capabilities=["cooperative_cancellation"],
+    worker = Worker(client, task_queue="queue", worker_id="owner", activity_processes=True,
                     max_concurrent_activity_tasks=1)
     await worker._register()
     return worker, client
@@ -386,8 +386,8 @@ async def test_registration_refuses_nonimportable_cooperative_handler_before_cla
 
     client.register_worker.reset_mock()
     worker = Worker(client, task_queue="queue", worker_id="unsupported-owner", activities=[callback],
-                    capabilities=["cooperative_cancellation"])
-    with pytest.raises(RuntimeError, match="unsupported-owner.*not-importable.*spawn-compatible"):
+                    activity_processes=True)
+    with pytest.raises(RuntimeError, match="unsupported-owner.*not-importable.*importable from a module"):
         await worker._register()
     client.register_worker.assert_not_awaited()
     client.poll_activity_task.assert_not_awaited()
@@ -485,12 +485,14 @@ async def test_missed_spawn_readiness_releases_the_claim_as_retryable_worker_los
         await worker.stop()
 
 
+@pytest.mark.parametrize("processes", [False, True])
 @pytest.mark.parametrize("ends", ["result", "failure"])
 @pytest.mark.parametrize("refusal", ["cancelled", "run_closed"])
 async def test_a_callback_that_ends_without_noticing_its_cancellation_is_acknowledged(
-    owner: Any, ends: str, refusal: str,
+    owner: Any, ends: str, refusal: str, processes: bool,
 ) -> None:
     worker, client = owner
+    worker._activity_processes = processes
     worker.activities["remote"] = typed_async if ends == "result" else application_failure
     send = client.complete_activity_task if ends == "result" else client.fail_activity_task
 
@@ -505,7 +507,7 @@ async def test_a_callback_that_ends_without_noticing_its_cancellation_is_acknowl
     await worker._run_activity_task(task() if ends == "result" else task("ValueError"))
 
     assert send.await_count == 1
-    assert not worker._returned_remote_callbacks
+    assert not worker._ended_activity_attempts
     if refusal == "cancelled":
         client.acknowledge_activity_cancellation.assert_awaited_once_with(
             task_id="remote-task", activity_attempt_id="attempt", lease_owner="owner", request_id="original-request",
@@ -520,7 +522,7 @@ async def test_an_accepted_outcome_needs_no_acknowledgement(owner: Any) -> None:
     client.complete_activity_task.return_value = {"recorded": True}
 
     assert await worker._run_activity_task(task()) == "completed"
-    assert not worker._returned_remote_callbacks
+    assert not worker._ended_activity_attempts
     client.acknowledge_activity_cancellation.assert_not_awaited()
 
 

@@ -25,7 +25,8 @@ These public names are gone:
 | `ContinueAsNewTargetUnsupported`, `ServiceOperationsUnavailable` | Nothing. The Server has these features, so nothing raises them. Remove the imports |
 | `Worker(require_query_task_authority=...)` | Leave it out. The worker always requires it |
 | `workflow.apply_update()` | `workflow.replay()`. It runs every update that history has applied, and `update_answers` holds the answers that are still missing |
-| `workflow.replay()` with `allow_cancellation_scope_authoring`, `allow_cancellation_scope_delivery` or `cancellation_scope_capability` | `allow_cancellation_scopes=True` |
+| `Worker(capabilities=["cooperative_cancellation"])`, also with `"timeout_cleanup"` or `"nexus_cooperative_cancellation"` | Leave them out: every worker can do it. If activities that send no heartbeats must stop when they are cancelled, set `activity_processes=True` |
+| `workflow.replay()` with `allow_cancellation_scopes`, `allow_cancellation_scope_authoring`, `allow_cancellation_scope_delivery` or `cancellation_scope_capability`, and `Replayer.replay()` with `cancellation_scopes` | Leave them out |
 | `workflow.replay()` with `replay_clock_entry` or `condition_resolution_task` | `task_started_at`, the start of the workflow task as a timestamp |
 | `workflow.replay()` with `allow_condition_deadlines`, `allow_continue_as_new_target_build`, `allow_ordered_condition_inputs`, `author_ordered_condition_inputs`, `pending_condition_input` or `service_operations_supported` | Leave them out |
 | `Replayer.replay()`, `replay_history()` and `replay_history_file()` with `replay_clock_entry` or `service_operations_supported` | Leave them out |
@@ -37,6 +38,22 @@ These public names are gone:
 
 ### Changed
 
+- **A cancelled workflow can clean up, without a setting.** After `request_cancellation()`, the step
+  that the workflow waits for raises `WorkflowCancelled`, and scopes, cancellation policies and
+  `timeout_cleanup_seconds` work with every worker. A workflow without an `except` for it is
+  closed as cancelled.
+- **Activities stay in the worker's process.** A worker with `cooperative_cancellation` ran each
+  activity in a process of its own. Now `Worker(activity_processes=True)` does that, and it is off
+  unless you set it. Without it, a cancelled activity gets `ActivityCancelled` from its next
+  heartbeat, and one that sends no heartbeats runs to its end.
+- **A cancellation no longer interrupts an async activity at any `await`.** It could, when the
+  worker renewed the lease before the next heartbeat. The heartbeat also raised
+  `ActivityWorkerLost` in that case, and raises `ActivityCancelled` now.
+- **A local activity that has begun ends before the cancellation arrives.** Its result is
+  recorded, and the next step raises `WorkflowCancelled`. If it sends a heartbeat and stops
+  because of `ActivityCancelled`, its own step raises.
+- **A local activity without `async` runs in a thread,** no longer on the worker's event loop. It
+  can use `heartbeat_sync()`, and the worker keeps its workflow task while it runs.
 - **An activity without a retry policy is tried again until it succeeds.** Server 3.77.0 does that:
   after 1 second, then after twice as long each time, up to 100 seconds. Say
   `retry_policy=ActivityRetryPolicy(max_attempts=1)` for a step that must not run twice.

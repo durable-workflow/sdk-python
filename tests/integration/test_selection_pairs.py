@@ -117,7 +117,7 @@ class SelectionPairsWorkflow:
 def pairs_worker(client: Client, queue: str, name: str = "worker") -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=f"{queue}-{name}",
-        workflows=[SelectionPairsWorkflow, PairChildWorkflow], capabilities=["cooperative_cancellation"],
+        workflows=[SelectionPairsWorkflow, PairChildWorkflow],
     )
     worker.histories = {}
     return worker

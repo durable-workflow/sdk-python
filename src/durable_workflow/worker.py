@@ -202,14 +202,13 @@ from .workflow import (
     Command,
     CompleteUpdate,
     FailWorkflow,
+    LocalActivityCancelled,
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
     RecordSideEffect,
     RecordVersionMarker,
     ReplayOutcome,
-    ScheduleActivity,
-    StartChildWorkflow,
     UpsertMemo,
     UpsertSearchAttributes,
     WaitCondition,
@@ -399,10 +398,6 @@ class _LocalActivityTimedOut(Exception):
     def __init__(self, kind: str) -> None:
         super().__init__(f"local activity {kind} timeout elapsed")
         self.kind = kind
-
-
-class _CooperativeCancellationObserved(LocalActivityExecutionAborted):
-    """Return transport observation to the worker, never to authored cleanup."""
 
 
 class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
@@ -1641,7 +1636,7 @@ RECORD_PARALLEL_FAILURE_ORDER_ENV = "DURABLE_WORKFLOW_RECORD_PARALLEL_FAILURE_OR
 
 
 def _activity_spawn_timeout_from_environment() -> float:
-    """The cooperative callback readiness wait from the environment, refused when malformed."""
+    """How long an activity's process may take to start, from the environment, refused when malformed."""
     raw = os.environ.get(ACTIVITY_SPAWN_TIMEOUT_ENV, "").strip()
     if not raw:
         return DEFAULT_SPAWN_READINESS_TIMEOUT
@@ -1665,6 +1660,12 @@ def _record_parallel_failure_order(value: bool | None) -> bool:
     if type(value) is not bool:
         raise ValueError("record_parallel_failure_order must be a bool or None")
     return value
+
+
+# The first one says that the worker hands a cancellation to its workflows, and stops its activities.
+_CANCELLATION_CAPABILITIES = (
+    "cooperative_cancellation", "nexus_cooperative_cancellation", _timeout_cleanup.CAPABILITY,
+)
 
 
 class _WorkflowProtocolOptions(TypedDict, total=False):
@@ -1711,6 +1712,7 @@ class Worker:
         supported_patch_ids: Iterable[str] | None = None,
         refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
         changed_arguments: str = "off",
+        activity_processes: bool = False,
     ) -> None:
         """Create a worker.
 
@@ -1740,8 +1742,16 @@ class Worker:
         doesn't compare them, ``"warn"`` logs a warning for the step and goes
         on, and ``"block"`` fails the workflow task, so the Server holds the
         run until it is repaired.
+
+        ``activity_processes=True`` runs every activity in a process of its
+        own, so that a cancelled activity is stopped even if it sends no
+        heartbeats. The activities and interceptors must then be importable
+        from a module. Local activities still run in the worker's process.
         """
         self.client = client
+        if type(activity_processes) is not bool:
+            raise ValueError("activity_processes must be a bool")
+        self._activity_processes = activity_processes
         self._changed_arguments = _argument_comparison.ChangedArgumentsSetting(changed_arguments)
         self._refused_token = _refused_token.RefusedToken(_refused_token.refused_token_timeout(refused_token_timeout))
         self._refused_token_error: WorkerTokenRefused | None = None
@@ -1788,8 +1798,13 @@ class Worker:
         )
         if "sticky_execution" in self.capabilities and not self._sticky_cache.enabled:
             raise ValueError("sticky_execution requires a positive sticky_cache_capacity")
+        automatic = next((name for name in _CANCELLATION_CAPABILITIES if name in self.capabilities), None)
+        if automatic is not None:
+            raise ValueError(
+                f"remove {automatic!r} from the worker's capabilities: every worker lets a cancelled workflow clean "
+                "up. To stop activities by force, in a process of their own, set activity_processes=True"
+            )
         # What the worker itself can do. The Server supports all of it.
-        self._cooperative_cancellation = "cooperative_cancellation" in self.capabilities
         self._prepared_local_activities = "prepared_local_activities" in self.capabilities
         self._prepared_local_activity_groups = "prepared_local_activity_groups" in self.capabilities
         self._local_activity_cancellation_policies = (
@@ -1803,13 +1818,6 @@ class Worker:
             "prepared_local_activities" not in self.capabilities
         ):
             raise ValueError("prepared local groups require prepared_local_activities capability")
-        if "prepared_local_activities" in self.capabilities and "cooperative_cancellation" not in self.capabilities:
-            raise ValueError("prepared local activities require cooperative_cancellation capability")
-        if ("nexus_cooperative_cancellation" in self.capabilities
-                and "cooperative_cancellation" not in self.capabilities):
-            raise ValueError("Nexus cooperative cancellation requires cooperative_cancellation capability")
-        if _timeout_cleanup.CAPABILITY in self.capabilities and "cooperative_cancellation" not in self.capabilities:
-            raise ValueError("timeout cleanup requires cooperative_cancellation capability")
         if any(not capability for capability in self.capabilities):
             raise ValueError("worker capabilities must be non-empty strings")
         self.worker_id = worker_id or f"py-worker-{uuid.uuid4().hex[:8]}"
@@ -1841,9 +1849,9 @@ class Worker:
         self._remote_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_threads: set[Future[Any]] = set()
         self._remote_activity_processes: set[SupervisedCallback] = set()
-        # Attempts whose supervised callback has returned and stopped, until
-        # their outcome is settled: whether the Server refused the outcome.
-        self._returned_remote_callbacks: dict[str, bool] = {}
+        # Attempts whose activity has ended, until their outcome is settled:
+        # whether the Server refused the outcome.
+        self._ended_activity_attempts: dict[str, bool] = {}
         self._prepared_local_activity_processes: set[SupervisedCallback] = set()
         self._abandoned_prepared_local_claims: set[str] = set()
         self._remote_activity_thread_slots = asyncio.Semaphore(max_concurrent_activity_tasks)
@@ -2003,7 +2011,7 @@ class Worker:
         problem = _server_version.problem(info.get("version"), getattr(self.client, "base_url", None))
         if problem is not None:
             raise RuntimeError(problem)
-        self._validate_cooperative_activity_handlers()
+        self._validate_activity_process_handlers()
         has_update_validators = any(
             contract["update_validators"] for contract in self.workflow_command_contracts.values()
         )
@@ -2040,6 +2048,9 @@ class Worker:
             # Workflow replay keeps exception.causes on retained activity
             # failures and exposes them as ActivityFailed.causes (server#1477).
             capabilities.append(CAUSE_READER_CAPABILITY)
+        # Only a worker that runs workflows can clean up a run at its time limit, and the Server
+        # accepts a start with a cleanup time as soon as one worker of the queue names it.
+        capabilities.extend(_CANCELLATION_CAPABILITIES if self.workflows else _CANCELLATION_CAPABILITIES[:1])
         capabilities.extend(
             capability for capability in self.capabilities
             if capability not in {
@@ -2047,10 +2058,6 @@ class Worker:
                 _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
             }
         )
-        if self._cooperative_cancellation:
-            # Timeout cleanup is delivered through cooperative cancellation (server#1201).
-            capabilities.extend(name for name in ("nexus_cooperative_cancellation", _timeout_cleanup.CAPABILITY)
-                                if name not in capabilities)
         if (
             self._local_activity_cancellation_policies
             and "prepared_local_activity_cancellation_policies" not in capabilities
@@ -2102,9 +2109,7 @@ class Worker:
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "owned_workflow_run_canonical_delivery",
                     "binding_kinds": ["workflow_run"],
-                }} if self._cooperative_cancellation else {}),
-                **({_timeout_cleanup.CAPABILITY: _timeout_cleanup.manifest_entry()}
-                   if self._cooperative_cancellation else {}),
+                }, _timeout_cleanup.CAPABILITY: _timeout_cleanup.manifest_entry()} if self.workflows else {}),
                 **({"prepared_local_activities": {
                     "supported": True, "minimum_protocol_version": "1.20",
                     "implementation": "durable_sequential_admission",
@@ -2315,8 +2320,9 @@ class Worker:
             # Hydrating a payload does not deliver or acknowledge cancellation.
             self._observe_workflow_cancellation(task, observation)
 
-    async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> None:
-        if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
+    async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> bool:
+        """Renew the lease, and return whether a cancellation that this replay doesn't know has come."""
+        if self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
         task_id = str(task["task_id"])
         attempt = int(task.get("workflow_task_attempt", 1))
@@ -2328,7 +2334,7 @@ class Worker:
             )
         except Exception as exc:
             raise LocalActivityExecutionAborted("workflow task lease renewal failed") from exc
-        if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
+        if self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
         if not isinstance(response, Mapping) or any((
             response.get("task_id") != task_id,
@@ -2340,14 +2346,22 @@ class Worker:
         observation = response.get("cancellation_request")
         if observation is not None:
             self._observe_workflow_cancellation(task, observation)
-            # A replay that knew of the request runs a local activity only where the cancellation
-            # doesn't reach: in a shield, or in a cleanup after a scope took it.
-            if task.get("_replayed_cancellation_request_id") != task["cancellation_request"]["request_id"]:
-                raise _CooperativeCancellationObserved("cooperative request observed on the actual task heartbeat")
+        return self._newly_cancelled(task)
+
+    @staticmethod
+    def _newly_cancelled(task: Mapping[str, Any]) -> bool:
+        # A replay that knew of the request runs a local activity only where the cancellation
+        # doesn't reach: in a shield, or in a cleanup after a scope took it.
+        request = task.get("cancellation_request")
+        return request is not None and task.get("_replayed_cancellation_request_id") != request["request_id"]
+
+    async def _renew_before_local_activity(self, task: dict[str, Any]) -> None:
+        if await self._renew_local_workflow_lease(task):
+            raise LocalActivityCancelled("the run was cancelled before the local activity began")
 
     def _observe_workflow_cancellation(self, task: dict[str, Any], observation: Any) -> CancellationRequest:
-        if not self._cooperative_cancellation or not isinstance(observation, Mapping):
-            raise LocalActivityExecutionAborted("workflow cancellation observation is not negotiated")
+        if not isinstance(observation, Mapping):
+            raise LocalActivityExecutionAborted("workflow cancellation observation is malformed")
         try:
             current = CancellationRequest.from_observation(observation)
             previous = task.get("cancellation_request")
@@ -2532,8 +2546,6 @@ class Worker:
             state = read_cancellation_history(
                 history, run_id=task.get("run_id", ""), observation=task.get("cancellation_request"),
             )
-            if state.request is not None and not self._cooperative_cancellation:
-                raise LocalActivityExecutionAborted("canonical cancellation requires a negotiated capable worker")
             if state.delivery is not None:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
             if state.request is not None:
@@ -2561,7 +2573,6 @@ class Worker:
                     task_started_at=_string_or_none(task.get("started_at")),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
-                    allow_cancellation_scopes=self._cooperative_cancellation,
                     history_budget_task=task,
                     argument_check=self._argument_check(task, payload_protection),
                 )
@@ -2578,8 +2589,6 @@ class Worker:
                     history = committed_prefix
                     continue
                 if outcome.cancellation_scope_delivery is not None:
-                    if not self._cooperative_cancellation:
-                        raise LocalActivityExecutionAborted("scope delivery requires a negotiated original 1.20 claim")
                     scope_intent = outcome.cancellation_scope_delivery
                     key = scope_intent.context.scope_id
                     if key not in scope_claims:
@@ -2626,10 +2635,6 @@ class Worker:
                     scope_claims[key] = (budget, receipt, prepared is not None)
                     continue
                 if outcome.cancellation_scope_opening is not None:
-                    if not self._cooperative_cancellation:
-                        raise LocalActivityExecutionAborted(
-                            "candidate scope opening requires an original protocol 1.20 claim",
-                        )
                     opening = outcome.cancellation_scope_opening
                     opening_receipt = await _claim_request(self.client.open_cancellation_scope_on_claim(
                         task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
@@ -2654,8 +2659,7 @@ class Worker:
                 # cascade. Read the actual task observation instead of replacing
                 # either timestamp with the other.
                 expected = CancellationContext.from_dict(task["_prepared_cancellation_context"])
-                with contextlib.suppress(_CooperativeCancellationObserved):
-                    await self._renew_local_workflow_lease(task)
+                await self._renew_local_workflow_lease(task)
                 observed = self._observe_workflow_cancellation(task, task.get("cancellation_request"))
                 if observed.request_id != expected.request_id or datetime.fromisoformat(
                     observed.cleanup_deadline_at.replace("Z", "+00:00"),
@@ -2671,7 +2675,7 @@ class Worker:
                         "prepared stop context differs from canonical request history",
                     ) from error
                 continue
-            except _CooperativeCancellationObserved:
+            except LocalActivityCancelled:
                 observed = self._observe_workflow_cancellation(task, task.get("cancellation_request"))
                 history = await self._refresh_cancellation_history(task, observed)
                 continue
@@ -2810,7 +2814,7 @@ class Worker:
             raise
         except ServerError as error:
             if error.reason() == "cancellation_requested":
-                await self._renew_local_workflow_lease(task)
+                await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted("prepared operation has an unknown or refused outcome") from error
         except Exception as error:
             raise LocalActivityExecutionAborted(
@@ -3057,7 +3061,7 @@ class Worker:
                         await runner.control()
                     except PreparedCancellationObserved:
                         await runner.acknowledge_stop()
-                await self._renew_local_workflow_lease(task)
+                await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
                 f"prepared group operation was refused: {error.reason() or 'unknown'}",
             ) from error
@@ -3107,28 +3111,28 @@ class Worker:
             await asyncio.sleep(step)
             remaining -= step
             if remaining > 0:
-                await self._renew_local_workflow_lease(task)
+                await self._renew_before_local_activity(task)
 
-    async def _execute_cooperative_local_callable(
+    async def _execute_local_callable(
         self, task: dict[str, Any], command: RecordLocalActivity, handler: Callable[..., Any],
         attempt_state: dict[str, Any],
     ) -> Any:
-        async def observe_lease() -> None:
-            while True:
-                await asyncio.sleep(min(5.0, self._heartbeat_interval))
+        async def keep_lease() -> None:
+            # A cancellation doesn't stop the activity here: it learns of it when it sends a heartbeat.
+            while not (await asyncio.wait({shutdown}, timeout=min(5.0, self._heartbeat_interval)))[0]:
                 await self._renew_local_workflow_lease(task)
 
-        invocation = asyncio.create_task(self._execute_activity_callable(
-            task, command.activity_type, tuple(command.arguments), handler, run_sync_in_thread=True,
-        ))
-        observation = asyncio.create_task(observe_lease())
         shutdown = asyncio.create_task(self._local_activity_shutdown.wait())
+        invocation = asyncio.create_task(self._execute_activity_callable(
+            task, command.activity_type, tuple(command.arguments), handler,
+        ))
+        observation = asyncio.create_task(keep_lease())
         try:
             done, _ = await asyncio.wait([invocation, observation, shutdown], return_when=asyncio.FIRST_COMPLETED)
             if shutdown in done:
                 raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
             if observation in done:
-                await observation  # Propagate transport observation or lost lease, never a workflow cancellation.
+                await observation  # Propagate the lost lease.
                 raise LocalActivityExecutionAborted("local lease observer stopped without an acknowledgment")
             return await invocation
         finally:
@@ -3220,7 +3224,7 @@ class Worker:
             )
 
         for attempt_number in range(1, max_attempts + 1):
-            await self._renew_local_workflow_lease(task)
+            await self._renew_before_local_activity(task)
             attempt_started_at = time.monotonic()
             heartbeats: list[dict[str, Any]] = []
             attempt_state: dict[str, Any] = {
@@ -3242,13 +3246,11 @@ class Worker:
                 now = time.monotonic()
                 if state["lease_aborted"]:
                     raise LocalActivityExecutionAborted("local activity lost its workflow task lease")
-                if self._cooperative_cancellation and self._local_activity_shutdown.is_set():
+                if self._local_activity_shutdown.is_set():
                     state["lease_aborted"] = True
                     raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
-                if (self._stop.is_set() and not self._cooperative_cancellation) or (
-                    task.get("cancel_requested") is True and task.get("cancellation_request") is None
-                    and task.get("_delivered_cancellation_request_id") is None
-                ):
+                if (task.get("cancel_requested") is True and task.get("cancellation_request") is None
+                        and task.get("_delivered_cancellation_request_id") is None):
                     raise ActivityCancelled("local activity cancelled")
                 if (
                     command.heartbeat_timeout is not None
@@ -3283,10 +3285,12 @@ class Worker:
                     except (TypeError, ValueError, UnicodeError) as exc:
                         raise _InvalidLocalActivityReport("local activity heartbeat details are not portable") from exc
                 try:
-                    await self._renew_local_workflow_lease(task)
+                    cancelled = await self._renew_local_workflow_lease(task)
                 except LocalActivityExecutionAborted:
                     state["lease_aborted"] = True
                     raise
+                if cancelled:
+                    raise ActivityCancelled("local activity cancelled")
                 now = time.monotonic()
                 elapsed_ms = max(0, round((now - started) * 1000))
                 reports.append({
@@ -3312,16 +3316,9 @@ class Worker:
                 )
                 _set_context(ActivityContext(info=info, client=self.client, heartbeat_callback=heartbeat))
                 try:
-                    if self._cooperative_cancellation:
-                        result = await self._execute_cooperative_local_callable(task, command, handler, attempt_state)
-                    else:
-                        result = await self._execute_activity_callable(
-                            task, command.activity_type, tuple(command.arguments), handler,
-                        )
+                    result = await self._execute_local_callable(task, command, handler, attempt_state)
                 finally:
                     _set_context(None)
-                if self._cooperative_cancellation:
-                    await self._renew_local_workflow_lease(task)
                 check_boundary()
                 attempts.append({
                     "attempt_id": attempt_id,
@@ -3355,6 +3352,9 @@ class Worker:
             except (Exception, ActivityCancelled) as exc:
                 timed_out = isinstance(exc, _LocalActivityTimedOut)
                 cancelled = isinstance(exc, ActivityCancelled)
+                if cancelled and self._newly_cancelled(task):
+                    # It stopped for the cancellation, which the workflow gets at this very call.
+                    raise LocalActivityCancelled("the local activity stopped for a cancellation") from exc
                 # Local outcomes have no details carrier yet (server#1460); the
                 # type, message and retry flag follow the same nested rule.
                 classification = classify_activity_failure(exc)
@@ -3702,50 +3702,6 @@ class Worker:
             return None
 
         workflow_commands = list(outcome.commands)
-        if not self._cooperative_cancellation:
-            # Only a worker that advertised timeout_cleanup may send its marker (server#1201).
-            workflow_commands = [
-                dataclasses.replace(command, interruption=None)
-                if isinstance(command, FailWorkflow) and command.interruption is not None else command
-                for command in workflow_commands
-            ]
-        if not self._cooperative_cancellation and any(
-            isinstance(command, ScheduleActivity) and command.cancellation_policy is not None
-            for command in workflow_commands
-        ):
-            message = (
-                f"activity_cancellation_policy_not_supported: Python worker {self.worker_id} requires "
-                "the cooperative_cancellation capability"
-            )
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
-                    message=message, failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report activity cancellation policy capability failure: %s", failure_error)
-            return None
-
-        if not self._cooperative_cancellation and any(
-            isinstance(command, StartChildWorkflow) and (
-                command.parent_close_policy == "request_cancellation"
-                or command.cancellation_policy in ("try_cancel", "wait_cancellation_completed")
-            )
-            for command in workflow_commands
-        ):
-            message = (
-                f"child_cancellation_policy_not_supported: Python worker {self.worker_id} requires "
-                "the cooperative_cancellation capability"
-            )
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
-                    message=message, failure_type="RuntimeCapabilityUnsupported",
-                )
-            except Exception as failure_error:
-                log.warning("failed to report child cancellation policy capability failure: %s", failure_error)
-            return None
-
         def serialize_commands(
             source: list[Command], update_name: str | None = None,
         ) -> list[dict[str, Any]]:
@@ -4060,16 +4016,16 @@ class Worker:
                 fail_error,
             )
 
-    def _validate_cooperative_activity_handlers(self) -> None:
-        if not self._cooperative_cancellation:
+    def _validate_activity_process_handlers(self) -> None:
+        if not self._activity_processes and not self._prepared_local_activities:
             return
         for activity_type, handler in self.activities.items():
             try:
                 pickle.dumps((handler, self.interceptors), protocol=pickle.HIGHEST_PROTOCOL)
             except Exception as error:
                 raise RuntimeError(
-                    f"worker {self.worker_id!r} cannot supervise cooperative activity {activity_type!r}: "
-                    "handler and interceptors must be importable and spawn-compatible"
+                    f"worker {self.worker_id!r} can't run activity {activity_type!r} in a process of its own: "
+                    "the activity and the interceptors must be importable from a module"
                 ) from error
 
     async def _acknowledge_stopped_remote_activity(self, task: dict[str, Any]) -> None:
@@ -4177,7 +4133,7 @@ class Worker:
                 raise _RemoteActivityClaimUnanswered("the Server didn't confirm the claim before it ended") from error
             raise _RemoteActivityExecutionAborted("remote activity ownership observation failed") from error
 
-    async def _execute_cooperative_remote_callable(
+    async def _execute_activity_in_process(
         self, task: dict[str, Any], handler: Callable[..., Any], args: tuple[Any, ...], info: ActivityInfo,
     ) -> Any:
         claimed_until: datetime | None = None
@@ -4290,7 +4246,7 @@ class Worker:
                 if abandoned:
                     await self._acknowledge_stopped_remote_activity(task)
                 else:
-                    self._returned_remote_callbacks[info.activity_attempt_id] = False
+                    self._ended_activity_attempts[info.activity_attempt_id] = False
             else:
                 # An unconfirmed callback keeps its slot and reports nothing
                 # until its processes have ended.
@@ -4305,11 +4261,10 @@ class Worker:
         try:
             status = await self._run_claimed_activity_task(task)
         finally:
-            refused = self._returned_remote_callbacks.pop(attempt_id, None)
+            refused = self._ended_activity_attempts.pop(attempt_id, None)
         if refused or (refused is False and status == "claim_aborted"):
-            # The callback returned without having noticed the cancellation of
-            # its attempt. The Server drops its outcome and holds the run's
-            # cancellation until it knows that the callback has stopped.
+            # The Server drops the outcome of a cancelled attempt, and a workflow
+            # that waits for the activity's end goes on when it has this confirmation.
             await self._acknowledge_stopped_remote_activity(task)
         return status
 
@@ -4622,7 +4577,7 @@ class Worker:
         authority = current_activity_authority.get()
         if authority is not None and authority.task_id == task_id:
             try:
-                return authority.remaining()
+                return None if authority.cancelled else authority.remaining()
             except ActivityWorkerLost:
                 return 0.0
         claim = _current_activity_claim.get()
@@ -4673,8 +4628,8 @@ class Worker:
                 if _closed_activity_attempt(error, attempt_id):
                     # Not provably this worker's outcome: report the closed attempt as it is.
                     self._pending_reports.pop(attempt_id, None)
-                    if attempt_id in self._returned_remote_callbacks:
-                        self._returned_remote_callbacks[attempt_id] = True
+                    if attempt_id in self._ended_activity_attempts:
+                        self._ended_activity_attempts[attempt_id] = True
                     log.warning("activity task %s %s outcome resend found the attempt already closed: %s",
                                 task_id, outcome, _poll_error_summary(error))
                     raise
@@ -4826,15 +4781,17 @@ class Worker:
 
     async def _invoke_remote_activity(self, task: dict[str, Any], activity_type: str,
                                       fn: Callable[..., Any], args: list[Any], info: ActivityInfo) -> Any:
-        if self._cooperative_cancellation:
-            return await self._execute_cooperative_remote_callable(task, fn, tuple(args), info)
+        if self._activity_processes:
+            return await self._execute_activity_in_process(task, fn, tuple(args), info)
         claim = current_activity_authority.get()
         if claim is not None and not inspect.iscoroutinefunction(fn):
             # A worker_lost release must wait until this thread has stopped.
             fn = claim.guard_thread(fn)
-        return await self._execute_activity_callable(
-            task, activity_type, tuple(args), fn, run_sync_in_thread=True, remote=True,
-        )
+        try:
+            return await self._execute_activity_callable(task, activity_type, tuple(args), fn, remote=True)
+        finally:
+            if claim is None or claim.stopped():
+                self._ended_activity_attempts[info.activity_attempt_id] = False
 
     @staticmethod
     def _remote_activity_failure_status(failure: CallbackFailure) -> str:
@@ -4850,7 +4807,7 @@ class Worker:
         activity_type: str,
         args: tuple[Any, ...],
         fn: Callable[..., Any],
-        *, run_sync_in_thread: bool = False, remote: bool = False,
+        *, remote: bool = False,
     ) -> Any:
         context = ActivityInterceptorContext(
             worker_id=self.worker_id,
@@ -4865,7 +4822,7 @@ class Worker:
 
         async def call_activity(ctx: ActivityInterceptorContext) -> Any:
             require_matching_arguments(activity_type, fn, ctx.args)
-            if run_sync_in_thread and not inspect.iscoroutinefunction(fn):
+            if not inspect.iscoroutinefunction(fn):
                 if remote:
                     await self._remote_activity_thread_slots.acquire()
                     if self._remote_activity_executor is None:
@@ -5085,7 +5042,6 @@ class Worker:
                 parallel_group_policies=self._parallel_group_policies,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
-                allow_cancellation_scopes=self._cooperative_cancellation,
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -5618,7 +5574,7 @@ class Worker:
     async def _poll_activity_tasks(self) -> None:
         failures = _PollFailureBackoff(self._server_link)
         while not self._stop.is_set():
-            self._validate_cooperative_activity_handlers()
+            self._validate_activity_process_handlers()
             if (len(self._remote_activity_threads) + len(self._remote_activity_processes)
                     >= self.max_concurrent_activity_tasks):
                 await asyncio.sleep(0.1)
@@ -5901,7 +5857,6 @@ class Worker:
                         parallel_group_policies=self._parallel_group_policies,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
-                        allow_cancellation_scopes=self._cooperative_cancellation,
                     ),
                 )
                 result = invoke()
@@ -6685,7 +6640,7 @@ class Worker:
 
         async def activity_lane() -> None:
             while not self._stop.is_set():
-                self._validate_cooperative_activity_handlers()
+                self._validate_activity_process_handlers()
                 if len(self._remote_activity_processes) >= self.max_concurrent_activity_tasks:
                     await asyncio.sleep(poll_interval)
                     continue
@@ -6810,10 +6765,10 @@ class Worker:
 
     @property
     def activity_spawn_timeout(self) -> float:
-        """Seconds a cooperative activity callback process may take to report readiness.
+        """Seconds that the process of an activity may take to report readiness.
 
-        A cooperative worker runs each activity in a supervised spawn-context
-        process. The default is 30 seconds, or
+        It counts for ``Worker(activity_processes=True)`` and for prepared
+        local activities. The default is 30 seconds, or
         ``DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT`` when set. Assign a
         positive number before running the worker to change it. A start that
         misses the wait had not reported its handler started: the worker stops

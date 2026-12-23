@@ -24,7 +24,6 @@ from durable_workflow import (
 from durable_workflow._failure_reporting import bound_failure_request
 from durable_workflow._timeout_cleanup import failure_interruption, manifest_entry
 from durable_workflow.errors import _cancellation_requested
-from durable_workflow.worker import Worker
 from durable_workflow.workflow import CompleteWorkflow, FailWorkflow, WorkflowContext, replay
 from tests.test_cooperative_cancellation import observation
 from tests.test_cooperative_cancellation_worker import ClaimServer
@@ -306,28 +305,6 @@ async def test_cooperative_registration_advertises_timeout_cleanup_version_one()
     assert registration["capability_manifest"]["timeout_cleanup"] == manifest_entry()
 
 
-async def test_an_explicit_capability_is_listed_once() -> None:
-    server = ClaimServer()
-    await server.worker(capabilities=["cooperative_cancellation", "timeout_cleanup"])
-
-    assert server.client.register_worker.await_args.kwargs["capabilities"].count("timeout_cleanup") == 1
-
-
-async def test_a_worker_without_cooperative_cancellation_advertises_nothing() -> None:
-    server = ClaimServer()
-    worker = Worker(server.client, task_queue="queue")
-    await worker._register()
-    registration = server.client.register_worker.await_args.kwargs
-
-    assert "timeout_cleanup" not in registration["capabilities"]
-    assert "timeout_cleanup" not in registration["capability_manifest"]
-
-
-def test_timeout_cleanup_requires_cooperative_cancellation() -> None:
-    with pytest.raises(ValueError, match="timeout cleanup requires cooperative_cancellation"):
-        Worker(ClaimServer().client, task_queue="queue", capabilities=["timeout_cleanup"])
-
-
 def _claimed(workflow_type: str, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "task_id": "task-1", "workflow_id": "workflow-1", "run_id": "run-1",
@@ -379,45 +356,4 @@ async def test_cooperative_cleanup_that_returns_sends_an_ordinary_completion() -
 
     assert commands is not None and [command["type"] for command in commands] == ["complete_workflow"]
     assert serializer.decode_envelope(commands[0]["result"]) == "compensated"
-    assert "failure" not in commands[0]
-
-
-async def test_a_worker_without_cooperative_cancellation_never_sends_the_marker() -> None:
-    server = ClaimServer()
-    definition = _workflow(_constructed, "timeout-incapable")
-    worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[definition])
-    await worker._register()
-    events = [
-        {"event_type": "TimerScheduled", "payload": {"sequence": 1, "delay_seconds": 30}},
-        {"event_type": "TimerFired", "payload": {"sequence": 1}},
-    ]
-
-    commands = await worker._run_workflow_task(_claimed("timeout-incapable", events))
-
-    assert commands is not None and [command["type"] for command in commands] == ["fail_workflow"]
-    assert commands[0]["exception_type"] == "WorkflowTimeoutCleanupRequested"
-    assert "failure" not in commands[0]
-
-
-async def test_a_worker_without_cooperative_cancellation_strips_a_replayed_marker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from durable_workflow import worker as worker_module
-
-    original = worker_module.replay
-
-    def marked(*args: Any, **kwargs: Any) -> Any:
-        outcome = original(*args, **kwargs)
-        outcome.commands = [FailWorkflow("forced", interruption="timeout_cleanup")]
-        return outcome
-
-    monkeypatch.setattr(worker_module, "replay", marked)
-    server = ClaimServer()
-    definition = _workflow(_uncaught, "timeout-stripped")
-    worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[definition])
-    await worker._register()
-
-    commands = await worker._run_workflow_task(_claimed("timeout-stripped", []))
-
-    assert commands is not None and [command["type"] for command in commands] == ["fail_workflow"]
     assert "failure" not in commands[0]

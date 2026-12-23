@@ -139,7 +139,7 @@ class HoldingWorker(Worker):
 def waits_worker(client: Client, queue: str) -> HoldingWorker:
     worker = HoldingWorker(
         client, task_queue=queue, worker_id=queue + "-worker",
-        workflows=[ScopeWaitsWorkflow, QuickChildWorkflow], capabilities=["cooperative_cancellation"],
+        workflows=[ScopeWaitsWorkflow, QuickChildWorkflow],
     )
     worker.histories = {}
     worker.holds = {}

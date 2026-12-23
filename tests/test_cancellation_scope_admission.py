@@ -44,7 +44,6 @@ def scoped_histories() -> list[dict[str, Any]]:
             "CancellationScopeRequested",
             "CancellationScopeDeliveryPrepared",
             "CancellationScopeDelivered",
-            "CancellationScopeRequestConflicted",
         )
     ]
     for location in (None, "activity", "timer", "child_workflow"):
@@ -56,14 +55,14 @@ def scoped_histories() -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("event", scoped_histories())
-def test_unqualified_scope_replay_stops_before_constructing_or_running_workflow(event: dict[str, Any]) -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="cancellation_scope_execution_not_supported.*Python"):
+def test_an_invalid_scope_history_stops_before_constructing_or_running_workflow(event: dict[str, Any]) -> None:
+    with pytest.raises(LocalActivityExecutionAborted, match="invalid_cancellation_scope_history"):
         workflow.replay(ScopeProbe, [event], [], run_id="run-one", payload_codec="avro")
     assert ScopeProbe.calls == []
 
 
-def test_query_replay_does_not_enter_scope_code_or_its_query_handler() -> None:
-    with pytest.raises(QueryFailed, match="cancellation_scope_execution_not_supported.*Python"):
+def test_a_query_over_an_invalid_scope_history_runs_no_code() -> None:
+    with pytest.raises(QueryFailed, match="invalid_cancellation_scope_history"):
         workflow.query_state(ScopeProbe, [scoped_histories()[0]], [], "state", run_id="run-one", payload_codec="avro")
     assert ScopeProbe.calls == []
 
@@ -93,7 +92,7 @@ def test_scope_named_application_values_are_preserved_as_data() -> None:
     assert outcome.commands[0].result == value
 
 
-async def test_worker_abandons_unsupported_scope_without_publishing_a_terminal_failure(
+async def test_worker_abandons_an_invalid_scope_history_without_publishing_a_terminal_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client = AsyncMock(spec=Client)
@@ -105,4 +104,4 @@ async def test_worker_abandons_unsupported_scope_without_publishing_a_terminal_f
     assert ScopeProbe.calls == []
     client.complete_workflow_task.assert_not_awaited()
     client.fail_workflow_task.assert_not_awaited()
-    assert "cancellation_scope_execution_not_supported" in caplog.text
+    assert "invalid_cancellation_scope_history" in caplog.text

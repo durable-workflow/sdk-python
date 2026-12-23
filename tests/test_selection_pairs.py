@@ -98,7 +98,7 @@ def test_native_3_67_selection_pair_exports_replay_to_their_recorded_result(case
     run = value["workflow"]
     outcome = Replayer(workflows=[SelectionPairsWorkflow]).replay(
         deepcopy(value["history"]), run["input"], workflow_type=PAIRS, workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
     expected = value["expected"]["command_sequence"][-1]["result"]
     assert outcome.commands[-1] == workflow.CompleteWorkflow(result=expected)

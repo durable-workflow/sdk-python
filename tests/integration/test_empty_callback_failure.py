@@ -33,7 +33,7 @@ async def test_blank_callback_failure_reaches_a_terminal_caller(
 
         client._http.event_hooks["response"].append(record)
         worker = Worker(client, task_queue=identity, worker_id=identity, activities=[empty_failure],
-                        capabilities=["cooperative_cancellation"] if supervised else [])
+                        activity_processes=supervised)
         runner = asyncio.create_task(worker.run())
         try:
             handle = await client.start_activity(activity_type="tests.empty-failure", task_queue=identity,

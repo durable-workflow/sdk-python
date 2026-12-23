@@ -180,33 +180,10 @@ def test_a_changed_policy_of_a_loser_leaves_the_recorded_child_open() -> None:
         assert replay(author, cancelled, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
 
 
-@pytest.mark.parametrize("policies", [
-    {"parent_close_policy": ParentClosePolicy.REQUEST_CANCELLATION},
-    {"cancellation_policy": CancellationPolicy.TRY_CANCEL},
-    {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED},
-])
-async def test_worker_without_opt_in_refuses_cooperative_child_commands(
-    policies: dict[str, Any],
-) -> None:
-    cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", policies))
-    server = ClaimServer(history=[])
-    worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[cls])
-    await worker._register()
-    result = await worker._run_workflow_task({
-        **claimed_task(observed=False), "workflow_type": "child-policy-worker", "arguments": serializer.envelope([]),
-    })
-    assert result is None
-    server.client.complete_workflow_task.assert_not_awaited()
-    failure = server.client.fail_workflow_task.await_args.kwargs
-    assert failure["failure_type"] == "RuntimeCapabilityUnsupported"
-    assert "child_cancellation_policy_not_supported" in failure["message"]
-    assert "cooperative-worker" in failure["message"]
-
-
 @pytest.mark.parametrize("parent", [
     ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCEL, ParentClosePolicy.TERMINATE,
 ])
-async def test_a_worker_without_cooperative_cancellation_sends_the_parent_close_policy(
+async def test_a_worker_sends_the_parent_close_policy(
     parent: ParentClosePolicy,
 ) -> None:
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", {

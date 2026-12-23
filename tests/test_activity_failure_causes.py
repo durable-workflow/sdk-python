@@ -269,7 +269,7 @@ async def test_supervised_callback_reports_the_same_causes() -> None:
     client.activity_task_status.return_value = status()
     client.heartbeat_activity_task.return_value = status()
     client.acknowledge_activity_cancellation.return_value = stop_receipt()
-    worker = Worker(client, task_queue="queue", worker_id="owner", capabilities=["cooperative_cancellation"],
+    worker = Worker(client, task_queue="queue", worker_id="owner", activity_processes=True,
                     max_concurrent_activity_tasks=1)
     await worker._register()
     worker.activities["remote"] = raise_fixture_error

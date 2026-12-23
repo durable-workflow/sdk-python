@@ -24,7 +24,7 @@ ABANDON = "tests.python-scope-abandon"
 WORK = "tests.python-scope-abandon-work"
 
 def released(key: str) -> Path:
-    """The file that lets the activity finish. The cooperative worker runs activities in their own process."""
+    """The file that lets the activity finish."""
     return Path(tempfile.gettempdir(), f"{key}.released")
 
 
@@ -130,7 +130,7 @@ class HoldingWorker(Worker):
 def abandon_worker(client: Client, queue: str) -> HoldingWorker:
     worker = HoldingWorker(
         client, task_queue=queue, worker_id=queue + "-worker", workflows=[ScopeAbandonWorkflow],
-        activities=[abandoned_work], capabilities=["cooperative_cancellation"],
+        activities=[abandoned_work],
     )
     worker.histories = {}
     worker.holds = {}

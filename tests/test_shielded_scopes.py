@@ -27,7 +27,6 @@ def replay(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
         cls, [{**event, "sequence": index, "namespace": "default"} for index, event in enumerate(events, 1)], [],
         workflow_id="workflow-1", run_id="run-1", payload_codec="avro",
-        allow_cancellation_scopes=True,
     )
 
 

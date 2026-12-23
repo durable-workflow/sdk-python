@@ -117,7 +117,7 @@ def scope_worker(client: Client, queue: str) -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=queue + "-worker",
         workflows=[ScopeParentWorkflow, ScopeChildWorkflow],
-        activities=[slow_activity, after_activity], capabilities=["cooperative_cancellation"],
+        activities=[slow_activity, after_activity],
     )
     worker.histories = {}
     return worker

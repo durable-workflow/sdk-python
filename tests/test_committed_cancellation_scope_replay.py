@@ -15,7 +15,7 @@ from tests.test_committed_cancellation_scope_history import fixture
 def run(cls: type, value: dict[str, Any]) -> workflow.ReplayOutcome:
     return workflow.replay(
         cls, value["history"], [], workflow_id=value["task"]["workflow_id"], run_id=value["task"]["run_id"],
-        payload_codec="avro", allow_cancellation_scopes=True,
+        payload_codec="avro",
     )
 
 
@@ -225,14 +225,9 @@ def test_pending_and_prepared_scope_request_stop_before_cleanup_and_keep_the_ori
     assert cleanup == ["cleanup"]
 
 
-@pytest.mark.parametrize("failure", ["default", "competing_roots"])
-def test_unqualified_scope_paths_refuse_before_constructing_application(failure: str) -> None:
+def test_competing_scope_roots_refuse_before_constructing_application() -> None:
     entered: list[str] = []
-    value = fixture("committed-scope-delivery.json", "unshielded")
-    options: dict[str, bool] = {}
-    if failure == "competing_roots":
-        value = fixture("committed-scope-operation-projections.json", "competing")
-        options = {"allow_cancellation_scopes": True}
+    value = fixture("committed-scope-operation-projections.json", "competing")
 
     class Probe:
         def __init__(self) -> None:
@@ -243,7 +238,7 @@ def test_unqualified_scope_paths_refuse_before_constructing_application(failure:
 
     with pytest.raises(LocalActivityExecutionAborted, match="scope"):
         workflow.replay(Probe, value["history"], [], run_id=value["task"]["run_id"],
-                        workflow_id=value["task"]["workflow_id"], **options)
+                        workflow_id=value["task"]["workflow_id"])
     assert entered == []
 
 

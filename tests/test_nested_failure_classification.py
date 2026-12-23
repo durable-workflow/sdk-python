@@ -216,7 +216,7 @@ async def observe_nested_local_failure(case_id: str) -> dict[str, Any]:
         worker = Worker(
             client, task_queue="queue", workflows=[NestedFailureObservation], activities=[local_nested_failure],
         )
-        worker._renew_local_workflow_lease = AsyncMock()  # type: ignore[method-assign]
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
         await worker._run_workflow_task({
             "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
             "workflow_type": "tests.local.nested-failure-observation", "history_events": [],

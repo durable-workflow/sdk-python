@@ -413,7 +413,6 @@ class WorkflowEnvironment:
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
                     parallel_group_policies=POLICIES,
-                    allow_cancellation_scopes=True,
                     task_started_at=run.timestamp,
                 )
                 terminal_outcome, continuation = self._apply_commands(state.outcome, run)

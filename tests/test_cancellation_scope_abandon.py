@@ -29,7 +29,7 @@ def replay(value: dict[str, Any]) -> workflow.ReplayOutcome:
     run = value["workflow"]
     return Replayer(workflows=[ScopeAbandonWorkflow]).replay(
         deepcopy(value["history"]), run["input"], workflow_type=ABANDON, workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
 
 
@@ -39,7 +39,7 @@ def kinds(value: dict[str, Any]) -> list[str]:
 
 def author(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
-        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scopes=True,
+        cls, history, [], run_id="run-one", payload_codec="avro",
     )
 
 
@@ -148,7 +148,6 @@ def test_the_later_result_wakes_the_run_with_nothing_new_to_do() -> None:
     outcome = Replayer(workflows=[ScopeAbandonWorkflow]).replay(
         deepcopy(value["history"][:cut]), value["workflow"]["input"], workflow_type=ABANDON,
         workflow_id=value["workflow"]["workflow_id"], run_id=value["workflow"]["run_id"], payload_codec="avro",
-        cancellation_scopes=True,
     )
     # The run keeps waiting where it was, with nothing for the activity.
     assert outcome.commands == []

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -15,7 +14,6 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
-from durable_workflow.workflow import LocalActivityExecutionAborted
 
 
 def event(kind: str, payload: dict[str, Any], index: int) -> dict[str, Any]:
@@ -43,7 +41,7 @@ def requested(sequence: int, scope_id: str = "scope-one", index: int = 3) -> dic
 
 def native(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
-        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scopes=True,
+        cls, history, [], run_id="run-one", payload_codec="avro",
     )
 
 
@@ -106,20 +104,6 @@ def test_body_without_a_parameter_still_runs() -> None:
     assert native(Probe, [started(), opening()]).commands[0].result == "plain body"
 
 
-def test_workflow_code_cannot_catch_a_refused_scope() -> None:
-    class Probe:
-        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-            try:
-                yield from ctx.cancellation_scope(lambda: ctx.start_timer(1))
-            except Exception:
-                return "took the refusal for a failure"
-            return "opened"
-
-    with pytest.raises(CancellationScopeNotSupported) as refused:
-        workflow.replay(Probe, [started()], [], run_id="run-one", payload_codec="avro")
-    assert refused.value.reason == "cancellation_scope_execution_not_supported"
-
-
 @pytest.mark.parametrize("factory", [
     lambda ctx: ctx.local_activity("local", []),
     lambda ctx: [ctx.start_timer(1), ctx.local_activity("local", [])],
@@ -173,19 +157,15 @@ def test_scope_cancellation_is_a_workflow_cancellation_with_its_scope() -> None:
     assert error.scope_id is None
 
 
-def test_replayer_refuses_scope_history_unless_asked() -> None:
+def test_replayer_replays_scope_history() -> None:
     @workflow.defn(name="tests.native-scope-replayer")
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             return (yield from ctx.cancellation_scope(lambda: "body"))
 
-    history = [started(), opening()]
-    replayer = Replayer(workflows=[Probe])
-    with pytest.raises(LocalActivityExecutionAborted, match="cancellation_scope_execution_not_supported"):
-        replayer.replay(deepcopy(history), [], workflow_type="tests.native-scope-replayer", run_id="run-one",
-                        payload_codec="avro")
-    replayed = replayer.replay(deepcopy(history), [], workflow_type="tests.native-scope-replayer", run_id="run-one",
-                               payload_codec="avro", cancellation_scopes=True)
+    replayed = Replayer(workflows=[Probe]).replay(
+        [started(), opening()], [], workflow_type="tests.native-scope-replayer", run_id="run-one", payload_codec="avro",
+    )
     assert replayed.commands[0].result == "body"
 
 

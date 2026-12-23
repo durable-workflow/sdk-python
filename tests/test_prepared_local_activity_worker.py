@@ -331,7 +331,7 @@ class PreparedServer:
 
     async def worker(self, *, handler: Any = typed_callback) -> Worker:
         worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[SequentialWorkflow],
-                        capabilities=["cooperative_cancellation", "prepared_local_activities"])
+                        capabilities=["prepared_local_activities"])
         await worker._register()
         worker.activities["prepared.callback"] = handler
         return worker

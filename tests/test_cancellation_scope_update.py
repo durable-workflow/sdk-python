@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import CancellationScopeNotSupported, serializer, workflow
+from durable_workflow import serializer, workflow
 from durable_workflow._cancellation_scope import update_scope_requests, waited_scope
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
@@ -70,13 +70,13 @@ def accepted(history: list[dict[str, Any]], update_id: str, name: str, args: lis
 
 
 def apply(
-    cls: type, history: list[dict[str, Any]], update_id: str, *, scopes: bool = True,
+    cls: type, history: list[dict[str, Any]], update_id: str, *,
     recorded: dict[str, Any] = CANCEL,
 ) -> list[Any]:
     """What a worker sends for the updates of the history: requests, then the answer."""
     outcome = workflow.replay(
         cls, applied(history), [], workflow_id=recorded["workflow"]["workflow_id"],
-        run_id=recorded["workflow"]["run_id"], payload_codec="avro", allow_cancellation_scopes=scopes,
+        run_id=recorded["workflow"]["run_id"], payload_codec="avro",
     )
     outcome.close()
     assert outcome.commands == []
@@ -172,20 +172,6 @@ def test_requests_keep_their_order() -> None:
     assert requests == [RequestScopeCancellation(SCOPE_ID, "first"), RequestScopeCancellation(SCOPE_ID)]
 
 
-def test_without_advertised_scopes_the_request_fails_the_task() -> None:
-    history = [
-        {"event_type": "WorkflowStarted", "payload": {}},
-        {"event_type": "TimerScheduled", "payload": {"sequence": 1, "delay_seconds": 3600}},
-        {"event_type": "UpdateAccepted", "payload": {
-            "update_id": "update-one", "update_name": "stop",
-            "arguments": {"codec": "avro", "blob": serializer.encode(["scope"], codec="avro")},
-        }},
-    ]
-    with pytest.raises(CancellationScopeNotSupported) as refused:
-        apply(RootWorkflow, history, "update-one", scopes=False)
-    assert refused.value.reason == "cancellation_scope_execution_not_supported"
-
-
 @pytest.mark.parametrize("misuse", ["read", "request"])
 def test_run_code_cannot_use_the_handler_api(misuse: str) -> None:
     outcome = workflow.replay(RootWorkflow, [{"event_type": "WorkflowStarted", "payload": {}}], [misuse])
@@ -197,12 +183,12 @@ def test_a_query_reads_the_waited_scope_and_stays_read_only() -> None:
     history = claim()
     query = workflow._prepare_query_state(
         ScopeUpdateWorkflow, history, [], "waiting_scope", workflow_id=WORKFLOW_ID, run_id=RUN_ID,
-        payload_codec="avro", allow_cancellation_scopes=True,
+        payload_codec="avro",
     )
     assert query() == SCOPE_ID
     refused = workflow._prepare_query_state(
         ProbeWorkflow, history, [], "cancel_from_query", workflow_id=WORKFLOW_ID, run_id=RUN_ID,
-        payload_codec="avro", allow_cancellation_scopes=True,
+        payload_codec="avro",
     )
     with pytest.raises(QueryFailed, match="query handlers are read-only"):
         refused()
@@ -240,7 +226,6 @@ def replay(
     return workflow.replay(
         cls, history, [], workflow_id=recorded["workflow"]["workflow_id"], run_id=recorded["workflow"]["run_id"],
         payload_codec="avro",
-        allow_cancellation_scopes=True,
     )
 
 

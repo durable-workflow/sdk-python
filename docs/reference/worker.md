@@ -25,14 +25,13 @@ on the owner event loop raises an error instead of deadlocking it.
 Threads suit blocking I/O; they do not provide hard isolation or parallel
 Python CPU execution. Use bounded downstream timeouts and cooperative
 heartbeat checks. For CPU-heavy or untrusted callbacks, use separately
-isolated worker processes and their resource limits. The separately
-negotiated cooperative-cancellation capability retains its supervised process
-execution; selecting a default thread does not enable that protocol.
+isolated worker processes and their resource limits.
 
-### Cooperative callback start timeout
+### Activities in their own processes
 
-With cooperative cancellation, each activity runs in a supervised
-spawn-context process. The worker waits up to `worker.activity_spawn_timeout`
+With `Worker(..., activity_processes=True)`, each activity runs in a process of
+its own, which the worker ends when the activity is cancelled or its claim is
+lost. The process is started with the `spawn` method. The worker waits up to `worker.activity_spawn_timeout`
 seconds (default 30) for that process to start, import the handler and report
 readiness. A busy host can need much longer than an idle one, for example
 when several activities start at once in a small container. Set
@@ -347,9 +346,8 @@ raises `ActivityCancelled`, a lost lease or closed attempt still raises
 `ActivityWorkerLost`, and other refusals, such as a 4xx or a 5xx with a typed
 reason, raise their usual errors. Don't retry those.
 
-With cooperative cancellation enabled, a remote activity runs in a supervised
-callback process. There a failed heartbeat abandons the claim instead, and the
-error does not reach activity code.
+With `activity_processes=True`, a failed heartbeat abandons the claim instead,
+and the error does not reach activity code.
 
 ## Changed arguments
 
@@ -425,7 +423,7 @@ the Server never takes the report, `run()` raises an error that names the activi
 - **Your own handler** for a signal, set before `run()`, stays in place. Call
   `worker.stop()` from it. The same holds for a worker on another thread, where
   Python delivers no signals.
-- **Processes of cooperative activities** ignore the two signals, which Ctrl+C and
+- **Activities in their own processes** ignore the two signals, which Ctrl+C and
   systemd send to every process, and end with their worker.
 
 Deregistration authentication, protocol, and HTTP failures are raised from

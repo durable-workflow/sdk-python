@@ -222,7 +222,7 @@ async def test_local_workflow_observation_matches_recorded_failure_and_cold_repl
             worker = Worker(
                 client, task_queue=identity, worker_id=identity, workflows=[LocalFailureObservation],
                 activities=[large_local_failure],
-                capabilities=["cooperative_cancellation", "prepared_local_activities"] if prepared else [],
+                capabilities=["prepared_local_activities"] if prepared else [],
             )
             await worker._register()
             try:

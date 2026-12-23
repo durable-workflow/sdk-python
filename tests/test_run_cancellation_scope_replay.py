@@ -49,7 +49,6 @@ def run(cls: type, value: dict[str, Any], count: int) -> workflow.ReplayOutcome:
         cls, value["history"][:count], [], workflow_id=value["task"]["workflow_id"],
         run_id=value["task"]["run_id"], payload_codec="avro", prepare_local_activities=True,
         local_activity_executor=lambda _: pytest.fail("callback executed before canonical admission"),
-        allow_cancellation_scopes=True,
     )
 
 

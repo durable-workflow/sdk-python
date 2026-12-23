@@ -5,9 +5,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import CancellationPolicy, ParentClosePolicy, serializer
-from durable_workflow import workflow as workflow_module
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
-from durable_workflow.worker import Worker
 from durable_workflow.workflow import (
     CompleteWorkflow,
     ScheduleActivity,
@@ -16,7 +14,6 @@ from durable_workflow.workflow import (
     replay,
 )
 from tests.test_cooperative_cancellation import marker, request
-from tests.test_cooperative_cancellation_worker import ClaimServer, claimed_task
 
 
 def workflow(options: dict[str, Any], mode: str = "sequential") -> type:
@@ -107,22 +104,3 @@ def test_malformed_canonical_history_is_rejected(kind: str, value: Any) -> None:
 def test_conflicting_history_is_rejected() -> None:
     with pytest.raises(NonDeterministicReplayError, match="activity_cancellation_policy_history_conflict"):
         replay(workflow({}), [event("ActivityScheduled", "try_cancel"), event("ActivityStarted", "abandon")], [])
-
-
-@pytest.mark.parametrize("policy", list(CancellationPolicy))
-async def test_worker_without_opt_in_refuses_explicit_policy(policy: CancellationPolicy) -> None:
-    cls = workflow_module.defn(name="activity-policy-worker")(workflow({
-        "cancellation_policy": policy, "schedule_to_close_timeout": 60,
-    }))
-    server = ClaimServer(history=[])
-    worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[cls])
-    await worker._register()
-    result = await worker._run_workflow_task({
-        **claimed_task(observed=False), "workflow_type": "activity-policy-worker", "arguments": serializer.envelope([]),
-    })
-    assert result is None
-    server.client.complete_workflow_task.assert_not_awaited()
-    failure = server.client.fail_workflow_task.await_args.kwargs
-    assert failure["failure_type"] == "RuntimeCapabilityUnsupported"
-    assert "activity_cancellation_policy_not_supported" in failure["message"]
-    assert "cooperative-worker" in failure["message"]

@@ -9,7 +9,7 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow._cancellation_scope import CancellationScopeHistory, CancellationScopeOpenReceipt
 from durable_workflow.client import Client
-from durable_workflow.errors import CancellationScopeNotSupported, NonDeterministicReplayError
+from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted
 
@@ -31,11 +31,10 @@ def opening(sequence: int = 1, scope_id: str = "scope-one", parent: str = "root"
 
 
 def run(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
-    return workflow.replay(cls, history, [], run_id="run-one", payload_codec="avro",
-                           allow_cancellation_scopes=True)
+    return workflow.replay(cls, history, [], run_id="run-one", payload_codec="avro")
 
 
-def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
+def test_body_waits_for_original_opening() -> None:
     calls: list[str] = []
 
     class Probe:
@@ -45,8 +44,6 @@ def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
                 return "done"
             return (yield from ctx.cancellation_scope(body))
 
-    with pytest.raises(CancellationScopeNotSupported):
-        workflow.replay(Probe, [started()], [], run_id="run-one")
     outcome = run(Probe, [started()])
     assert outcome.commands == []
     assert outcome.cancellation_scope_opening == workflow.CancellationScopeOpening(1, "root", False)

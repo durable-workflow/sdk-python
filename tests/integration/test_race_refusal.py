@@ -98,7 +98,7 @@ class RefusedRace:
 def new_worker(client: Client, queue: str) -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=f"{queue}-{uuid.uuid4().hex[:6]}", workflows=[RefusedRace, RaceChild],
-        activities=[step], capabilities=["cooperative_cancellation"],
+        activities=[step],
     )
     worker.histories = {}
     return worker

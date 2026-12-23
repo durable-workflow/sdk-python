@@ -425,6 +425,9 @@ class TestWorkerRegistration:
                 "lease_registration_token",
                 "activity_delivery_release_v1",
                 "activity_failure_cause_chain_reader",
+                "cooperative_cancellation",
+                "nexus_cooperative_cancellation",
+                "timeout_cleanup",
                 "worker_sessions",
             ],
             "capability_manifest": {
@@ -446,6 +449,17 @@ class TestWorkerRegistration:
                 "continue_as_new_target_build": {
                     "supported": True,
                     "minimum_protocol_version": "1.21",
+                },
+                "nexus_cooperative_cancellation": {
+                    "supported": True,
+                    "minimum_protocol_version": "1.20",
+                    "implementation": "owned_workflow_run_canonical_delivery",
+                    "binding_kinds": ["workflow_run"],
+                },
+                "timeout_cleanup": {
+                    "supported": True,
+                    "minimum_protocol_version": "1.20",
+                    "version": 1,
                 },
             },
             "task_slots": {
@@ -581,6 +595,9 @@ class TestWorkerRegistration:
             MESSAGE_STREAMS_CAPABILITY,
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
+            "cooperative_cancellation",
+            "nexus_cooperative_cancellation",
+            "timeout_cleanup",
             "worker_sessions",
         ]
 
@@ -624,6 +641,9 @@ class TestWorkerRegistration:
             MESSAGE_STREAMS_CAPABILITY,
             "lease_registration_token",
             "activity_failure_cause_chain_reader",
+            "cooperative_cancellation",
+            "nexus_cooperative_cancellation",
+            "timeout_cleanup",
             "worker_sessions",
         ]
 

@@ -845,8 +845,7 @@ class TimeoutCleanupNotSupported(ServerError):
 
     Native Server refuses a start, a signal-with-start or a child start that
     sets ``timeout_cleanup_seconds`` with HTTP 422
-    ``timeout_cleanup_not_supported`` until a worker that delivers cooperative
-    cancellation polls the queue (Python workers with cooperative cancellation enabled do from 2.24.0). The refusal
+    ``timeout_cleanup_not_supported`` until a worker with workflows polls the queue. The refusal
     is atomic, so the same call can be sent again once such a worker runs.
     :attr:`task_queue` names the queue, from the Server's answer or else the
     one the caller asked for; :attr:`status` and :attr:`body` keep the
@@ -1580,8 +1579,8 @@ class CancellationScopeNotSupported(DurableWorkflowError):
 
     ``reason`` is the portable refusal code:
 
-    - ``cancellation_scope_execution_not_supported``: the worker doesn't have
-      the ``cooperative_cancellation`` capability;
+    - ``cancellation_scope_execution_not_supported``: the scope was opened
+      outside the code of a running workflow;
     - ``cancellation_scope_member_not_supported``: a local activity was
       started inside a scope.
 

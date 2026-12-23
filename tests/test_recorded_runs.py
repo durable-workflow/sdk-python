@@ -35,7 +35,7 @@ def recorded(name: str) -> dict[str, Any]:
 def cold(run: dict[str, Any], events: int, started_at: str | None = None) -> ReplayOutcome:
     return replay(
         CLASSES[run["workflow"]], run["history"][:events], run["arguments"], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], task_started_at=started_at, allow_cancellation_scopes=True,
+        run_id=run["run_id"], task_started_at=started_at,
         record_parallel_failure_order=True,
     )
 
@@ -72,6 +72,6 @@ def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None
     history = [{name: value for name, value in event.items() if name != "namespace"} for event in run["history"]]
     export = {"workflow": {"instance_id": run["workflow_id"], "run_id": run["run_id"]}, "history_events": history}
     outcome = Replayer(workflows=WORKFLOWS).replay(
-        export, run["arguments"], workflow_type=run["workflow"], cancellation_scopes=True,
+        export, run["arguments"], workflow_type=run["workflow"],
     )
     assert outcome.commands == cold(run, len(run["history"])).commands

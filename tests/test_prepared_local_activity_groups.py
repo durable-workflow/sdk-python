@@ -254,7 +254,7 @@ class GroupServer:
 
     async def worker(self, *, handler: Any = concurrent_callback) -> Worker:
         worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoLocals],
-                        capabilities=["cooperative_cancellation", "prepared_local_activities",
+                        capabilities=["prepared_local_activities",
                                       "prepared_local_activity_groups"])
         await worker._register()
         worker.activities["prepared.group"] = handler

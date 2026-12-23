@@ -115,7 +115,7 @@ async def test_root_signal_with_start_and_child_runs_clean_up_before_timing_out(
         worker = Worker(
             client, task_queue=queue, worker_id=f"{queue}-worker",
             workflows=[WaitThenCleanUp, ParentOfCleaningChild], activities=[clean],
-            capabilities=["cooperative_cancellation"], poll_timeout=1.0, shutdown_timeout=5.0,
+            poll_timeout=1.0, shutdown_timeout=5.0,
         )
         runner = asyncio.create_task(worker.run())
         try:

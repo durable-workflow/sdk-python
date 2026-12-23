@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock
@@ -11,7 +10,7 @@ import pytest
 
 from durable_workflow import activity, serializer, workflow
 from durable_workflow.client import Client
-from durable_workflow.errors import ServerError, WorkflowCancelled
+from durable_workflow.errors import ActivityCancelled, ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted
 from tests.fake_server import accepts_registration
@@ -151,7 +150,7 @@ class ClaimServer:
         worker = Worker(
             self.client, task_queue="queue", worker_id=self.lease_owner,
             workflows=kwargs.pop("workflows", [CancellationWorkflow]),
-            capabilities=kwargs.pop("capabilities", ["cooperative_cancellation"]), **kwargs,
+            **kwargs,
         )
         await worker._register()
         worker.activities.update({callback.__activity_name__: callback for callback in local_callbacks})
@@ -383,22 +382,21 @@ async def test_cold_replacement_replays_marker_without_redelivery() -> None:
     assert server.trace == ["completion"]
 
 
-async def test_local_result_after_request_observation_is_not_serialized_or_committed() -> None:
+async def test_a_local_activity_that_ends_after_the_request_has_passed() -> None:
     server = ClaimServer(history=[])
 
     @activity.defn(name="work")
-    async def work() -> object:
-        server.trace.append("local-result")
+    async def work() -> str:
         server.history.append(request())
-        return object()  # Would fail serialization if the late value escaped the fence.
+        server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
+        await asyncio.sleep(0.05)  # The worker's own renewals bring the request, and it goes on.
+        return "its result"
 
-    server.client.heartbeat_workflow_task.side_effect = [lease_ack(), lease_ack(observed=True)]
-    worker = await server.worker(activities=[work])
+    worker = await server.worker(activities=[work], heartbeat_interval=0.01)
     commands = await worker._run_workflow_task(claimed_task("local_activity", observed=False))
-    assert server.trace == ["local-result", "history", "delivery", "history", "completion"]
-    assert commands is not None and [command["type"] for command in commands] == ["start_timer"]
-    assert server.client.deliver_workflow_cancellation.await_args.kwargs["call_kind"] == "local_activity"
-    server.client.fail_workflow_task.assert_not_awaited()
+    assert commands is not None
+    assert [command["type"] for command in commands] == ["record_local_activity", "complete_workflow"]
+    server.client.deliver_workflow_cancellation.assert_not_awaited()
 
 
 async def test_local_heartbeat_observation_does_not_become_an_activity_failure() -> None:
@@ -414,30 +412,6 @@ async def test_local_heartbeat_observation_does_not_become_an_activity_failure()
     worker = await server.worker(activities=[work])
     commands = await worker._run_workflow_task(claimed_task("local_activity", observed=False))
     assert commands is not None and [command["type"] for command in commands] == ["start_timer"]
-    server.client.fail_workflow_task.assert_not_awaited()
-
-
-async def test_active_local_call_without_user_heartbeat_is_fenced_before_delivery() -> None:
-    server = ClaimServer(history=[])
-    late_result_discarded = asyncio.Event()
-
-    @activity.defn(name="work")
-    async def work() -> object:
-        server.history.append(request())
-        server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            late_result_discarded.set()
-            return object()
-
-    worker = await server.worker(activities=[work], heartbeat_interval=0.01)
-    commands = await asyncio.wait_for(
-        worker._run_workflow_task(claimed_task("local_activity", observed=False)), timeout=2,
-    )
-    await asyncio.wait_for(late_result_discarded.wait(), timeout=1)
-    assert commands is not None and [command["type"] for command in commands] == ["start_timer"]
-    assert server.client.deliver_workflow_cancellation.await_args.kwargs["call_kind"] == "local_activity"
     server.client.fail_workflow_task.assert_not_awaited()
 
 
@@ -465,6 +439,8 @@ async def test_active_local_lease_refusal_drops_work_without_delivery(
     task = claimed_task("local_activity", observed=False)
     assert await asyncio.wait_for(worker._run_workflow_task(task), timeout=2) is None
     await asyncio.wait_for(abandoned.wait(), timeout=1)
+    # One before the activity, and the one that was refused.
+    assert server.client.heartbeat_workflow_task.await_count == 2
     assert "cancellation_request" not in task
     server.client.deliver_workflow_cancellation.assert_not_awaited()
     server.client.complete_workflow_task.assert_not_awaited()
@@ -639,47 +615,72 @@ async def test_shutdown_timeout_abandons_cleanup_and_replacement_replays_origina
     assert replacement.client.complete_workflow_task.await_args.kwargs["workflow_task_attempt"] == 5
 
 
-async def test_active_synchronous_local_call_observes_request_without_blocking_the_worker() -> None:
+@pytest.mark.parametrize("began", [False, True])
+async def test_what_ended_before_a_cancelled_local_activity_is_recorded(began: bool) -> None:
     server = ClaimServer(history=[])
-    entered = asyncio.Event()
-    discarded = asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-    fenced: list[bool] = []
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    ran: list[str] = []
+
+    @workflow.defn(name="worker-cancellation-two-locals")
+    class TwoLocals:
+        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+            yield ctx.local_activity("work", ["first"])
+            yield ctx.local_activity("work", ["second"])
 
     @activity.defn(name="work")
-    def work() -> object:
-        context = activity.context()
-        loop.call_soon_threadsafe(entered.set)
-        try:
-            assert release.wait(timeout=2)
-            heartbeat = asyncio.run_coroutine_threadsafe(context.heartbeat(), loop)
-            try:
-                heartbeat.result(timeout=1)
-            except LocalActivityExecutionAborted:
-                fenced.append(True)
-            else:
-                fenced.append(False)
-            return object()
-        finally:
-            loop.call_soon_threadsafe(discarded.set)
+    async def work(name: str) -> str:
+        ran.append(name)
+        if name == ("second" if began else "first"):
+            server.history.append(request())
+            server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
+        if name == "second":
+            await activity.context().heartbeat()
+        return name
 
-    worker = await server.worker(activities=[work], heartbeat_interval=0.01)
+    worker = await server.worker(workflows=[TwoLocals], activities=[work])
+    task = claimed_task(observed=False)
+    task.update(workflow_type="worker-cancellation-two-locals", arguments=serializer.envelope([], codec="avro"))
+    commands = await worker._run_workflow_task(task)
+    assert ran == (["first", "second"] if began else ["first"])
+    assert commands is not None
+    assert [command["type"] for command in commands] == ["record_local_activity"]
+    assert serializer.decode_envelope(commands[0]["result"], codec="avro") == "first"
+    server.client.deliver_workflow_cancellation.assert_not_awaited()
+
+
+@pytest.mark.parametrize("notices", [True, False])
+async def test_a_synchronous_local_activity_stops_at_its_heartbeat_or_ends(notices: bool) -> None:
+    server = ClaimServer(history=[])
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    @activity.defn(name="work")
+    def work() -> str:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=2)
+        try:
+            activity.context().heartbeat_sync()
+        except ActivityCancelled:
+            assert activity.context().is_cancelled
+            if notices:
+                raise
+        return "its result"
+
+    worker = await server.worker(activities=[work])
     execution = worker._track(worker._run_workflow_task(claimed_task("local_activity", observed=False)))
     await asyncio.wait_for(entered.wait(), timeout=1)
     server.history.append(request())
     server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
-    try:
-        commands = await asyncio.wait_for(execution, timeout=1)
-        assert commands is not None and [command["type"] for command in commands] == ["start_timer"]
-        heartbeats_after_delivery = server.client.heartbeat_workflow_task.await_count
-    finally:
-        release.set()
-    await asyncio.wait_for(discarded.wait(), timeout=1)
-    assert fenced == [True]
-    assert server.client.heartbeat_workflow_task.await_count == heartbeats_after_delivery
-    assert server.client.deliver_workflow_cancellation.await_args.kwargs["call_kind"] == "local_activity"
+    release.set()
+    commands = await asyncio.wait_for(execution, timeout=2)
+    assert commands is not None
+    if notices:
+        # Nothing of it is recorded, and the workflow gets the cancellation at this very call.
+        assert [command["type"] for command in commands] == ["start_timer"]
+        assert server.client.deliver_workflow_cancellation.await_args.kwargs["call_kind"] == "local_activity"
+    else:
+        assert [command["type"] for command in commands] == ["record_local_activity", "complete_workflow"]
+        server.client.deliver_workflow_cancellation.assert_not_awaited()
     server.client.fail_workflow_task.assert_not_awaited()
     await worker.stop()
 
@@ -707,21 +708,37 @@ async def test_canonical_refresh_rejects_repeated_page_token() -> None:
     server.client.complete_workflow_task.assert_not_awaited()
 
 
-async def test_current_default_worker_does_not_advertise_cooperative_support() -> None:
+CANCELLATION_CAPABILITIES = {"cooperative_cancellation", "timeout_cleanup", "nexus_cooperative_cancellation"}
+
+
+@activity.defn(name="only-an-activity")
+def only_an_activity() -> None:
+    pass
+
+
+@pytest.mark.parametrize("options,named", [
+    ({"workflows": [CancellationWorkflow]}, CANCELLATION_CAPABILITIES),
+    ({"workflows": [CancellationWorkflow], "activities": [only_an_activity]}, CANCELLATION_CAPABILITIES),
+    # The Server accepts a start with a cleanup time as soon as a worker of the queue names
+    # timeout_cleanup, and this one has no workflow that could clean up.
+    ({"activities": [only_an_activity]}, {"cooperative_cancellation"}),
+])
+async def test_a_worker_says_that_it_cancels_and_only_one_with_workflows_that_it_cleans_up(
+    options: dict[str, Any], named: set[str],
+) -> None:
     server = ClaimServer()
-    worker = Worker(server.client, task_queue="queue")
-    await worker._register()
-    assert worker._cooperative_cancellation is False
-    assert "cooperative_cancellation" not in server.client.register_worker.await_args.kwargs["capabilities"]
+    await Worker(server.client, task_queue="queue", **options)._register()
+    registration = server.client.register_worker.await_args.kwargs
+    assert CANCELLATION_CAPABILITIES & set(registration["capabilities"]) == named
+    assert CANCELLATION_CAPABILITIES & set(registration["capability_manifest"]) == named - {"cooperative_cancellation"}
 
 
-async def test_incapable_worker_cannot_execute_a_canonical_cooperative_run() -> None:
-    server = ClaimServer(history=[request(), marker(1, "timer")])
-    worker = Worker(server.client, task_queue="queue", workflows=[CancellationWorkflow])
-    await worker._register()
-    task = claimed_task(observed=False)
-    task["history_events"] = deepcopy(server.history)
-    assert await worker._run_workflow_task(task) is None
-    server.client.deliver_workflow_cancellation.assert_not_awaited()
-    server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
+@pytest.mark.parametrize("name", sorted(CANCELLATION_CAPABILITIES))
+def test_a_cancellation_capability_is_nothing_to_set(name: str) -> None:
+    with pytest.raises(ValueError, match=f"remove '{name}' from the worker's capabilities.*activity_processes=True"):
+        Worker(ClaimServer().client, task_queue="queue", capabilities=[name])
+
+
+def test_activity_processes_is_a_bool() -> None:
+    with pytest.raises(ValueError, match="activity_processes must be a bool"):
+        Worker(ClaimServer().client, task_queue="queue", activity_processes="yes")  # type: ignore[arg-type]
