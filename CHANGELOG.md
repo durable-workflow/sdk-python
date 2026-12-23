@@ -84,8 +84,8 @@ These public names are gone:
 - **An update keeps its answer.** If its handler raises an error on replay, or would answer
   something else, the run goes on. Before, the run stopped.
 
-- **With payload protection, a local activity, a signal to another workflow, a Nexus call or a write
-  to a workflow stream ends the run.** The error says which step it was:
+- **With payload protection, a local activity, a signal to another workflow, a Nexus call, a write
+  to a workflow stream or a read from a message stream ends the run.** The error says which step it was:
   `Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.`
   It said `payload_envelope_unsupported` before, and an `except` in the workflow could catch it.
   Now it can't, and compensation for earlier steps doesn't run. Use an ordinary activity instead.

@@ -48,6 +48,13 @@ class PayloadProtectionError(DurableWorkflowError, ValueError):
         super().__init__(message or reason)
 
 
+def _unprotected_step(what: str, does: str) -> PayloadProtectionError:
+    return PayloadProtectionError(
+        "payload_envelope_unsupported",
+        f"Payload protection doesn't cover {what}, so this workflow can't {does} one while protection is on.",
+    )
+
+
 class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
     """A binary Avro payload exceeds a decode limit and was refused unread.
 

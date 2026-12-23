@@ -1,6 +1,7 @@
-"""A workflow that takes the steps which payload protection doesn't cover.
+"""Workflows that take the steps which payload protection doesn't cover.
 
-``fixtures/protection-turned-on.json`` is a run of it that began without protection.
+``fixtures/protection-turned-on.json`` and ``fixtures/protection-turned-on-stream.json`` are runs of
+them that began without protection.
 """
 
 from __future__ import annotations
@@ -66,3 +67,28 @@ class BegunWithoutProtection:
         if then is not None:
             yield {"local": local, "signal": signal, "nexus": nexus, "stream": stream}[then](ctx)
         return got
+
+
+@workflow.defn(name="read-without-protection")
+class ReadWithoutProtection:
+    """Read two messages from a stream, one of them after a wait, and then waits for a signal."""
+
+    def __init__(self) -> None:
+        self.v: bool | None = None
+
+    @workflow.signal("go")
+    def go(self) -> None:
+        self.v = True
+
+    def run(self, ctx, read_again=False):  # type: ignore[no-untyped-def]
+        try:
+            messages = ctx.message_stream("in")
+            got = [(yield from messages.receive_one()).arguments]
+            yield ctx.start_timer(1)
+            got.append((yield from messages.receive_one()).arguments)
+            yield ctx.wait_condition(lambda: self.v is not None, key="signal")
+            if read_again:
+                got.append((yield from messages.receive_one()).arguments)
+            return got
+        except Exception:
+            return "the workflow's code got the error"

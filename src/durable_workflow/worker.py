@@ -3764,6 +3764,7 @@ class Worker:
                 commands=commands,
                 message_stream_cursors=outcome.message_stream_cursors if commands else None,
                 message_stream_waits=outcome.message_stream_waits if commands else None,
+                recorded_message_streams=outcome.recorded_message_streams,
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
                 lease_expires_at=task.get("lease_expires_at"),
                 payload_protection=payload_protection,
@@ -3824,6 +3825,7 @@ class Worker:
         commands: list[dict[str, Any]],
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
+        recorded_message_streams: frozenset[str] = frozenset(),
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
@@ -3835,6 +3837,7 @@ class Worker:
                 commands=commands,
                 message_stream_cursors=message_stream_cursors,
                 message_stream_waits=message_stream_waits,
+                recorded_message_streams=recorded_message_streams,
                 sticky_cache=sticky_cache,
                 lease_expires_at=lease_expires_at,
                 payload_protection=payload_protection,
@@ -3849,6 +3852,7 @@ class Worker:
                         commands=commands,
                         message_stream_cursors=message_stream_cursors,
                         message_stream_waits=message_stream_waits,
+                        recorded_message_streams=recorded_message_streams,
                         sticky_cache=sticky_cache,
                         lease_expires_at=lease_expires_at,
                         payload_protection=payload_protection,
@@ -3916,6 +3920,7 @@ class Worker:
         commands: list[dict[str, Any]],
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
+        recorded_message_streams: frozenset[str] = frozenset(),
         sticky_cache: dict[str, Any] | None = None,
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
@@ -3937,7 +3942,9 @@ class Worker:
         started = time.monotonic()
         transient_failures = 0
         other_failures = 0
-        protected_completion = _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+        protected_completion = _ProtectedWorkerCompletion(
+            payload_protection.namespace, message_streams=recorded_message_streams,
+        ) if payload_protection else None
         while True:
             try:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}

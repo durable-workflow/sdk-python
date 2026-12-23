@@ -22,15 +22,23 @@ from durable_workflow import (
 from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadProtection
 from durable_workflow.workflow import replay
 from tests.applied_messages import applied
-from tests.begun_without_protection import CUSTOMER, BegunWithoutProtection, local, nexus, signal, stream
+from tests.begun_without_protection import (
+    CUSTOMER,
+    BegunWithoutProtection,
+    ReadWithoutProtection,
+    local,
+    nexus,
+    signal,
+    stream,
+)
 
 pytest.importorskip("nacl.bindings")
 
 NAMESPACE = "protected-steps"
 PROTECTION = PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1")
 SEALING = NamespacePayloadProtection(PROTECTION, NAMESPACE)
-RECORDING = Path(__file__).parent / "fixtures" / "recorded_runs" / "scope-goes-on.json"
-TURNED_ON = Path(__file__).parent / "fixtures" / "protection-turned-on.json"
+FIXTURES = Path(__file__).parent / "fixtures"
+RECORDING = FIXTURES / "recorded_runs" / "scope-goes-on.json"
 
 
 def sealed(value: Any, kind: BoundaryKind) -> dict[str, str]:
@@ -96,24 +104,39 @@ def test_a_step_that_protection_does_not_cover_ends_the_run(step: Any, place: st
     assert command.exception_type == "PayloadProtectionError"
 
 
+READS_OLD_VALUES = NamespacePayloadProtection(
+    PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1", allow_plaintext=True), "default",
+)
+READS_A_STREAM = (
+    "Payload protection doesn't cover message streams, so this workflow can't read from one while protection is on."
+)
+
+
+def turned_on(name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A run that began without protection, and what its replay with protection needs."""
+    run = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return run, {
+        "workflow_id": run["workflow_id"], "run_id": run["run_id"], "payload_protection": READS_OLD_VALUES,
+    }
+
+
+def woken(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """The history after a client with protection sent the signal that the run waits for."""
+    last = run["history"][-1]
+    return applied([*run["history"], {
+        **last, "sequence": last["sequence"] + 1, "id": "signal", "type": "SignalReceived", "payload": {
+            "signal_name": "go", "arguments": serializer.envelope([], protection=READS_OLD_VALUES.bind("signal_input")),
+        },
+    }])
+
+
 @pytest.mark.parametrize("then", [None, *NOT_COVERED], ids=lambda then: getattr(then, "__name__", "nothing more"))
 def test_only_a_new_step_ends_a_run_that_began_without_protection(then: Any) -> None:
-    run = json.loads(TURNED_ON.read_text(encoding="utf-8"))
-    both = NamespacePayloadProtection(
-        PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1", allow_plaintext=True), "default",
-    )
-    options: dict[str, Any] = {
-        "workflow_id": run["workflow_id"], "run_id": run["run_id"], "payload_protection": both,
-    }
+    run, options = turned_on("protection-turned-on.json")
     arguments = [then and then.__name__]
     assert replay(BegunWithoutProtection, run["history"], arguments, **options).commands == []
 
-    signal_received = {**run["history"][-1], "id": "signal", "type": "SignalReceived", "payload": {
-        "signal_name": "go", "arguments": serializer.envelope([], protection=both.bind("signal_input")),
-    }}
-    signal_received["sequence"] += 1
-    events = applied([*run["history"], signal_received])
-    last = replay(BegunWithoutProtection, events, arguments, **options).commands[-1]
+    last = replay(BegunWithoutProtection, woken(run), arguments, **options).commands[-1]
     if then is None:
         assert last == workflow.CompleteWorkflow([CUSTOMER, "target_not_found", "no endpoint", "scope cancelled"])
     else:
@@ -121,13 +144,92 @@ def test_only_a_new_step_ends_a_run_that_began_without_protection(then: Any) -> 
         assert last.message == NOT_COVERED[then]
 
 
+def test_a_new_read_of_a_message_stream_ends_the_run() -> None:
+    (command,) = replay(ReadWithoutProtection, [], [], payload_protection=SEALING).commands
+    assert isinstance(command, workflow.FailWorkflow)
+    assert (command.message, command.non_retryable) == (READS_A_STREAM, True)
+
+
+@pytest.mark.parametrize("read_again", [False, True])
+def test_the_messages_that_a_run_read_before_protection_stay_valid(read_again: bool) -> None:
+    run, options = turned_on("protection-turned-on-stream.json")
+    # It waits for its first message, for the timer, for the second message and for the signal.
+    waits = [i for i, event in enumerate(run["history"], 1) if event["type"] in {
+        "ConditionWaitOpened", "TimerScheduled"}]
+    assert len(waits) == 4
+    for events in waits:
+        outcome = replay(ReadWithoutProtection, run["history"][:events], [read_again], **options)
+        assert outcome.commands == []
+        assert outcome.recorded_message_streams >= {"in"}
+
+    last = replay(ReadWithoutProtection, woken(run), [read_again], **options).commands[-1]
+    if read_again:
+        assert isinstance(last, workflow.FailWorkflow)
+        assert last.message == READS_A_STREAM
+    else:
+        assert last == workflow.CompleteWorkflow([["Ada"], ["Lovelace"]])
+
+
+FAR = 2**63
+
+
+@pytest.mark.parametrize(("cursors", "waits", "refusal"), [
+    pytest.param([{"stream_name": "in", "through_position": 2}], [], None, id="a position"),
+    pytest.param([], [{"stream_name": "in", "after_position": 0}], None, id="a wait"),
+    pytest.param([{"stream_name": "new", "through_position": 2}], [], READS_A_STREAM, id="unknown stream"),
+    pytest.param([], [{"stream_name": "new", "after_position": 0}], READS_A_STREAM, id="wait in an unknown stream"),
+    *(pytest.param([{"stream_name": "in", "through_position": position}], [], "payload_envelope_unsupported",
+                   id=f"position {position!r}") for position in (-1, 1.5, 1.0, FAR, True, "2", None)),
+    *(pytest.param([], [{"stream_name": "in", "after_position": position}], "payload_envelope_unsupported",
+                   id=f"wait after {position!r}") for position in (-1, 1.5, FAR, True)),
+    pytest.param([{"stream_name": "in", "through_position": 2, "note": CUSTOMER}], [],
+                 "payload_envelope_unsupported", id="a further field"),
+    pytest.param([], [{"stream_name": "in", "after_position": 2, "note": CUSTOMER}],
+                 "payload_envelope_unsupported", id="a further field in a wait"),
+    pytest.param([{"stream_name": "in"}], [], "payload_envelope_unsupported", id="no position"),
+    pytest.param([{"stream_name": "in", "after_position": 2}], [], "payload_envelope_unsupported",
+                 id="the field of a wait"),
+])
+async def test_only_a_position_in_a_known_stream_leaves_a_protected_worker(
+    cursors: list[Any], waits: list[Any], refusal: str | None,
+) -> None:
+    sent: list[Any] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"recorded": True})
+
+    async with Client("http://test", worker_token="w", namespace=NAMESPACE, payload_protection=PROTECTION) as client:
+        client._http._transport = httpx.MockTransport(server)
+        worker = Worker(client, task_queue="q", workflows=[])
+
+        async def send(recorded: frozenset[str]) -> None:
+            await worker._send_workflow_task_completion(
+                task_id="t", attempt=1, commands=[{"type": "start_timer", "delay_seconds": 1}],
+                message_stream_cursors=cursors, message_stream_waits=waits, recorded_message_streams=recorded,
+                payload_protection=SEALING,
+            )
+
+        if refusal is None:
+            await send(frozenset({"in"}))
+            assert [(b.get("message_stream_cursors", []), b.get("message_stream_waits", [])) for b in sent] == [
+                (cursors, waits)]
+            sent.clear()
+            # The same position is refused if the run's history doesn't name the stream.
+            with pytest.raises(PayloadProtectionError, match=f"^{READS_A_STREAM}$"):
+                await send(frozenset())
+        else:
+            with pytest.raises(PayloadProtectionError, match=f"^{refusal}$"):
+                await send(frozenset({"in"}))
+    assert sent == []
+
+
 @pytest.mark.parametrize("prepared", [True, False])
 def test_a_local_activity_between_two_attempts_does_not_run_again_under_protection(prepared: bool) -> None:
-    run = json.loads(TURNED_ON.read_text(encoding="utf-8"))
+    run, options = turned_on("protection-turned-on.json")
     scheduled = next(i for i, event in enumerate(run["history"]) if event["type"] == "ActivityStarted") + 1
     outcome = replay(
-        BegunWithoutProtection, run["history"][:scheduled], [None], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_protection=SEALING, prepare_local_activities=prepared,
+        BegunWithoutProtection, run["history"][:scheduled], [None], **options, prepare_local_activities=prepared,
         local_activity_executor=lambda command: pytest.fail("the local activity ran"),
     )
     (command,) = outcome.commands

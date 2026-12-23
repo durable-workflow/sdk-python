@@ -113,6 +113,7 @@ from .errors import (
     WorkflowTimedOut,
     _raise_for_status,
     _raise_for_update_outcome_read,
+    _unprotected_step,
     connection_problem,
     without_frames,
 )
@@ -1693,6 +1694,21 @@ class _ProtectedWorkerCompletion:
     payloads: dict[tuple[str | int, ...], Any] = dataclass_field(
         default_factory=dict, repr=False,
     )
+    #: The message streams whose names stand in the run's history.
+    message_streams: frozenset[str] = frozenset()
+
+
+def _check_stream_positions(entries: list[dict[str, Any]] | None, field: str, recorded: frozenset[str]) -> None:
+    """Under payload protection, let only positions pass in streams that the Server knows from the run."""
+    for entry in entries or ():
+        if (
+            not isinstance(entry, dict) or set(entry) != {"stream_name", field}
+            or not isinstance(entry["stream_name"], str)
+            or type(entry[field]) is not int or not 0 <= entry[field] < 2**63
+        ):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if entry["stream_name"] not in recorded:
+            raise _unprotected_step("message streams", "read from")
 
 
 def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[tuple[str | int, ...], ...]:
@@ -7469,8 +7485,9 @@ class Client:
         protected_slots: tuple[tuple[str | int, ...], ...] = ()
         expected_namespace = None
         if self._payload_protection is not None:
-            if message_stream_cursors or message_stream_waits:
-                raise PayloadProtectionError("payload_envelope_unsupported")
+            streams = _protected_completion.message_streams if _protected_completion else frozenset()
+            _check_stream_positions(message_stream_cursors, "through_position", streams)
+            _check_stream_positions(message_stream_waits, "after_position", streams)
             protected_slots = _protected_workflow_payload_slots(commands)
             expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
             if self.namespace != expected_namespace:

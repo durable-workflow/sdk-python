@@ -124,6 +124,7 @@ from .errors import (
     WorkflowSourceLocation,
     WorkflowTimeoutCleanupRequested,
     _cancellation_requested,
+    _unprotected_step,
     validate_signal_name,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
@@ -175,6 +176,22 @@ def _without_scope_reason(
         context, reason=None,
         scope_origin=replace(origin, root_context=replace(origin.root_context, reason=None)),
     )
+
+
+def _recorded_message_streams(events: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The streams that a run read, from the positions and the waits that its history holds."""
+    names: set[str] = set()
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if _history_event_type(event) == "MessageCursorAdvanced" and isinstance(payload.get("stream_key"), str):
+            names.add(payload["stream_key"])
+        elif _history_event_type(event) == "ConditionWaitOpened" and isinstance(payload.get("condition_key"), str):
+            wait = re.fullmatch(r"message-stream:(.+):\d+", payload["condition_key"])
+            if wait is not None:
+                names.add(wait[1])
+    return names
 
 
 def _authored_scope_cleanup() -> dict[str, str] | None:
@@ -2765,6 +2782,13 @@ class MessageStreamMessage:
     arguments: list[Any]
 
 
+@dataclass(frozen=True)
+class _ReadProtectedMessageStream:
+    """Asks whether a read is new. Its messages aren't encrypted, so a new one ends the run."""
+
+    name: str
+
+
 class MessageStream:
     """Replay-safe receiver for repeated, ordered workflow input."""
 
@@ -2781,6 +2805,8 @@ class MessageStream:
         ):
             raise ValueError(f"max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}")
 
+        if self._context._protected_payloads:
+            yield cast(Command, _ReadProtectedMessageStream(self.name))
         while not self._context._message_stream_pending(self.name):
             cursor = self._context._message_stream_cursor(self.name)
             self._context._message_stream_waits[self.name] = cursor
@@ -3036,6 +3062,8 @@ class WorkflowContext:
         self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
+        #: The streams whose names stand in the run's history.
+        self._recorded_message_streams: set[str] = set()
         self._external_storage = external_storage
         self._external_storage_cache = external_storage_cache
         self._workflow_stream_command_counter = 0
@@ -3206,17 +3234,12 @@ class WorkflowContext:
 
     def message_stream(self, name: str) -> MessageStream:
         """Open an instance-scoped durable input stream by its portable name."""
-        self._require_unprotected_payloads()
         if not isinstance(name, str) or not name or len(name) > 128:
             raise ValueError("message stream name must contain 1-128 characters")
         allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
         if any(character not in allowed for character in name):
             raise ValueError("message stream name contains unsupported characters")
         return MessageStream(self, name)
-
-    def _require_unprotected_payloads(self) -> None:
-        if self._protected_payloads:
-            raise PayloadProtectionError("payload_envelope_unsupported")
 
     def _message_stream_pending(self, name: str) -> bool:
         return bool(self._message_stream_messages.get(name))
@@ -3229,6 +3252,8 @@ class WorkflowContext:
             return
         envelope = arguments[0]
         stream_name = envelope.get("stream_name")
+        if isinstance(stream_name, str):
+            self._recorded_message_streams.add(stream_name)
         if (
             envelope.get("schema") == MESSAGE_STREAM_CURSOR_SCHEMA
             and isinstance(stream_name, str)
@@ -4053,6 +4078,7 @@ class ReplayOutcome:
     update_answers: list[Command] = field(default_factory=list)
     message_stream_cursors: list[dict[str, Any]] = field(default_factory=list)
     message_stream_waits: list[dict[str, Any]] = field(default_factory=list)
+    recorded_message_streams: frozenset[str] = frozenset()
     cancellation_delivery: CancellationDelivery | None = None
     prepared_local_activity: PreparedLocalActivityCall | None = None
     prepared_local_activity_group: PreparedLocalActivityGroup | None = None
@@ -5243,13 +5269,6 @@ def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = No
     )
 
 
-def _unprotected_step(what: str, does: str) -> PayloadProtectionError:
-    return PayloadProtectionError(
-        "payload_envelope_unsupported",
-        f"Payload protection doesn't cover {what}, so this workflow can't {does} one while protection is on.",
-    )
-
-
 def _refuse_unprotected_steps(operation: Any) -> None:
     """End the run at a step whose values would leave the worker as plain text."""
     if isinstance(operation, RecordLocalActivity):
@@ -5258,6 +5277,8 @@ def _refuse_unprotected_steps(operation: Any) -> None:
         raise _unprotected_step("signals to other workflows", "send")
     if isinstance(operation, NexusServiceCall):
         raise _unprotected_step("Nexus operations", "start")
+    if isinstance(operation, _ReadProtectedMessageStream):
+        raise _unprotected_step("message streams", "read from")
     if isinstance(operation, RecordSideEffect) and operation.workflow_stream is not None:
         raise _unprotected_step("workflow streams", "write to")
     members: Iterable[Any] = ()
@@ -6601,6 +6622,7 @@ def _replay_state(
     # this run. Seed them before the workflow opens its first stream wait so
     # both the durable wait key and worker acknowledgement use the global
     # position rather than restarting at zero.
+    ctx._recorded_message_streams = _recorded_message_streams(events)
     for event in events:
         if _history_event_type(event) != "SignalReceived":
             continue
@@ -6652,6 +6674,7 @@ def _replay_state(
                 {"stream_name": name, "after_position": position}
                 for name, position in sorted(ctx._message_stream_waits.items())
             ],
+            recorded_message_streams=frozenset(ctx._recorded_message_streams),
         )
         outcome._lifetime = lifetime
         return _ReplayState(outcome=outcome, instance=instance, context=ctx)
@@ -9240,6 +9263,11 @@ def _replay_state(
                     return _terminal_state(stop.value, include_pending=True)
             if payload_protection is not None and authored_sequence > last_recorded_sequence:
                 _refuse_unprotected_steps(cmd)
+            if isinstance(cmd, _ReadProtectedMessageStream):
+                if cmd.name not in ctx._recorded_message_streams:
+                    _refuse_unprotected_steps(cmd)
+                next_value = None
+                continue
             scope_refusal = _scope_member_refusal(cmd)
             if scope_refusal is not None:
                 # This worker can't run the step. That isn't a failure of the step, so the

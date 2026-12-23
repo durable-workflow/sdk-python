@@ -166,6 +166,10 @@ refuse the old values with `payload_protection_required`. Steps that an open wor
 taken stay valid, also those that protection doesn't cover. Only a new one ends the workflow, or a
 local activity that still has attempts left.
 
+An open workflow that already waits for a message goes on waiting for it. A client with protection
+on refuses to send that message, because nothing would encrypt it. If the workflow needs one more
+message, send it with a client that has no protection, or end the workflow first.
+
 ## What receives protection
 
 The supported values include workflow and ordinary activity arguments and
@@ -175,8 +179,8 @@ protection. An external payload storage driver receives already-encrypted
 bytes. Server, its database, and operator tools can hold or display the
 protected envelope and its public key ID without access to the key.
 
-**Four steps aren't covered: local activities, signals to other workflows, Nexus operations
-and writing to a workflow stream.** With protection on, such a step ends the workflow, and compensation for earlier
+**Five steps aren't covered: local activities, signals to other workflows, Nexus operations,
+writing to a workflow stream and reading from a message stream.** With protection on, such a step ends the workflow, and compensation for earlier
 steps doesn't run. No `except` block in the workflow catches it. The run fails, for example with
 `Payload protection doesn't cover local activities, so this workflow can't run one while
 protection is on.` Use an ordinary activity instead: its arguments and result are encrypted.
