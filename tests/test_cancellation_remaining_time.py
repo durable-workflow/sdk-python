@@ -53,7 +53,7 @@ def test_first_execution_and_cold_replay_keep_the_same_budget_through_synchronou
                     yield ctx.side_effect(lambda: calls.append("once") or "recorded")
                     observations.append((before, error.context.remaining()))
                     yield ctx.schedule_activity("cleanup", [])
-                assert ctx.now() == datetime(2025, 1, 1, tzinfo=timezone.utc)
+                assert ctx.start_time == datetime(2025, 1, 1, tzinfo=timezone.utc)
                 return {"remaining": error.context.remaining(), "context": error.context.to_dict()}
 
     events = history()
@@ -78,7 +78,7 @@ def test_first_execution_and_cold_replay_keep_the_same_budget_through_synchronou
             context.remaining()
 
 
-def test_completed_parallel_group_uses_consumed_members_without_regressing_on_clock_skew() -> None:
+def test_a_group_ends_with_the_member_recorded_last() -> None:
     class Cleanup:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
             try:
@@ -93,7 +93,7 @@ def test_completed_parallel_group_uses_consumed_members_without_regressing_on_cl
         {**completed_activity(2, "one", "one"), "timestamp": "2026-10-01T00:00:25Z"},
         {**completed_activity(3, "two", "two"), "timestamp": "2026-10-01T00:00:20Z"},
     ]
-    assert replay(Cleanup, events, [], run_id="run-1").commands == [CompleteWorkflow(5.123456)]
+    assert replay(Cleanup, events, [], run_id="run-1").commands == [CompleteWorkflow(10.123456)]
 
 
 def test_parallel_failure_does_not_consume_a_future_sibling_completion() -> None:
@@ -116,23 +116,6 @@ def test_parallel_failure_does_not_consume_a_future_sibling_completion() -> None
         {**completed_activity(3, "two", "two"), "timestamp": "2026-10-01T00:00:29Z"},
     ]
     assert replay(Cleanup, events, [], run_id="run-1").commands == [CompleteWorkflow(18.123456)]
-
-
-@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-10-01T00:00:08", "2026-02-30T00:00:08Z"])
-def test_missing_or_invalid_delivery_time_refuses_a_host_clock(timestamp: str | None) -> None:
-    class Cleanup:
-        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-            try:
-                yield ctx.start_timer(60)
-            except WorkflowCancelled as error:
-                assert error.context is not None
-                with pytest.raises(RuntimeError, match="recorded timestamp"):
-                    error.context.remaining()
-                return "refused"
-
-    events = history()
-    events[-1]["timestamp"] = timestamp
-    assert replay(Cleanup, events, [], run_id="run-1").commands == [CompleteWorkflow("refused")]
 
 
 def test_recorded_expiry_clamps_remaining_to_zero_and_accepts_timezone_offsets() -> None:

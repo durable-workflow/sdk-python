@@ -49,7 +49,8 @@ class Pay:
 | `schedule_to_close_timeout` | Everything, with all retries |
 | `heartbeat_timeout` | The time between two heartbeats |
 
-When all attempts are used up, the workflow gets an `ActivityFailed`. See
+When all attempts are used up, the workflow gets an `ActivityFailed`. It gets one at once if
+the activity was called with the wrong number of arguments. See
 [errors](errors.md), and [timeouts](https://durable-workflow.com/docs/features/timeouts/) for how the limits work together.
 
 ## A key against doing it twice

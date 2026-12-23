@@ -48,22 +48,9 @@ from durable_workflow.workflow import (
 )
 from tests.already_true_wait_workflow import AlreadyTrueWaitWorkflow
 from tests.business_clock_workflows import (
-    ChildBusinessClockWorkflow,
-    ConditionBusinessClockWorkflow,
-    CyclicFinalizerBusinessClockWorkflow,
-    EmptyGroupEntryWorkflow,
-    NativeRedriveBusinessClockWorkflow,
-    ParallelActivityBusinessClockWorkflow,
-    ParallelChildBusinessClockWorkflow,
-    ParallelFailureBusinessClockWorkflow,
-    ParallelMixedBusinessClockWorkflow,
-    ParallelTimerBusinessClockWorkflow,
-    PrefixedCoreTimerBusinessClockWorkflow,
     ResolutionClockProbe,
-    ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
     SelectionThenWait,
-    TolerantEntryWorkflow,
 )
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 from tests.cancelled_local_activity_workflow import CancelledLocalActivityWorkflow
@@ -84,6 +71,7 @@ from tests.integration.test_cancellation_scopes import ScopeParentWorkflow
 from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
 from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
+from tests.now_workflows import ReminderWorkflow, StepsWorkflow
 from tests.query_task_helpers import query_task_delivery
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
@@ -573,22 +561,9 @@ WORKFLOWS = [
     ScheduleOriginWindowWorkflow,
     ExternalSignalSenderWorkflow,
     IntegrationSenderWorkflow,
-    ChildBusinessClockWorkflow,
-    ConditionBusinessClockWorkflow,
-    CyclicFinalizerBusinessClockWorkflow,
-    ParallelActivityBusinessClockWorkflow,
-    ParallelChildBusinessClockWorkflow,
-    ParallelFailureBusinessClockWorkflow,
-    ParallelMixedBusinessClockWorkflow,
-    ParallelTimerBusinessClockWorkflow,
-    NativeRedriveBusinessClockWorkflow,
-    PrefixedCoreTimerBusinessClockWorkflow,
     ResolutionClockProbe,
     SelectionThenWait,
-    ScalarBusinessClockWorkflow,
     SelectionBusinessClockWorkflow,
-    TolerantEntryWorkflow,
-    EmptyGroupEntryWorkflow,
     PendingFinally,
     BlankFailureWorkflow,
     NativeHistoryBudgetLoop,
@@ -672,6 +647,8 @@ WORKFLOWS = [
 WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__)): workflow for workflow in WORKFLOWS}
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
 WORKFLOW_TYPES["tests.already-true-wait"] = AlreadyTrueWaitWorkflow
+WORKFLOW_TYPES["tests.now.reminder"] = ReminderWorkflow
+WORKFLOW_TYPES["tests.now.steps"] = StepsWorkflow
 WORKFLOW_TYPES["tests.cancelled-group"] = CancelledGroupWorkflow
 WORKFLOW_TYPES["tests.ended"] = EndedWorkflow
 WORKFLOW_TYPES["tests.cancelled-local-activity"] = CancelledLocalActivityWorkflow

@@ -20,15 +20,14 @@ recorded results of its steps. So the code must take the same way each time:
 
 | Instead of | Use |
 | --- | --- |
-| `time.time()`, `datetime.now()` | `ctx.replay_now()` |
+| `time.time()`, `datetime.now()` | `ctx.now()` |
 | `uuid.uuid4()` | `ctx.uuid4()` |
 | `random.random()` | `ctx.random().random()` |
 | `time.sleep(5)`, `asyncio.sleep(5)` | `yield ctx.sleep(5)` |
 | a request, a query, a file, an environment variable | an activity |
 
-`ctx.replay_now()` is the time of the latest recorded step. Inside a cancellation
-scope it isn't available: use `yield ctx.side_effect(time.time)` there, which
-records the worker's clock. `ctx.start_time` is the time the run started.
+`ctx.now()` is the time the last step ended. A side effect and a local activity
+leave it as it is. `ctx.start_time` is the time the run started.
 
 A worker and the test environment warn about the clock and random calls in this
 table with a `NonDeterministicCallWarning`, once per call, with file and line. They
@@ -129,7 +128,7 @@ attempts. Use `TransportRetryPolicy` only for client HTTP retries.
 | Parameter | Accepted value and conversion |
 | --- | --- |
 | `initial_interval_seconds` | Non-negative float. Each generated interval is rounded up to a whole second. `0.1` becomes `1`. |
-| `maximum_interval_seconds` | Optional non-negative float. Caps the generated interval before rounding, so a cap of `0.1` still encodes one second. |
+| `maximum_interval_seconds` | Optional non-negative float. Caps the generated interval before rounding, so a cap of `0.1` still encodes one second. Without it, the interval grows up to a year. |
 | `backoff_seconds` | Explicit list of integer seconds. Use integers rather than fractional values. |
 
 `ctx.start_timer(seconds)` takes integer seconds. `ctx.sleep(seconds)` accepts

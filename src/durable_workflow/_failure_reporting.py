@@ -5,9 +5,10 @@ retry policy remain exact, even when that makes the complete report unfit.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -126,6 +127,19 @@ def _classified_layer(error: BaseException) -> tuple[str, bool, Any] | None:
     if isinstance(error, NonRetryableError):
         return type(error).__name__, True, None
     return None
+
+
+def require_matching_arguments(activity_type: str, fn: Callable[..., Any], arguments: Sequence[Any]) -> None:
+    """Refuse a call that this function can never take. A retry would fail the same way."""
+    try:
+        signature = inspect.signature(fn, follow_wrapped=False)
+    except (TypeError, ValueError):  # a callable that doesn't say what it takes
+        return
+    try:
+        signature.bind(*arguments)
+    except TypeError as error:
+        count = f"{len(arguments)} argument{'' if len(arguments) == 1 else 's'}"
+        raise NonRetryableError(f"activity {activity_type!r} was called with {count}: {error}") from None
 
 
 def classify_activity_failure(error: BaseException) -> ActivityFailureClassification:

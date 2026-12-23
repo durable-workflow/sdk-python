@@ -151,14 +151,14 @@ def test_an_external_signal_is_delivered_unless_the_test_says_otherwise() -> Non
 
 def test_the_clock_moves_with_the_timers_only() -> None:
     def body(state: Any, ctx: WorkflowContext) -> Any:
-        times = [ctx.now(), ctx.replay_now()]
+        times = [ctx.start_time, ctx.now()]
         yield ctx.schedule_activity("charge", [])
-        times.append(ctx.replay_now())
+        times.append(ctx.now())
         yield ctx.start_timer(3600)
-        times.append(ctx.replay_now())
+        times.append(ctx.now())
         yield [ctx.start_timer(20), ctx.schedule_activity("ship", []), ctx.start_timer(10)]
         yield ctx.start_timer(1)
-        times += [ctx.replay_now(), ctx.now()]
+        times += [ctx.now(), ctx.start_time]
         return ctx.workflow_id, [time.isoformat() for time in times]
 
     start = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
@@ -357,7 +357,7 @@ def test_a_cancelled_run_cleans_up(kind: str, after: float) -> None:
         except WorkflowCancelled as cancelled:
             assert cancelled.context is not None
             seen["reason"] = cancelled.context.reason
-            seen["after"] = (cancelled.context.requested_at - ctx.now()).total_seconds()
+            seen["after"] = (cancelled.context.requested_at - ctx.start_time).total_seconds()
             seen["cleanup"] = yield ctx.schedule_activity("refund", [])
             yield ctx.start_timer(5)
             raise
@@ -486,7 +486,7 @@ def test_a_signal_comes_before_or_after_a_timer(after: float, winner: str) -> No
     def body(state: Any, ctx: WorkflowContext) -> Any:
         won = yield wait("race", state, ctx)
         in_time = yield ctx.wait_condition(lambda: state.approved, key="again", timeout=3000)
-        return won.key, in_time, (ctx.replay_now() - ctx.now()).total_seconds()
+        return won.key, in_time, (ctx.now() - ctx.start_time).total_seconds()
 
     late = winner == "late"
     expected = (winner, not late, 6600 if late else 60)

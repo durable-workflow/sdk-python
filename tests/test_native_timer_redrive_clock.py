@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from durable_workflow import serializer
-from durable_workflow.workflow import CompleteWorkflow, FailWorkflow, ScheduleActivity, replay
+from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, replay
 from tests.integration.redrive_timer_clock_workflow import RedriveTimerClockWorkflow
 
 FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/business-clock-core-redrive-acceptance-timer.json"
@@ -82,24 +82,6 @@ def test_repeated_redrive_preserves_the_first_timer_clock_and_immediate_predeces
             payload["reused_activity_execution_id"] = payload["activity_execution_id"]
             payload["activity_execution_id"] = "second-successor-activity"
     assert_resumed_only_after_original_timer(document)
-
-
-def test_missing_timer_reuse_time_cannot_borrow_successor_insertion_time() -> None:
-    document = successor()
-    document["history"][-1]["payload"].pop("reused_recorded_at")
-    produced = commands(document)
-    assert len(produced) == 1
-    assert isinstance(produced[0], FailWorkflow)
-    assert produced[0].exception_type == "ReplayClockUnavailable"
-
-
-def test_timer_from_another_predecessor_cannot_supply_the_redrive_clock() -> None:
-    document = successor()
-    document["history"][-1]["payload"]["reused_from_run_id"] = "different-predecessor"
-    produced = commands(document)
-    assert len(produced) == 1
-    assert isinstance(produced[0], FailWorkflow)
-    assert produced[0].exception_type == "ReplayClockUnavailable"
 
 
 def test_later_activity_completion_returns_the_original_timer_clock() -> None:

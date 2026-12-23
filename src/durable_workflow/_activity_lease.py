@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+import inspect
 import logging
 import random
 import re
@@ -102,6 +104,9 @@ class _ThreadRun:
             finally:
                 with self._lock:
                     self._finished = True
+        # What the activity itself takes, for the check of its arguments.
+        with contextlib.suppress(TypeError, ValueError):
+            guarded.__signature__ = inspect.signature(fn, follow_wrapped=False)  # type: ignore[attr-defined]
         return guarded
 
     def fence_or_finished(self) -> bool:

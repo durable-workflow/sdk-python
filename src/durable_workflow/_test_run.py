@@ -19,7 +19,6 @@ from typing import Any
 from . import serializer
 from ._cooperative_cancellation import CancellationDelivery
 from .errors import WorkflowCancelled
-from .replay_clock import ENTRY_SCHEMA
 from .workflow import (
     CancelDurableOperation,
     CancellationScopeOpening,
@@ -104,13 +103,6 @@ class RunHistory:
     def time(self) -> datetime:
         """The time of the run's clock."""
         return self._started + timedelta(seconds=self._now)
-
-    def replay_clock(self) -> Payload:
-        """The workflow task's clock, from which ``ctx.replay_now()`` reads the start."""
-        return {
-            "schema": ENTRY_SCHEMA, "workflow_run_id": self.run_id, "started_at": _timestamp(self._started),
-            "source": "run_started_at",
-        }
 
     def append(self, event_type: str, payload: Payload, *, shown: bool = True) -> Payload:
         number = len(self.replayed) + 1
@@ -340,7 +332,7 @@ class RunHistory:
         return True
 
     def _time_limit(self, event_type: str, step: _Open) -> None:
-        """Record the timer of a condition's timeout, from which ``ctx.replay_now()`` reads the time."""
+        """Record the timer of a condition's timeout, from which ``ctx.now()`` reads the time."""
         if not isinstance(step.command, WaitCondition) or step.command.timeout_seconds is None:
             return
         self.append(event_type, {

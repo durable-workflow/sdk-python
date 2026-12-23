@@ -109,6 +109,7 @@ from ._failure_reporting import (
     failure_stack_trace,
     normalize_local_failure,
     protected_decoder_text,
+    require_matching_arguments,
 )
 from ._payload_protection import (
     BoundPayloadProtection,
@@ -5757,6 +5758,7 @@ class Worker:
         )
 
         async def call_activity(ctx: ActivityInterceptorContext) -> Any:
+            require_matching_arguments(activity_type, fn, ctx.args)
             if run_sync_in_thread and not inspect.iscoroutinefunction(fn):
                 if remote:
                     await self._remote_activity_thread_slots.acquire()
@@ -5978,7 +5980,6 @@ class Worker:
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                 parallel_group_policies=self._parallel_group_policies,
                 replay_clock_entry=task.get("replay_clock"),
-                replay_clock_attested="replay_clock" in task,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
                 service_operations_supported=self._service_operations_supported,
@@ -6798,7 +6799,6 @@ class Worker:
                         local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                         parallel_group_policies=self._parallel_group_policies,
                         replay_clock_entry=task.get("replay_clock"),
-                        replay_clock_attested="replay_clock" in task,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
                         service_operations_supported=self._service_operations_supported,
