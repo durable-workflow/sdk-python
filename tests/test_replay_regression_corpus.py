@@ -870,6 +870,19 @@ class StepUsedAsResult:
 
 
 WORKFLOW_TYPES["tests.replay.step-used-as-result"] = StepUsedAsResult
+
+
+@workflow.defn(name="tests.replay.step-corrected-after-its-error")
+class StepCorrectedAfterItsError:
+    """`yield` was missing before the activity when the run started."""
+
+    def run(self, ctx: WorkflowContext, order: str) -> Any:
+        yield ctx.sleep(1)
+        receipt = yield ctx.schedule_activity("charge", [order])
+        return receipt["id"]
+
+
+WORKFLOW_TYPES["tests.replay.step-corrected-after-its-error"] = StepCorrectedAfterItsError
 WORKFLOW_TYPES["tests.replay.changed-side-effect-value"] = ChangedSideEffectValue
 WORKFLOW_TYPES["tests.replay.no-yield"] = NoYield
 WORKFLOW_TYPES["tests.replay.approval-between-steps"] = ApprovalBetweenSteps
