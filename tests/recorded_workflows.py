@@ -228,6 +228,37 @@ class Loser(Recorded):
         return (yield from self.finish(ctx, seconds))
 
 
+@workflow.defn(name="recorded.then-scope")
+class ThenScope(Recorded):
+    """A message ends a wait, and the same task opens a scope with a timer in it."""
+
+    def run(self, ctx: WorkflowContext, stream: bool, seconds: int, cleanup: int):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            return (yield ctx.start_timer(seconds))
+
+        try:
+            if stream:
+                message = yield from ctx.message_stream("inbox").receive_one()
+                self.mark(ctx, message.arguments)
+            else:
+                self.mark(ctx, (yield ctx.wait_condition(lambda: len(self.items) >= 1, key="go")))
+            try:
+                yield from ctx.cancellation_scope(body)
+                self.mark(ctx, "timer fired")
+            except CancellationScopeCancelled:
+                self.mark(ctx, "scope cancelled")
+            return (yield from self.finish(ctx, cleanup))
+        except WorkflowCancelled:
+            self.mark(ctx, "cancelled")
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(cleanup)
+                self.mark(ctx, "cleaned up")
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+
+
 @workflow.defn(name="recorded.stream")
 class Stream(Recorded):
     def run(self, ctx: WorkflowContext, seconds: float, again: bool):  # type: ignore[no-untyped-def]
@@ -244,5 +275,6 @@ class Stream(Recorded):
 
 
 WORKFLOWS = [
-    Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Stream,
+    Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, ThenScope,
+    Stream,
 ]
