@@ -778,7 +778,32 @@ class QuietWindow:
         return {"seen": seen, "more": more, "latest": latest}
 
 
+@workflow.defn(name="tests.replay.approval-or-deadline")
+class ApprovalOrDeadline:
+    """Two races in a row. The first one is decided when it begins (.github#942)."""
+
+    def __init__(self) -> None:
+        self.approvals = 0
+
+    @workflow.signal("approve")
+    def approve(self) -> None:
+        self.approvals += 1
+
+    def run(self, ctx: WorkflowContext, order: str):  # type: ignore[no-untyped-def]
+        yield ctx.schedule_activity("charge", [order])
+        winners = []
+        for needed in (1, 2):
+            won = yield ctx.select({
+                "deadline": ctx.start_timer(1),
+                "approved": ctx.wait_condition(lambda needed=needed: self.approvals >= needed, key="approval"),
+            })
+            winners.append(won.key)
+        shipped = yield ctx.schedule_activity("ship", [order])
+        return {"winners": winners, "shipped": shipped}
+
+
 WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
+WORKFLOW_TYPES["tests.replay.approval-or-deadline"] = ApprovalOrDeadline
 WORKFLOW_TYPES["tests.replay.charge-again-after-a-lost-worker"] = ChargeAgainAfterALostWorker
 WORKFLOW_TYPES["tests.replay.lost-worker-reason"] = LostWorkerReason
 WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
