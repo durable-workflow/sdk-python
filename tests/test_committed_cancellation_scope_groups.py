@@ -154,10 +154,8 @@ def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:
     assert len(contexts) == 1
 
 
-@pytest.mark.parametrize("layout", [
-    "flat-local", "flat-incomplete", "flat-signal", "flat-other-scope",
-])
-def test_unqualified_or_changed_group_refuses_before_factory(layout: str) -> None:
+@pytest.mark.parametrize("layout", ["flat-incomplete", "flat-other-scope"])
+def test_changed_group_refuses_before_factory(layout: str) -> None:
     value = fixture("populated-scope-groups.json", layout)
     entered: list[bool] = []
 

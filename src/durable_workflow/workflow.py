@@ -445,12 +445,18 @@ class ActivityRetryPolicy:
     retry budget. An activity worker can also report ``non_retryable=True`` on
     a failure to stop retrying that activity execution.
 
+    ``max_attempts`` counts the first attempt and is 3 unless you set it.
+    ``None`` means no limit. An activity that is scheduled without any policy
+    has no limit either: the Server tries it again after 1 second, then after
+    twice as long each time, up to 100 seconds. A child workflow without a
+    policy runs once.
+
     Use :meth:`exponential` for generated backoff with a finite default cap.
     Without ``maximum_interval_seconds``, the constructor lets the interval
     grow up to a year.
     """
 
-    max_attempts: int = 3
+    max_attempts: int | None = 3
     initial_interval_seconds: float = 1.0
     backoff_coefficient: float = 2.0
     maximum_interval_seconds: float | None = None
@@ -461,7 +467,7 @@ class ActivityRetryPolicy:
     def exponential(
         cls,
         *,
-        max_attempts: int = 3,
+        max_attempts: int | None = 3,
         initial_interval_seconds: float = 1.0,
         backoff_coefficient: float = 2.0,
         maximum_interval_seconds: float = 60.0,
@@ -469,13 +475,12 @@ class ActivityRetryPolicy:
     ) -> ActivityRetryPolicy:
         """Generate capped backoff, counting the first attempt in ``max_attempts``.
 
-        The maximum defaults to 60 seconds and must be finite and non-negative.
-        Generated fractional intervals retain the constructor's rounding to
-        whole command seconds. This factory does not change existing policies
-        or the legacy constructor's defaults.
+        ``max_attempts=None`` means no limit. The maximum defaults to 60 seconds
+        and must be finite and non-negative. Fractional intervals are rounded up
+        to whole seconds.
         """
-        if type(max_attempts) is not int or max_attempts < 1:
-            raise ValueError("max_attempts must be an integer >= 1")
+        if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
+            raise ValueError("max_attempts must be an integer >= 1, or None for no limit")
         for name, value, minimum in (
             ("initial_interval_seconds", initial_interval_seconds, 0),
             ("backoff_coefficient", backoff_coefficient, 1),
@@ -500,8 +505,8 @@ class ActivityRetryPolicy:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the server command shape for this activity retry policy."""
-        if self.max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
+        if self.max_attempts is not None and self.max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1, or None for no limit")
         if self.initial_interval_seconds < 0:
             raise ValueError("initial_interval_seconds must be >= 0")
         if self.backoff_coefficient < 1:
@@ -527,7 +532,7 @@ class ActivityRetryPolicy:
         maximum = _LONGEST_WAIT if self.maximum_interval_seconds is None else self.maximum_interval_seconds
         seconds: list[int] = []
         current = self.initial_interval_seconds
-        for _ in range(min(self.max_attempts - 1, 1000)):
+        for _ in range(1000 if self.max_attempts is None else min(self.max_attempts - 1, 1000)):
             seconds.append(math.ceil(min(current, maximum)))
             if current >= maximum or self.backoff_coefficient == 1:
                 break
@@ -717,7 +722,7 @@ class ChildWorkflowRetryPolicy(ActivityRetryPolicy):
 
     This is recorded with the child workflow command and controls durable
     server-side child attempts. It is separate from SDK HTTP transport retry
-    and from activity retry.
+    and from activity retry. A child workflow needs a number of attempts.
     """
 
 
@@ -897,9 +902,6 @@ class RecordLocalActivity:
         default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
     )
     outcome: dict[str, Any] | None = field(default=None, init=False, repr=False)
-    _cancellation_cleanup: dict[str, str] | None = field(
-        default_factory=_authored_scope_cleanup, init=False, repr=False, compare=False,
-    )
     arguments_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     result_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _parallel_group_path: list[dict[str, Any]] | None = field(default=None, init=False, repr=False, compare=False)
@@ -1010,8 +1012,6 @@ class PreparedLocalActivityCall:
                 "request_id": self.cleanup["request_id"],
                 "delivery_history_event_id": self.cleanup["delivery_history_event_id"],
             }
-            if "scope_id" in self.cleanup:
-                descriptor["cancellation_cleanup"]["scope_id"] = self.cleanup["scope_id"]
         _apply_parallel_group_metadata(command, descriptor)
         return descriptor
 
@@ -1532,6 +1532,8 @@ class StartChildWorkflow:
             "cancellation_policy": self.cancellation_policy,
         })
         _validate_child_workflow_id(self.workflow_id)
+        if isinstance(self.retry_policy, ActivityRetryPolicy) and self.retry_policy.max_attempts is None:
+            raise ValueError("the retry policy of a child workflow needs a number for max_attempts")
         self._validate_timeout_cleanup()
 
     def _validate_timeout_cleanup(self) -> None:
@@ -5924,9 +5926,7 @@ def _recorded_detail_mismatch(
             recorded = step.details.get(key)
             if recorded is not None and current is not None and recorded != current:
                 return f"nexus_{key}_changed: recorded waiting policy differs from the workflow command"
-    if isinstance(command, StartTimer) or isinstance(command, RecordLocalActivity) and (
-        command._cancellation_scope_id != "root"
-    ):
+    if isinstance(command, StartTimer):
         snapshot = step.details.get("cancellation_cleanup")
         proof = ({field: snapshot[field] for field in ("scope_id", "request_id", "delivery_history_event_id")}
                  if isinstance(snapshot, dict) else None)
@@ -6353,39 +6353,10 @@ def _replay_state(
         raise LocalActivityExecutionAborted(str(error)) from error
     scope_states: dict[str, dict[str, tuple[ScopedCancellationContext, datetime]]] = {}
     for prepared in committed_scopes.preparations.values():
-        if prepared.boundary.call_kind == "local_activity":
-            raise LocalActivityExecutionAborted(
-                "cancellation_scope_execution_not_supported: scope local callbacks "
-                "require their qualified replay consumers",
-            )
         try:
             scope_states[prepared.context.scope_id] = committed_scopes.scope_states_for_boundary(prepared)
         except (ValueError, TypeError, KeyError) as error:
             raise LocalActivityExecutionAborted(str(error)) from error
-        for event in events[:events.index(prepared.event)]:
-            member = event.get("payload") or {}
-            sequence = _workflow_sequence(member)
-            if (_history_event_type(event) == "ActivityScheduled"
-                and sequence is not None
-                and scope_history.memberships.get(sequence, "root") in scope_states[prepared.context.scope_id]
-                and (member.get("local_activity") is True or member.get("execution_mode") == "local")):
-                raise LocalActivityExecutionAborted(
-                    "cancellation_scope_execution_not_supported: subtree local callbacks "
-                    "require their qualified replay consumer",
-                )
-        if prepared.boundary.call_kind == "parallel":
-            for event in events[:events.index(prepared.event)]:
-                member = event.get("payload") or {}
-                sequence = _workflow_sequence(member)
-                if sequence is None or not prepared.boundary.interrupts(sequence):
-                    continue
-                if (_history_event_type(event) == "SignalWaitOpened"
-                    or _history_event_type(event) == "ActivityScheduled" and (
-                        member.get("local_activity") is True or member.get("execution_mode") == "local"
-                    )):
-                    raise LocalActivityExecutionAborted(
-                        "cancellation_scope_execution_not_supported: group contains an unqualified member",
-                    )
     delivered_scopes: set[str] = set()
     for delivery in committed_scopes.deliveries.values():
         states = scope_states[delivery.context.scope_id]
@@ -8627,10 +8598,6 @@ def _replay_state(
         return None
 
     def _validate_local_activity_policies(operation: Any) -> None:
-        if isinstance(operation, RecordLocalActivity) and operation._cancellation_cleanup is not None and (
-            not prepare_local_activities
-        ):
-            raise LocalActivityExecutionAborted("scoped cleanup requires prepared callback admission")
         if isinstance(operation, RecordLocalActivity) and operation.cancellation_policy is not None:
             if (
                 not prepare_local_activities
@@ -8649,26 +8616,7 @@ def _replay_state(
 
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:
         cleanup: dict[str, str] | None = None
-        scoped_context = ctx._cancellation_context
-        if isinstance(scoped_context, ScopedCancellationContext):
-            proof = ctx._scope_cleanup_proofs.get(scoped_context.scope_id)
-            matches = [delivery for number, delivery in committed_scopes.deliveries.items()
-                       if number in consumed_scope_deliveries and proof is not None
-                       and delivery.event["id"] == proof["delivery_history_event_id"]]
-            if (ctx._cancellation_shield_depth < 1 or command._cancellation_cleanup != proof
-                or len(matches) != 1 or proof is None
-                or command._cancellation_scope_id != scoped_context.scope_id
-                or sequence < matches[0].boundary.sequence + matches[0].boundary.sequence_span):
-                raise LocalActivityExecutionAborted("scoped cleanup requires its consumed original delivery")
-            original, authority = scope_states[matches[0].context.scope_id][scoped_context.scope_id]
-            cleanup = {
-                **proof, "operation_scope_id": original.scope_id,
-                "root_request_id": matches[0].context.root_request_id,
-                "preparation_history_event_id": matches[0].event["payload"]["preparation_history_event_id"],
-                "cleanup_deadline_at": matches[0].context.to_dict()["lineage"][-1]["cleanup_deadline_at"],
-                "authority_deadline_at": authority.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-            }
-        elif cancellation.request is not None:
+        if cancellation.request is not None:
             delivery = cancellation.delivery
             context = cancellation.request.context
             delivery_id = (

@@ -7,8 +7,14 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import ActivityRetryPolicy, serializer, workflow
-from durable_workflow.workflow import CompleteWorkflow, RecordLocalActivity, ScheduleActivity, replay
+from durable_workflow import ActivityRetryPolicy, ChildWorkflowRetryPolicy, serializer, workflow
+from durable_workflow.workflow import (
+    CompleteWorkflow,
+    RecordLocalActivity,
+    ScheduleActivity,
+    StartChildWorkflow,
+    replay,
+)
 
 
 def test_generated_default_cap_is_finite_without_changing_total_attempts():
@@ -53,10 +59,21 @@ def test_generated_coefficient_cannot_shrink_the_exponential_schedule():
         ActivityRetryPolicy.exponential(backoff_coefficient=0.5)
 
 
-@pytest.mark.parametrize("attempts", [None, True, 0, -1, 3.0, "3"])
+@pytest.mark.parametrize("attempts", [True, 0, -1, 3.0, "3"])
 def test_attempt_count_remains_a_positive_total(attempts: Any):
     with pytest.raises(ValueError, match="max_attempts must be an integer"):
         ActivityRetryPolicy.exponential(max_attempts=attempts)
+
+
+def test_no_limit_on_attempts_keeps_the_waits():
+    assert ActivityRetryPolicy.exponential(max_attempts=None).to_dict() == {
+        "max_attempts": None, "backoff_seconds": [1, 2, 4, 8, 16, 32, 60], "non_retryable_error_types": [],
+    }
+    assert ActivityRetryPolicy(max_attempts=None, maximum_interval_seconds=5).to_dict()["backoff_seconds"] == [
+        1, 2, 4, 5,
+    ]
+    with pytest.raises(ValueError, match="child workflow needs a number"):
+        StartChildWorkflow("tests.child", [], retry_policy=ChildWorkflowRetryPolicy(max_attempts=None))
 
 
 def test_one_total_attempt_has_no_retry_and_error_types_are_copied():

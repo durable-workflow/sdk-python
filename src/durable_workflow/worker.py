@@ -126,7 +126,7 @@ from ._workflow_task_history import (
     read_observation_history,
 )
 from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
-from .activity import ActivityContext, ActivityInfo, _set_context
+from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
@@ -978,6 +978,20 @@ def _is_final_query_task_rejection(error: BaseException) -> bool:
         and error.status in {404, 409}
         and error.reason() in _QUERY_TASK_FINAL_REJECTION_REASONS
     )
+
+
+def _what_follows(claim: Mapping[str, Any], non_retryable: bool, error_types: set[str | None]) -> str:
+    """For the log: whether and when the Server tries a failed activity again."""
+    attempt = claim.get("attempt_number")
+    policy = claim.get("retry_policy")
+    if type(attempt) is not int or not isinstance(policy, dict):
+        return "non-retryable" if non_retryable else "it runs again if its retry policy allows it"
+    if non_retryable or error_types & set(policy.get("non_retryable_error_types") or []):
+        return "non-retryable, so this was the last attempt"
+    if ActivityRetryInfo.from_task(attempt, claim).is_last_configured_attempt():
+        return "this was the last attempt"
+    waits = policy.get("backoff_seconds") or [0]
+    return f"the next attempt follows in {waits[min(attempt, len(waits)) - 1]} s"
 
 
 def _takes_sequence(command: Mapping[str, Any]) -> bool:
@@ -4527,7 +4541,7 @@ class Worker:
         log.error(
             "activity %s failed in attempt %s (%s)", claim.get("activity_type", task_id),
             claim.get("attempt_number", "?"),
-            "non-retryable" if non_retryable else "it runs again if its retry policy allows it",
+            _what_follows(claim, non_retryable, {classification.failure_type, _exception_class_name(error)}),
             exc_info=(type(error), error, _from_application(error.__traceback__)),
         )
         failure: dict[str, Any] = {}
