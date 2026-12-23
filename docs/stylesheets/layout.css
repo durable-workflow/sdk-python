@@ -885,6 +885,10 @@ body:has(.dw-landing) .md-content__inner {
   padding: 16px;
 }
 
+.dw-checkpoint + p, .dw-link-grid + p {
+  margin-top: 1.5rem;
+}
+
 .dw-version {
   margin: 0;
   padding: 20px;
