@@ -171,7 +171,12 @@ from .errors import (
     WorkflowTaskCompletionTooLarge,
     connection_problem,
 )
-from .external_storage import ExternalPayloadCache, ExternalStorageDriver, store_external_payload
+from .external_storage import (
+    ExternalPayloadCache,
+    ExternalStorageDriver,
+    _unsupported_payload_codec,
+    store_external_payload,
+)
 from .interceptors import (
     ActivityInterceptorContext,
     QueryTaskInterceptorContext,
@@ -930,15 +935,6 @@ def _validate_payload_codec(codec: object) -> str:
     if isinstance(codec, str) and codec == serializer.AVRO_CODEC:
         return codec
     raise _unsupported_payload_codec(codec)
-
-
-def _unsupported_payload_codec(codec: object) -> ValueError:
-    return ValueError(
-        "unsupported_payload_codec: workflow payload codec "
-        f"{codec!r} is not supported by Durable Workflow 2.0; use codec='avro' "
-        "with the fixed Avro Value schema and single-object framing. JSON remains "
-        "the HTTP document transport, not a workflow payload codec."
-    )
 
 
 def _activity_name(fn: Callable[..., Any]) -> str:

@@ -41,6 +41,7 @@ from .external_storage import (
     ExternalPayloadIntegrityError,
     ExternalPayloadReference,
     ExternalStorageDriver,
+    _unsupported_payload_codec,
     fetch_external_payload,
     store_external_payload,
 )
@@ -685,13 +686,3 @@ def decode(
 def _validate_payload_codec(codec: object) -> None:
     if codec != AVRO_CODEC:
         raise _unsupported_payload_codec(codec)
-
-
-def _unsupported_payload_codec(codec: object) -> ValueError:
-    rendered = "missing" if codec is None else repr(codec)
-    return ValueError(
-        "unsupported_payload_codec: workflow payload codec "
-        f"{rendered} is not supported by Durable Workflow 2.0; use codec='avro' "
-        "with the fixed Avro Value schema and single-object framing. JSON remains "
-        "the HTTP document transport, not a workflow payload codec."
-    )

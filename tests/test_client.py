@@ -4196,7 +4196,7 @@ class TestQueryTasks:
 
     @pytest.mark.asyncio
     async def test_complete_query_task_rejects_json_payload_codec(self, client: Client) -> None:
-        with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+        with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
             await client.complete_query_task(
                 query_task_id="qt-json",
                 lease_owner="w1",

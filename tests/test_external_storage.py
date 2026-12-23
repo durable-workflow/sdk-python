@@ -719,10 +719,10 @@ def test_fetch_external_payload_rejects_mutated_bytes(tmp_path: Path) -> None:
 def test_external_payload_references_reject_json_codec(tmp_path: Path) -> None:
     storage = LocalFilesystemExternalStorage(tmp_path)
 
-    with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+    with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
         store_external_payload(storage, b'{"stale":true}', codec="json")
 
-    with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+    with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
         ExternalPayloadReference.from_dict(
             {
                 "schema": EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,

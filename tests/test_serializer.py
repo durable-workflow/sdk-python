@@ -122,8 +122,8 @@ class TestDecode:
         with pytest.raises(ValueError, match="unsupported_payload_codec"):
             serializer.decode('{"x":1}')
 
-    def test_json_tagged_blob_is_rejected_with_transport_distinction(self) -> None:
-        with pytest.raises(ValueError, match="HTTP document transport"):
+    def test_json_tagged_blob_is_rejected_with_its_codec_named(self) -> None:
+        with pytest.raises(ValueError, match="has the codec 'json'; only 'avro' works"):
             serializer.decode('{"x":1}', codec="json")
 
     def test_non_json_codec_raises(self) -> None:

@@ -123,6 +123,7 @@ from .external_storage import (
     ExternalPayloadStoragePolicy,
     ExternalStorageDriver,
     RuntimeExternalPayloadReference,
+    _unsupported_payload_codec,
     fetch_external_payload,
 )
 from .history_bundle_verify import verified_portable_envelope_body
@@ -8109,12 +8110,7 @@ class Client:
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
         if codec != serializer.AVRO_CODEC:
-            raise ValueError(
-                "unsupported_payload_codec: workflow payload codec "
-                f"{codec!r} is not supported by Durable Workflow 2.0; use codec='avro' "
-                "with the fixed Avro Value schema and single-object framing. JSON remains "
-                "the HTTP document transport, not a workflow payload codec."
-            )
+            raise _unsupported_payload_codec(codec)
         body: dict[str, Any] = {
             "lease_owner": lease_owner,
             "query_task_attempt": query_task_attempt,
