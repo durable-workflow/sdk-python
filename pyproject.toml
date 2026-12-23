@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "durable-workflow"
 version = "2.62.1"
-description = "Python client and worker SDK for Durable Workflow Server"
+description = "Write long-running processes as ordinary Python code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -27,7 +27,6 @@ keywords = [
     "worker",
     "asyncio",
     "retry",
-    "temporal",
 ]
 classifiers = [
     "Intended Audience :: Developers",

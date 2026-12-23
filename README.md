@@ -4,7 +4,7 @@
 [![CI](https://github.com/durable-workflow/sdk-python/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/durable-workflow/sdk-python/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/durable-workflow.svg)](https://pypi.org/project/durable-workflow/)
 [![Python](https://img.shields.io/pypi/pyversions/durable-workflow.svg)](https://pypi.org/project/durable-workflow/)
-[![License](https://img.shields.io/github/license/durable-workflow/sdk-python.svg)](LICENSE)
+[![License](https://img.shields.io/github/license/durable-workflow/sdk-python.svg)](https://github.com/durable-workflow/sdk-python/blob/main/LICENSE)
 
 Write a process with many steps as ordinary Python code. After a crash or a deploy, it
 carries on where it stopped. The steps are recorded by a
