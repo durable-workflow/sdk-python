@@ -207,6 +207,8 @@ def assert_landing_contract(page: Page) -> None:
             favicon: attr('link[rel~="icon"]', 'href'),
             ogTitle: attr('meta[property="og:title"]', 'content'),
             ogDescription: attr('meta[property="og:description"]', 'content'),
+            ogImage: attr('meta[property="og:image"]', 'content'),
+            twitterCard: attr('meta[name="twitter:card"]', 'content'),
             twitterTitle: attr('meta[name="twitter:title"]', 'content'),
             twitterDescription: attr('meta[name="twitter:description"]', 'content'),
           };
@@ -221,6 +223,8 @@ def assert_landing_contract(page: Page) -> None:
     assert contract["roles"] == ["activity", "client", "worker", "workflow"]
     assert contract["credentials"] == []
     assert contract["favicon"].endswith("assets/favicon.svg")
+    assert contract["ogImage"] == "https://python.durable-workflow.com/assets/share-python.png"
+    assert contract["twitterCard"] == "summary_large_image"
     assert contract["ogTitle"] and contract["ogTitle"] == contract["twitterTitle"]
     assert contract["ogDescription"] and contract["ogDescription"] == contract["twitterDescription"]
 

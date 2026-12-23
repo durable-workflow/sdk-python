@@ -1,6 +1,6 @@
 ---
 title: Durable Workflow Python SDK
-description: Install the first-party Python SDK and run a durable workflow on self-hosted Server.
+description: Write a process with many steps as ordinary Python code. After a crash or a deploy, it carries on where it stopped.
 hide:
   - toc
 ---

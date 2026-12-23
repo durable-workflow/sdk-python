@@ -2252,8 +2252,7 @@ class Worker:
         )
         if self._sticky_cache.enabled and not self._sticky_execution_active:
             log.warning(
-                "This Server doesn't support sticky execution. The worker runs without its workflow cache "
-                "and loads the full history for each task."
+                "This Server doesn't support sticky execution. The worker runs without its workflow cache."
             )
         # Server #1017: a sticky worker may take only the history after its cached sequence.
         suffix_support = (
@@ -2437,7 +2436,7 @@ class Worker:
             name: dict(entry) for name, entry in PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST.items()
         }
         if self._sticky_cache.enabled and not self._sticky_execution_active:
-            capabilities = [name for name in capabilities if name not in {"sticky_execution", "sticky_history_suffix"}]
+            capabilities = [name for name in capabilities if not name.startswith("sticky_")]
         if self._sticky_execution_active:
             if "sticky_execution" not in capabilities:
                 capabilities.append("sticky_execution")
