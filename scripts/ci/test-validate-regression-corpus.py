@@ -1427,10 +1427,19 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         )
         return self.root / old
 
-    def test_a_removed_case_takes_its_code_along(self) -> None:
+    def test_a_case_can_be_retired(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+
+        self.assertEqual(self._validate()["status"], "pass")
+
+    def test_a_changed_replay_needs_a_new_case_also_when_one_is_retired(self) -> None:
         self._add_replay_cases_to_base().unlink()
         self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
 
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
+            self._validate()
+
+        self._write_json("tests/fixtures/replay_regressions/new.json", _replay_fixture("new", "golden.new"))
         self.assertEqual(self._validate()["status"], "pass")
 
     def test_a_changed_replay_needs_a_case_when_none_goes(self) -> None:

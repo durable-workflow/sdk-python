@@ -1572,9 +1572,6 @@ def validate(
                 _guard_matches(root, base_ref, changed, guard)
                 for guard in _list(category["guards"], f"categories.{category_name}.guards")
             )
-            if any(item.category == category_name for item in retired):
-                # Code that goes together with its retired cases needs no new one.
-                related = False
             if related and added_count == 0:
                 raise CorpusError(
                     f"{category_name} implementation changed but its corpus has no evidence "
