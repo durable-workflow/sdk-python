@@ -556,9 +556,7 @@ async def test_running_worker_preserves_activity_outcome_without_reexecution(
         nonlocal claims, heartbeats
         path = request.url.path
         if path.endswith("/cluster/info"):
-            info = compatible_cluster_info()
-            info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
-            return httpx.Response(200, json=info)
+            return httpx.Response(200, json=compatible_cluster_info())
         answer = lifecycle_answer(request, claimed)
         if answer is not None:
             return answer
@@ -673,9 +671,7 @@ async def test_run_until_timeout_interrupts_storage_pressure(phase: str) -> None
         nonlocal refused, deregistered
         path = request.url.path
         if path.endswith("/cluster/info"):
-            info = compatible_cluster_info()
-            info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
-            return httpx.Response(200, json=info)
+            return httpx.Response(200, json=compatible_cluster_info())
         if path.endswith("/deregister"):
             deregistered += 1
         if (
@@ -700,6 +696,8 @@ async def test_run_until_timeout_interrupts_storage_pressure(phase: str) -> None
 
     async with client_for(handler) as client:
         worker = Worker(client, task_queue="orders", workflows=[TimeoutWorkflow], shutdown_timeout=0.2)
+        # Its own client would look up the made-up host, and the stop would wait for that.
+        worker._start_query_task_thread = lambda: None
         with pytest.raises(TimeoutError, match="storage-timeout"):
             await asyncio.wait_for(worker.run_until(workflow_id="storage-timeout", timeout=0.05), 1)
     assert refused == 1
@@ -832,9 +830,7 @@ async def test_cold_replay_completion_retries_only_its_prepared_acknowledgement(
         nonlocal completed
         path = request.url.path
         if path.endswith("/cluster/info"):
-            info = compatible_cluster_info()
-            info["worker_protocol"]["server_capabilities"]["query_tasks"] = False
-            return httpx.Response(200, json=info)
+            return httpx.Response(200, json=compatible_cluster_info())
         answer = lifecycle_answer(request)
         if answer is not None:
             return answer
@@ -855,6 +851,7 @@ async def test_cold_replay_completion_retries_only_its_prepared_acknowledgement(
 
     async with client_for(handler) as client:
         worker = Worker(client, task_queue="orders", workflows=[GoldenSingleActivityWorkflow])
+        worker._start_query_task_thread = lambda: None
         result = await worker.run_until(workflow_id="cold-replay", timeout=2)
     assert result.status == "completed"
     assert replays == 1
