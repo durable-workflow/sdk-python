@@ -158,11 +158,6 @@ def test_two_signals_during_an_open_wait_reach_the_task_together() -> None:
     assert result(run, history.signal(2)) == [2, True]
 
 
-def test_a_run_that_an_earlier_release_took_down_the_other_path_goes_on() -> None:
-    # The next task counted one signal before the second wait, and went on at once.
-    assert result(refresh, two_signals().activity(3, "refresh")) == [1, True]
-
-
 def test_history_without_lease_times_replays_as_before() -> None:
     history = two_signals()
     for event in history.events:

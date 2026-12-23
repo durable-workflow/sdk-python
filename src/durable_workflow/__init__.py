@@ -230,8 +230,6 @@ from .metrics import (
 )
 from .nexus import (
     NEXUS_CALLER_SDK_LANGUAGE,
-    NEXUS_OPERATION_RESULT_SCHEMA,
-    NEXUS_OPERATION_RESULT_VERSION,
     NexusOperationResult,
 )
 from .prepared_payload import PreparedPayloadCommand
@@ -337,8 +335,6 @@ __all__ = [
     "NamespaceDescription",
     "NamespaceList",
     "NEXUS_CALLER_SDK_LANGUAGE",
-    "NEXUS_OPERATION_RESULT_SCHEMA",
-    "NEXUS_OPERATION_RESULT_VERSION",
     "NonRetryableError",
     "TypedValueError",
     "ReplayOutcome",

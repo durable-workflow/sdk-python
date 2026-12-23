@@ -25,7 +25,7 @@ def recorded(case: str) -> dict[str, Any]:
     # Offline replay can't tell that the first two came from a Server with scoped
     # waits (sdk-python#628), and the last one replayed before the fix as well.
     # So they aren't in the replay corpus.
-    folder = "cancelled_waits" if case in {"timer-scope", "after-scope", "earlier-run"} else "replay_regressions"
+    folder = "cancelled_waits" if case in {"timer-scope", "after-scope"} else "replay_regressions"
     return json.loads((FIXTURES / folder / f"cancelled-wait-{case}.json").read_text())  # type: ignore[no-any-return]
 
 
@@ -57,7 +57,7 @@ def test_the_open_step_takes_the_cancellation(case: str) -> None:
     assert outcome.commands == []
 
 
-@pytest.mark.parametrize("case", (*CASES, "earlier-run"))
+@pytest.mark.parametrize("case", CASES)
 def test_the_open_step_raises_the_delivered_cancellation(case: str) -> None:
     value = recorded(case)
     outcome = replay(value, value["history"])
@@ -70,20 +70,6 @@ def test_a_woken_wait_takes_the_cancellation_at_its_latest_opening() -> None:
     delivered = [event["payload"]["sequence"] for event in history if event["event_type"] == DELIVERY[0]]
     assert len(opened) == 3
     assert delivered == opened[-1:]
-
-
-def test_a_run_that_an_earlier_release_cancelled_at_the_held_wait_keeps_its_cleanup() -> None:
-    value = recorded("earlier-run")
-    history = value["history"]
-    started = next(index for index, event in enumerate(history)
-                   if event["event_type"] == "TimerScheduled" and event["payload"].get("delay_seconds") == 2)
-    # The cleanup timer is still open: nothing new runs, and nothing is contradicted.
-    assert replay(value, history[:started + 1]).commands == []
-    # Without a recorded cleanup, the run takes the corrected path.
-    delivered = next(index for index, event in enumerate(history) if event["event_type"] in DELIVERY)
-    [cleanup] = replay(value, history[:delivered + 1]).commands
-    assert isinstance(cleanup, workflow.StartTimer)
-    assert cleanup.delay_seconds == 3
 
 
 def test_a_signal_wakes_a_scoped_wait_after_an_already_true_one() -> None:

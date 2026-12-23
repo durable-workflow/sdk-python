@@ -248,12 +248,6 @@ def test_inline_local_result_persistence_preserves_the_first_execution_budget() 
     assert calls == ["once"]
 
 
-# test_a_reused_step_keeps_its_original_time_for_the_remaining_budget (2.13.1,
-# #233) was removed by #237. It delivered the cancellation before a "reused"
-# step whose reused_recorded_at followed the delivery, a history redrive cannot
-# write. Valid successor evidence is in tests/test_redrive_successor_evidence.py.
-
-
 @pytest.mark.parametrize("later", ["2026-10-01T00:00:12Z", "2026-10-01T00:00:29Z"])
 def test_upsert_and_signal_events_during_cleanup_do_not_move_the_remaining_budget(later: str) -> None:
     # An ordinary run: the cancellation is delivered, then cleanup upserts and

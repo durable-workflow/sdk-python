@@ -156,39 +156,11 @@ class CancellationHistory:
         )
 
 
-def after_local_activity(
-    events: Sequence[Mapping[str, Any]], delivery: CancellationDelivery, delivery_index: int,
-) -> CancellationDelivery | None:
-    """The open wait that a delivery at a finished local activity belongs to (sdk-python#651).
-
-    Before 2.56.6 a worker could ask for the delivery at an inline local
-    activity that the workflow had already left. A step recorded before the
-    delivery with a later sequence proves that, and the last one is the wait
-    the workflow was at.
-    """
-    if delivery.call_kind != "local_activity":
-        return None
-    last: CancellationDelivery | None = None
-    for event in events[:delivery_index]:
-        payload = event.get("payload")
-        kind = event.get("event_type") or event.get("type")
-        sequence = payload.get("sequence") if isinstance(payload, Mapping) else None
-        if type(sequence) is not int or sequence <= (last.sequence if last is not None else delivery.sequence):
-            continue
-        assert isinstance(payload, Mapping)
-        call_kind = {"ActivityScheduled": "activity", "TimerScheduled": "timer"}.get(str(kind), "")
-        if payload.get("local_activity") is True or payload.get("parallel_group_path"):
-            call_kind = ""
-        last = CancellationDelivery(delivery.request_id, sequence, call_kind)
-    return last if last is not None and last.call_kind else None
-
-
 def read_cancellation_history(
     events: Sequence[dict[str, Any]],
     *,
     run_id: str = "",
     observation: Mapping[str, Any] | None = None,
-    passed_local_activity: bool = False,
 ) -> CancellationHistory:
     request = CancellationRequest.from_observation(observation) if observation is not None else None
     request_index = len(events)
@@ -273,8 +245,6 @@ def read_cancellation_history(
                 if delivered_context != request.context:
                     raise _invalid("delivery changes the canonical cancellation context", delivery.sequence)
             delivery_index = index
-    if passed_local_activity and delivery is not None and delivery_index is not None:
-        delivery = after_local_activity(events, delivery, delivery_index) or delivery
     resolved: set[int] = set()
     failed: set[int] = set()
     selected: set[tuple[int, int]] = set()

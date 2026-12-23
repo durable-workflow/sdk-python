@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from copy import deepcopy
 from typing import Any
-from unittest.mock import patch
 
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import ActivityFailed
@@ -295,18 +293,6 @@ def _history() -> list[dict[str, Any]]:
     ]
 
 
-def _legacy_history() -> list[dict[str, Any]]:
-    history = deepcopy(_history())
-    for event in history:
-        payload = event.get("payload", {})
-        if payload.get("timer_id") != "condition-timer:9":
-            continue
-        payload.pop("timer_kind", None)
-        payload.pop("condition_wait_id", None)
-        payload.pop("condition_key", None)
-    return history
-
-
 def _post_condition_receiver_history() -> list[dict[str, Any]]:
     return [
         _event("WorkflowStarted", {"workflow_type": "tests.replay.post-condition-receivers"}),
@@ -402,23 +388,6 @@ class TestUpdateSignalConditionReplay:
             "note": "accepted",
             "finished": True,
         }
-
-    def test_current_history_uses_explicit_timeout_identity_without_legacy_classification(self) -> None:
-        with patch(
-            "durable_workflow.workflow._legacy_condition_timeout_timer_sequence_aliases",
-            side_effect=AssertionError("current history entered the legacy timeout classifier"),
-        ):
-            outcome = replay(UpdateSignalConditionTimerWorkflow, _history(), [])
-
-        assert len(outcome.commands) == 1
-        assert isinstance(outcome.commands[0], CompleteWorkflow)
-
-    def test_legacy_metadata_poor_timeout_history_remains_replayable(self) -> None:
-        outcome = replay(UpdateSignalConditionTimerWorkflow, _legacy_history(), [])
-
-        assert len(outcome.commands) == 1
-        assert isinstance(outcome.commands[0], CompleteWorkflow)
-        assert outcome.commands[0].result["status"] == "completed"
 
     def test_update_task_replay_does_not_advance_the_ordinary_command_cursor(self) -> None:
         history = _history()

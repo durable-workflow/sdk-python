@@ -290,17 +290,16 @@ class TestNexusOperations:
         assert body["caller_workflow_instance_id"] == "wf-caller"
         assert body["caller_workflow_run_id"] == "run-caller"
 
-        recorded = result.to_recorded_payload()
-        assert recorded["caller_workflow_instance_id"] == "wf-caller"
-        assert recorded["caller_workflow_run_id"] == "run-caller"
-        assert recorded["caller_sdk_language"] == "sdk-python"
-        assert recorded["service_sdk_language"] == "workflow-php"
-        assert recorded["operation_name"] == "greet"
-        assert serializer.decode(recorded["request_payload"]["arguments"], codec="avro") == ["Ada"]
-        assert recorded["response_or_failure_surface"]["result"] == {"greeting": "hello Ada"}
-        assert recorded["service_call_id"] == "svc-call-1"
-        assert recorded["artifact_tuple"]["sdk-python"] == "0.4.95"
-        assert recorded["published_artifact_worker_execution"] is True
+        assert result.caller_workflow_instance_id == "wf-caller"
+        assert result.caller_workflow_run_id == "run-caller"
+        assert result.caller_sdk_language == "sdk-python"
+        assert result.service_sdk_language == "workflow-php"
+        assert result.operation_name == "greet"
+        assert serializer.decode(result.request_payload["arguments"], codec="avro") == ["Ada"]
+        assert result.response_or_failure_surface["result"] == {"greeting": "hello Ada"}
+        assert result.service_call_id == "svc-call-1"
+        assert result.artifact_tuple["sdk-python"] == "0.4.95"
+        assert result.published_artifact_worker_execution is True
 
     @pytest.mark.asyncio
     async def test_execute_nexus_operation_preserves_typed_failure(self, client: Client) -> None:
@@ -355,7 +354,7 @@ class TestNexusOperations:
 
         assert result.is_failure is True
         assert result.service_error_type == "DomainFailure"
-        assert result.to_recorded_payload()["typed_error_message"] == "domain failure"
+        assert result.typed_error_message == "domain failure"
 
 
 class TestStartWorkflow:

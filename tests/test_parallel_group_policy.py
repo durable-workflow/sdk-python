@@ -33,7 +33,7 @@ from durable_workflow.workflow import (
 from tests.business_clock_workflows import clock_text
 from tests.test_parallel_completion_order_replay import ParallelCompletionOrderMixed, _terminal_event
 
-FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/legacy-parallel-failure-remains-pending.json"
+FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/absent-policy-failure-raises-with-open-sibling.json"
 
 
 @workflow.defn(name="tests.replay.parallel-failure-policy")

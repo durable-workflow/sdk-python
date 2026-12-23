@@ -2,15 +2,9 @@
 
 The Server records the fingerprint a worker sends with ``open_condition_wait``
 and replay compares it, so the value must be the same on every Python version
-and in every process. Version 2 hashes the predicate's module, qualified name
+and in every process. It hashes the predicate's module, qualified name
 and a canonical form of its source AST. It never hashes bytecode, constant
 reprs, memory addresses, file paths or line numbers.
-
-Version 1 (every release through 2.14.0) hashed bytecode and ``repr`` of code
-constants, which change across Python versions and, for nested functions,
-across processes. Recorded v1 values cannot be recomputed portably, so replay
-treats a v1 value that differs from this process's v1 as unverifiable rather
-than as a changed predicate (see :func:`fingerprint_verdict`).
 """
 
 from __future__ import annotations
@@ -24,7 +18,6 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 V2_PREFIX = "dwpy2:sha256:"
-_LEGACY = re.compile(r"sha256:[0-9a-f]{64}\Z")
 # Fields that carry no predicate meaning or differ between Python versions.
 _SKIPPED_FIELDS = frozenset({"ctx", "kind", "type_comment", "type_params", "decorator_list", "returns"})
 _parsed: dict[tuple[str, int], ast.Module | None] = {}
@@ -34,28 +27,6 @@ _nodes: dict[Any, str | None] = {}
 _INLINED_COMPREHENSION = re.compile(r"\.<(?:listcomp|dictcomp|setcomp)>")
 
 Verdict = Literal["match", "mismatch", "unverifiable"]
-
-
-def legacy_fingerprint(predicate: Callable[[], bool]) -> str:
-    """The v1 fingerprint, kept only to recognise histories recorded by 2.14.0 and earlier."""
-    h = hashlib.sha256()
-    h.update(b"durable-workflow-python.wait-condition.v1\0")
-    h.update(f"{getattr(predicate, '__module__', '')}\0".encode())
-    h.update(f"{getattr(predicate, '__qualname__', '')}\0".encode())
-    original = getattr(predicate, "__typed_workflow_method__", None)
-    code = getattr(original if original is not None else predicate, "__code__", None)
-    if code is None:
-        h.update(repr(predicate).encode())
-    else:
-        h.update(repr((
-            code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount, code.co_code,
-            code.co_consts, code.co_names, code.co_varnames, code.co_freevars,
-        )).encode())
-    return f"sha256:{h.hexdigest()}"
-
-
-def is_legacy(value: Any) -> bool:
-    return isinstance(value, str) and _LEGACY.match(value) is not None
 
 
 def fingerprint(predicate: Callable[[], bool]) -> str | None:
@@ -82,15 +53,13 @@ def fingerprint(predicate: Callable[[], bool]) -> str | None:
     return f"{V2_PREFIX}{h.hexdigest()}"
 
 
-def fingerprint_verdict(recorded: Any, authored: str | None, predicate: Callable[[], bool]) -> Verdict:
+def fingerprint_verdict(recorded: Any, authored: str | None) -> Verdict:
     """Compare a recorded fingerprint with the authored predicate.
 
     - No recorded value: nothing to compare.
     - An identity supplied explicitly in another format (not v2, not None)
       is compared exactly, as before.
     - A v2 value is compared exactly; without source it cannot be checked.
-    - A v1 value equal to this process's v1 matches. Any other v1 value is
-      unverifiable, because v1 differs across Python versions and processes.
     - Any other string is compared exactly, as before.
     """
     if not isinstance(recorded, str):
@@ -101,8 +70,6 @@ def fingerprint_verdict(recorded: Any, authored: str | None, predicate: Callable
         if authored is None:
             return "unverifiable"
         return "match" if recorded == authored else "mismatch"
-    if is_legacy(recorded):
-        return "match" if recorded == legacy_fingerprint(predicate) else "unverifiable"
     return "match" if recorded == authored else "mismatch"
 
 
