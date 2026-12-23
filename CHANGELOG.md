@@ -91,6 +91,9 @@ These public names are gone:
   Now it can't, and compensation for earlier steps doesn't run. Use an ordinary activity instead.
   Steps that a run took before you turned protection on stay valid.
 
+- **The error for a step that a group or the worker doesn't support names only the step**, and its
+  activity or workflow type. It contained the step's arguments, and the Server stores that text.
+
 ### Added
 
 - `ActivityRetryPolicy(max_attempts=None)` for no limit, also in `ActivityRetryPolicy.exponential()`.

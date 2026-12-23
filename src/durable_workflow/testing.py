@@ -74,6 +74,7 @@ from .workflow import (
     WaitCondition,
     _fail_workflow_from_exception,
     _replay_state,
+    _step_name,
     _validate_workflow_entrypoint,
     _workflow_handler_registries,
     registry,
@@ -497,7 +498,7 @@ class WorkflowEnvironment:
                 called = self._resolve_nexus_operation(cmd, f"test-nexus-{len(run.events) + 1}")
                 run.append(called["event_type"], {"sequence": run.next_sequence(), **called["payload"]})
             elif not run.record(cmd):
-                raise TypeError(f"unsupported command in test harness: {cmd!r}")
+                raise TypeError(f"unsupported command in test harness: {_step_name(cmd)}")
         # A mock that never finishes can still queue the signal that ends the wait.
         if waits and not run.go_on(self._run_mocked_step) and not self._pending_inputs:
             for step, error in self._keeps_failing.items():

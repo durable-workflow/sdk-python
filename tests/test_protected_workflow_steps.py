@@ -328,6 +328,31 @@ async def test_the_reason_for_cancelling_a_scope_stays_in_a_protected_worker(
     assert CUSTOMER not in caplog.text
 
 
+@pytest.mark.parametrize(("step", "name"), [
+    pytest.param(lambda ctx: [ctx.start_timer(1), ctx.side_effect(lambda: CUSTOMER)], "RecordSideEffect", id="group"),
+    pytest.param(lambda ctx: ctx.select({"memo": ctx.upsert_memo({"customer": CUSTOMER})}), "UpsertMemo", id="race"),
+    pytest.param(lambda ctx: [ctx.continue_as_new(CUSTOMER, workflow_type="order")], "ContinueAsNew 'order'",
+                 id="with a type"),
+    pytest.param(lambda ctx: {"customer": CUSTOMER}, "dict", id="no step"),
+])
+@pytest.mark.parametrize("protected", [True, False], ids=["protected", "unprotected"])
+async def test_the_error_for_a_shape_that_is_not_supported_leaves_out_the_arguments(
+    step: Any, name: str, protected: bool,
+) -> None:
+    @workflow.defn(name="unsupported-shape")
+    class UnsupportedShape:
+        def run(self, ctx):  # type: ignore[no-untyped-def]
+            yield step(ctx)
+
+    (body,) = await requests_of(
+        UnsupportedShape, [], {"workflow_id": "w", "run_id": "r", "workflow": "unsupported-shape"}, protected,
+    )
+    (command,) = json.loads(body)["commands"]
+    assert command["type"] == "fail_workflow"
+    assert command["message"].endswith(name)
+    assert CUSTOMER not in body
+
+
 async def test_an_update_handler_s_reason_stays_in_a_protected_worker() -> None:
     run, events = recorded_until("UpdateApplied")
     (body,) = await requests_of(CancelsWithAReason, events, run, protected=True)

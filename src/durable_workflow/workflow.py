@@ -178,6 +178,13 @@ def _without_scope_reason(
     )
 
 
+def _step_name(value: object) -> str:
+    """Name a step for an error. The Server stores the error, so it leaves out the step's arguments."""
+    named = getattr(value, "activity_type", None) or getattr(value, "workflow_type", None)
+    ours = type(value).__module__ == __name__ and isinstance(named, str)
+    return f"{type(value).__name__} {named!r}" if ours else type(value).__name__
+
+
 def _recorded_message_streams(events: Iterable[Mapping[str, Any]]) -> set[str]:
     """The streams that a run read, from the positions and the waits that its history holds."""
     names: set[str] = set()
@@ -7935,7 +7942,7 @@ def _replay_state(
             raise TypeError("external workflow signals must be yielded one at a time")
         raise TypeError(
             "parallel groups support activities, timers, child workflows, "
-            f"conditions, and nested lists: {command!r}"
+            f"conditions, and nested lists, not {_step_name(command)}"
         )
 
     def _parallel_leaves(commands: list[Any], *, nested: bool = False) -> list[Any]:
@@ -9952,7 +9959,7 @@ def _replay_state(
                     continue
                 pending.append(cmd)
                 return _state(pending)
-            raise TypeError(f"workflow yielded unsupported command: {cmd!r}")
+            raise TypeError(f"workflow yielded unsupported command: {_step_name(cmd)}")
     except StopIteration as stop:
         try:
             return _terminal_state(stop.value, include_pending=True)
