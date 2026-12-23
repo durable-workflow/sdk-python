@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import hashlib
 import inspect
 import json
@@ -43,6 +44,7 @@ from . import (
     _condition_input_order,
     _condition_reading,
     _condition_resolution_clock,
+    _decided_selection,
     _signal_view,
     _timeout_cleanup,
     _unyielded,
@@ -2238,6 +2240,7 @@ class DurableOperationHandle:
     size: int
     selection_group_id: str
     operation: Any = field(compare=False, repr=False)
+    _unstarted: _decided_selection.UnstartedMember | None = field(default=None, compare=False, repr=False)
 
     def await_result(self) -> DurableOperationHandle:
         """Return the yieldable handle used to await this member later."""
@@ -2250,6 +2253,39 @@ class DurableOperationHandle:
         awaiting a member that completed first still returns that completion.
         """
         return CancelDurableOperation(self)
+
+
+def _decided_selection_result(
+    group: SelectGroup, winner_index: int, start: Callable[[Any], Any], kind: Callable[[Any], str],
+) -> SelectionResult:
+    """The result of a selection whose condition at ``winner_index`` held when it began."""
+    handles: dict[int | str, DurableOperationHandle] = {}
+    for index, (key, operation) in enumerate(group.operations):
+        member = _decided_selection.UnstartedMember(functools.partial(start, operation))
+        if index == winner_index:
+            member.settle(True, failed=False)
+        handles[key] = DurableOperationHandle(
+            key=key,
+            index=index,
+            kind="group" if isinstance(operation, list) else kind(operation),
+            identity=getattr(operation, "condition_wait_occurrence_id", None) or f"not-started:{index}",
+            base_sequence=0,
+            size=_decided_selection.leaf_count(operation),
+            selection_group_id="",
+            operation=operation,
+            _unstarted=member,
+        )
+    winner = handles[group.operations[winner_index][0]]
+    return SelectionResult(
+        key=winner.key,
+        index=winner.index,
+        kind=winner.kind,
+        identity=winner.identity,
+        value=True,
+        failure=None,
+        winner=winner,
+        handles=handles,
+    )
 
 
 @dataclass(frozen=True)
@@ -3475,8 +3511,7 @@ class WorkflowContext:
         timeout_seconds: int | None = None
         if timeout is not None:
             timeout_seconds = max(0, math.ceil(timeout))
-        occurrence_id = f"python:condition-wait:{self._condition_wait_counter}"
-        self._condition_wait_counter += 1
+        occurrence_id = self._next_condition_wait_occurrence()
         return WaitCondition(
             predicate=predicate,
             condition_key=key,
@@ -3484,6 +3519,11 @@ class WorkflowContext:
             timeout_seconds=timeout_seconds,
             condition_wait_occurrence_id=occurrence_id,
         )
+
+    def _next_condition_wait_occurrence(self) -> str:
+        occurrence_id = f"python:condition-wait:{self._condition_wait_counter}"
+        self._condition_wait_counter += 1
+        return occurrence_id
 
     @_unyielded.step
     def parallel(
@@ -3516,6 +3556,9 @@ class WorkflowContext:
         A mapping preserves application-defined member keys. A sequence uses
         stable integer indexes. Supported members are activities, child
         workflows, timers, conditions, and nested ordinary parallel lists.
+
+        A condition that already holds wins at once, the first one in the list,
+        and no member is started. Awaiting the handle of such a member starts it.
         """
         entries = tuple(operations.items()) if isinstance(operations, Mapping) else tuple(enumerate(operations))
         if not entries:
@@ -7642,6 +7685,53 @@ def _replay_state(
                 return False
         return False
 
+    opened_occurrences: tuple[frozenset[str], frozenset[Any]] | None = None
+
+    def _decided_member(group: SelectGroup) -> int | None:
+        """The first condition that already holds, unless history shows that this selection opened its members."""
+        nonlocal opened_occurrences
+        if opened_occurrences is None:
+            opened_occurrences = _decided_selection.opened_occurrences(events)
+        ids, keys_without_id = opened_occurrences
+        conditions = [(index, operation) for index, (_, operation) in enumerate(group.operations)
+                      if isinstance(operation, WaitCondition)]
+        if any(condition.condition_wait_occurrence_id in ids or condition.condition_key in keys_without_id
+               for _, condition in conditions):
+            return None
+        try:
+            return next((index for index, condition in conditions if condition.predicate()), None)
+        except Exception:
+            # The opened wait reports it.
+            return None
+
+    def _start_after_selection(operation: Any) -> Any:
+        if not isinstance(operation, WaitCondition):
+            return operation
+        # The IDs of condition waits grow in the order in which they open.
+        started = copy(operation)
+        started.condition_wait_occurrence_id = ctx._next_condition_wait_occurrence()
+        return started
+
+    def _same_call(delivered: CancellationDelivery, boundary: CancellationDelivery) -> bool:
+        return (delivered.sequence, delivered.call_kind, delivered.sequence_span) == (
+            boundary.sequence, boundary.call_kind, boundary.sequence_span)
+
+    def _cancellation_due(boundary: CancellationDelivery | None) -> bool:
+        """Whether a cancellation is delivered at this call. It goes before a decided selection."""
+        if boundary is None:
+            return False
+        scoped = committed_scopes.deliveries.get(boundary.sequence)
+        if (scoped is not None and boundary.sequence not in consumed_scope_deliveries
+                and _same_call(scoped.boundary, boundary)):
+            return True
+        if cancellation_consumed or ctx._cancellation_shield_depth > 0:
+            return False
+        if cancellation.delivery is not None:
+            return _same_call(cancellation.delivery, boundary)
+        return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
+                and cancellation.eligible(boundary.sequence, boundary.sequence_span))
+
+    awaited_member: _decided_selection.UnstartedMember | None = None
     already_true_call: tuple[WaitCondition, int, bool] | None = None
 
     def _already_true_and_unrecorded(command: WaitCondition) -> bool:
@@ -8792,6 +8882,10 @@ def _replay_state(
 
     refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
     def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
+        nonlocal awaited_member
+        if awaited_member is not None:
+            awaited_member.settle(value, failed=function == gen.throw)
+            awaited_member = None
         # A run that already passed a step without `yield` goes on as it did.
         ctx._beyond_history = not ctx.logger._replaying and all(
             sequence in consumed_selection_sequences for sequence in selection_steps
@@ -10499,6 +10593,29 @@ def _replay_state(
                 first = False
             _apply_due_receivers()
             matching_yield = True
+            if isinstance(cmd, CancelDurableOperation) and cmd.handle._unstarted is not None:
+                cmd.handle._unstarted.cancel()
+                ctx._business_clock.keep_condition_prior()
+                next_value = None
+                continue
+            if isinstance(cmd, DurableOperationHandle) and cmd._unstarted is not None:
+                member = cmd._unstarted
+                ended_with = DurableOperationCancelled(
+                    cmd.selection_group_id, cmd.key, cmd.index, cmd.kind, cmd.identity,
+                ) if member.cancelled else member.failure
+                if ended_with is not None:
+                    try:
+                        _refresh_replay_logging()
+                        advanced_cmd = _resume_business(gen.throw, ended_with)
+                        continue
+                    except StopIteration as stop:
+                        return _terminal_state(stop.value, include_pending=True)
+                if member.ended:
+                    ctx._business_clock.keep_condition_prior()
+                    next_value = member.value
+                    continue
+                cmd = member.start()
+                awaited_member = member
             requested_parallel_policy: ParallelFailurePolicy | None = None
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
@@ -10557,6 +10674,18 @@ def _replay_state(
                 )
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
+            if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
+                if boundary is not None and _pending_scope_delivery(cmd, boundary):
+                    return _state(pending)
+                decided = _decided_member(cmd)
+                if decided is not None:
+                    # It records nothing, so the next call takes this sequence.
+                    authored_sequence = authored_sequence_before_call
+                    ctx._business_clock.keep_condition_prior()
+                    next_value = _decided_selection_result(
+                        cmd, decided, _start_after_selection, _parallel_leaf_kind,
+                    )
+                    continue
             already_held = isinstance(cmd, WaitCondition) and boundary is None
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence

@@ -756,6 +756,10 @@ if first.key == "approved":
     yield first.handles["deadline"].cancel()  # cancel the losing timer
 ```
 
+- A condition that already holds when the race begins wins at once, for example
+  because its signal arrived earlier. If several hold, the first one in the list
+  wins. The race then starts no member: awaiting the handle of such a member
+  starts it, and cancelling it does nothing.
 - A losing timer can be cancelled with `yield handle.cancel()`. A losing
   child, group or condition wait keeps running; awaiting its handle later
   returns its outcome.

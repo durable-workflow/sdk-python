@@ -6,6 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**A race that is already decided when it begins ends at once.**
+
+- **Who is affected:** every release, if a workflow uses `ctx.select` with a
+  `wait_condition`, and the signal or update that makes the condition true arrives before
+  the race begins, for example during the activity before it. `wait_condition` alone, with
+  or without a `timeout`, was right.
+- **How to recognize it:** the workflow reports that the time is up although the signal
+  came in time, or it waits until the child or activity in the race ends. The run's
+  history has `SignalReceived` before `ConditionWaitOpened` and no
+  `ConditionWaitSatisfied` after it.
+- **What to do:** upgrade the workers. A run that already waits in such a race goes on
+  when the other member ends, or when you send the signal again.
+
+### Fixed
+
+- If a condition in `ctx.select` already holds when the race begins, it wins at once, the
+  first one in the list if there are several, and the race starts no member. Awaiting the
+  handle of such a member starts it, and cancelling it does nothing. A race that an
+  earlier release has opened replays as it was recorded
+  ([.github#942](https://github.com/durable-workflow/.github/issues/942)).
+
 ### Removed
 
 - The module `durable_workflow.python_conformance` and the command
