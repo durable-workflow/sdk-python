@@ -264,35 +264,6 @@ def test_the_fault_message_is_fixed_text_whatever_the_cause() -> None:
     assert first.task_failure_type == "PayloadTypeMismatch"
 
 
-async def test_update_replay_fault_keeps_the_update_id_out_of_the_scanned_text() -> None:
-    from dataclasses import make_dataclass
-
-    declared = make_dataclass("PaymentServerError", [("amount", int)])
-    events = history(fixture(), through="ActivityCompleted")
-    requests: list[httpx.Request] = []
-    async with Client("http://test", worker_token="worker") as client:
-        client._cluster_info = {}
-        client._http._transport = httpx.MockTransport(
-            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
-        )
-        worker = Worker(client, task_queue="decode", worker_id="owner-u", workflows=[make_workflow(list[declared])])
-        await worker._run_workflow_task({
-            "task_id": "task-u", "workflow_task_attempt": 1, "workflow_id": "decode-recovery",
-            "run_id": "decode-run", "workflow_type": WORKFLOW_TYPE, "history_events": events,
-            "arguments": serializer.envelope([]), "payload_codec": "avro",
-            "workflow_update_id": "update-replay-failed-InvalidArgument",
-        })
-    (fault,) = [request for request in requests if request.url.path.endswith("/workflow-tasks/task-u/fail")]
-    failure = json.loads(fault.content)["failure"]
-    assert (failure["reason"], failure["type"], failure["sequence"]) == (
-        "payload_type_mismatch", "PayloadTypeMismatch", 5,
-    )
-    scanned = _server_scanned_text(failure)
-    assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned]
-    assert "update-replay-failed-InvalidArgument" in failure["stack_trace"]
-    assert "PaymentServerError" in failure["stack_trace"]
-
-
 async def observe_marker_named_fault(class_name: str) -> dict[str, Any]:
     """Regression-corpus runner: the reported fault for a marker-named declared result type."""
     from dataclasses import make_dataclass

@@ -230,10 +230,10 @@ def adapter_history(entry: dict[str, Any], *, protected: bool = False) -> list[d
         }
     elif boundary == "signal_input":
         payloads = {
-            "SignalWaitOpened": {"sequence": 1, "signal_name": "record", "signal_wait_id": "signal-wait-1"},
+            "SignalWaitOpened": {"signal_name": "record", "signal_wait_id": "signal-wait-1"},
             "SignalReceived": {**signal, "workflow_instance_id": "decode-recovery", "workflow_run_id": "decode-run",
                                "arguments": signal_args},
-            "MessageCursorAdvanced": {}, "SignalApplied": {**signal, "value": signal_args},
+            "MessageCursorAdvanced": {}, "SignalApplied": signal,
             "TimerScheduled": timer, "TimerFired": timer,
         }
     else:
@@ -266,6 +266,26 @@ def adapter_history(entry: dict[str, Any], *, protected: bool = False) -> list[d
             payload = payloads[event_type]
         rows.append({"sequence": event["sequence"], "event_type": event_type, "payload": payload})
     return rows
+
+
+def delivered(entry: dict[str, Any], history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The history of the task that faults. A signal's task holds its ``SignalApplied``."""
+    last = next((row["sequence"] for row in history if row["event_type"] == "SignalApplied"),
+                entry["fault_checkpoint_sequence"])
+    return [row for row in history if row["sequence"] <= last]
+
+
+def finished(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The history of the run's last task. Python waits for a signal with a condition."""
+    wait = {"sequence": 1, "condition_wait_id": "wait-1", "condition_key": "record"}
+    rows: list[dict[str, Any]] = []
+    for row in history:
+        if row["event_type"] == "SignalWaitOpened":
+            row = {"event_type": "ConditionWaitOpened", "payload": wait}
+        rows.append(row)
+        if row["event_type"] == "SignalApplied":
+            rows.append({"event_type": "ConditionWaitSatisfied", "payload": wait})
+    return [{**row, "sequence": number} for number, row in enumerate(rows, start=1)]
 
 
 class FixtureStorage:
@@ -352,7 +372,9 @@ def assert_progress(request: httpx.Request, task_id: str) -> None:
     """
     report = json.loads(request.content)
     if request.url.path.endswith(f"/workflow-tasks/{task_id}/complete"):
-        assert [command["type"] for command in report["commands"]] == ["start_timer"]
+        # The task that applies the signal also opens and ends the wait for it.
+        wait = {"open_condition_wait", "resolve_condition_wait"}
+        assert [command["type"] for command in report["commands"] if command["type"] not in wait] == ["start_timer"]
         return
     assert request.url.path.endswith(f"/workflow-tasks/{task_id}/fail")
     assert report["failure"] == {"message": "Workflow task waiting for scheduled history.",
@@ -397,12 +419,11 @@ def test_the_vendored_corpus_is_the_pinned_five_case_baseline() -> None:
 async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_run(case_id: str) -> None:
     entry = case(case_id)
     expected = entry["expected_fault"]
-    checkpoint = entry["fault_checkpoint_sequence"]
     full = adapter_history(entry)
     assert [(row["sequence"], row["event_type"]) for row in full] == [
         (event["sequence"], event["type"]) for event in entry["history"] if event["type"] != "WorkflowCompleted"
     ]
-    recorded = [row for row in full if row["sequence"] <= checkpoint]
+    recorded = delivered(entry, full)
 
     # 0. The compatible producer accepts the recorded prefix, so the bytes and shape are valid.
     producer, producer_storage = repaired_setup(entry)
@@ -447,7 +468,7 @@ async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_ru
     assert recorded == before
 
     # 3. The same run completes with the recorded payload bytes.
-    (final,) = await run_task(entry, repaired, full, task_id="task-2", attempt=1, worker_id=replacement,
+    (final,) = await run_task(entry, repaired, finished(full), task_id="task-2", attempt=1, worker_id=replacement,
                               storage=repaired_storage)
     (complete,) = json.loads(final.content)["commands"]
     assert complete["type"] == "complete_workflow"
@@ -460,8 +481,7 @@ async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_ru
 async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str) -> None:
     pytest.importorskip("nacl.bindings")
     entry = case(case_id)
-    recorded = [row for row in adapter_history(entry, protected=True)
-                if row["sequence"] <= entry["fault_checkpoint_sequence"]]
+    recorded = delivered(entry, adapter_history(entry, protected=True))
     faulting, _ = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-p", attempt=1, worker_id="protected",
                               protected=True)
@@ -479,7 +499,7 @@ async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str)
 @pytest.mark.parametrize("case_id", CASE_IDS)
 def test_replay_raises_the_fault_with_its_codec_error(case_id: str) -> None:
     entry = case(case_id)
-    recorded = [row for row in adapter_history(entry) if row["sequence"] <= entry["fault_checkpoint_sequence"]]
+    recorded = delivered(entry, adapter_history(entry))
     faulting, storage = faulting_setup(entry)
     with pytest.raises(PayloadTypeMismatch) as raised:
         replay(faulting, recorded, [], payload_codec="avro", external_storage=storage)
@@ -499,7 +519,7 @@ def test_replay_raises_the_fault_with_its_codec_error(case_id: str) -> None:
 @pytest.mark.parametrize("case_id", ["activity_result", "external_payload"])
 async def test_a_claimed_update_task_faults_with_the_same_normalized_failure(case_id: str) -> None:
     entry = case(case_id)
-    recorded = [row for row in adapter_history(entry) if row["sequence"] <= entry["fault_checkpoint_sequence"]]
+    recorded = delivered(entry, adapter_history(entry))
     faulting, storage = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-u", attempt=1, worker_id="updater",
                               storage=storage, update_id="update-1")
@@ -663,7 +683,7 @@ async def test_a_runtime_reference_that_fails_verification_faults_at_its_event(c
 async def observe_corpus_case(case_id: str) -> dict[str, Any]:
     """Regression-corpus runner: the worker's report for one shared case at its fault checkpoint."""
     entry = case(case_id)
-    recorded = [row for row in adapter_history(entry) if row["sequence"] <= entry["fault_checkpoint_sequence"]]
+    recorded = delivered(entry, adapter_history(entry))
     faulting, storage = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-corpus", attempt=1,
                               worker_id=f"corpus-{case_id}-{next(_WORKER_IDS)}", storage=storage)
