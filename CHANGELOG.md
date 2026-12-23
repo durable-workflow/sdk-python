@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.63.1]
 
-**Exported history files with an empty map are accepted.** The SDK refused them, although nobody
-had changed them.
+**Exported history files with an empty map are accepted.** Since 3.0, the Server computes a wrong
+checksum for them, so the SDK refused them, although nobody had changed them.
 
 - **Who is affected:** anyone who checks an exported run with
   `durable-workflow-history-bundle-verify`, `verify_bundle` or `verify_bundle_json`, or replays
@@ -22,9 +22,8 @@ had changed them.
 
 ### Fixed
 
-- Servers up to 3.76.0 compute the checksum over a form of the file in which an empty map is
-  `[]`. The SDK accepts the checksum over that form and over the file as it is. A changed file
-  still fails.
+- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+  it over the file as it is. The SDK accepts both. A changed file still fails.
 - An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.0 does.
 
 ## [2.63.0]
