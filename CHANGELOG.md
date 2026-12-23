@@ -45,6 +45,9 @@ Two fixes. Upgrade the workers for both.
   ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
 - The log of a failed activity starts its traceback at your code. The SDK's own lines above
   it are gone.
+- If the Server isn't running or refuses the token, Python prints about 35 lines instead of
+  up to 107, and the last one still says what is wrong. The errors of the HTTP client stay
+  as `__cause__`, without their own frames.
 
 ## [2.62.0]
 
