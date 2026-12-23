@@ -117,8 +117,8 @@ matching them.
 
 | Budget | Value | Source |
 | --- | --- | --- |
-| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/worker.py#L1963). This equals the fixture's `exit_limit_ms`. |
-| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/worker.py#L5091-L5094) checks the remote claim every 1.0 s. |
+| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/worker.py#L1902). This equals the fixture's `exit_limit_ms`. |
+| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/worker.py#L5044-L5047) checks the remote claim every 1.0 s. |
 | `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/client.py#L8927-L8930) bounds each observation at 5.0 s. |
 | `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/6dfaccdcc31b0320537a87c0ef6f3f58f0e367ef/src/durable_workflow/_activity_process.py#L412-L422) waits 5.0 s for the stopped callback. |
 
