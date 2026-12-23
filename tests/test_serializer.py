@@ -14,6 +14,7 @@ import pytest
 from durable_workflow import _avro as avro_codec
 from durable_workflow import serializer
 from durable_workflow.errors import AvroNotInstalledError
+from durable_workflow.external_storage import _require_public_payload_codec
 
 try:
     import fastavro  # noqa: F401
@@ -122,9 +123,13 @@ class TestDecode:
         with pytest.raises(ValueError, match="unsupported_payload_codec"):
             serializer.decode('{"x":1}')
 
-    def test_json_tagged_blob_is_rejected_with_transport_distinction(self) -> None:
-        with pytest.raises(ValueError, match="HTTP document transport"):
-            serializer.decode('{"x":1}', codec="json")
+    @pytest.mark.parametrize(("codec", "found"), [("json", "the codec 'json'"), (None, "no codec")])
+    def test_the_error_names_the_codec_that_arrived(self, codec: str | None, found: str) -> None:
+        text = f"^unsupported_payload_codec: the payload has {found}; only 'avro' works$"
+        with pytest.raises(ValueError, match=text):
+            serializer.decode('{"x":1}', codec=codec)
+        with pytest.raises(ValueError, match=text):
+            _require_public_payload_codec(codec)
 
     def test_non_json_codec_raises(self) -> None:
         with pytest.raises(ValueError, match="unsupported_payload_codec"):
