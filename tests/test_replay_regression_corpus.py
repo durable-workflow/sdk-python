@@ -68,6 +68,7 @@ from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.now_workflows import StepsWorkflow
 from tests.query_task_helpers import leased_query_task
+from tests.recorded_workflows import Approval
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
@@ -564,6 +565,7 @@ WORKFLOWS = [
     CatchesMismatchWorkflow,
     TypedTerminalResult,
     FingerprintApproval,
+    Approval,
 ]
 WORKFLOW_TYPES = {str(getattr(workflow, "__workflow_name__", workflow.__name__)): workflow for workflow in WORKFLOWS}
 WORKFLOW_TYPES["tests.replay.condition-identity"] = ConditionIdentityWorkflow
