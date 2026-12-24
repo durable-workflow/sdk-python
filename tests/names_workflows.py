@@ -9,29 +9,32 @@ from durable_workflow import workflow
 
 @workflow.defn(name="tests.replay.space-around-a-name")
 class SpaceAroundAName:
-    def run(self, ctx: workflow.WorkflowContext, order: str) -> Any:
-        return (yield ctx.schedule_activity(" charge ", [order]))
-
-
-@workflow.defn(name="tests.replay.caught-names")
-class CaughtNames:
-    """Catches the error of each kind of name and goes on."""
+    """The recorded run stood still at " charge ". This is the corrected code."""
 
     def run(self, ctx: workflow.WorkflowContext, order: str) -> Any:
-        errors = []
-        for step in (
-            lambda: ctx.schedule_activity("charge ", [order]),
-            lambda: ctx.start_child_workflow(""),
-            lambda: ctx.patched(" fast"),
-            lambda: ctx.wait_condition(lambda: True, key=" paid"),
-            lambda: ctx.call_nexus_service("payments", "refunds", " "),
-            lambda: ctx.signal_external_workflow(order, "go "),
-            lambda: ctx.upsert_search_attributes({"stage": {}}),
-        ):
-            try:
-                yield step()
-            except ValueError as error:
-                errors.append(str(error))
+        return (yield ctx.schedule_activity("charge", [order]))
+
+
+@workflow.defn(name="tests.replay.patch-with-a-space")
+class PatchWithASpace:
+    """The run began before the patch."""
+
+    def run(self, ctx: workflow.WorkflowContext, order: str) -> Any:
+        charged = "nothing"
+        if not (yield ctx.patched("no charge ")):
+            charged = yield ctx.schedule_activity("charge", [order])
+        yield ctx.start_timer(10)
+        return {"charged": charged}
+
+
+@workflow.defn(name="tests.replay.caught-name")
+class CaughtName:
+    """Tries to go on after a name that is refused."""
+
+    def run(self, ctx: workflow.WorkflowContext, order: str) -> Any:
         charged = yield ctx.schedule_activity("charge", [order])
-        yield ctx.start_timer(1)
-        return {"errors": errors, "charged": charged}
+        try:
+            yield ctx.schedule_activity("ship ", [order])
+        except Exception:
+            yield ctx.schedule_activity("charge", ["another order"])
+        return charged

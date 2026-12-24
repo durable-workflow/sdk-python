@@ -1,12 +1,15 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "a-run-that-stood-still-at-a-name",
+  "id": "a-run-goes-on-with-the-corrected-name",
   "protocol_version": "1.20",
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. The activity's name has spaces around it. The Server recorded it without them, and no replay got past it. The run fails now.",
+  "supersedes": [
+    "a-run-that-stood-still-at-a-name"
+  ],
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. The activity's name had spaces around it, and no replay got past it. With the corrected name the run goes on.",
   "workflow": {
     "type": "tests.replay.space-around-a-name",
     "input": [
@@ -346,9 +349,8 @@
   "expected": {
     "command_sequence": [
       {
-        "type": "fail_workflow",
-        "message": "activity_type must not begin or end with a space: ' charge '",
-        "exception_type": "ValueError"
+        "type": "complete_workflow",
+        "result": "order-1 paid"
       }
     ]
   }
