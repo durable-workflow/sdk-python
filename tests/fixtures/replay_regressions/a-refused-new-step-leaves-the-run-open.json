@@ -1,0 +1,142 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "a-refused-new-step-leaves-the-run-open",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. The name of the first step is only spaces. The Server refuses the step, and the run stays open until the code is corrected.",
+  "workflow": {
+    "type": "tests.replay.name-of-spaces",
+    "input": [
+      "order-1"
+    ],
+    "payload_codec": "avro",
+    "workflow_id": "spaces",
+    "run_id": "01MAN7W3X1QS6KSN4TQX15CN3Y"
+  },
+  "history": [
+    {
+      "id": "01MAN7W3X1QS6KSN4TQX15CN40",
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+      "recorded_at": "2026-12-24T23:58:37.985000Z",
+      "payload": {
+        "workflow_instance_id": "spaces",
+        "workflow_run_id": "01MAN7W3X1QS6KSN4TQX15CN3Y",
+        "workflow_type": "tests.replay.name-of-spaces",
+        "workflow_class": "tests.replay.name-of-spaces",
+        "workflow_command_id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAN7W3X1QS6KSN4TQX15CN3Y",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCg5vcmRlci0xAA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:c44892cfd22c8cc0b440803662140476939ed0c71785c3f82a3bbf6c16baf355",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T23:58:37.985000Z",
+          "applied_at": "2026-12-24T23:58:37.985000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAN7W3X2YRP168YBK0AR66KS",
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+      "recorded_at": "2026-12-24T23:58:37.986000Z",
+      "payload": {
+        "workflow_instance_id": "spaces",
+        "workflow_run_id": "01MAN7W3X1QS6KSN4TQX15CN3Y",
+        "workflow_type": "tests.replay.name-of-spaces",
+        "workflow_class": "tests.replay.name-of-spaces",
+        "workflow_command_id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+        "workflow_definition_fingerprint": "sha256:5e7f7e163f2c8dc614e35cc939aab80a45537b77d4dd024763a08a11678f44e2",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:tests.replay.name-of-spaces",
+        "command": {
+          "id": "01MAN7W3X1QS6KSN4TQX15CN3Z",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAN7W3X1QS6KSN4TQX15CN3Y",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCg5vcmRlci0xAA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:c44892cfd22c8cc0b440803662140476939ed0c71785c3f82a3bbf6c16baf355",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T23:58:37.985000Z",
+          "applied_at": "2026-12-24T23:58:37.985000Z"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "schedule_activity",
+        "activity_type": "  "
+      }
+    ]
+  }
+}

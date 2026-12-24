@@ -27,14 +27,9 @@ class PatchWithASpace:
         return {"charged": charged}
 
 
-@workflow.defn(name="tests.replay.caught-name")
-class CaughtName:
-    """Tries to go on after a name that is refused."""
+@workflow.defn(name="tests.replay.name-of-spaces")
+class NameOfSpaces:
+    """The Server refuses the step each time, and the run waits for corrected code."""
 
     def run(self, ctx: workflow.WorkflowContext, order: str) -> Any:
-        charged = yield ctx.schedule_activity("charge", [order])
-        try:
-            yield ctx.schedule_activity("ship ", [order])
-        except Exception:
-            yield ctx.schedule_activity("charge", ["another order"])
-        return charged
+        return (yield ctx.schedule_activity("  ", [order]))
