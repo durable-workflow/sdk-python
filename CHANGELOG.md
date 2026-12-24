@@ -6,9 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**This release needs Durable Workflow Server 3.77.0 or later.** Stop the workers, update the
+## [2.64.0]
+
+**This release needs Durable Workflow Server 3.77.1 or later.** Stop the workers, update the
 Server, then start the workers with this release. A worker checks the version once, when it
-starts, and says what it found:
+starts, and says what it found. Its message names 3.77.0, for which there is no image:
 
 ```text
 This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
@@ -45,10 +47,13 @@ These public names are gone:
   `terminate()` does, and the run's status is then `terminated`. `cancel()` takes `cleanup_timeout_seconds`
   and returns the Server's answer. If the cleanup takes longer, the Server closes the run with the
   status `cancelled` and the `closed_reason` `cleanup_timed_out`. The synchronous client has it too.
+  A run that no worker has picked up closes at once. A run with more than 10,000 history events does as
+  well, without a cleanup. Let long workflows continue as new before that. In both cases the answer's
+  `cancellation_request` is `None`.
 - **`handle.cancel()` cancels the handle's own run.** If the workflow has gone on in a later run, the
   Server refuses it with `selected_run_not_current`. `client.cancel_workflow(workflow_id)` cancels
   whichever run is current.
-- **Update the programs that cancel workflows together with the workers.** With Server 3.77.0,
+- **Update the programs that cancel workflows together with the workers.** With Server 3.77.1,
   `request_cancellation()` of an earlier SDK gets a 404.
 - **A cancelled workflow can clean up, without a setting.** After `cancel()`, the step
   that the workflow waits for raises `WorkflowCancelled`, and scopes, cancellation policies and
@@ -70,7 +75,7 @@ These public names are gone:
   because of `ActivityCancelled`, its own step raises.
 - **A local activity without `async` runs in a thread,** no longer on the worker's event loop. It
   can use `heartbeat_sync()`, and the worker keeps its workflow task while it runs.
-- **An activity without a retry policy is tried again until it succeeds.** Server 3.77.0 does that:
+- **An activity without a retry policy is tried again until it succeeds.** Server 3.77.1 does that:
   after 1 second, then after twice as long each time, up to 100 seconds. Say
   `retry_policy=ActivityRetryPolicy(max_attempts=1)` for a step that must not run twice.
   `ActivityRetryPolicy` still allows 3 attempts unless you say otherwise.
@@ -99,7 +104,7 @@ These public names are gone:
 - The error for a step that a group or the worker doesn't support names only the kind of step, no
   longer its arguments.
 
-- **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.0. Before, a
+- **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.1. Before, a
   run that still needed the session stood still. `WorkerSession.close()` and
   `Client.close_worker_session()` end a session for good. Their default reason is now
   `closed_by_activity`.
@@ -181,6 +186,13 @@ These public names are gone:
   delivery changes its original call kind or range`, and for the empty list also by `group contains
   an unqualified member`. The cleanup now runs. A run that stood still before the upgrade goes on too,
   unless its cleanup time is over.
+- **With 2.63.1, an update didn't decide a race in `ctx.select()`.** If an update made the condition
+  true while the condition raced a timer, the workflow only went on when the timer fired, and the timer
+  won. The same happened with a signal if a message of a stream had arrived earlier in the race.
+  `wait_condition` alone was right, also with a `timeout`. The condition now wins at once. After the
+  upgrade, look for runs that wait in such a race although its condition is true, and send them any
+  signal or update that the workflow has a handler for: the run then goes on, and the condition wins.
+  `repair()` doesn't help. If the timer has already won, the run keeps that result.
 - **`receive(max_items)` could lose a message.** If more messages arrived after a batch that had room
   for them, a later replay added them to that batch, and the workflow never acted on them. A batch now
   keeps its size, and a later message goes to the next `receive()`. This only concerns `max_items`
@@ -223,9 +235,9 @@ checksum for them, so the SDK refused them, although nobody had changed them.
 
 ### Fixed
 
-- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.1 computes
   it over the file as it is. The SDK accepts both. A changed file still fails.
-- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.0 does.
+- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.1 does.
 
 ## [2.63.0]
 

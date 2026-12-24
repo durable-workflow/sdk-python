@@ -33,7 +33,7 @@ CONTRACT_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
 RELEASES = ROOT / ".github" / "release-candidates"
 DEPENDENCIES = ROOT / "scripts" / "release" / "cross_release_replay" / "requirements.txt"
-SERVER_VERSION, SERVER_INDEX = "3.77.0", "@@DIGEST_3_77_0@@"
+SERVER_VERSION, SERVER_INDEX = "3.77.1", "a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418"
 SERVER_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{SERVER_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"

@@ -1871,7 +1871,10 @@ class WorkflowHandle:
     async def cancel(
         self, *, reason: str | None = None, cleanup_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Ask this run to stop and let it clean up. See :meth:`Client.cancel_workflow`."""
+        """Ask this run to stop and let it clean up. See :meth:`Client.cancel_workflow`.
+
+        A run with more than 10,000 history events closes at once, without a cleanup.
+        """
         return await self._client.cancel_workflow(
             self.workflow_id, run_id=self.run_id, reason=reason,
             cleanup_timeout_seconds=cleanup_timeout_seconds,
@@ -6212,9 +6215,13 @@ class Client:
 
         The answer has ``cancellation_request`` with the request's ID and the
         end of the cleanup time. Another call changes neither, and its
-        ``duplicate`` is true. If no worker has ever picked up the run, it
-        closes at once: ``outcome`` is ``cancelled`` and
-        ``cancellation_request`` is ``None``.
+        ``duplicate`` is true.
+
+        A run closes at once, without a cleanup, if no worker has ever picked
+        it up, or if its history has more than 10,000 events. Then ``outcome``
+        is ``cancelled`` and ``cancellation_request`` is ``None``. For the long
+        history, the answer also has a ``message`` that says so. Let long
+        workflows continue as new before that.
 
         With ``run_id``, the Server refuses the request if the workflow has
         gone on in a later run. :meth:`terminate_workflow` closes a run

@@ -32,7 +32,11 @@ A local activity runs to its end first, and the next step raises the error.
 
 The cleanup may take ten minutes. `handle.cancel(cleanup_timeout_seconds=60)` sets another
 time, up to an hour. When it is over, the Server closes the run: its status is `cancelled` and
-its `closed_reason` is `cleanup_timed_out`. A run that no worker has picked up closes at once.
+its `closed_reason` is `cleanup_timed_out`.
+
+A run closes at once, without a cleanup, if no worker has picked it up or if its history has more
+than 10,000 events. Let long workflows continue as new before that. You see it in the answer of
+`cancel()`: its `cancellation_request` is `None`.
 
 If the cleanup ends with another error, for example because `release` failed for good, the
 status is `cancelled` too, and the `closed_reason` is `cleanup_failed`. `handle.result()` then
