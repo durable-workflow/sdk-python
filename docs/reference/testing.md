@@ -78,7 +78,8 @@ class ApproveOrder:
         try:
             in_time = yield ctx.wait_condition(lambda: self.approved, key="approved", timeout=3600)
         except WorkflowCancelled:
-            yield ctx.schedule_activity("release-stock", [order_id])
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("release-stock", [order_id])
             raise
         return "approved" if in_time else "too late"
 

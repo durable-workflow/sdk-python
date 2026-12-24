@@ -791,6 +791,7 @@ class _WorkflowTaskFaultBackoff:
 class _WorkflowTaskReport:
     """What one workflow-task dispatch reported: a fault fence or a completion."""
 
+    task: Mapping[str, Any]
     fault: tuple[str, int | None] | None = None
     completed: bool = False
 
@@ -2314,24 +2315,38 @@ class Worker:
             response.get("renewed") is not True,
         )):
             raise LocalActivityExecutionAborted("workflow payload lease was not fenced and acknowledged")
+        self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
             # Preserve the observation for the normal canonical delivery path.
             # Hydrating a payload does not deliver or acknowledge cancellation.
             self._observe_workflow_cancellation(task, observation)
 
-    async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> bool:
-        """Renew the lease, and return whether a cancellation that this replay doesn't know has come."""
+    @staticmethod
+    def _note_renewed_lease(task: dict[str, Any], response: Mapping[str, Any]) -> None:
+        # The task's report is repeated until this time.
+        expires = response.get("lease_expires_at")
+        if isinstance(expires, str) and expires:
+            task["lease_expires_at"] = expires
+
+    async def _local_heartbeat(self, task: dict[str, Any]) -> Any:
         if self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
+        return await self.client.heartbeat_workflow_task(
+            task_id=str(task["task_id"]), lease_owner=self.worker_id,
+            workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
+        )
+
+    async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> bool:
+        """Renew the lease, and return whether a cancellation that this replay doesn't know has come."""
         task_id = str(task["task_id"])
         attempt = int(task.get("workflow_task_attempt", 1))
         try:
-            response = await self.client.heartbeat_workflow_task(
-                task_id=task_id,
-                lease_owner=self.worker_id,
-                workflow_task_attempt=attempt,
+            response = await self._send_while_leased(
+                task_id, "lease renewal", lambda: task.get("lease_expires_at"), lambda: self._local_heartbeat(task),
             )
+        except LocalActivityExecutionAborted:
+            raise
         except Exception as exc:
             raise LocalActivityExecutionAborted("workflow task lease renewal failed") from exc
         if self._local_activity_shutdown.is_set():
@@ -2343,6 +2358,7 @@ class Worker:
             response.get("renewed") is not True,
         )):
             raise LocalActivityExecutionAborted("workflow task lease renewal was not fenced and acknowledged")
+        self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
             self._observe_workflow_cancellation(task, observation)
@@ -3986,8 +4002,6 @@ class Worker:
         lease is unknown). Other retryable failures keep the short
         three-attempt budget.
         """
-        started = time.monotonic()
-        transient_failures = 0
         other_failures = 0
         protected_completion = _ProtectedWorkerCompletion(
             payload_protection.namespace, message_streams=recorded_message_streams,
@@ -3997,7 +4011,8 @@ class Worker:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
                 if protected_completion is not None:
                     completion_kwargs["_protected_completion"] = protected_completion
-                await self.client.complete_workflow_task(
+                await self._send_while_leased(task_id, "completion", lambda: lease_expires_at, functools.partial(
+                    self.client.complete_workflow_task,
                     task_id=task_id,
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
@@ -4006,46 +4021,54 @@ class Worker:
                     message_stream_waits=message_stream_waits,
                     **completion_kwargs,
                     **self._workflow_protocol_options(),
-                )
+                ))
                 report = _WORKFLOW_TASK_REPORT.get()
                 if report is not None:
                     report.completed = True
                 return
             except Exception as error:
-                if not _should_retry_workflow_task_completion_error(error):
+                if _outlasted_by_the_lease(error) or not _should_retry_workflow_task_completion_error(error):
                     raise
-                if _outlasted_by_the_lease(error):
-                    transient_failures += 1
-                    delay = _transient_backoff(transient_failures, error)
-                    window = _lease_seconds_left(lease_expires_at)
-                    if window is None:
-                        window = _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS - (time.monotonic() - started)
-                    if window <= delay:
-                        log.error(
-                            "workflow task %s completion not delivered after %d transient failures (%s): its "
-                            "lease ran out; the Server delivers the task again when the lease expires",
-                            task_id, transient_failures, _poll_error_summary(error),
-                        )
-                        raise
-                    log.warning(
-                        "workflow task %s completion failed transiently (%s); retrying in %.2f s",
-                        task_id, _poll_error_summary(error), delay,
-                    )
-                else:
-                    other_failures += 1
-                    if other_failures >= _WORKFLOW_TASK_COMPLETION_MAX_ATTEMPTS:
-                        raise
-                    delay = _WORKFLOW_TASK_COMPLETION_RETRY_DELAYS[
-                        min(other_failures - 1, len(_WORKFLOW_TASK_COMPLETION_RETRY_DELAYS) - 1)
-                    ]
-                    log.warning(
-                        "retrying workflow task %s completion after attempt %d/%d failed: %s",
-                        task_id,
-                        other_failures,
-                        _WORKFLOW_TASK_COMPLETION_MAX_ATTEMPTS,
-                        error,
-                    )
+                other_failures += 1
+                if other_failures >= _WORKFLOW_TASK_COMPLETION_MAX_ATTEMPTS:
+                    raise
+                delay = _WORKFLOW_TASK_COMPLETION_RETRY_DELAYS[
+                    min(other_failures - 1, len(_WORKFLOW_TASK_COMPLETION_RETRY_DELAYS) - 1)
+                ]
+                log.warning(
+                    "retrying workflow task %s completion after attempt %d/%d failed: %s",
+                    task_id,
+                    other_failures,
+                    _WORKFLOW_TASK_COMPLETION_MAX_ATTEMPTS,
+                    error,
+                )
                 await self._sleep_before_retry(delay)
+
+    async def _send_while_leased(
+        self, task_id: str, what: str, lease: Callable[[], object], send: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Repeat a request about a workflow task while the Server is unavailable and the lease lasts."""
+        started, failures = time.monotonic(), 0
+        while True:
+            try:
+                return await send()
+            except Exception as error:
+                # The client itself waits while the Server's storage is full.
+                if _is_storage_admission_error(error) or not _outlasted_by_the_lease(error):
+                    raise
+                failures += 1
+                delay = _transient_backoff(failures, error)
+                window = _lease_seconds_left(lease())
+                if window is None:
+                    window = _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS - (time.monotonic() - started)
+                if window <= delay:
+                    log.error("workflow task %s %s not delivered after %d transient failures (%s): its "
+                              "lease ran out; the Server delivers the task again when the lease expires",
+                              task_id, what, failures, _poll_error_summary(error))
+                    raise
+                log.warning("workflow task %s %s failed transiently (%s); retrying in %.2f s",
+                            task_id, what, _poll_error_summary(error), delay)
+            await self._sleep_before_retry(delay)
 
     async def _report_workflow_task_after_completion_error(
         self,
@@ -5322,8 +5345,12 @@ class Worker:
         A waiting-for-history acknowledgement is not a fault. A report that
         raises is not noted: the Server keeps the task leased until it expires.
         """
-        response = await self.client.fail_workflow_task(**report, **self._workflow_protocol_options())
         dispatch = _WORKFLOW_TASK_REPORT.get()
+        response = await self._send_while_leased(
+            report["task_id"], "failure report",
+            lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,
+            lambda: self.client.fail_workflow_task(**report, **self._workflow_protocol_options()),
+        )
         if dispatch is not None and report.get("failure_type") != "WorkflowTaskWaitingForHistory":
             reason = report.get("failure_reason") or report.get("failure_type") or "workflow_task_failed"
             sequence = report.get("failure_sequence")
@@ -5440,9 +5467,7 @@ class Worker:
         if response.get("cancellation_request") is not None:
             # A cancellation is delivered by running the task, not after the backoff.
             return False
-        expires = response.get("lease_expires_at")
-        if isinstance(expires, str) and expires:
-            task["lease_expires_at"] = expires
+        self._note_renewed_lease(task, response)
         return True
 
     async def _sleep_before_retry(self, delay: float) -> None:
@@ -5578,7 +5603,7 @@ class Worker:
         outcome = "error"
         commands: list[dict[str, Any]] | None = None
         self._workflow_inflight += 1
-        report = _WorkflowTaskReport()
+        report = _WorkflowTaskReport(task)
         report_token = _WORKFLOW_TASK_REPORT.set(report)
         try:
             commands = await self._run_workflow_task(task)

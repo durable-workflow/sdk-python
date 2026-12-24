@@ -369,3 +369,74 @@ async def test_transport_retry_honours_retry_after_up_to_its_ceiling(monkeypatch
     policy = TransportRetryPolicy(max_attempts=3, initial_backoff_seconds=0.1, max_backoff_seconds=5.0)
     assert (await policy.execute(send)).status_code == 200
     assert sleeps == [2.0, 5.0]
+
+
+class LocalActivityServer(FailoverServer):
+    """Each renewal gives the workflow task another minute."""
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        for call, answer in (
+            ("heartbeat", {"renewed": True, "lease_owner": "worker-1", "workflow_task_attempt": 1,
+                           "lease_expires_at": lease(60), "cancellation_request": None}),
+            ("fail", {"recorded": True}),
+        ):
+            if path.endswith(f"/workflow-tasks/wt-1/{call}"):
+                failure = self.scripted(call)
+                if failure is None and call == "fail":
+                    self.completions.append(json.loads(request.content))
+                return failure or httpx.Response(200, json={"task_id": "wt-1", **answer})
+        return await super().respond(request)
+
+
+@workflow.defn(name="tests.failover.local")
+class ChargeOnce:
+    def run(self, ctx: WorkflowContext) -> Generator[object, object, object]:
+        return (yield ctx.local_activity("failover.charge", []))
+
+
+async def dispatch(server: LocalActivityServer, name: str, seconds: float) -> tuple[list[str], list[float]]:
+    charged: list[str] = []
+
+    @activity.defn(name="failover.charge")
+    async def charge() -> str:
+        charged.append("charged")
+        return "receipt"
+
+    client, worker, sleeps = failover_worker(server, workflows=[ChargeOnce], activities=[charge])
+    started = {"sequence": 1, "event_type": "WorkflowStarted", "payload": {"workflow_type": name}}
+    try:
+        await worker._dispatch_workflow_task({
+            "task_id": "wt-1", "workflow_task_attempt": 1, "lease_expires_at": lease(seconds),
+            "workflow_type": name, "workflow_id": "wf", "run_id": "run", "payload_codec": "avro",
+            "arguments": serializer.envelope([], codec="avro"), "history_events": [started],
+        })
+    finally:
+        await client.aclose()
+    return charged, sleeps
+
+
+@pytest.mark.usefixtures("ceiling_jitter")
+@pytest.mark.parametrize(("call", "seconds"), [
+    # The lease of the claim is nearly over. Only the renewed one covers the outage.
+    ("workflow_complete", 3),
+    ("heartbeat", 60),
+])
+async def test_a_local_activity_runs_once_when_the_server_is_away_for_ten_seconds(call: str, seconds: float) -> None:
+    server = LocalActivityServer({call: [(503, {}, {})] * 6})
+    charged, sleeps = await dispatch(server, "tests.failover.local", seconds)
+    assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    assert charged == ["charged"]
+    [completion] = server.completions
+    assert [command["type"] for command in completion["commands"]] == ["record_local_activity", "complete_workflow"]
+
+
+@pytest.mark.usefixtures("ceiling_jitter")
+async def test_the_report_of_a_failed_workflow_task_is_sent_until_the_lease_is_over() -> None:
+    server = LocalActivityServer({"fail": [(503, {}, {})] * 6})
+    _, sleeps = await dispatch(server, "tests.failover.unknown", 60)
+    assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    assert len(server.completions) == 1
+    server = LocalActivityServer({"fail": [(503, {}, {})] * 60})
+    _, sleeps = await dispatch(server, "tests.failover.unknown", 0.9)
+    assert sleeps == [0.25, 0.5] and server.completions == []

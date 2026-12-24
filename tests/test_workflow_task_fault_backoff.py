@@ -364,7 +364,7 @@ async def test_ordinary_successful_tasks_are_admitted_without_any_hold() -> None
 async def test_waiting_for_history_is_not_a_fault() -> None:
     client = AsyncMock(spec=Client)
     worker = Worker(client, task_queue="q")
-    report = _WorkflowTaskReport()
+    report = _WorkflowTaskReport({})
     token = _WORKFLOW_TASK_REPORT.set(report)
     try:
         await worker._fail_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,

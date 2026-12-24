@@ -3141,7 +3141,8 @@ class WorkflowContext:
 
         After the scope's cancellation arrived, no new step starts in it: each
         one raises the same ``CancellationScopeCancelled`` at once. Run cleanup
-        after the scope, or inside ``cancellation_shield()``.
+        inside ``cancellation_shield()``, also after the scope: if the whole run
+        is cancelled, the first step after the scope is interrupted once more.
         """
         if _ACTIVE_WORKFLOW_REPLAY.get() is not self:
             raise CancellationScopeNotSupported(
@@ -9313,7 +9314,7 @@ def _replay_state(
                     refused_step = CancelledScopeLoop(
                         f"the workflow tried more than {_MAX_CANCELLED_SCOPE_STEPS} steps in the cancelled scope "
                         f"{cancelled_scope.scope_id}: return from the scope's body when a step raises its "
-                        "cancellation, and run cleanup after the scope or in ctx.cancellation_shield()",
+                        "cancellation, and run cleanup in ctx.cancellation_shield()",
                     )
                     raise refused_step
                 try:

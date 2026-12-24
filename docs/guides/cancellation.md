@@ -84,10 +84,26 @@ class Ship:
         return outcome
 ```
 
+**Clean up after a scope in a shield too:**
+
+```python
+def ship_or_release(ctx, body, order_id):
+    try:
+        return (yield from ctx.cancellation_scope(body))
+    except CancellationScopeCancelled:
+        with ctx.cancellation_shield():
+            yield ctx.schedule_activity("release", [order_id])
+        raise
+```
+
+If the whole run is cancelled, the scope gets that first, and then the next step outside it
+does. Without the shield, that step is the first one of the cleanup, and it never starts.
+`ctx.saga()` has a shield of its own.
+
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
   `CancellationScopeCancelled`.
-- After that, no new step starts in the scope. Clean up after the scope, or in
-  `ctx.cancellation_shield()`. A condition that is already true still returns `True`.
+- After that, no new step starts in the scope, except in a shield. A condition that is
+  already true still returns `True`.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
   with `shield_parent=True`.
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.
