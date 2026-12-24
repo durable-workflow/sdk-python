@@ -36,6 +36,23 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
 
+**A run now fails if the workflow writes a name or a value that no Server can record.** Before, the Server
+refused the task or shortened the name, and the task came back again and again without an end. A run that
+stands still for this reason fails after the update, too. So does a run that got past such a name only
+because nothing is recorded there, for example at `patched("fix ")` in a run that began before the patch.
+The error is a `ValueError` at the line in the workflow, and it names the option:
+`activity_type must not begin or end with a space: ' charge'`.
+
+- A name must not be empty, and must not have a space or a character that nobody sees, such as a zero-width
+  space, at its ends. This goes for activities, child workflows, versions and patches, and for the endpoint,
+  service and operation of a service call. The key of a condition, and the signal name, `workflow_id` and
+  `run_id` of `signal_external_workflow()` must not have such a character at their ends either.
+- `task_queue` of a child workflow, `stream_name` and `error_reason` of an output stream must not be only
+  spaces. `stream_name` has to be 1 to 191 ASCII letters, digits or `._:-`, and begin with a letter or digit.
+- `upsert_search_attributes()` refuses a map, a list with something other than texts, `nan`, `inf`, an
+  integer over 64 bits, a key that isn't 1 to 64 letters, digits or `_.:-`, and an update without attributes.
+  Whether a value fits the type of an attribute is still up to the Server.
+
 ## [2.64.0]
 
 **This release needs Durable Workflow Server 3.77.1 or later.** Stop the workers, update the
