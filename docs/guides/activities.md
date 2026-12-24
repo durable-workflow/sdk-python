@@ -133,7 +133,8 @@ raised. If the run is cancelled meanwhile, the list still finishes, and the next
 To put a local activity in a list with other kinds of steps, start the worker with
 `capabilities=["prepared_local_activities", "prepared_local_activity_groups"]`. Each local
 activity then runs in a process of its own, so it must be importable from a module, and the
-script that starts the worker needs `if __name__ == "__main__":`.
+script that starts the worker needs `if __name__ == "__main__":`. If the worker dies during such
+an attempt, the attempt has failed. The function runs again only if its `retry_policy` allows it.
 
 Such a list can't run in the cleanup after a cancelled scope while the whole run is being
 cancelled. It ends the cleanup at once, and the worker's log has the error. Put the local
