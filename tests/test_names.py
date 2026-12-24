@@ -1,4 +1,4 @@
-"""What no Server can record is refused at the workflow's own line, with the option's name (.github#989)."""
+"""A new step that no Server can record as it is written fails the run, with the option's name (.github#989)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import WorkflowStreamAppendItem, workflow
+from durable_workflow import WorkflowFailed, WorkflowStreamAppendItem, serializer, workflow
 from durable_workflow._names import REMOVED
-from durable_workflow.workflow import FailWorkflow, StartTimer, WorkflowContext, replay
+from durable_workflow.errors import NonDeterministicReplayError
+from durable_workflow.testing import WorkflowEnvironment
+from durable_workflow.workflow import CompleteWorkflow, FailWorkflow, UpsertMemo, WorkflowContext, replay
 
 Step = Callable[[WorkflowContext, Any], Any]
 STARTED = {"event_type": "WorkflowStarted", "payload": {}}
@@ -44,16 +46,19 @@ def _workflow(step: Step, value: Any) -> type:
     return Names
 
 
-def _refusal(step: Step, value: Any, history: list[dict[str, Any]] | None = None) -> str:
-    [command] = replay(_workflow(step, value), [STARTED, *(history or [])], []).commands
+def _refusal(step: Step, value: Any) -> str:
+    [command] = replay(_workflow(step, value), [STARTED], []).commands
     assert isinstance(command, FailWorkflow), command
     assert command.exception_type == "ValueError"
     return command.message
 
 
+def _went_on(cls: type, history: list[dict[str, Any]]) -> bool:
+    return not any(isinstance(command, FailWorkflow) for command in replay(cls, history, []).commands)
+
+
 def _accepted(step: Step, value: Any) -> bool:
-    commands = replay(_workflow(step, value), [STARTED], []).commands
-    return not any(isinstance(command, FailWorkflow) for command in commands)
+    return _went_on(_workflow(step, value), [STARTED])
 
 
 @pytest.mark.parametrize("name", AROUND)
@@ -91,39 +96,184 @@ def test_every_character_that_the_server_removes_is_refused() -> None:
         assert "must not begin or end" in _refusal(NAMES["activity"][1], f"x{character}")
 
 
+# -- A run that goes on today isn't failed --------------------------------
+
+
+def _commands(body: Callable[[Any], Any], *history: dict[str, Any]) -> list[Any]:
+    @workflow.defn(name="body")
+    class Body:
+        def run(self, ctx: WorkflowContext) -> Any:
+            return (yield from body(ctx))
+
+    return replay(Body, [STARTED, *history], []).commands
+
+
+def _activity(sequence: int, name: str, result: str | None = None) -> list[dict[str, Any]]:
+    payload = {"sequence": sequence, "activity_type": name}
+    done = [] if result is None else [
+        {"event_type": "ActivityCompleted", "payload": {**payload, "result": serializer.envelope(result)}}]
+    return [{"event_type": "ActivityScheduled", "payload": payload}, *done]
+
+
+def _patched(ctx: WorkflowContext) -> Any:
+    if (yield ctx.patched("fix ")):
+        return "new"
+    return (yield ctx.schedule_activity("old", []))
+
+
+def test_a_run_from_before_a_patch_takes_the_old_branch() -> None:
+    [done] = _commands(_patched, *_activity(1, "old", "old"))
+    assert isinstance(done, CompleteWorkflow) and done.result == "old"
+
+
+def test_a_run_that_reaches_the_patch_now_fails() -> None:
+    [failed] = _commands(_patched)
+    assert isinstance(failed, FailWorkflow)
+    assert failed.message == "change_id must not begin or end with a space: 'fix '"
+
+
+def test_a_run_that_ended_before_a_patch_takes_the_old_branch() -> None:
+    end = {"event_type": "WorkflowCompleted", "payload": {}}
+    [done] = _commands(_patched, *_activity(1, "old", "old"), end)
+    assert isinstance(done, CompleteWorkflow) and done.result == "old"
+
+    def last(ctx: WorkflowContext) -> Any:
+        return "new" if (yield ctx.patched("fix ")) else "old"
+
+    [done] = _commands(last, end)
+    assert isinstance(done, CompleteWorkflow) and done.result == "old"
+
+
+def test_a_run_that_failed_at_a_patch_replays_to_its_failure() -> None:
+    [failed] = _commands(_patched)
+    end = {"event_type": "WorkflowFailed", "payload": {"message": failed.message}}
+    assert _commands(_patched, end) == [failed]
+
+
+@pytest.mark.parametrize("change_id", ["", "  ", None, []])
+def test_an_empty_change_id_after_which_history_goes_on_is_changed_code(change_id: Any) -> None:
+    def body(ctx: WorkflowContext) -> Any:
+        yield ctx.patched(change_id)
+        yield ctx.schedule_activity("old", [])
+
+    [failed] = _commands(body)
+    assert isinstance(failed, FailWorkflow) and failed.message.startswith("change_id must ")
+    with pytest.raises(NonDeterministicReplayError):
+        _commands(body, *_activity(1, "old"))
+
+
+@pytest.mark.parametrize(("versions", "error"), [
+    ((3, 2), "min_supported must not be greater than max_supported: 3 > 2"),
+    ((1, "2"), "max_supported must be an integer, not '2'"),
+])
+def test_a_range_of_versions_that_is_empty(versions: Any, error: str) -> None:
+    assert _refusal(lambda ctx, value: ctx.get_version("fix", *value), versions) == error
+
+
 @pytest.mark.parametrize(("name", "kind", "payload"), [
     ("activity", "ActivityScheduled", {"activity_type": "x"}),
     ("child", "ChildWorkflowScheduled", {"child_workflow_type": "x"}),
-    ("condition", "ConditionWaitOpened", {"condition_key": "x"}),
+    ("condition", "ConditionWaitOpened", {"condition_key": "x", "condition_wait_id": "wait-1"}),
     ("patch", "VersionMarkerRecorded", {"change_id": "x", "version": 1, "min_supported": -1, "max_supported": 1}),
 ])
-def test_a_run_that_stood_still_with_such_a_name_fails(name: str, kind: str, payload: dict[str, Any]) -> None:
+def test_an_open_run_waits_for_the_corrected_name(name: str, kind: str, payload: dict[str, Any]) -> None:
+    # The space can have come with a later deployment, and then failing would end every open run.
     recorded = {"event_type": kind, "payload": {"sequence": 1, **payload}}
-    assert "must not begin or end with a space" in _refusal(AROUND[name][1], " x ", [recorded])
+    with pytest.raises(NonDeterministicReplayError):
+        replay(_workflow(AROUND[name][1], "x "), [STARTED, recorded], [])
+    assert _went_on(_workflow(AROUND[name][1], "x"), [STARTED, recorded])
 
 
-def test_a_workflow_that_catches_the_error_takes_the_same_way_again() -> None:
-    @workflow.defn(name="catches")
-    class Catches:
+def test_a_member_of_a_decided_race_never_begins() -> None:
+    def body(ctx: WorkflowContext) -> Any:
+        won = yield ctx.select({
+            "ready": ctx.wait_condition(lambda: True, key="ready"), "charge": ctx.schedule_activity("charge ", []),
+        })
+        return won.key
+
+    done = _commands(body)[-1]
+    assert isinstance(done, CompleteWorkflow) and done.result == "ready"
+
+
+# -- The failure ----------------------------------------------------------
+
+
+def test_the_workflow_cannot_catch_it() -> None:
+    # Its next step would stand in history where the refused one belongs, and the next replay would differ.
+    def body(ctx: WorkflowContext) -> Any:
+        try:
+            yield ctx.patched(" fix")
+            yield ctx.schedule_activity("charge ", [])
+        except ValueError:
+            yield ctx.start_timer(5)
+
+    [failed] = _commands(body)
+    assert isinstance(failed, FailWorkflow) and failed.message.startswith("change_id must not")
+
+
+def test_the_steps_before_it_are_sent() -> None:
+    def body(ctx: WorkflowContext) -> Any:
+        yield ctx.upsert_memo({"stage": "charging"})
+        yield ctx.patched("fix ")
+        yield ctx.schedule_activity("charge", [])
+
+    memo, failed = _commands(body)
+    assert isinstance(memo, UpsertMemo) and isinstance(failed, FailWorkflow)
+
+
+@pytest.mark.parametrize("group", [
+    lambda ctx, steps: steps, lambda ctx, steps: ctx.select(steps), lambda ctx, steps: [steps[0], steps[1:]],
+])
+def test_a_group_is_not_sent_in_part(group: Callable[[Any, Any], Any]) -> None:
+    def body(ctx: WorkflowContext) -> Any:
+        yield ctx.upsert_memo({"stage": "charging"})
+        yield group(ctx, [ctx.schedule_activity(name, []) for name in ("charge", "ship", "notify ")])
+
+    memo, failed = _commands(body)
+    assert isinstance(memo, UpsertMemo)
+    assert isinstance(failed, FailWorkflow)
+    assert failed.message == "activity_type must not begin or end with a space: 'notify '"
+
+
+def test_a_query_after_the_failure_answers() -> None:
+    @workflow.defn(name="asked")
+    class Asked:
+        def __init__(self) -> None:
+            self.stage = "new"
+
+        @workflow.query("stage")
+        def ask(self) -> str:
+            return self.stage
+
         def run(self, ctx: WorkflowContext) -> Any:
-            try:
-                yield ctx.schedule_activity(" charge ", [])
-            except ValueError as error:
-                yield ctx.start_timer(5)
-                return str(error)
+            yield ctx.schedule_activity("charge", [])
+            self.stage = "charged"
+            yield ctx.schedule_activity("ship ", [])
 
-    [timer] = replay(Catches, [STARTED], []).commands
-    assert timer == StartTimer(5)
-    fired = [{"event_type": kind, "payload": {"sequence": 1, "delay_seconds": 5}}
-             for kind in ("TimerScheduled", "TimerFired")]
-    [done] = replay(Catches, [STARTED, *fired], []).commands
-    assert done.result == "activity_type must not begin or end with a space: ' charge '"  # type: ignore[union-attr]
+    history = [STARTED, *_activity(1, "charge", "paid")]
+    [failed] = replay(Asked, history, []).commands
+    end = {"event_type": "WorkflowFailed", "payload": {"message": failed.message}}  # type: ignore[union-attr]
+    assert workflow.query_state(Asked, history, [], "stage") == "charged"
+    assert workflow.query_state(Asked, [*history, end], [], "stage") == "charged"
+
+
+async def test_a_local_activity_does_not_run() -> None:
+    ran = []
+    env = WorkflowEnvironment()
+    env.register_activity("charge\u200b", ran.append)
+
+    @workflow.defn(name="local")
+    class Local:
+        def run(self, ctx: WorkflowContext) -> Any:
+            return (yield ctx.local_activity("charge\u200b", [1]))
+
+    with pytest.raises(WorkflowFailed, match="activity_type must not begin or end with a space"):
+        env.execute_workflow(Local)
+    assert ran == []
 
 
 def test_a_local_activity_keeps_leaving_ordinary_spaces_out() -> None:
     assert workflow.RecordLocalActivity(" charge\n", []).activity_type == "charge"
-    with pytest.raises(ValueError, match="activity_type must not begin or end with a space"):
-        workflow.RecordLocalActivity("charge\u200b", [])
 
 
 def test_the_queue_of_a_child() -> None:

@@ -2,7 +2,7 @@
 
 The Server removes a fixed set of characters from both ends of every text in a worker's answer. The next
 replay would then find another name in history than in the code, and an empty name is refused each time.
-So the workflow gets an error at its own line instead, before the SDK looks at the history.
+So the run fails with the option's name when such a step is about to be sent.
 """
 
 from __future__ import annotations
