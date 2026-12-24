@@ -1,0 +1,138 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "error-without-a-message",
+  "protocol_version": "1.20",
+  "fixture_revision": 2,
+  "supersedes": [
+    "blank-workflow-failure-message"
+  ],
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from Server 3.77.1 up to the task that fails the run. The replaced fixture expected only the name of the error as its message.",
+  "workflow": {
+    "type": "tests.replay.blank-failure",
+    "input": [
+      " \t\n"
+    ],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "id": "01MAMG8ECY210SBPHERQDZ4JQC",
+      "recorded_at": "2026-12-24T17:05:56.126000Z",
+      "payload": {
+        "workflow_instance_id": "blank",
+        "workflow_run_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFN",
+        "workflow_type": "tests.replay.blank-failure",
+        "workflow_class": "tests.replay.blank-failure",
+        "workflow_command_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFP",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAMG8ECXEDJNK4Q3MQ1GZRFP",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFN",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCgYgCQoA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:2fb3709ff856014bb5ec6de31383c287e65fc4574dad618c40e370ce94e0ef98",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T17:05:56.125000Z",
+          "applied_at": "2026-12-24T17:05:56.125000Z"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "id": "01MAMG8ECY210SBPHERQDZ4JQD",
+      "recorded_at": "2026-12-24T17:05:56.126000Z",
+      "payload": {
+        "workflow_instance_id": "blank",
+        "workflow_run_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFN",
+        "workflow_type": "tests.replay.blank-failure",
+        "workflow_class": "tests.replay.blank-failure",
+        "workflow_command_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFP",
+        "workflow_definition_fingerprint": "sha256:de523c691ea91171a8d91ba637aab5cdcf7937d9d0776006bfc3356e989eab7d",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:tests.replay.blank-failure",
+        "command": {
+          "id": "01MAMG8ECXEDJNK4Q3MQ1GZRFP",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMG8ECXEDJNK4Q3MQ1GZRFN",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCgYgCQoA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:2fb3709ff856014bb5ec6de31383c287e65fc4574dad618c40e370ce94e0ef98",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T17:05:56.125000Z",
+          "applied_at": "2026-12-24T17:05:56.125000Z"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "fail_workflow",
+    "message": "AssertionError was raised without a message.",
+    "exception_type": "AssertionError",
+    "exception_class": "builtins.AssertionError"
+  }
+}

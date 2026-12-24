@@ -50,6 +50,6 @@ async def test_blank_callback_failure_reaches_a_terminal_caller(
         assert accepted["recorded"] is True
         assert submitted["lease_owner"] == identity
         assert submitted["activity_attempt_id"]
-        assert submitted["failure"]["message"] == "AssertionError"
+        assert submitted["failure"]["message"] == "AssertionError was raised without a message."
         assert submitted["failure"]["type"] == "AssertionError"
         assert "empty_failure" in submitted["failure"]["stack_trace"]
