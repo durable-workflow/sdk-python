@@ -4797,7 +4797,7 @@ def replay(
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
-    local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
+    local_activity_executor: Callable[[Any], Any] | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
@@ -6257,7 +6257,7 @@ def _replay_state(
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
-    local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
+    local_activity_executor: Callable[[Any], Any] | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
@@ -6806,6 +6806,9 @@ def _replay_state(
             _append_selection_step(shape, event, fallback_sequence=workflow_sequence)
             return
         resolved_results.append(value)
+        if "parallel_group_path" in details and not payload.get("parallel_group_path"):
+            # The end of a prepared local activity doesn't name its group. Its opening does.
+            payload = {**payload, "parallel_group_path": details["parallel_group_path"]}
         resolved_parallel_members.append(
             None if any(frame.get("parallel_group_policy") is not None
                         for frame in (payload.get("parallel_group_path") or []) if isinstance(frame, Mapping))
@@ -8609,6 +8612,19 @@ def _replay_state(
         } or None
         return recorded
 
+    def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
+        assert local_activity_executor is not None
+        for command in commands:
+            # The Server takes a group and a policy only for prepared ones.
+            command.cancellation_policy = None
+            command._parallel_group_path = None
+        results = (
+            [local_activity_executor(commands[0])] if len(commands) == 1 else local_activity_executor(commands)
+        )
+        if any(command.outcome is None or command.arguments_envelope is None for command in commands):
+            raise ValueError("local activity executor did not produce a durable outcome")
+        return list(results)
+
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:
         cleanup: dict[str, str] | None = None
         if cancellation.request is not None:
@@ -8619,13 +8635,12 @@ def _replay_state(
                 if cancellation.delivery_index is not None else None
             )
             if (
-                not cancellation_consumed or ctx._cancellation_shield_depth < 1
-                or delivery is None or context is None
+                not cancellation_consumed or delivery is None or context is None
                 or sequence < delivery.sequence + delivery.sequence_span
                 or not isinstance(delivery_id, str) or not delivery_id.strip()
             ):
                 raise LocalActivityExecutionAborted(
-                    "prepared cleanup requires a shield after canonical cancellation delivery",
+                    "prepared cleanup requires the canonical cancellation delivery",
                 )
             cleanup = {
                 "request_id": context.request_id, "root_request_id": context.root_request_id,
@@ -8641,6 +8656,21 @@ def _replay_state(
             elif _history_event_type(event) == "ActivityRetryScheduled":
                 started = False
         return PreparedLocalActivityCall(_with_recorded_options(command, sequence), sequence, started, cleanup)
+
+    def _runs_with_the_task(sequence: int) -> bool:
+        """Whether a local activity runs at once and its outcome goes with the task's completion.
+
+        Without prepared local activities, each one does. With them, one does if the cleanup
+        began at a cancelled scope: the Server starts a prepared one only after the run's own
+        delivery (sdk-python#655). So does the next one of the same task, because only the
+        completion can carry the first outcome.
+        """
+        if not prepare_local_activities:
+            return True
+        if sequence in event_types_by_sequence:
+            return False
+        return (cancellation.request is not None and not cancellation_consumed) or any(
+            isinstance(command, RecordLocalActivity) for command in pending)
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
         if not 1 <= len(commands) <= 100:
@@ -9292,12 +9322,8 @@ def _replay_state(
             if isinstance(cmd, RecordVersionMarker):
                 next_value = _resolve_version(cmd)
                 continue
-            if prepare_local_activities and isinstance(cmd, list | SelectGroup) and _contains_local_activity(cmd) and (
-                not prepare_local_activity_groups or isinstance(cmd, SelectGroup)
-            ):
-                raise LocalActivityExecutionAborted(
-                    "prepared local groups require an implemented atomic group consumer",
-                )
+            if prepare_local_activities and isinstance(cmd, SelectGroup) and _contains_local_activity(cmd):
+                raise LocalActivityExecutionAborted("ctx.select() doesn't support local activities")
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
@@ -9531,7 +9557,13 @@ def _replay_state(
                         "ordinary parallel list groups do not support WaitCondition; "
                         "use WorkflowContext.select() for durable condition selection"
                     )
-                prepared_group = prepare_local_activities and _contains_local_activity(cmd)
+                prepared_group = (
+                    prepare_local_activity_groups and _contains_local_activity(cmd)
+                    and not _runs_with_the_task(current_call_sequence)
+                    # A group that ran with its task was recorded without a group path.
+                    and not (current_call_sequence in resolved_sequences and "parallel_group_path"
+                             not in details_by_sequence.get(current_call_sequence, {}))
+                )
                 cmd, result_shape = _annotate_parallel_commands(
                     cmd, current_call_sequence if prepared_group else None, requested=requested_parallel_policy,
                 )
@@ -9623,10 +9655,42 @@ def _replay_state(
                         # Local results are durable. Remote members own their
                         # remaining work, with no repeat scheduling batch.
                         return _state(pending)
-                elif any(isinstance(command, RecordLocalActivity) for command in cmd) and (
-                    result_cursor + needed > len(resolved_results)
-                ):
-                    raise LocalActivityExecutionAborted("local groups require negotiated atomic prepared admission")
+                elif local_group and result_cursor + needed > len(resolved_results):
+                    ended = len(resolved_results) - result_cursor
+                    if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
+                        current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
+                    ):
+                        raise LocalActivityExecutionAborted(
+                            "a group of local activities and other steps needs a worker with "
+                            "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']"
+                            + (", and can't run before the run's own cancellation arrives"
+                               if prepare_local_activity_groups else ""),
+                        )
+                    if payload_protection is not None:
+                        raise _unprotected_step("local activities", "run")
+                    for offset, command in enumerate(cmd[:ended]):
+                        _assert_next_step_matches(command, offset)
+                    _set_replaying(False)
+                    if local_activity_executor is None:
+                        pending.extend(cmd[ended:])
+                        return _state(pending)
+                    try:
+                        vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
+                    except LocalActivityCancelled:
+                        if not pending:
+                            raise
+                        return _state(pending)
+                    result_cursor += ended
+                    pending.extend(cmd[ended:])
+                    failed = next((value for value in vals if isinstance(value, ActivityFailed)), None)
+                    if failed is not None:
+                        try:
+                            advanced_cmd = _resume_business(gen.throw, failed)
+                            continue
+                        except StopIteration as stop:
+                            return _terminal_state(stop.value, include_pending=True)
+                    next_value = _parallel_result_shape(result_shape, vals)
+                    continue
                 if result_cursor + needed <= len(resolved_results):
                     for offset, child_command in enumerate(cmd):
                         _assert_next_step_matches(child_command, offset)
@@ -9936,18 +10000,16 @@ def _replay_state(
                 if isinstance(cmd, RecordLocalActivity) and payload_protection is not None:
                     # It has begun, and its next attempt would send its result as plain text.
                     raise _unprotected_step("local activities", "run")
-                if isinstance(cmd, RecordLocalActivity) and prepare_local_activities:
+                if isinstance(cmd, RecordLocalActivity) and not _runs_with_the_task(current_call_sequence):
                     return _state(pending, _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:
                     try:
-                        local_result = local_activity_executor(cmd)
+                        local_result, = _run_local_activities([cmd])
                     except LocalActivityCancelled:
                         if not pending:
                             raise
                         # What ended before is recorded first, and the next task delivers the cancellation.
                         return _state(pending)
-                    if cmd.outcome is None or cmd.arguments_envelope is None:
-                        raise ValueError("local activity executor did not produce a durable outcome")
                     pending.append(cmd)
                     if isinstance(local_result, ActivityFailed):
                         try:

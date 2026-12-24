@@ -236,15 +236,17 @@ def test_cleanup_capture_preserves_the_original_delivery_root_and_deadline() -> 
     assert call.descriptor("avro")["cancellation_cleanup"] == {
         "request_id": "request-1", "delivery_history_event_id": "canonical-delivery",
     }
+    # Without a shield the cleanup's step is the same.
+    unshielded = replay(CleanupWorkflow, original, [False], run_id="run-1", prepare_local_activities=True)
+    assert unshielded.prepared_local_activity is not None
+    assert unshielded.prepared_local_activity.cleanup == call.cleanup
     original[1]["id"] = ""
     with pytest.raises(LocalActivityExecutionAborted, match="canonical cancellation delivery"):
         replay(CleanupWorkflow, original, [], run_id="run-1", prepare_local_activities=True)
-    with pytest.raises(LocalActivityExecutionAborted, match="shield"):
-        replay(CleanupWorkflow, [request(), marker], [False], run_id="run-1", prepare_local_activities=True)
 
 
-def test_sequential_consumer_refuses_a_local_parallel_group_before_any_callback() -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="atomic group consumer"):
+def test_a_group_with_other_steps_names_the_capabilities_that_it_needs() -> None:
+    with pytest.raises(LocalActivityExecutionAborted, match="capabilities=.*'prepared_local_activity_groups'"):
         replay(GroupWorkflow, [], [], prepare_local_activities=True,
                local_activity_executor=lambda _: pytest.fail("group callback ran before complete admission"))
 

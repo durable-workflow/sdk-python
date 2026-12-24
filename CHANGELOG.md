@@ -103,6 +103,17 @@ These public names are gone:
 
 ### Fixed
 
+- **`yield [ctx.local_activity(...), ctx.local_activity(...)]` works without a setting.** It
+  failed again and again with `local groups require negotiated atomic prepared admission`. A list
+  that also has other kinds of steps needs two capabilities, and the error now names them.
+- **With `capabilities=["prepared_local_activities"]`, a cancelled run could lose its cleanup.** A
+  local activity never ran if the cancellation came through a scope
+  ([#655](https://github.com/durable-workflow/sdk-python/issues/655)) or if the cleanup had no
+  `ctx.cancellation_shield()`. The worker's log said `prepared cleanup requires a shield after
+  canonical cancellation delivery`. These cleanups now run.
+- With `"prepared_local_activity_groups"`, a list of local activities stood still with
+  `NonDeterministicReplayError` if a later member ended before an earlier one. It now goes on, also
+  if it already stood still before the upgrade.
 - **You can change the options of a step while runs are open:** how long a timer runs, the
   cancellation policy of an activity or a child workflow, a child's parent close policy, the
   shielding of a scope, and `on_failure` of `ctx.parallel`, except from or to `"settle"`. Before,

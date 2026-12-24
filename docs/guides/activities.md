@@ -122,7 +122,20 @@ class Prepare:
         ))
 ```
 
-Register the activity on the same worker. More about this:
+Register the activity on the same worker.
+
+`yield [ctx.local_activity(...), ctx.local_activity(...)]` runs several at the same time. If
+one fails, the others still run to their end, and then the first failure in the list is
+raised. If the run is cancelled meanwhile, the list still finishes, and the next step raises
+`WorkflowCancelled`.
+
+To put a local activity in a list with other kinds of steps, start the worker with
+`capabilities=["prepared_local_activities", "prepared_local_activity_groups"]`. Each local
+activity then runs in a process of its own, so it must be importable from a module, and the
+script that starts the worker needs `if __name__ == "__main__":`. Such a list can't be part
+of the cleanup after a cancelled scope while the whole run is being cancelled.
+
+More about this:
 [local activities](https://durable-workflow.com/docs/features/local-activities/).
 
 ## Keep activities on one worker

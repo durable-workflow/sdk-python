@@ -1854,6 +1854,7 @@ class Worker:
         self._abandoned_prepared_local_claims: set[str] = set()
         self._remote_activity_thread_slots = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._wf_semaphore = asyncio.Semaphore(max_concurrent_workflow_tasks)
+        self._local_group_slots = asyncio.Semaphore(max_concurrent_workflow_tasks)
         self._act_semaphore = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._shutdown_timeout = shutdown_timeout
         self._in_flight: set[asyncio.Task[Any]] = set()
@@ -2526,7 +2527,7 @@ class Worker:
 
     async def _replay_workflow_claim(
         self, cls: type, task: dict[str, Any], history: list[dict[str, Any]], start_input: list[Any],
-        *, payload_codec: str | None, execute_local: Callable[[RecordLocalActivity], Any],
+        *, payload_codec: str | None, execute_local: Callable[[Any], Any],
         payload_protection: NamespacePayloadProtection | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         observation = task.get("cancellation_request")
@@ -3153,12 +3154,51 @@ class Worker:
                 # eventual result cannot become a durable command.
                 invocation.add_done_callback(discard_late_result)
 
+    async def _execute_local_group(
+        self, task: dict[str, Any], commands: list[RecordLocalActivity], *, payload_codec: str,
+    ) -> list[Any]:
+        """Run the members at the same time. Once they have begun, each one runs to its end."""
+        await self._renew_before_local_activity(task)
+
+        async def run(command: RecordLocalActivity) -> Any:
+            async with self._local_group_slots:
+                try:
+                    return await self._execute_local_activity(
+                        task, command, payload_codec=payload_codec, in_group=True)
+                except LocalActivityCancelled as cancelled:
+                    return cancelled
+
+        members = [asyncio.create_task(run(command)) for command in commands]
+        waiting = set(members)
+        interval = min(5.0, self._heartbeat_interval)
+        renew_at = time.monotonic() + interval
+        try:
+            while waiting:
+                done, waiting = await asyncio.wait(
+                    waiting, timeout=max(0.0, renew_at - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+                for ended in done:
+                    ended.result()
+                if waiting and time.monotonic() >= renew_at:
+                    # Members that wait for a free slot or for their next attempt need the lease too.
+                    await self._renew_local_workflow_lease(task)
+                    renew_at = time.monotonic() + interval
+            results = [member.result() for member in members]
+        finally:
+            for member in members:
+                member.cancel()
+            await asyncio.gather(*members, return_exceptions=True)
+        stopped = next((result for result in results if isinstance(result, LocalActivityCancelled)), None)
+        if stopped is not None:
+            raise stopped
+        return results
+
     async def _execute_local_activity(
         self,
         task: dict[str, Any],
         command: RecordLocalActivity,
         *,
         payload_codec: str,
+        in_group: bool = False,
     ) -> Any:
         inline_arguments = serializer.envelope(command.arguments, codec=payload_codec)
         arguments_envelope = self._maybe_externalize_local_payload(inline_arguments)
@@ -3222,7 +3262,10 @@ class Worker:
             )
 
         for attempt_number in range(1, max_attempts + 1):
-            await self._renew_before_local_activity(task)
+            if in_group:
+                await self._renew_local_workflow_lease(task)
+            else:
+                await self._renew_before_local_activity(task)
             attempt_started_at = time.monotonic()
             heartbeats: list[dict[str, Any]] = []
             attempt_state: dict[str, Any] = {
@@ -3398,7 +3441,9 @@ class Worker:
                     attempt_report["backoff_seconds"] = backoff_seconds
                 attempts.append(attempt_report)
                 if retry:
-                    if backoff_seconds:
+                    if backoff_seconds and in_group:
+                        await asyncio.sleep(backoff_seconds)
+                    elif backoff_seconds:
                         await self._wait_local_retry_backoff(task, backoff_seconds)
                     continue
                 return terminal_failure(
@@ -3581,9 +3626,10 @@ class Worker:
 
         loop = asyncio.get_running_loop()
 
-        def execute_local(command: RecordLocalActivity) -> Any:
+        def execute_local(command: RecordLocalActivity | list[RecordLocalActivity]) -> Any:
             future = asyncio.run_coroutine_threadsafe(
-                self._execute_local_activity(task, command, payload_codec=command_codec),
+                self._execute_local_group(task, command, payload_codec=command_codec) if isinstance(command, list)
+                else self._execute_local_activity(task, command, payload_codec=command_codec),
                 loop,
             )
             return future.result()
@@ -4865,7 +4911,8 @@ class Worker:
                     if self._local_activity_executor is None:
                         # Replay threads wait for local results, so sharing their pool can deadlock.
                         self._local_activity_executor = ThreadPoolExecutor(
-                            max_workers=self.max_concurrent_workflow_tasks, thread_name_prefix="dw-local-activity",
+                            # One for each workflow task, and as many for the members of groups.
+                            max_workers=2 * self.max_concurrent_workflow_tasks, thread_name_prefix="dw-local-activity",
                         )
                     result = await asyncio.get_running_loop().run_in_executor(
                         self._local_activity_executor, contextvars.copy_context().run, fn, *ctx.args,
