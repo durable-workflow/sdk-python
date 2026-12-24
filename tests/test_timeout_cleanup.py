@@ -211,13 +211,7 @@ def test_the_escaped_delivered_timeout_interruption_is_marked(
         {"event_type": "TimerScheduled", "payload": {"sequence": 1, "delay_seconds": 30}},
         {"event_type": "TimerFired", "payload": {"sequence": 1}},
     ], None, "WorkflowTimeoutCleanupRequested"),
-    (_uncaught, history(None, started=False), None, "WorkflowCancelled"),
-    (_uncaught, history("cancellation", started=False), "cancellation", "WorkflowCancelled"),
-    (_rethrown_after_compensation, [*history(None, started=False), *shielded_cleanup()], None, "WorkflowCancelled"),
-], ids=[
-    "compensation-failure", "wrapped", "wrapped-in-the-same-type", "constructed",
-    "ordinary-cancellation", "explicit-cancellation-cause", "rethrown-ordinary-cancellation",
-])
+], ids=["compensation-failure", "wrapped", "wrapped-in-the-same-type", "constructed"])
 def test_other_failures_stay_ordinary_failures(
     body: Callable[[WorkflowContext], Any], events: list[dict[str, Any]], cause: str | None, exception_type: str,
 ) -> None:
@@ -226,6 +220,20 @@ def test_other_failures_stay_ordinary_failures(
     assert failure.exception_type == exception_type
     assert failure.interruption is None
     assert "failure" not in failure.to_server_command("queue")
+
+
+@pytest.mark.parametrize("body,events", [
+    (_uncaught, history(None, started=False)),
+    (_uncaught, history("cancellation", started=False)),
+    (_rethrown_after_compensation, [*history(None, started=False), *shielded_cleanup()]),
+], ids=["ordinary", "explicit-cause", "rethrown"])
+def test_an_escaped_cancellation_has_its_own_marker(
+    body: Callable[[WorkflowContext], Any], events: list[dict[str, Any]],
+) -> None:
+    failure = _single_failure(replay(_workflow(body, "cancel-marked"), events, [], run_id="run-1").commands)
+
+    assert failure.exception_type == "WorkflowCancelled"
+    assert failure.to_server_command("queue")["failure"] == {"interruption": "cancellation"}
 
 
 def test_cleanup_that_returns_completes_and_replays_the_cleanup_event() -> None:
@@ -325,8 +333,8 @@ def _engine_request(cause: str | None) -> list[dict[str, Any]]:
     (_rethrown_by_name, "timeout", "WorkflowTimeoutCleanupRequested", MARKER),
     (_compensation_failure, "timeout", "CompensationFailed", None),
     (_wrapped, "timeout", "CompensationFailed", None),
-    (_uncaught, None, "WorkflowCancelled", None),
-    (_uncaught, "cancellation", "WorkflowCancelled", None),
+    (_uncaught, None, "WorkflowCancelled", {"interruption": "cancellation"}),
+    (_uncaught, "cancellation", "WorkflowCancelled", {"interruption": "cancellation"}),
 ], ids=[
     "uncaught", "rethrown", "compensation-failure", "wrapped", "ordinary-cancellation", "explicit-cancellation-cause",
 ])

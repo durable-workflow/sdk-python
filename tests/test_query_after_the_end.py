@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import workflow
+from durable_workflow import Replayer, workflow
 from durable_workflow.errors import QueryFailed
 from tests.ended_workflow import EndedWorkflow
 
@@ -53,3 +53,27 @@ def test_another_failure_than_the_recorded_one_is_refused() -> None:
 def test_a_failure_before_the_cancellation_is_refused() -> None:
     with pytest.raises(QueryFailed, match="workflow replay failed before query: no stock"):
         ask("cancelled", "failed")
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "invented"])
+def test_a_cleanup_outcome_that_the_sdk_does_not_know_breaks_no_query_and_no_replay(outcome: str) -> None:
+    value = json.loads((FIXTURES / "ended-cleanup-failed.json").read_text())
+    end = value["history"][-1]["payload"]
+    end["closed_reason"] = f"cleanup_{outcome}"
+    end["cancellation_cleanup"]["outcome"] = outcome
+    identity = {name: value["workflow"][name] for name in ("workflow_id", "run_id")}
+    assert workflow.query_state(
+        EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro", **identity,
+    ) == ["started", "cleaned up"]
+    [command] = Replayer(workflows=[EndedWorkflow]).replay(
+        value["history"], ["cleanup-failed"], workflow_type="tests.ended", payload_codec="avro", **identity,
+    ).commands
+    assert isinstance(command, workflow.FailWorkflow) and command.message == "the cleanup failed"
+
+
+@pytest.mark.parametrize("outcome", ["not_delivered", "deadline_expired"])
+def test_a_failure_in_a_run_that_the_server_closed_is_refused(outcome: str) -> None:
+    value = json.loads((FIXTURES / "ended-cleanup-failed.json").read_text())
+    value["history"][-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
+    with pytest.raises(QueryFailed, match="workflow replay failed before query: the cleanup failed"):
+        workflow.query_state(EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro")

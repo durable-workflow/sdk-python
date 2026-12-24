@@ -287,6 +287,15 @@ def _workflow_failed(
     return error
 
 
+def _workflow_cancelled(payload: dict[str, Any]) -> WorkflowCancelled:
+    """A run's cancellation, which names the error of a cleanup that failed."""
+    cleanup = payload.get("cancellation_cleanup")
+    failure = None
+    if isinstance(cleanup, dict) and cleanup.get("outcome") == "failed":
+        failure = cleanup["failure"] if isinstance(cleanup.get("failure"), dict) else {}
+    return WorkflowCancelled(payload.get("reason") or "workflow was cancelled", cleanup_failure=failure)
+
+
 def _normalize_base_url(base_url: str) -> str:
     parsed = urlsplit(base_url)
     if parsed.query or parsed.fragment:
@@ -818,6 +827,8 @@ class WorkflowRun:
     closed_at: str | None = None
     last_progress_at: str | None = None
     closed_reason: str | None = None
+    #: The error of a cancelled run's cleanup, with ``type`` and ``message``.
+    cleanup_failure: dict[str, Any] | None = None
     wait_kind: str | None = None
     wait_reason: str | None = None
     execution_timeout_seconds: int | None = None
@@ -856,6 +867,7 @@ class WorkflowRun:
             closed_at=data.get("closed_at"),
             last_progress_at=data.get("last_progress_at"),
             closed_reason=data.get("closed_reason"),
+            cleanup_failure=data.get("cleanup_failure") if isinstance(data.get("cleanup_failure"), dict) else None,
             wait_kind=data.get("wait_kind"),
             wait_reason=data.get("wait_reason"),
             execution_timeout_seconds=data.get("execution_timeout_seconds"),
@@ -6567,7 +6579,7 @@ class Client:
                 if etype == "WorkflowTerminated":
                     raise WorkflowTerminated(payload.get("reason", "workflow was terminated"))
                 if etype == "WorkflowCancelled":
-                    raise WorkflowCancelled(payload.get("reason", "workflow was cancelled"))
+                    raise _workflow_cancelled(payload)
                 if etype == "WorkflowTimedOut":
                     raise WorkflowTimedOut()
                 if etype == "WorkflowContinuedAsNew":

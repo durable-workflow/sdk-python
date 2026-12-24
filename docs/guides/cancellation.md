@@ -34,6 +34,11 @@ The cleanup may take ten minutes. `handle.cancel(cleanup_timeout_seconds=60)` se
 time, up to an hour. When it is over, the Server closes the run: its status is `cancelled` and
 its `closed_reason` is `cleanup_timed_out`. A run that no worker has picked up closes at once.
 
+If the cleanup ends with another error, for example because `release` failed for good, the
+status is `cancelled` too, and the `closed_reason` is `cleanup_failed`. `handle.result()` then
+raises a `WorkflowCancelled` that names the error. Its `cleanup_failure` has the `type` and the
+`message`, and is `None` if the cleanup went well.
+
 ## Clean up before a deadline
 
 A run that reaches its timeout is closed at once. To clean up first, reserve some of the

@@ -54,6 +54,10 @@ These public names are gone:
   that the workflow waits for raises `WorkflowCancelled`, and scopes, cancellation policies and
   `timeout_cleanup_seconds` work with every worker. A workflow without an `except` for it is
   closed as cancelled.
+- **A cancelled run says when its cleanup failed.** If the workflow ends with another error than the
+  cancellation, for example because a refund failed, the run's `closed_reason` is `cleanup_failed`.
+  The `WorkflowCancelled` that `handle.result()` raises names the error, also in `cleanup_failure`.
+  `WorkflowEnvironment` does the same. It raised `WorkflowFailed` before.
 - **Activities stay in the worker's process.** A worker with `cooperative_cancellation` ran each
   activity in a process of its own. Now `Worker(activity_processes=True)` does that, and it is off
   unless you set it. Without it, a cancelled activity gets `ActivityCancelled` from its next

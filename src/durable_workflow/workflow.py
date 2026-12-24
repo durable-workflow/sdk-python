@@ -123,7 +123,6 @@ from .errors import (
     WorkflowEntryArgumentsMismatchError,
     WorkflowPayloadDecodeError,
     WorkflowSourceLocation,
-    WorkflowTimeoutCleanupRequested,
     _cancellation_requested,
     _unprotected_step,
     validate_signal_name,
@@ -1201,7 +1200,7 @@ class FailWorkflow:
     failed_step_sequence: int | None = None
     failed_activity_execution_id: str | None = None
     interruption: str | None = None
-    """``"timeout_cleanup"`` when the delivered timeout interruption escaped workflow code (server#1201)."""
+    """``"timeout_cleanup"`` or ``"cancellation"`` when the delivered interruption escaped workflow code."""
 
     def to_server_command(
         self,
@@ -3050,8 +3049,8 @@ class WorkflowContext:
         self._cancel_requested = bool(cancel_requested)
         self._cancellation_request_id: str | None = None
         self._cancellation_context: CancellationContext | ScopedCancellationContext | None = None
-        # Timeout interruptions this runtime raised, compared by identity (server#1201).
-        self._delivered_timeout_interruptions: list[WorkflowCancelled] = []
+        # The cancellations that this runtime raised, compared by identity (server#1201).
+        self._delivered_cancellations: list[WorkflowCancelled] = []
         self._scope_cancellation_states: dict[str, ScopedCancellationContext] = {}
         self._cancellation_scope_parents: dict[str, str] = {}
         self._scope_cleanup_proofs: dict[str, dict[str, str]] = {}
@@ -3333,17 +3332,24 @@ class WorkflowContext:
         self, message: str, *, request_id: str | None,
         context: CancellationContext | ScopedCancellationContext | None,
     ) -> WorkflowCancelled:
-        """The exception the runtime raises for a delivered request, remembered when it is a timeout."""
+        """The exception that the runtime raises for a delivered request."""
         exception = _cancellation_requested(message, request_id=request_id, context=context)
-        if isinstance(exception, WorkflowTimeoutCleanupRequested):
-            self._delivered_timeout_interruptions.append(exception)
+        self._delivered_cancellations.append(exception)
         return exception
 
-    def _workflow_failure(self, exception: BaseException) -> FailWorkflow:
+    def _delivered_scope_cancellation(self, context: ScopedCancellationContext) -> CancellationScopeCancelled:
+        exception = CancellationScopeCancelled(
+            "scope cancellation was requested", request_id=context.request_id, context=context,
+        )
+        self._delivered_cancellations.append(exception)
+        return exception
+
+    def _workflow_failure(self, exception: BaseException, *, cancelled: bool) -> FailWorkflow:
         """The ``fail_workflow`` command for an exception that escaped workflow code."""
         command = _fail_workflow_from_exception(exception)
         command.interruption = _timeout_cleanup.failure_interruption(
-            exception, delivered=self._delivered_timeout_interruptions, run_id=self._run_id,
+            exception, delivered=self._delivered_cancellations, run_id=self._run_id,
+            cancelled=cancelled,
         )
         return command
 
@@ -4872,11 +4878,13 @@ def _is_the_end_of_the_run(
         if not isinstance(payload, Mapping):
             continue
         if event_type == "WorkflowCancelled":
-            # A cancelled run closes as cancelled whatever its workflow raises.
+            # A cancelled run closes as cancelled whatever its workflow raises. With
+            # these two outcomes the Server closed it, not the workflow.
             cleanup = payload.get("cancellation_cleanup")
-            return cancelled and isinstance(cleanup, Mapping) and cleanup.get("outcome") == "completed"
+            return cancelled and isinstance(cleanup, Mapping) and cleanup.get("outcome") not in (
+                "not_delivered", "deadline_expired")
         if event_type == "WorkflowTimedOut":
-            return failure.interruption is not None
+            return failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
             return payload.get("message") == failure.message
     return not steps_left
@@ -9018,9 +9026,7 @@ def _replay_state(
             # The delivery at a selection handle takes the next sequence.
             authored_sequence += 1
         try:
-            advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                "scope cancellation was requested", request_id=active_context.request_id, context=active_context,
-            ))
+            advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(active_context))
             return None
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
@@ -9294,10 +9300,7 @@ def _replay_state(
                     )
                     raise refused_step
                 try:
-                    advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                        "scope cancellation was requested", request_id=cancelled_scope.request_id,
-                        context=cancelled_scope,
-                    ))
+                    advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(cancelled_scope))
                     continue
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
@@ -9768,9 +9771,7 @@ def _replay_state(
                     # left its abandoned activity without an outcome, at an
                     # earlier call; awaiting it raises that cancellation.
                     try:
-                        advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                            "scope cancellation was requested", request_id=fenced.request_id, context=fenced,
-                        ))
+                        advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(fenced))
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=True)
@@ -10063,7 +10064,9 @@ def _replay_state(
     except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
-        return _state(pending + [ctx._workflow_failure(exc)])
+        request = cancellation.request
+        cancelled = request is not None and (request.context is None or not request.context.is_timeout)
+        return _state(pending + [ctx._workflow_failure(exc, cancelled=cancelled)])
     except Exception as exc:
         if exc is refused_step:
             raise

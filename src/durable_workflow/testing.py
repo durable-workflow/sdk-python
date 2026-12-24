@@ -486,8 +486,10 @@ class WorkflowEnvironment:
         waits = True
         for cmd in outcome.commands:
             if isinstance(cmd, CompleteWorkflow | FailWorkflow | ContinueAsNew):
-                if run.cancelled and isinstance(cmd, FailWorkflow) and cmd.exception_type == "WorkflowCancelled":
-                    return WorkflowCancelled(cmd.message), None
+                if run.cancelled and isinstance(cmd, FailWorkflow):
+                    if cmd.interruption is not None:
+                        return WorkflowCancelled(cmd.message), None
+                    return WorkflowCancelled(cleanup_failure={"type": cmd.exception_type, "message": cmd.message}), None
                 return _terminal_outcome(cmd)
             waits = isinstance(cmd, _MOCKED | StartTimer | WaitCondition)
             if waits:

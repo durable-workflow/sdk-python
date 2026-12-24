@@ -18,6 +18,7 @@ https://github.com/temporalio/sdk-python/issues/1292.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
@@ -1557,13 +1558,21 @@ class WorkflowCancelled(BaseException):
     cancellation outcome. Callers that want to treat a cancelled workflow
     differently from a failed one (e.g. to skip alerting) must catch this
     class by name.
+
+    If the workflow's cleanup failed, a client gets the error in
+    ``cleanup_failure``, with ``type`` and ``message``, and in the text.
     """
 
     def __init__(
         self, message: str = "workflow was cancelled", *, request_id: str | None = None,
         context: CancellationContext | ScopedCancellationContext | None = None,
+        cleanup_failure: Mapping[str, Any] | None = None,
     ) -> None:
+        if cleanup_failure is not None:
+            error = ": ".join(str(cleanup_failure[part]) for part in ("type", "message") if cleanup_failure.get(part))
+            message = f"{message} (the cleanup failed: {error or 'no error was recorded'})"
         super().__init__(message)
+        self.cleanup_failure = dict(cleanup_failure) if cleanup_failure is not None else None
         self.request_id = request_id
         self.context = context
 
