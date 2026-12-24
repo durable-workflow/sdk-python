@@ -7469,7 +7469,8 @@ def _replay_state(
         if resumed:
             outcome, resumed_by = resumed_by, None
             if tracked_turns is not None:
-                enters = end if outcome is not None and earlier.went_on_later(outcome) else outcome
+                # Without an outcome, a step ended with nothing recorded, in the turn that recorded the next one.
+                enters = end if outcome is None or earlier.went_on_later(outcome) else outcome
                 tracked_turns.enter(None if enters is None else events[enters], recorded_by_turn=enters != outcome)
         for message in messages.before(end, outcome):
             if message.kind == "update":
