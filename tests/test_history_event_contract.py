@@ -499,6 +499,7 @@ DOCUMENTED_HISTORY_EVENT_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     "SearchAttributesUpserted": (
         "sequence",
         "attributes",
+        "attribute_types",
         "merged",
     ),
     "MemoUpserted": (

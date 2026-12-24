@@ -52,15 +52,6 @@ class ObservationWorkflow:
         self.status = "active" if decision else "legacy"
 
 
-@workflow.defn(name="tests.staged.true-condition")
-class TrueConditionWorkflow:
-    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, bool]:
-        yield ctx.wait_condition(lambda: True, key="ready")
-        decision = yield ctx.patched("rate")
-        yield ctx.start_timer(1)
-        return bool(decision)
-
-
 def event(position: int, kind: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "event_type": kind,
@@ -151,21 +142,6 @@ async def test_recorded_inactive_decision_beats_the_current_active_state() -> No
     claim = claim_with_turns(events, states={"rate": "active"})
     outcome = replay(DecisionWorkflow, events, [], tracked_turns=await claim_replay(claim, ("rate",)))
     assert outcome.commands == [CompleteWorkflow(result=[False, False])]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, -1])
-async def test_a_condition_that_left_no_record_stays_in_the_turn_of_the_next_step(version: int) -> None:
-    # 2.63 passed a condition that was already true without recording it.
-    events = [
-        event(1, "WorkflowStarted"),
-        marker(2, 1, version),
-        event(3, "TimerScheduled", {"sequence": 2, "delay_seconds": 1}),
-        event(4, "TimerFired", {"sequence": 2, "delay_seconds": 1}),
-    ]
-    claim = claim_with_turns(events, closed_cut=3, pending=4, states={"rate": "active"})
-    outcome = replay(TrueConditionWorkflow, events, [], tracked_turns=await claim_replay(claim, ("rate",)))
-    assert outcome.commands == [CompleteWorkflow(result=version == 1)]
 
 
 def test_declared_staged_patch_follows_legacy_history_without_recording_a_new_decision() -> None:

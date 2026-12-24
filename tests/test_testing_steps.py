@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 
 from durable_workflow import ActivityFailed, ActivityFailure, ChildWorkflowFailed, workflow
+from durable_workflow._test_run import RunHistory
 from durable_workflow.errors import DurableOperationCancelled, WorkflowCancelled
 from durable_workflow.testing import NEVER_FINISHES, WorkflowEnvironment
-from durable_workflow.workflow import CancellationPolicy, ParentClosePolicy, WorkflowContext
+from durable_workflow.workflow import CancellationPolicy, ParentClosePolicy, UpsertSearchAttributes, WorkflowContext
 
 
 def run(
@@ -62,6 +63,16 @@ def test_metadata_and_side_effects_are_recorded() -> None:
         return number, (yield ctx.schedule_activity("charge", []))
 
     assert run(body)[0] == (7, "charge done")
+
+
+@pytest.mark.parametrize(("value", "kind"), [
+    ("paid", "keyword"), ("in transit", "string"), (["a"], "keyword_list"), (True, "bool"), (3, "int"), (0.5, "float"),
+])
+def test_a_search_attribute_is_recorded_with_its_type(value: Any, kind: str) -> None:
+    events: list[dict[str, Any]] = []
+    history = RunHistory(events, "order-1", "run-1", datetime(2026, 1, 1, tzinfo=timezone.utc), [])
+    assert history.record(UpsertSearchAttributes({"stage": value, "gone": None}))
+    assert events[-1]["payload"]["attribute_types"] == {"stage": kind}
 
 
 def test_a_local_activity_uses_the_activity_mocks_and_its_retry_policy() -> None:

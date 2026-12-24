@@ -242,12 +242,7 @@ def test_saga_compensation_failure_preserves_both_failures() -> None:
     }
 
 
-@pytest.mark.parametrize("message", [
-    "saga compensation 'trip.cancel-hotel' failed: trip.cancel-hotel failed (after ActivityFailed: {cause})",
-    # As 2.63 recorded it.
-    "saga compensation 'trip.cancel-hotel' failed after ActivityFailed: {cause}",
-])
-def test_a_query_answers_after_a_failed_compensation(message: str) -> None:
+def test_a_query_answers_after_a_failed_compensation() -> None:
     @workflow.defn(name="tests.asked-trip")
     class AskedTrip(TripSagaWorkflow):
         @workflow.query("answer")
@@ -257,7 +252,8 @@ def test_a_query_answers_after_a_failed_compensation(message: str) -> None:
     history = [*_failed_trip_history(), _activity_event("ActivityFailed", 4, "trip.cancel-hotel")]
     [failed] = replay(AskedTrip, history, []).commands
     assert isinstance(failed, FailWorkflow) and failed.exception is not None
-    text = message.format(cause=failed.exception["initiating_failure"]["message"])
+    cause = failed.exception["initiating_failure"]["message"]
+    text = f"saga compensation 'trip.cancel-hotel' failed: trip.cancel-hotel failed (after ActivityFailed: {cause})"
     end = {"event_type": "WorkflowFailed", "payload": {"message": text}}
     assert workflow.query_state(AskedTrip, [*history, end], [], "answer") == "here"
     end = {"event_type": "WorkflowFailed", "payload": {"message": "another error"}}

@@ -285,7 +285,8 @@ def test_upsert_and_signal_events_during_cleanup_do_not_move_the_remaining_budge
         }},
         {"event_type": "MemoUpserted", "payload": {"sequence": 2, "entries": memo, "merged": memo}},
         {"event_type": "SearchAttributesUpserted", "payload": {
-            "sequence": 3, "attributes": {"Stage": "cleanup"}, "merged": {"Stage": "cleanup"},
+            "sequence": 3, "attributes": {"Stage": "cleanup"}, "attribute_types": {"Stage": "keyword"},
+            "merged": {"Stage": "cleanup"},
         }},
     ]]
     assert replay(Cleanup, applied(events), [], run_id="run-1").commands == [
