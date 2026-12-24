@@ -46,14 +46,17 @@ If the Server comes back with an empty database, or no longer knows the worker b
 laptop slept for more than a day, the worker registers again and logs one line.
 
 If the Server hears nothing from a worker for about a minute, it can give the worker's workflow
-task to another worker. The first worker then takes no new tasks, finishes the activities that it
-runs, registers again and goes on. It logs one warning about it.
+task to another worker. The first worker then takes no new tasks, finishes those that it has,
+registers again and goes on. It logs one warning about it.
 
 A token that a running worker can no longer use is tried again for 5 minutes. Then `run()`
 raises `WorkerTokenRefused`. `refused_token_timeout` changes that time.
 
 ## Change code while workers run
 
+- **Each worker process needs its own `worker_id`.** Leave it out, and each gets one. If a second
+  process registers the same ID, the first one stops as `stop()` does: it takes no new tasks and
+  finishes its activities. Then its `run()` raises an error that names the ID.
 - **Restart workers after a change.** A worker can't register changed workflow code under
   the same `worker_id`.
 - **`build_id`** names the version of your code. The Server can then move new runs to a new

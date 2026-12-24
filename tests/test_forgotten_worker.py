@@ -16,7 +16,7 @@ import pytest
 
 from durable_workflow import activity, serializer, workflow
 from durable_workflow.client import Client
-from durable_workflow.errors import ServerError
+from durable_workflow.errors import DurableWorkflowError, ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
 from tests.fake_server import activity_claim, deregistration, lease_renewal, server_time
@@ -40,6 +40,8 @@ class Runtime:
         self.refuse_registration = False
         # Another worker got a task of this one. Its polls come back empty until it registers again.
         self.superseded = False
+        # Another process has registered the worker ID.
+        self.taken = False
         self.activity: dict[str, Any] | None = None
         self.claimed = False
         self.calls: list[str] = []
@@ -69,7 +71,7 @@ class Runtime:
                         runtime.known.clear()
                     if not runtime.known:
                         status = 409  # As Servers since 3.76.0 answer.
-                elif path == "/worker/heartbeat" and runtime.superseded:
+                elif path == "/worker/heartbeat" and (runtime.taken or runtime.superseded):
                     status = 409
                 elif path == "/worker/heartbeat" and body["worker_id"] not in runtime.known:
                     status = 404
@@ -78,7 +80,9 @@ class Runtime:
                 runtime.answers[path, status] += 1
                 if status != 200:
                     reason = "worker_not_registered" if status != 403 else "invalid_registration"
-                    if runtime.superseded:
+                    if runtime.taken:
+                        reason = "lease_credential_mismatch"
+                    elif runtime.superseded:
                         reason = "worker_registration_superseded"
                     reply: Any = {"reason": reason, "server_capabilities": {"a_long_list": True}}
                     if path == "/worker/query-tasks/poll":  # As Servers before 3.76.0 answer.
@@ -110,6 +114,7 @@ class Runtime:
                     time.sleep(0.02)
                     reply = {"task": None}
                 elif "/worker/registrations/" in path:
+                    runtime.calls.append("deregister")
                     reply = deregistration(path.split("/")[-2])
                 else:
                     reply = {"acknowledged": True}
@@ -221,8 +226,52 @@ async def test_a_superseded_worker_finishes_its_activities_and_registers_again(
                                 > polled[f"/worker/{kind}-tasks/poll", 200] + 2 for kind in ("workflow", "activity")))
         await worker.stop()
         await running
-    assert runtime.calls == ["register", *(["complete"] if busy else []), "register"]
+    assert runtime.calls == ["register", *(["complete"] if busy else []), "register", "deregister"]
     assert caplog.text.count("registers again") == 1
+
+
+async def test_a_worker_whose_id_another_process_registered_stops(
+    runtime: Runtime, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with runtime.client() as client:
+        worker = Worker(client, task_queue="orders", worker_id="fixed", workflows=[Idle], activities=[idle],
+                        heartbeat_interval=0.05, shutdown_timeout=2)
+        running = asyncio.ensure_future(worker.run())
+        await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
+        runtime.taken = True
+        with pytest.raises(DurableWorkflowError, match="another process has registered the worker ID 'fixed'"):
+            await asyncio.wait_for(running, 5)
+        polled = runtime.answers.copy()
+        await asyncio.sleep(0.3)
+        assert runtime.answers == polled
+    assert runtime.calls == ["register"]
+    assert caplog.text.count("another process has registered") == 1
+
+
+async def test_a_refused_report_asks_at_once_whose_id_it_is(runtime: Runtime) -> None:
+    @workflow.defn(name="order")
+    class Order:
+        def run(self, ctx: workflow.WorkflowContext) -> str:
+            return "done"
+
+    runtime.forget_at = "complete"
+    runtime.taken = True
+    async with runtime.client() as client:
+        worker = Worker(client, task_queue="orders", worker_id="fixed", workflows=[Order], heartbeat_interval=600,
+                        shutdown_timeout=2)
+        with pytest.raises(DurableWorkflowError, match="another process has registered the worker ID 'fixed'"):
+            await asyncio.wait_for(worker.run(), 5)
+    assert runtime.answers["/worker/heartbeat", 409] == 1
+
+
+async def test_an_older_token_of_the_same_worker_is_no_other_process(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client)
+        mismatch = ServerError(409, {"reason": "lease_credential_mismatch"})
+        worker._registered_again_at = time.perf_counter()
+        await worker._stop_if_worker_id_is_taken(mismatch, worker._registered_again_at - 1)
+        with pytest.raises(DurableWorkflowError):
+            await worker._stop_if_worker_id_is_taken(mismatch, time.perf_counter())
 
 
 async def test_a_query_poll_leaves_the_registration_to_the_other_polls(runtime: Runtime) -> None:

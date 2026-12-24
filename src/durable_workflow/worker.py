@@ -1769,6 +1769,8 @@ class Worker:
         # Cleared while a superseded worker finishes its tasks: the Server gives it no others.
         self._may_poll = asyncio.Event()
         self._may_poll.set()
+        self._worker_id_taken = False
+        self._heartbeat_due = asyncio.Event()
         self._registration_refused = False
         self._said_started = False
         self._server_link = _ServerLink()
@@ -1830,7 +1832,7 @@ class Worker:
             raise ValueError("prepared local groups require prepared_local_activities capability")
         if any(not capability for capability in self.capabilities):
             raise ValueError("worker capabilities must be non-empty strings")
-        self.worker_id = worker_id or f"py-worker-{uuid.uuid4().hex[:8]}"
+        self.worker_id = worker_id or f"py-worker-{uuid.uuid4().hex[:12]}"
         if build_id is not None:
             if not isinstance(build_id, str) or build_id.strip() == "":
                 raise ValueError("build_id must be a non-empty string when provided")
@@ -6278,6 +6280,10 @@ class Worker:
                 # The query thread's loop answers here too, also while this one closes.
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(self._refused_token_seen.set)
+            if status == 409 and not route.endswith("/poll") and route != "/worker/heartbeat":
+                # The heartbeat finds out if the registration is the reason, before more tasks are lost.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._heartbeat_due.set)
 
         observers = getattr(self.client, "_worker_answer_observers", None)
         if not isinstance(observers, dict):
@@ -6341,8 +6347,8 @@ class Worker:
         holds the worker ID then. A Server that refuses the new registration ends the worker,
         as it does at the start. `asked_at` is the refused request's `time.perf_counter()`.
 
-        A superseded registration still takes the results of its activities, but a new one
-        puts them back into the queue. So the worker finishes its tasks before it registers.
+        A new registration puts the workflow tasks of a superseded worker back into the queue at
+        once, and their local activities would run twice. So the worker finishes its tasks first.
         """
         superseded = _registration_superseded(error)
         if not superseded and not _registration_unknown(error):
@@ -6391,6 +6397,25 @@ class Worker:
                 raise
             self._registered_again_at = time.perf_counter()
         return True
+
+    async def _stop_if_worker_id_is_taken(self, error: Exception, asked_at: float) -> None:
+        """Raise if `error` refuses a heartbeat because another process has registered this worker's ID.
+
+        The Server gives the tasks of both processes to the ID, but takes reports only from the one
+        that registered last. Registering again would take the ID from that one in turn.
+        """
+        if not isinstance(error, ServerError) or error.reason() != "lease_credential_mismatch" or self._stop.is_set():
+            return
+        async with self._register_again_lock:
+            if self._registered_again_at is not None and asked_at <= self._registered_again_at:
+                return  # This worker has registered again since, and has a new token.
+        self._worker_id_taken = True
+        taken = DurableWorkflowError(
+            f"another process has registered the worker ID {self.worker_id!r}, so this worker stops: "
+            "give each worker process a worker_id of its own"
+        )
+        log.error("%s", taken)
+        raise taken from error
 
     async def _finish_running_tasks(self) -> None:
         stopping = asyncio.ensure_future(self._stop.wait())
@@ -6471,10 +6496,15 @@ class Worker:
         considered for task dispatch when they miss enough heartbeats.
         """
         while not self._stop.is_set():
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self._heartbeat_interval)
+            waits = [asyncio.ensure_future(event.wait()) for event in (self._stop, self._heartbeat_due)]
+            try:
+                await asyncio.wait(waits, timeout=self._heartbeat_interval, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
             if self._stop.is_set():
                 return
+            self._heartbeat_due.clear()
             ack = await self._send_heartbeat()
             if isinstance(ack, dict):
                 advertised = ack.get("heartbeat_interval_seconds")
@@ -6503,6 +6533,7 @@ class Worker:
                 raise
             if await self._registered_again(e, asked_at):
                 return None
+            await self._stop_if_worker_id_is_taken(e, asked_at)
             if _server_lost(e):
                 self._server_link.failed("the worker lost the Server", _outage_summary(e, "heartbeat"))
             else:
@@ -7210,11 +7241,12 @@ class Worker:
                 log.warning("worker session %s close failed: %s", session.options.session_id, error)
 
         if self._registered:
-            await self._deregister_before_deadline(deadline)
+            if not self._worker_id_taken:  # Else the registration belongs to the other process.
+                await self._deregister_before_deadline(deadline)
+                log.info("worker %s deregistered", self.worker_id)
             self._registered = False
             self._clear_client_lease_token(self._registration_token)
             self._registration_token = None
-            log.info("worker %s deregistered", self.worker_id)
         self._sticky_cache.clear()
         payload_observers = getattr(self.client, "_workflow_payload_observers", None)
         if (isinstance(payload_observers, dict)

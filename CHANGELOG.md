@@ -123,8 +123,14 @@ These public names are gone:
   example because the computer slept. If another worker got one of its workflow tasks meanwhile, the
   first worker never took a task again, although its process went on. You recognize it by the
   warning `worker heartbeat failed` with `worker_registration_superseded`, again and again. The
-  worker now finishes the activities that it runs, registers again and goes on. With an earlier
-  release, restart the worker.
+  worker now finishes the tasks that it has, registers again and goes on. With an earlier release,
+  restart the worker.
+- **Two worker processes with the same `worker_id` held each other's runs up**, for example two
+  replicas with a fixed ID. The Server takes the report of a workflow task only from the process that
+  registered last, but the other one went on taking tasks, and each of those waited for its lease to
+  end. You recognize it by `lease_credential_mismatch` in the log. The process that registered first
+  now stops: it finishes the activities that it runs, and `run()` raises an error that names the ID.
+  Leave `worker_id` out, or give each process its own.
 - **`SagaCompensationFailed` says why the compensation failed.** The message was `saga compensation
   'refund' failed after …`, without the error of the compensation. It's now `saga compensation
   'refund' failed: no funds (after …)`.
