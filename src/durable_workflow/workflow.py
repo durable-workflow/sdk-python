@@ -45,6 +45,7 @@ from . import (
     _behavior_flags,
     _decided_selection,
     _earlier_histories,
+    _search_attributes,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -2006,7 +2007,6 @@ def _memo_replay_identity(value: Mapping[str, Any]) -> str:
 # SearchAttributesUpserted. Replay compares the canonical forms exactly and
 # refuses anything outside this portable value domain.
 _SEARCH_ATTRIBUTE_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-_SEARCH_ATTRIBUTE_TRIM = " \t\n\r\0\x0b"
 _SEARCH_ATTRIBUTE_MAX_STRING_LENGTH = 2048
 _SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH = 255
 _SEARCH_ATTRIBUTE_TYPES = frozenset({"string", "keyword", "keyword_list", "int", "float", "bool", "datetime"})
@@ -2061,7 +2061,7 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
                 raise ValueError(f"search attribute [{key}] must be a finite number")
             canonical[key] = ("float", value)
         elif isinstance(value, str):
-            trimmed = value.strip(_SEARCH_ATTRIBUTE_TRIM)
+            trimmed = value.strip(_search_attributes.TRIMMED)
             if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_STRING_LENGTH:
                 raise ValueError(f"search attribute [{key}] exceeds {_SEARCH_ATTRIBUTE_MAX_STRING_LENGTH} characters")
             canonical[key] = ("string", trimmed) if trimmed else ("null", None)
@@ -2071,7 +2071,7 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
             for item in value:
                 if not isinstance(item, str):
                     raise ValueError(f"search attribute [{key}] list values must contain only strings")
-                trimmed = item.strip(_SEARCH_ATTRIBUTE_TRIM)
+                trimmed = item.strip(_search_attributes.TRIMMED)
                 if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH:
                     raise ValueError(
                         f"search attribute [{key}] list values exceed {_SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH} characters"
@@ -2107,15 +2107,21 @@ def _search_attribute_type_choices(value: Any) -> frozenset[str]:
     return frozenset({"keyword_list"})
 
 
-def _search_attribute_types_mismatch(recorded: Any, authored: Mapping[str, Any]) -> str | None:
+def _search_attribute_types_mismatch(
+    recorded: Any, values: Mapping[str, Any], authored: Mapping[str, Any],
+) -> str | None:
+    """``recorded`` are the types and ``values`` the values in the event, which equal the authored ones."""
     if isinstance(recorded, list) and not recorded:
         recorded = {}  # PHP serializes an empty map as a JSON list.
     if not isinstance(recorded, Mapping):
         return "recorded attribute_types is not an object"
-    # A null value has no type. Both Servers type every other raw value,
-    # including a blank string that is stored as null.
+    # A null value has no type. A Server before 3.77 recorded a blank text as
+    # null, with a type or without one.
     typed = {key for key, value in authored.items() if value is not None}
-    if not all(isinstance(key, str) for key in recorded) or set(recorded) != typed:
+    untyped = typed - set(recorded)
+    if not all(isinstance(key, str) for key in recorded) or not set(recorded) <= typed or any(
+        values[key] is not None for key in untyped
+    ):
         return "recorded attribute_types names different keys from the current update"
     for key in sorted(recorded):
         kind = recorded[key]
@@ -3952,7 +3958,12 @@ class WorkflowContext:
 
     @_unyielded.step
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
-        return UpsertSearchAttributes(attributes=_as_it_is_now(dict(attributes)))
+        """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
+
+        The Server records a text as written. Only a date, and a text that is
+        too long with the space around it, is sent without that space.
+        """
+        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
@@ -6100,7 +6111,9 @@ def _recorded_detail_mismatch(
         # Events recorded before attribute_types existed keep value-only
         # compatibility, as in Core's SearchAttributeReplayIdentity.
         if "search_attribute_types" in step.details:
-            problem = _search_attribute_types_mismatch(step.details["search_attribute_types"], command.attributes)
+            problem = _search_attribute_types_mismatch(
+                step.details["search_attribute_types"], step.details["search_attributes"], command.attributes,
+            )
             if problem is not None:
                 return f"search_attribute_type_mismatch: {problem}."
     return None

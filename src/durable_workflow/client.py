@@ -44,7 +44,14 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 
-from . import _activity_delivery, _avro_json_transport, _continue_as_new, _timeout_cleanup, serializer
+from . import (
+    _activity_delivery,
+    _avro_json_transport,
+    _continue_as_new,
+    _search_attributes,
+    _timeout_cleanup,
+    serializer,
+)
 from . import version_usage as _version_usage
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
@@ -4770,7 +4777,7 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if priority is not None:
             body["priority"] = priority
         if fairness_key is not None:
@@ -6087,7 +6094,7 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         return body
 
     async def prepare_signal_with_start(
@@ -6755,7 +6762,7 @@ class Client:
                 kind="schedule_search_attributes",
                 schedule_id=schedule_id,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if paused:
             body["paused"] = True
         if note is not None:
@@ -6893,7 +6900,7 @@ class Client:
                 kind="schedule_search_attributes",
                 schedule_id=schedule_id,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if note is not None:
             body["note"] = note
         await self._request(

@@ -92,7 +92,10 @@ def exception_message(error: BaseException, *, fallback: str | None = None) -> s
         if protected is not None:
             return protected
     message = str(error)
-    return message if message.strip() else fallback or type(error).__name__
+    if message.strip():
+        return message
+    name = error.failure_type if isinstance(error, ActivityFailure) else type(error).__name__
+    return fallback or f"{name} was raised without a message."
 
 
 def failure_stack_trace(error: BaseException) -> str:
