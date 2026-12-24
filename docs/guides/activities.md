@@ -92,14 +92,13 @@ In a function without `async`, use `heartbeat_sync`. A heartbeat raises:
   deadline has passed. `reason` says why. Stop then. The Server takes no result.
 - `ActivityHeartbeatUnavailable`, if the Server can't be reached right now. The attempt
   still counts, so go on working and try again later.
-- `HeartbeatDetailsNotProtected`, if you pass details while
-  [payload protection](payload-protection.md) is on. Call `heartbeat()` without them.
 
 `ActivityCancelled` isn't an `Exception`, so `except Exception` doesn't swallow it by
 accident.
 
 **Go on where the last attempt stopped.** `last_heartbeat_details()` returns what the
-previous attempt sent last, or `None`.
+previous attempt sent last, or `None`. With [payload protection](payload-protection.md) it's
+always `None`.
 
 ### One long blocking call
 

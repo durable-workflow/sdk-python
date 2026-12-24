@@ -2254,6 +2254,7 @@ class Client:
                 raise TypeError("payload_protection must be a PayloadProtection configuration")
             ProtectionContext(namespace, "workflow_input")
         self._payload_protection = payload_protection
+        self._left_out_heartbeat_details = False
         self.telemetry = telemetry
         self._observability_capability = False
         self.timeout = timeout

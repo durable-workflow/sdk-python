@@ -201,11 +201,11 @@ type and the sequence numbers, for example
 `card: expected Card; the protected value is not shown`. Decoder detail,
 messages from dataclass constructors and `__post_init__`, and tracebacks are
 left out, because they can quote the decrypted value. A message your own code
-raises is still sent as written, but the `details` of a failed activity are left out, and the
-worker's log says so once.
+raises is still sent as written.
 
-A heartbeat can't carry details: `heartbeat({...})` raises `HeartbeatDetailsNotProtected`, and
-the activity fails without another attempt. Call `heartbeat()` without details.
+The details of a heartbeat and of a failed activity aren't covered. The worker sends the
+heartbeat or the failure without them, and its log says so once. An activity that reads
+`last_heartbeat_details()` when it's tried again gets `None`, so it starts from the beginning.
 
 Checkpoints, managed ingress and
 server-side projections have separate contracts and lie outside this scope.

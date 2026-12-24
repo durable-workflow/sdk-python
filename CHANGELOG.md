@@ -108,9 +108,8 @@ These public names are gone:
 - **The error for a step that a group or the worker doesn't support names only the step**, and its
   activity or workflow type. It contained the step's arguments, and the Server stores that text.
 
-- **`heartbeat()` with details fails an activity for good while payload protection is on,** with
-  `HeartbeatDetailsNotProtected`. Nothing readable was sent before either, but the activity was
-  tried again and again. Call `heartbeat()` without details.
+- **With payload protection, `heartbeat()` with details sends the heartbeat without them,** and the
+  log says so once. Before, the activity failed and was tried again.
 
 ### Added
 

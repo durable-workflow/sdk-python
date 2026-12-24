@@ -1711,20 +1711,6 @@ class NonRetryableError(DurableWorkflowError):
         self.__cause__ = cause
 
 
-class HeartbeatDetailsNotProtected(PayloadProtectionError, NonRetryableError):
-    """An activity sent a heartbeat with details while payload protection is on.
-
-    Nothing was sent, because the details would be readable. The activity
-    fails without another attempt, unless it handles this error.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(
-            "payload_envelope_unsupported",
-            "Payload protection doesn't cover heartbeat details. Call heartbeat() without details.",
-        )
-
-
 class PayloadTypeMismatch(DurableWorkflowError):
     """A recorded result cannot bind to the declared ``result_type``; the workflow task faults.
 

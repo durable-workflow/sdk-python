@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._payload_protection import PayloadProtection
-from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost, HeartbeatDetailsNotProtected
+from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost
 
 if TYPE_CHECKING:
     from .client import Client
@@ -103,6 +104,19 @@ class ActivityInfo:
                            execution_id if isinstance(execution_id, str) and execution_id.strip() else None)
 
 
+log = logging.getLogger("durable_workflow.activity")
+
+
+def heartbeat_details(client: Client, details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The details that a heartbeat may carry: none while payload protection is on."""
+    if details is None or not isinstance(getattr(client, "_payload_protection", None), PayloadProtection):
+        return details
+    if not client._left_out_heartbeat_details:
+        client._left_out_heartbeat_details = True
+        log.warning("sent a heartbeat without its details, because payload protection doesn't cover them")
+    return None
+
+
 class ActivityContext:
     """Per-attempt activity context exposed by :func:`durable_workflow.activity.context`."""
 
@@ -112,15 +126,10 @@ class ActivityContext:
         info: ActivityInfo,
         client: Client,
         heartbeat_callback: Callable[[dict[str, Any] | None], Awaitable[None]] | None = None,
-        payload_protection: bool | None = None,
     ) -> None:
         self._info = info
         self._client = client
         self._heartbeat_callback = heartbeat_callback
-        self._payload_protection = (
-            isinstance(getattr(client, "_payload_protection", None), PayloadProtection)
-            if payload_protection is None else payload_protection
-        )
         self._cancel_requested = False
         self._cannot_continue_reason: str | None = None
         try:
@@ -208,13 +217,10 @@ class ActivityContext:
         the activity can choose to keep working and heartbeat again later,
         waiting at least its ``retry_after`` when set.
 
-        Raises :class:`~durable_workflow.errors.HeartbeatDetailsNotProtected`
-        for ``details`` while payload protection is on. Nothing is sent then,
-        and the activity isn't tried again.
+        While payload protection is on, the heartbeat goes out without its
+        ``details``, and the log says so once.
         """
         self._raise_if_cannot_continue()
-        if details is not None and self._payload_protection:
-            raise HeartbeatDetailsNotProtected()
         authority = self._authority()
         if authority is not None and authority.cancelled:
             self._cancel_requested = True
@@ -231,7 +237,7 @@ class ActivityContext:
                 task_id=self._info.task_id,
                 activity_attempt_id=self._info.activity_attempt_id,
                 lease_owner=self._info.worker_id,
-                details=details,
+                details=heartbeat_details(self._client, details),
             )
         except Exception as error:
             # The worker's classification; imported here because worker imports this module.

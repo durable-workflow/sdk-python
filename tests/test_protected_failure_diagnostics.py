@@ -341,10 +341,12 @@ async def test_protected_activity_cancellation_reports_fixed_text() -> None:
 @activity.defn(name="card.heartbeat")
 async def heartbeat_with_details() -> None:
     await activity.context().heartbeat({"card": SECRET})
+    await activity.context().heartbeat({"card": SECRET})
 
 
 @activity.defn(name="card.heartbeat-sync")
 def heartbeat_with_details_sync() -> None:
+    activity.context().heartbeat_sync({"card": SECRET})
     activity.context().heartbeat_sync({"card": SECRET})
 
 
@@ -360,15 +362,15 @@ def declined() -> None:
 
 @pytest.mark.parametrize(("fn", "processes"), [
     (heartbeat_with_details, False), (heartbeat_with_details, True), (heartbeat_with_details_sync, False)])
-async def test_a_heartbeat_with_details_fails_the_activity_for_good(fn: Any, processes: bool) -> None:
+async def test_a_heartbeat_goes_out_without_its_details(
+    fn: Any, processes: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
     requests = await protected_activity_requests(fn, sealed([], "activity_input"), activity_processes=processes)
     assert all(SECRET not in request.content.decode() for request in requests)
-    assert not [r for r in requests if r.url.path.endswith("/heartbeat")]
-    (fail,) = [r for r in requests if r.url.path.endswith("/fail")]
-    failure = json.loads(fail.content)["failure"]
-    assert (failure["type"], failure["non_retryable"]) == ("HeartbeatDetailsNotProtected", True)
-    assert failure["message"] == (
-        "Payload protection doesn't cover heartbeat details. Call heartbeat() without details.")
+    sent = [r for r in requests if r.url.path.endswith("/heartbeat")]
+    assert len(sent) == 2 and all("details" not in json.loads(request.content) for request in sent)
+    assert [r for r in requests if r.url.path.endswith("/complete")]
+    assert caplog.text.count("sent a heartbeat without its details") == 1
 
 
 async def test_a_heartbeat_without_details_goes_out_under_protection() -> None:

@@ -126,7 +126,7 @@ from ._workflow_task_history import (
     read_observation_history,
 )
 from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
-from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context
+from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context, heartbeat_details
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
@@ -4227,7 +4227,7 @@ class Worker:
             try:
                 reply = await asyncio.wait_for(self.client.heartbeat_activity_task(
                     task_id=info.task_id, activity_attempt_id=info.activity_attempt_id,
-                    lease_owner=self.worker_id, details=details,
+                    lease_owner=self.worker_id, details=heartbeat_details(self.client, details),
                 ), timeout=5.0)
                 if (not isinstance(reply, Mapping) or reply.get("task_id") != info.task_id
                         or reply.get("activity_attempt_id") != info.activity_attempt_id
@@ -4249,7 +4249,6 @@ class Worker:
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
             observability_supported=self._observability_claim(task, "activity"), remote=True,
-            payload_protection=isinstance(getattr(self.client, "_payload_protection", None), PayloadProtection),
         ), readiness_timeout=self.activity_spawn_timeout)
         self._remote_activity_processes.add(callback)
         claim = current_activity_authority.get()
