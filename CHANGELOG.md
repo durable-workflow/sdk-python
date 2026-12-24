@@ -41,6 +41,10 @@ refused the task or shortened the name, and the task came back again and again w
 `ValueError` that names the option: `activity_type must not begin or end with a space: 'charge '`. The
 workflow can't catch it.
 
+**Correct such names before you update,** also in workflows that finish today. A run went through with
+`patched("fix ")`, `get_version("fix ", 1, 2)` or a condition with the key `ready ` that already held, if it
+ended or continued as new before its next step. It fails now.
+
 A step that is already in the history is never refused. If a run stands still because the Server recorded
 `charge` and the code says `charge `, correct the name in the code, and the run goes on.
 
