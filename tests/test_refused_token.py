@@ -143,6 +143,27 @@ async def test_the_worker_goes_on_after_a_short_refusal(runtime: Runtime) -> Non
         await running
 
 
+async def test_a_worker_that_waits_to_poll_again_stops_at_once(runtime: Runtime) -> None:
+    async with runtime.client() as client:
+        worker = make_worker(client, 300)
+        waiting = asyncio.Event()
+
+        async def wait(_: float) -> None:
+            waiting.set()
+            await asyncio.sleep(60)
+
+        worker._retry_sleep = wait
+        running = asyncio.ensure_future(worker.run())
+        await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
+        assert worker._activity_delivery_negotiated()
+        runtime.refuse["/worker/activity-tasks/poll"] = 401
+        await asyncio.wait_for(waiting.wait(), 5)
+        began = time.monotonic()
+        await worker.stop()
+        await running
+    assert time.monotonic() - began < 1.5
+
+
 async def test_no_timeout_stops_at_the_first_refusal(runtime: Runtime) -> None:
     async with runtime.client() as client:
         running = asyncio.ensure_future(make_worker(client, 0).run())

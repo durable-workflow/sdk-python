@@ -1770,6 +1770,7 @@ class Worker:
         self._may_poll = asyncio.Event()
         self._may_poll.set()
         self._worker_id_taken = False
+        self._activity_poll_open = False
         self._heartbeat_due = asyncio.Event()
         self._registration_refused = False
         self._said_started = False
@@ -5708,13 +5709,17 @@ class Worker:
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("activity_poll")
-                task = await self.client.poll_activity_task(
-                    worker_id=self.worker_id,
-                    task_queue=self.task_queue,
-                    timeout=self._poll_timeout,
-                    build_id=self.build_id,
-                    release_provisional=self._stop.is_set,
-                )
+                self._activity_poll_open = True
+                try:
+                    task = await self.client.poll_activity_task(
+                        worker_id=self.worker_id,
+                        task_queue=self.task_queue,
+                        timeout=self._poll_timeout,
+                        build_id=self.build_id,
+                        release_provisional=self._stop.is_set,
+                    )
+                finally:
+                    self._activity_poll_open = False
             except asyncio.CancelledError:
                 self._status.request_abandoned("activity_poll")
                 self._act_semaphore.release()
@@ -5777,7 +5782,8 @@ class Worker:
         queue by fenced deregistration or when it expires.
         """
         poller = self._activity_poller
-        if poller is None or poller not in pollers or poller.done() or not self._activity_delivery_negotiated():
+        if (not self._activity_poll_open or poller is None or poller not in pollers or poller.done()
+                or not self._activity_delivery_negotiated()):
             return
         settle = min(_PROVISIONAL_POLL_SETTLE_SECONDS, self._remaining_shutdown_time(deadline))
         if settle > 0:
