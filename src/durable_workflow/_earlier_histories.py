@@ -31,6 +31,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from functools import cached_property
 from typing import Any
 
 from ._applied_messages import Message
@@ -212,6 +213,8 @@ class EarlierHistory:
 
             The workflow need not have read it.
             """
+            if not cursors:
+                return False
             if _message_number(_payload(message)) <= of_the_run:
                 return True
             stream, position = in_stream(message)
@@ -228,7 +231,7 @@ class EarlierHistory:
             receipt = receipts[signal_id]
             if "value" in _payload(self.events[message.index]) or (
                 handed_over(message.event) if message.name == MESSAGE_STREAM_SIGNAL
-                else self._was_seen(receipt, message.index)
+                else self._was_seen(receipt)
             ):
                 message.index = receipt
                 self._messages.add(id(message))
@@ -277,10 +280,23 @@ class EarlierHistory:
         return max((max(end, index) for places, lost, end in self._held_back
                     if index in places or sequence == lost), default=index)
 
-    def _was_seen(self, receipt: int, application: int) -> bool:
+    def _was_seen(self, receipt: int) -> bool:
         """Whether a 2.63 worker had already run the handler of a signal that the Server applied after the upgrade."""
-        return any(self._before_the_upgrade(index) and self._leased_at(index) is not None
-                   and self._in_history_of(receipt, index) for index in range(receipt + 1, application))
+        latest = self._latest_leases[receipt] if self._before_the_upgrade(receipt) else None
+        event = self.events[receipt]
+        at = self._time(event.get("timestamp") or event.get("recorded_at"))
+        return latest is not None and (at is None or at <= latest)
+
+    @cached_property
+    def _latest_leases(self) -> list[datetime | None]:
+        """For each row from before the upgrade, the latest lease of the rows behind it."""
+        latest: datetime | None = None
+        leases: list[datetime | None] = []
+        for index in reversed(range(len(self.events) if self._now is None else self._now)):
+            leases.append(latest)
+            leased = self._leased_at(index)
+            latest = leased if latest is None or leased is not None and leased > latest else latest
+        return leases[::-1]
 
     def _leased_at(self, index: int) -> datetime | None:
         task = _payload(self.events[index]).get("task")

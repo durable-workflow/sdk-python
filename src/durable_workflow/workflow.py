@@ -30,7 +30,7 @@ import random
 import re
 import uuid
 import weakref
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -3069,6 +3069,8 @@ class WorkflowContext:
         self._behavior_flag: Callable[[str], bool] = _no_behavior_flag
         self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
         self._message_stream_cursors: dict[str, int] = {}
+        #: The position of each accepted message, by stream and ID.
+        self._message_stream_positions: dict[str, dict[str, int]] = {}
         self._message_stream_waits: dict[str, int] = {}
         #: The streams whose names stand in the run's history.
         self._recorded_message_streams: set[str] = set()
@@ -3306,11 +3308,15 @@ class WorkflowContext:
             return
         if position <= self._message_stream_cursor(stream_name):
             return
+        # A message behind the cursor is still in the queue, which is in the order of the positions.
+        positions = self._message_stream_positions.setdefault(stream_name, {})
         queue = self._message_stream_messages.setdefault(stream_name, [])
-        if any(message.position == position or message.message_id == message_id for message in queue):
+        place = bisect_left(queue, position, key=lambda message: message.position)
+        if (positions.get(message_id, 0) > self._message_stream_cursor(stream_name)
+                or place < len(queue) and queue[place].position == position):
             return
-        queue.append(MessageStreamMessage(stream_name, message_id, position, list(values)))
-        queue.sort(key=lambda message: message.position)
+        positions[message_id] = position
+        queue.insert(place, MessageStreamMessage(stream_name, message_id, position, list(values)))
 
     @property
     def is_cancellation_requested(self) -> bool:
