@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import CancellationScopeCancelled, Client, Worker, activity, workflow
+from durable_workflow import ActivityFailure, CancellationScopeCancelled, Client, Worker, activity, workflow
 from durable_workflow.errors import ActivityFailed
 from durable_workflow.workflow import LocalActivityExecutionAborted, RecordLocalActivity, replay
 from tests.local_groups_workflow import RefundTwo
@@ -209,6 +209,22 @@ async def test_a_cancellation_waits_for_a_group_that_has_begun() -> None:
     with pytest.raises(workflow.LocalActivityCancelled):
         await in_worker(["c"], member, [True])
     assert "c" not in ran
+
+
+@pytest.mark.parametrize(("error", "message"), [
+    (ValueError(), "ValueError was raised without a message."),
+    (ValueError(" \n"), "ValueError was raised without a message."),
+    (ActivityFailure("stock.empty", ""), "stock.empty was raised without a message."),
+    (ValueError("  x  "), "  x  "),
+])
+async def test_the_message_of_a_local_failure_is_the_one_of_any_other_activity(error: Exception, message: str) -> None:
+    @activity.defn(name="tests.member")
+    async def member(name: str) -> str:
+        raise error
+
+    results, commands, _ = await in_worker(["a", "b"], member)
+    assert [str(result) for result in results] == [message, message]
+    assert commands[0].outcome["message"] == message
 
 
 async def test_one_failed_member_leaves_the_others_their_result() -> None:

@@ -59,10 +59,15 @@ def test_generated_coefficient_cannot_shrink_the_exponential_schedule():
         ActivityRetryPolicy.exponential(backoff_coefficient=0.5)
 
 
-@pytest.mark.parametrize("attempts", [True, 0, -1, 3.0, "3"])
+@pytest.mark.parametrize("attempts", [True, 0, -1, 3.5, "many"])
 def test_attempt_count_remains_a_positive_total(attempts: Any):
-    with pytest.raises(ValueError, match="max_attempts must be an integer"):
+    with pytest.raises(ValueError, match="^max_attempts must be "):
         ActivityRetryPolicy.exponential(max_attempts=attempts)
+
+
+@pytest.mark.parametrize("attempts", [3, 3.0, "3"])
+def test_attempt_count_can_be_any_whole_number(attempts: Any):
+    assert repr(ActivityRetryPolicy.exponential(max_attempts=attempts).max_attempts) == "3"
 
 
 def test_no_limit_on_attempts_keeps_the_waits():

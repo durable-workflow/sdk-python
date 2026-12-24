@@ -86,7 +86,7 @@ def test_invalid_policy_is_refused_before_suspension(value: Any) -> None:
         ScheduleActivity("work", [], cancellation_policy=value)
 
 
-@pytest.mark.parametrize("timeout", [None, 0, -1, 1.5, "60", True])
+@pytest.mark.parametrize("timeout", [None, 0, -1, 1.5, "soon", True])
 def test_abandon_requires_finite_total_timeout(timeout: Any) -> None:
     with pytest.raises(ValueError, match="schedule_to_close_timeout"):
         ScheduleActivity("work", [], cancellation_policy=CancellationPolicy.ABANDON, schedule_to_close_timeout=timeout)

@@ -92,6 +92,12 @@ def test_value_identity_is_exact(fixture: str, authored: dict[str, Any]) -> None
     ({"Stage": " greeting\n"}, {"Stage": "greeting"}, {"Stage": "string"}),
     ({"Stage": "greeting", "Old": "  "}, {"Old": None, "Stage": "greeting"}, {"Old": "string", "Stage": "keyword"}),
     ({"Stage": "greeting", "Old": ""}, {"Old": None, "Stage": "greeting"}, {"Old": "keyword", "Stage": "keyword"}),
+    # Server 3.76 recorded no type for an attribute that no one had registered.
+    ({"Stage": "greeting", "Old": "  "}, {"Old": None, "Stage": "greeting"}, {"Stage": "keyword"}),
+    ({"Old": ""}, {"Old": None}, []),
+    # From 3.77 on, the Server records what the workflow wrote.
+    ({"Stage": " greeting\n", "Old": ""}, {"Old": "", "Stage": " greeting\n"}, {"Old": "keyword", "Stage": "string"}),
+    ({"Tags": [" a ", ""]}, {"Tags": [" a ", ""]}, {"Tags": "keyword_list"}),
     ({"Tags": [" a ", "b"]}, {"Tags": ["a", "b"]}, {"Tags": "keyword_list"}),
     ({"Tags": []}, {"Tags": []}, {"Tags": "keyword_list"}),
     ({"Count": 3}, {"Count": 3}, {"Count": "int"}),
@@ -101,8 +107,8 @@ def test_value_identity_is_exact(fixture: str, authored: dict[str, Any]) -> None
 def test_server_normalized_history_replays(
     fixture: str, authored: dict[str, Any], stored: dict[str, Any], types: dict[str, str],
 ) -> None:
-    # The Server trims strings and list items, stores a blank string as null,
-    # and types every non-null raw value, including a blank one.
+    # Up to 3.76, the Server trimmed strings and list items and stored a blank
+    # string as null. From 3.77 on, it stores what the workflow wrote.
     commands = replays(authoring(authored), recorded(fixture, stored, types))
     assert [type(command).__name__ for command in commands] == ["ScheduleActivity"]
 

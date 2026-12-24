@@ -452,6 +452,17 @@ class BlankFailureWorkflow:
         raise AssertionError(message)
 
 
+@workflow.defn(name="tests.search.attributes.as.written")
+class SearchAttributesAsWrittenWorkflow:
+    def run(self, ctx: WorkflowContext) -> Any:
+        yield ctx.upsert_search_attributes({
+            "Stage": "  open  ", "Note": "", "Blank": "   ", "Due": " 2026-12-24T10:00:00Z ",
+            "Count": 2.0, "Gone": None,
+        })
+        yield ctx.start_timer(1)
+        return "done"
+
+
 @workflow.defn(name="tests.restarted.worker")
 class RestartedWorkerWorkflow:
     """Its worker was killed during the activity and started again with the same ID."""
@@ -503,6 +514,7 @@ WORKFLOWS = [
     SelectionBusinessClockWorkflow,
     PendingFinally,
     BlankFailureWorkflow,
+    SearchAttributesAsWrittenWorkflow,
     NativeHistoryBudgetLoop,
     ProvisionalActivityArgumentsWorkflow,
     IdentityAcrossReplay,

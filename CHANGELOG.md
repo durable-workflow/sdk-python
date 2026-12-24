@@ -104,6 +104,18 @@ These public names are gone:
 - The error for a step that a group or the worker doesn't support names only the kind of step, no
   longer its arguments.
 
+- **An error without a message says so.** `raise ValueError()` in an activity, a workflow or an update
+  handler is reported as `ValueError was raised without a message.`, and no longer as `ValueError`.
+  The error of a local activity keeps the spaces at the ends of its message.
+- **A search attribute keeps its spaces.** Server 3.77.1 records `"  x  "` as it is written, and no
+  longer as `x`, so a search for `x` may not find the run any more. An empty text is a value now. To
+  remove an attribute, set it to `None`. The SDK still leaves the spaces out around a date, and
+  around a text that would be too long with them.
+- **A time limit, a wait or a number of attempts that isn't a whole number is refused at once,** in the
+  workflow and in the client: `start_to_close_timeout must be a whole number, not 1.5`. A retry policy
+  checks its numbers where you create it. Before, the workflow's task was repeated without an end.
+  `60.0` and `"60"` go out as `60`. Server 3.77.1 no longer takes them as they are.
+
 - **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.1. Before, a
   run that still needed the session stood still. `WorkerSession.close()` and
   `Client.close_worker_session()` end a session for good. Their default reason is now
@@ -120,6 +132,8 @@ These public names are gone:
 
 ### Fixed
 
+- **A run that had set a search attribute to an empty text stood still** at its next task, with
+  `search_attribute_type_mismatch`. It goes on now, also if it began under 2.63.
 - **A local activity could run twice when the Server was away for a few seconds.** The worker gave up
   its workflow task if a renewal of the lease failed for longer than its short retry, or if the
   completion failed after the time that the lease had at first. It now repeats every request about a

@@ -45,6 +45,7 @@ from . import (
     _behavior_flags,
     _decided_selection,
     _earlier_histories,
+    _search_attributes,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -85,6 +86,7 @@ from ._payload_protection import (
     PayloadProtection,
 )
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
+from ._whole_numbers import whole, whole_policy
 from ._workflow_task_history import read_observation_history
 from ._workflow_turn_replay import WorkflowTurnReplay, validated_patch_ids
 from .cancellation import (
@@ -508,6 +510,26 @@ class ActivityRetryPolicy:
     non_retryable_error_types: list[str] = field(default_factory=list)
     backoff_seconds: list[int] | None = None
 
+    def __post_init__(self) -> None:
+        self._check()
+
+    def _check(self) -> None:
+        """Refuse a number that no attempt can use, where the policy is written and not when it is sent."""
+        self.max_attempts = whole("max_attempts", self.max_attempts)
+        for name, minimum in (
+            ("initial_interval_seconds", 0), ("backoff_coefficient", 1), ("maximum_interval_seconds", 0),
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int | float):
+                setattr(self, name, whole(name, value, minimum))
+            elif value < minimum:
+                raise ValueError(f"{name} must be >= {minimum}")
+        for wait in self.backoff_seconds or ():
+            try:
+                int(wait)
+            except (TypeError, ValueError, OverflowError):
+                whole("backoff_seconds", wait, 0)
+
     @classmethod
     def exponential(
         cls,
@@ -524,8 +546,7 @@ class ActivityRetryPolicy:
         and must be finite and non-negative. Fractional intervals are rounded up
         to whole seconds.
         """
-        if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
-            raise ValueError("max_attempts must be an integer >= 1, or None for no limit")
+        max_attempts = whole("max_attempts", max_attempts)
         for name, value, minimum in (
             ("initial_interval_seconds", initial_interval_seconds, 0),
             ("backoff_coefficient", backoff_coefficient, 1),
@@ -550,15 +571,7 @@ class ActivityRetryPolicy:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the server command shape for this activity retry policy."""
-        if self.max_attempts is not None and self.max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1, or None for no limit")
-        if self.initial_interval_seconds < 0:
-            raise ValueError("initial_interval_seconds must be >= 0")
-        if self.backoff_coefficient < 1:
-            raise ValueError("backoff_coefficient must be >= 1")
-        if self.maximum_interval_seconds is not None and self.maximum_interval_seconds < 0:
-            raise ValueError("maximum_interval_seconds must be >= 0")
-
+        self._check()
         return {
             "max_attempts": self.max_attempts,
             "backoff_seconds": self._backoff_seconds(),
@@ -774,11 +787,9 @@ class ChildWorkflowRetryPolicy(ActivityRetryPolicy):
 ChildWorkflowRetryPolicyInput = ChildWorkflowRetryPolicy | ActivityRetryPolicy | Mapping[str, Any]
 
 
-def _validate_positive_timeout(name: str, value: int | None) -> None:
-    if value is None:
-        return
-    if value < 1:
-        raise ValueError(f"{name} must be >= 1 second")
+_ACTIVITY_TIMEOUTS = (
+    "start_to_close_timeout", "schedule_to_start_timeout", "schedule_to_close_timeout", "heartbeat_timeout",
+)
 
 
 @dataclass
@@ -823,6 +834,9 @@ class ScheduleActivity:
         self.arguments = to_payload_values(list(self.arguments))
         if self.result_type is not None:
             validate_annotation(self.result_type, "result_type")
+        for name in _ACTIVITY_TIMEOUTS:
+            setattr(self, name, whole(name, getattr(self, name)))
+        self.retry_policy = whole_policy(self.retry_policy)
         self._validate_cancellation_policy()
 
     def _validate_cancellation_policy(self) -> None:
@@ -888,15 +902,6 @@ class ScheduleActivity:
         return command
 
     def _validate_timeouts(self) -> None:
-        timeouts = {
-            "start_to_close_timeout": self.start_to_close_timeout,
-            "schedule_to_start_timeout": self.schedule_to_start_timeout,
-            "schedule_to_close_timeout": self.schedule_to_close_timeout,
-            "heartbeat_timeout": self.heartbeat_timeout,
-        }
-        for name, value in timeouts.items():
-            _validate_positive_timeout(name, value)
-
         if (
             self.heartbeat_timeout is not None
             and self.start_to_close_timeout is not None
@@ -1583,6 +1588,9 @@ class StartChildWorkflow:
         _validate_child_workflow_id(self.workflow_id)
         if isinstance(self.retry_policy, ActivityRetryPolicy) and self.retry_policy.max_attempts is None:
             raise ValueError("the retry policy of a child workflow needs a number for max_attempts")
+        self.execution_timeout_seconds = whole("execution_timeout_seconds", self.execution_timeout_seconds)
+        self.run_timeout_seconds = whole("run_timeout_seconds", self.run_timeout_seconds)
+        self.retry_policy = whole_policy(self.retry_policy)
         self._validate_timeout_cleanup()
 
     def _validate_timeout_cleanup(self) -> None:
@@ -1648,9 +1656,6 @@ class StartChildWorkflow:
         return cmd
 
     def _validate_timeouts(self) -> None:
-        _validate_positive_timeout("execution_timeout_seconds", self.execution_timeout_seconds)
-        _validate_positive_timeout("run_timeout_seconds", self.run_timeout_seconds)
-
         if (
             self.execution_timeout_seconds is not None
             and self.run_timeout_seconds is not None
@@ -2006,7 +2011,6 @@ def _memo_replay_identity(value: Mapping[str, Any]) -> str:
 # SearchAttributesUpserted. Replay compares the canonical forms exactly and
 # refuses anything outside this portable value domain.
 _SEARCH_ATTRIBUTE_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-_SEARCH_ATTRIBUTE_TRIM = " \t\n\r\0\x0b"
 _SEARCH_ATTRIBUTE_MAX_STRING_LENGTH = 2048
 _SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH = 255
 _SEARCH_ATTRIBUTE_TYPES = frozenset({"string", "keyword", "keyword_list", "int", "float", "bool", "datetime"})
@@ -2061,7 +2065,7 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
                 raise ValueError(f"search attribute [{key}] must be a finite number")
             canonical[key] = ("float", value)
         elif isinstance(value, str):
-            trimmed = value.strip(_SEARCH_ATTRIBUTE_TRIM)
+            trimmed = value.strip(_search_attributes.TRIMMED)
             if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_STRING_LENGTH:
                 raise ValueError(f"search attribute [{key}] exceeds {_SEARCH_ATTRIBUTE_MAX_STRING_LENGTH} characters")
             canonical[key] = ("string", trimmed) if trimmed else ("null", None)
@@ -2071,7 +2075,7 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
             for item in value:
                 if not isinstance(item, str):
                     raise ValueError(f"search attribute [{key}] list values must contain only strings")
-                trimmed = item.strip(_SEARCH_ATTRIBUTE_TRIM)
+                trimmed = item.strip(_search_attributes.TRIMMED)
                 if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH:
                     raise ValueError(
                         f"search attribute [{key}] list values exceed {_SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH} characters"
@@ -2107,15 +2111,21 @@ def _search_attribute_type_choices(value: Any) -> frozenset[str]:
     return frozenset({"keyword_list"})
 
 
-def _search_attribute_types_mismatch(recorded: Any, authored: Mapping[str, Any]) -> str | None:
+def _search_attribute_types_mismatch(
+    recorded: Any, values: Mapping[str, Any], authored: Mapping[str, Any],
+) -> str | None:
+    """``recorded`` are the types and ``values`` the values in the event, which equal the authored ones."""
     if isinstance(recorded, list) and not recorded:
         recorded = {}  # PHP serializes an empty map as a JSON list.
     if not isinstance(recorded, Mapping):
         return "recorded attribute_types is not an object"
-    # A null value has no type. Both Servers type every other raw value,
-    # including a blank string that is stored as null.
+    # A null value has no type. A Server before 3.77 recorded a blank text as
+    # null, with a type or without one.
     typed = {key for key, value in authored.items() if value is not None}
-    if not all(isinstance(key, str) for key in recorded) or set(recorded) != typed:
+    untyped = typed - set(recorded)
+    if not all(isinstance(key, str) for key in recorded) or not set(recorded) <= typed or any(
+        values[key] is not None for key in untyped
+    ):
         return "recorded attribute_types names different keys from the current update"
     for key in sorted(recorded):
         kind = recorded[key]
@@ -3471,7 +3481,7 @@ class WorkflowContext:
     @_unyielded.step
     def start_timer(self, seconds: int) -> StartTimer:
         """Yield a durable timer that resolves after ``seconds`` seconds."""
-        return StartTimer(delay_seconds=seconds)
+        return StartTimer(delay_seconds=whole("seconds", seconds, 0))
 
     @_unyielded.step
     def sleep(self, seconds: float) -> StartTimer:
@@ -3697,8 +3707,7 @@ class WorkflowContext:
     ) -> RecordSideEffect:
         if not stream_name:
             raise ValueError("stream_name must not be empty")
-        if retention_seconds is not None and retention_seconds < 1:
-            raise ValueError("retention_seconds must be at least 1")
+        retention_seconds = whole("retention_seconds", retention_seconds)
         command_ordinal = self._workflow_stream_command_counter
         self._workflow_stream_command_counter += 1
         directive: dict[str, Any] = {
@@ -3842,7 +3851,7 @@ class WorkflowContext:
             payload_codec=payload_codec,
             mode=mode,
             wait_for=wait_for,
-            wait_timeout_seconds=wait_timeout_seconds,
+            wait_timeout_seconds=whole("wait_timeout_seconds", wait_timeout_seconds, 0),
             caller_namespace=caller_namespace,
             target_namespace=target_namespace,
             service_sdk_language=service_sdk_language,
@@ -3952,7 +3961,12 @@ class WorkflowContext:
 
     @_unyielded.step
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
-        return UpsertSearchAttributes(attributes=_as_it_is_now(dict(attributes)))
+        """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
+
+        The Server records a text as written. Only a date, and a text that is
+        too long with the space around it, is sent without that space.
+        """
+        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
@@ -6100,7 +6114,9 @@ def _recorded_detail_mismatch(
         # Events recorded before attribute_types existed keep value-only
         # compatibility, as in Core's SearchAttributeReplayIdentity.
         if "search_attribute_types" in step.details:
-            problem = _search_attribute_types_mismatch(step.details["search_attribute_types"], command.attributes)
+            problem = _search_attribute_types_mismatch(
+                step.details["search_attribute_types"], step.details["search_attributes"], command.attributes,
+            )
             if problem is not None:
                 return f"search_attribute_type_mismatch: {problem}."
     return None

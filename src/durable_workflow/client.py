@@ -44,7 +44,14 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 
-from . import _activity_delivery, _avro_json_transport, _continue_as_new, _timeout_cleanup, serializer
+from . import (
+    _activity_delivery,
+    _avro_json_transport,
+    _continue_as_new,
+    _search_attributes,
+    _timeout_cleanup,
+    serializer,
+)
 from . import version_usage as _version_usage
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
@@ -85,6 +92,7 @@ from ._request_path import path_segment as _path_segment
 from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, response_body_limit
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
 from ._waiting import LONGEST_OUTAGE_SECONDS, WaitingReads, WaitingRun, result_poll_delays
+from ._whole_numbers import whole, whole_policy
 from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
 from .env_config import client_options_from_env
 from .errors import (
@@ -1528,9 +1536,9 @@ class ScheduleAction:
         if self.input is not None:
             d["input"] = input_encoder(self.input) if input_encoder else serializer.envelope(self.input)
         if self.execution_timeout_seconds is not None:
-            d["execution_timeout_seconds"] = self.execution_timeout_seconds
+            d["execution_timeout_seconds"] = whole("execution_timeout_seconds", self.execution_timeout_seconds)
         if self.run_timeout_seconds is not None:
-            d["run_timeout_seconds"] = self.run_timeout_seconds
+            d["run_timeout_seconds"] = whole("run_timeout_seconds", self.run_timeout_seconds)
         return d
 
 
@@ -4756,9 +4764,9 @@ class Client:
             ),
         }
         if execution_timeout_seconds is not None:
-            body["execution_timeout_seconds"] = execution_timeout_seconds
+            body["execution_timeout_seconds"] = whole("execution_timeout_seconds", execution_timeout_seconds)
         if run_timeout_seconds is not None:
-            body["run_timeout_seconds"] = run_timeout_seconds
+            body["run_timeout_seconds"] = whole("run_timeout_seconds", run_timeout_seconds)
         if duplicate_policy is not None:
             body["duplicate_policy"] = duplicate_policy
         if memo is not None:
@@ -4770,7 +4778,7 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if priority is not None:
             body["priority"] = priority
         if fairness_key is not None:
@@ -5478,15 +5486,13 @@ class Client:
                 task_queue=task_queue,
             )
         if retry_policy is not None:
-            body["retry_policy"] = retry_policy
-        if start_to_close_timeout_seconds is not None:
-            body["start_to_close_timeout_seconds"] = start_to_close_timeout_seconds
-        if schedule_to_start_timeout_seconds is not None:
-            body["schedule_to_start_timeout_seconds"] = schedule_to_start_timeout_seconds
-        if schedule_to_close_timeout_seconds is not None:
-            body["schedule_to_close_timeout_seconds"] = schedule_to_close_timeout_seconds
-        if heartbeat_timeout_seconds is not None:
-            body["heartbeat_timeout_seconds"] = heartbeat_timeout_seconds
+            body["retry_policy"] = whole_policy(retry_policy)
+        body.update({name: whole(name, value) for name, value in {
+            "start_to_close_timeout_seconds": start_to_close_timeout_seconds,
+            "schedule_to_start_timeout_seconds": schedule_to_start_timeout_seconds,
+            "schedule_to_close_timeout_seconds": schedule_to_close_timeout_seconds,
+            "heartbeat_timeout_seconds": heartbeat_timeout_seconds,
+        }.items() if value is not None})
         if duplicate_policy is not None:
             body["duplicate_policy"] = duplicate_policy
 
@@ -6068,8 +6074,8 @@ class Client:
                 signal_name=signal_name,
             )
         optional: dict[str, Any] = {
-            "execution_timeout_seconds": execution_timeout_seconds,
-            "run_timeout_seconds": run_timeout_seconds,
+            "execution_timeout_seconds": whole("execution_timeout_seconds", execution_timeout_seconds),
+            "run_timeout_seconds": whole("run_timeout_seconds", run_timeout_seconds),
             "duplicate_policy": duplicate_policy,
             "closed_run_policy": closed_run_policy,
             "memo": memo,
@@ -6087,7 +6093,7 @@ class Client:
                 workflow_id=workflow_id,
                 task_queue=task_queue,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         return body
 
     async def prepare_signal_with_start(
@@ -6755,7 +6761,7 @@ class Client:
                 kind="schedule_search_attributes",
                 schedule_id=schedule_id,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if paused:
             body["paused"] = True
         if note is not None:
@@ -6893,7 +6899,7 @@ class Client:
                 kind="schedule_search_attributes",
                 schedule_id=schedule_id,
             )
-            body["search_attributes"] = search_attributes
+            body["search_attributes"] = _search_attributes.as_sent(search_attributes)
         if note is not None:
             body["note"] = note
         await self._request(

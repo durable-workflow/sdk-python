@@ -3446,8 +3446,7 @@ class Worker:
                 classification = classify_activity_failure(exc)
                 exception_type = classification.failure_type
                 callback_non_retryable = classification.non_retryable
-                message = (protected_decoder_text(classification.source)
-                           or str(classification.source).strip() or f"local activity failed with {exception_type}")
+                message = exception_message(classification.source)
                 try:
                     if len(exception_type.encode("utf-8")) > 255:
                         raise ValueError("local activity failure type exceeds the wire limit")

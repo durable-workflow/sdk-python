@@ -24,6 +24,22 @@ async def application_failure(kind: str, message: str) -> None:
     raise AssertionError(message)
 
 
+async def failure_of_a_kind(message: str) -> None:
+    raise ActivityFailure("ledger.period_closed", message, non_retryable=True, details={"period": " 12 "})
+
+
+@pytest.mark.parametrize("message", ["", " \t\n"])
+async def test_a_portable_failure_without_a_message_names_its_own_type(message: str) -> None:
+    client = AsyncMock(spec=Client)
+    worker = Worker(client, task_queue="queue", worker_id="owner")
+    worker.activities["remote"] = failure_of_a_kind
+    assert await worker._run_activity_task(task(message)) == "failed_non_retryable"
+    report = client.fail_activity_task.await_args.kwargs
+    assert report["message"] == "ledger.period_closed was raised without a message."
+    assert (report["failure_type"], report["non_retryable"]) == ("ledger.period_closed", True)
+    assert report["details"] == {"period": " 12 "}
+
+
 async def portable_failure(non_retryable: bool) -> None:
     raise ActivityFailure("ledger.period_closed", "the period is closed", non_retryable=non_retryable)
 
@@ -71,7 +87,7 @@ async def test_callback_failure_reports_a_nonempty_message_with_original_authori
         assert outcome == ("failed_non_retryable" if kind == "NonRetryableError" else "failed")
         client.fail_activity_task.assert_awaited_once()
         report = client.fail_activity_task.await_args.kwargs
-        assert report["message"] == (message if message.strip() else kind)
+        assert report["message"] == (message if message.strip() else f"{kind} was raised without a message.")
         assert report["failure_type"] == kind
         assert report["failure_class"].endswith("." + kind)
         assert report.get("non_retryable", False) is (kind == "NonRetryableError")
@@ -91,7 +107,7 @@ async def test_invocable_failure_keeps_a_valid_typed_envelope(message: str, kind
         activity_input(kind, message), {"billing.charge-card": application_failure},
     )
     failure: Any = parse_external_task_result(output).failure
-    assert failure.message == (message if message.strip() else kind)
+    assert failure.message == (message if message.strip() else f"{kind} was raised without a message.")
     assert failure.type == kind
     assert "application_failure" in failure.stack_trace
 
@@ -99,7 +115,7 @@ async def test_invocable_failure_keeps_a_valid_typed_envelope(message: str, kind
 @pytest.mark.parametrize("message", ["", " \t\n", "  original failure  "])
 def test_workflow_and_update_failures_have_useful_messages(message: str) -> None:
     error = AssertionError(message)
-    expected = message if message.strip() else "AssertionError"
+    expected = message if message.strip() else "AssertionError was raised without a message."
     failed = _fail_workflow_from_exception(error)
     assert failed.message == expected
     assert failed.exception_type == "AssertionError"

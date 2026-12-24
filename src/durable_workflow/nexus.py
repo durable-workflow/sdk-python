@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import serializer
+from ._search_attributes import as_sent
 from .errors import NexusOperationFailed
 
 NEXUS_CALLER_SDK_LANGUAGE = "sdk-python"
@@ -107,7 +108,7 @@ def nexus_request_payload(
         "business_key": business_key,
         "labels": dict(labels) if labels is not None else None,
         "memo": dict(memo) if memo is not None else None,
-        "search_attributes": dict(search_attributes) if search_attributes is not None else None,
+        "search_attributes": as_sent(search_attributes) if search_attributes is not None else None,
         "duplicate_start_policy": duplicate_start_policy,
     })
 
