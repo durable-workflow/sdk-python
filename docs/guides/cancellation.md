@@ -98,12 +98,16 @@ def ship_or_release(ctx, body, order_id):
 
 If the whole run is cancelled, the scope gets that first, and then the next step outside it
 does. Without the shield, that step is the first one of the cleanup, and it never starts.
-`ctx.saga()` has a shield of its own.
 
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
-  `CancellationScopeCancelled`.
-- After that, no new step starts in the scope, except in a shield. A condition that is
+  `CancellationScopeCancelled`, also in a shield that is open then.
+- If the whole run is cancelled while a shield in the scope is open, the steps in the shield
+  finish first. The next step after the shield raises the error.
+- After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.
+- `ctx.saga()` has a shield of its own. If the run is cancelled while the saga undoes steps, it
+  undoes the rest too. If the workflow cancels the scope around it, the saga stops there with
+  `SagaCompensationFailed`.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
   with `shield_parent=True`.
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.

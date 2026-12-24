@@ -3380,12 +3380,13 @@ class WorkflowContext:
     def cancellation_shield(self) -> Generator[None, None, None]:
         """Hold back the run's cancellation while its body runs, for cleanup work.
 
-        The cancellation arrives at the first call after the shield. A scope
-        opened inside the shield isn't reached by it either, but takes its own
-        cancellation at once. The cancellation of a scope *around* the shield
-        still arrives inside it. A step that starts in a shield after that
-        belongs to the nearest scope that isn't cancelled, or to the run. Timers
-        and prepared local activities stay in the cancelled scope as its cleanup.
+        The cancellation arrives at the first call after the shield, also if
+        the shield is inside a scope. A scope opened inside the shield isn't
+        reached by it either. A cancellation that the workflow itself asks for,
+        of a scope inside or *around* the shield, arrives at once. A step that
+        starts in a shield after that belongs to the nearest scope that isn't
+        cancelled, or to the run. Timers and prepared local activities stay in
+        the cancelled scope as its cleanup.
 
         The Server still enforces the original cleanup deadline, task lease
         and termination fence. This scope does not extend any of them.
@@ -7038,8 +7039,8 @@ def _replay_state(
         return started
 
     def _same_call(delivered: CancellationDelivery, boundary: CancellationDelivery) -> bool:
-        return (delivered.sequence, delivered.call_kind, delivered.sequence_span) == (
-            boundary.sequence, boundary.call_kind, boundary.sequence_span)
+        return (delivered.sequence, delivered.call_kind, delivered.sequence_span, delivered.operation_sequence) == (
+            boundary.sequence, boundary.call_kind, boundary.sequence_span, boundary.operation_sequence)
 
     def _cancellation_due(boundary: CancellationDelivery | None) -> bool:
         """Whether a cancellation is delivered at this call. It goes before a decided selection."""
@@ -8943,6 +8944,13 @@ def _replay_state(
             _scope_call_membership(cmd), scope_history,
         )
         if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
+            preparation = committed_scopes.preparations.get(request.context.scope_id)
+            if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+                    and any(entry.scope_id == "root" for entry in request.context.lineage)
+                    and (preparation is None or not _same_call(preparation.boundary, boundary))):
+                # The run's cancellation waits until the shield ends. One that the workflow asked for
+                # doesn't: its cleanup time is short, and the run would stay open (server#2054).
+                return False
             # A selection resolves with its first winner; its losers
             # stay open in the scope and are fenced at a later call.
             settled = any if isinstance(cmd, SelectGroup) else all
@@ -8985,7 +8993,6 @@ def _replay_state(
                     request.context.request_id, boundary.sequence, boundary.call_kind,
                     boundary.sequence_span, boundary.operation_sequence, boundary.operation_sequence_span,
                 )
-                preparation = committed_scopes.preparations.get(request.context.scope_id)
                 if preparation is not None and preparation.boundary != scope_boundary:
                     raise NonDeterministicReplayError(
                         boundary.sequence, "original scope preparation",
@@ -9361,7 +9368,22 @@ def _replay_state(
                     waiting_alone = _decided_conditions(cmd, decided)
                     advanced_cmd = waiting_alone.waits[0]
                     continue
-            already_held = isinstance(cmd, WaitCondition) and boundary is None
+            # These leave no step: a condition that is held, the cancellation of a member, an empty list.
+            already_held = boundary is None and isinstance(cmd, WaitCondition | CancelDurableOperation | list)
+            if isinstance(cmd, DurableOperationHandle) and boundary is not None:
+                # Awaiting a member that has ended leaves no step: the next call has the same
+                # sequence, and a cancellation recorded there can be that call's.
+                scoped_here = committed_scopes.deliveries.get(boundary.sequence)
+                already_held = any(
+                    delivery is not None and delivery.sequence == boundary.sequence
+                    and not _same_call(delivery, boundary)
+                    for delivery in (scoped_here.boundary if scoped_here else None, cancellation.delivery)
+                ) and (
+                    all(member in selection_resolutions
+                        for member in range(cmd.base_sequence, cmd.base_sequence + cmd.size))
+                    or _selection_cancellation_for_handle(cmd) is not None
+                    or _abandoned_activity_cancellation_for_handle(cmd) is not None
+                )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
                 and (isinstance(cmd, _OpenCancellationScope) or ctx._cancellation_scope_id != "root"

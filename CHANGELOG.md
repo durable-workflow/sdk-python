@@ -164,9 +164,22 @@ These public names are gone:
   `await client.get_workflow_handle(workflow_id).repair()`.
 - `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
   because the wait has ended.
-- A run stood still when it was cancelled, or its scope was, after a race in `ctx.select` that a
-  condition had won at once. The worker looked for the cancellation at the race that the workflow
-  had already left. It now arrives at the step after it, also in runs that already stood still.
+- A run stood still when a scope was cancelled after a race in it, in `ctx.select`, that a condition
+  had won at once. The worker looked for the cancellation at the race that the workflow had already
+  left. It now arrives at the step after it, also in runs that already stood still.
+- **A cancelled run stopped a refund, or another cleanup, that was running in a scope.** It
+  happened if the run was cancelled while a `ctx.cancellation_shield()`, or a `ctx.saga()` that was
+  undoing steps, was open inside `ctx.cancellation_scope()`. The shield's steps now finish first, as
+  they do outside a scope. If the workflow cancels the scope itself, that still arrives in the
+  shield. A run whose cleanup was stopped before the upgrade goes on from there as it was.
+- **A run stood still, without its cleanup, when it was cancelled at the step right after one of
+  these calls:** reading a handle of `ctx.select()`, as in `yield race.handles["shipment"]`,
+  cancelling a member with `yield race.handles["deadline"].cancel()`, or `yield []`, an empty list of
+  steps. The same happened if its scope was cancelled there. You recognize it by
+  `NonDeterministicReplayError` with `committed cancellation call kind or range changed` or `scoped
+  delivery changes its original call kind or range`, and for the empty list also by `group contains
+  an unqualified member`. The cleanup now runs. A run that stood still before the upgrade goes on too,
+  unless its cleanup time is over.
 - A run with payload protection that cancelled one of its scopes stood still. The worker now sends
   the cancellation, without the reason, because nothing encrypts it.
 - When the Server refuses a worker, the worker's log shows the Server's reason in words, for example
