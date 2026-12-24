@@ -7,10 +7,6 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      cooperative_qualification:
-        description: Run the connected cooperative cancellation cases on protocol 1.20
-        type: boolean
-        default: false
       published_activity_acceptance:
         description: Run the reviewed published SDK/Server activity identity tuple
         type: boolean
@@ -168,7 +164,8 @@ jobs:
           path: published-activity-results/
           retention-days: 7
   worker-lifecycle:
-    name: Worker lifecycle (source candidate and published 2.63.0 on Native 3.76.0, provisional matrix)
+    # worker-lifecycle.yml runs the same cells on the package from PyPI after each release.
+    name: Worker lifecycle (wheel built from this commit)
     if: ${{ github.server_url == 'https://github.com' }}
     needs: [action-policy, lint]
     runs-on: ubuntu-latest
@@ -188,31 +185,21 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python
-      - name: Build the source candidate wheel
+      - name: Build the wheel
         run: |
           pip install --only-binary :all: build==1.6.1
           python -m build --wheel --outdir candidate-wheel
-      - name: Pull the pinned Native and harness images
-        run: |
-          docker pull --quiet ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
-          docker pull --quiet docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
-      - name: Run the provisional matrix on the source candidate and validate the receipt
-        run: >-
-          python scripts/conformance/worker_lifecycle/run.py
-          --contract-checkout .lifecycle-contract --out worker-lifecycle-candidate --provisional-matrix
-          --sdk-wheel "$(ls candidate-wheel/durable_workflow-*-py3-none-any.whl)"
-      - name: Run the provisional matrix on the published SDK and validate the receipt
+      - name: Run the provisional matrix on the wheel and validate the receipt
         run: >-
           python scripts/conformance/worker_lifecycle/run.py
           --contract-checkout .lifecycle-contract --out worker-lifecycle-results --provisional-matrix
-      - name: Retain the receipts, validations and worker logs
+          --sdk-wheel "$(ls candidate-wheel/durable_workflow-*-py3-none-any.whl)"
+      - name: Retain the receipt, validation and worker logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
           name: worker-lifecycle-${{ github.sha }}
-          path: |
-            worker-lifecycle-candidate/
-            worker-lifecycle-results/
+          path: worker-lifecycle-results/
           retention-days: 30
   action-policy:
     name: Central action policy preflight
@@ -399,7 +386,6 @@ jobs:
     timeout-minutes: 25
     needs: [lint]
     env:
-      DURABLE_WORKFLOW_COOPERATIVE_QUALIFICATION: ${{ inputs.cooperative_qualification && '1' || '0' }}
       COMPOSE_FILE: docker-compose.test.yml
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
@@ -482,7 +468,7 @@ jobs:
             sdk-python/integration-server-provenance.json
             sdk-python/integration-images.json
           if-no-files-found: warn
-          retention-days: ${{ inputs.cooperative_qualification && 90 || 7 }}
+          retention-days: 7
       - name: Emit integration diagnostics
         if: failure()
         working-directory: sdk-python
@@ -508,6 +494,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
+      # The README starts the image tag "3" and pulls it. That tag can still name the Server before the one that this
+      # SDK is pinned to, so a mirror on this runner answers the pull with the pinned one. quickstart.yml uses the published tag.
+      - name: Offer the pinned Server under the name in the README
+        run: |
+          set -euo pipefail
+          digest=$(sed -nE 's/^SERVER = \("[0-9.]+", "(sha256:[0-9a-f]{64})"\)$/\1/p' scripts/release/cross_release_replay/replay.py)
+          docker run -d --restart always --name mirror -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          docker buildx imagetools create --tag 127.0.0.1:5000/durableworkflow/server:3 "ghcr.io/durable-workflow/server@$digest"
+          test ! -e /etc/docker/daemon.json || sudo cp /etc/docker/daemon.json "$RUNNER_TEMP/daemon.json"
+          test -e "$RUNNER_TEMP/daemon.json" || echo '{}' > "$RUNNER_TEMP/daemon.json"
+          jq '. + {"registry-mirrors": ["http://127.0.0.1:5000"]}' "$RUNNER_TEMP/daemon.json" | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          offered=$(docker buildx imagetools inspect 127.0.0.1:5000/durableworkflow/server:3 --format 'd {{.Manifest.Digest}}')
+          test "$offered" = "d $digest"
+          published=$(docker buildx imagetools inspect ghcr.io/durable-workflow/server:3 --format 'd {{.Manifest.Digest}}')
+          if [ "$published" = "$offered" ]; then echo "Server:3 is $digest here, as published."
+          else echo "Server:3 is $digest here. The published tag is ${published#d }."; fi
       # quickstart.yml follows the same text with the published package.
       - name: Follow the README's first workflow literally, with this commit's SDK
         run: python3 scripts/ci/quickstart.py --checkout

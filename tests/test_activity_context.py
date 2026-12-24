@@ -9,6 +9,7 @@ from durable_workflow.activity import ActivityContext, ActivityInfo, _set_contex
 from durable_workflow.client import Client
 from durable_workflow.errors import ActivityCancelled, NonRetryableError
 from durable_workflow.worker import Worker
+from tests.fake_server import accepts_registration
 
 
 def _make_info(**overrides: object) -> ActivityInfo:
@@ -100,7 +101,7 @@ class TestContextVar:
 @pytest.fixture
 def mock_client() -> AsyncMock:
     client = AsyncMock(spec=Client)
-    client.register_worker = AsyncMock(return_value={"worker_id": "w1", "registered": True})
+    accepts_registration(client)
     client.poll_workflow_task = AsyncMock(return_value=None)
     client.poll_activity_task = AsyncMock(return_value=None)
     client.complete_activity_task = AsyncMock(return_value={"outcome": "completed"})

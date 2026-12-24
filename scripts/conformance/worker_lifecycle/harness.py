@@ -39,24 +39,16 @@ WORKFLOW = "lifecycle.workflow"
 CANCEL_WORKFLOW = "lifecycle.cancel-workflow"
 SINGLE_ATTEMPT_WORKFLOW = "lifecycle.single-attempt-workflow"
 DELIVERY_CAPABILITY = "activity_delivery_release_v1"
-PROTOCOL = "1.20"
-# Each budget is an SDK default of durable-workflow 2.63.0, built from this
-# reviewed source commit. The receipt carries these citations.
-RELEASE_SOURCE = "8983a11600f9ad1a5c3135854bd0a34e66c9bf9b"
+# Each budget is a default of the SDK (tests/test_worker_lifecycle_qualification.py
+# checks them). The receipt names the commit that the wheel was built from.
 SHUTDOWN_TIMEOUT_MS = 30_000  # Worker(shutdown_timeout=30.0)
 BUDGET_MS = {
-    # Worker._execute_cooperative_remote_callable.observe_ownership sleeps 1.0 s
+    # Worker._execute_activity_in_process.observe_ownership sleeps 1.0 s
     "observation_interval_ms": 1_000,
     # Client.activity_task_status bounds each observation at 5.0 s
     "observation_request_timeout_ms": 5_000,
     # SupervisedCallback.stop waits 5.0 s for the stopped callback
     "callback_cleanup_timeout_ms": 5_000,
-}
-BUDGET_SOURCES = {
-    "shutdown_timeout_ms": "src/durable_workflow/worker.py#L1872",
-    "observation_interval_ms": "src/durable_workflow/worker.py#L4811-L4814",
-    "observation_request_timeout_ms": "src/durable_workflow/client.py#L8797-L8800",
-    "callback_cleanup_timeout_ms": "src/durable_workflow/_activity_process.py#L370-L380",
 }
 TERMINAL = {"ActivityCompleted": "completed", "ActivityFailed": "failed", "ActivityCancelled": "cancelled"}
 STEP_TIMEOUT = 45.0
@@ -272,7 +264,7 @@ class WorkerProcess:
     async def start(self, logs: Path, role: str, endpoint: str, token_file: str, queue: str, worker_id: str,
                     mode: str, control: Path) -> None:
         env = {key: value for key, value in os.environ.items() if not key.startswith("DURABLE_WORKFLOW_")}
-        env.update({"DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION": PROTOCOL, "LIFECYCLE_CONTROL": str(control),
+        env.update({"LIFECYCLE_CONTROL": str(control),
                     "PYTHONUNBUFFERED": "1"})
         stderr = (logs / f"{worker_id}.log").open("wb")
         self.process = await asyncio.create_subprocess_exec(
@@ -743,7 +735,8 @@ async def cancellation_latency(life: Lifecycle) -> dict[str, Any]:
     watcher = asyncio.create_task(watch())
     handle = life.client.get_workflow_handle(run["workflow_id"], run_id=run["run_id"])
     try:
-        request = await handle.request_cancellation(cleanup_timeout_seconds=60)
+        cancel = getattr(handle, "request_cancellation", None) or handle.cancel  # the name up to 2.63
+        request = await cancel(cleanup_timeout_seconds=60)
         accepted_at = now()
         request_id = request["cancellation_request"]["request_id"]
         delivered_at, delivery = await until("the driver's canonical cancellation reply", lambda: next((
@@ -921,21 +914,15 @@ async def main() -> int:
     args = parser.parse_args()
     if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", args.endpoint):
         raise SystemExit("the runtime must be reached on loopback")
-    os.environ["DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION"] = PROTOCOL
     identity = json.loads(Path(args.identity).read_text())
     installed = metadata.version("durable-workflow")
-    if installed != identity["sdk"]["version"] or not metadata.distribution("durable-workflow").files:
+    if installed != identity["sdk"]["version"].partition("+")[0] or not metadata.distribution("durable-workflow").files:
         raise SystemExit(f"installed durable-workflow {installed} is not the artifact under qualification")
     token = Path(args.token_file).read_text()
     receipt: dict[str, Any] = {"schema": SCHEMA, **identity, "cases": {}}
-    candidate = receipt.setdefault("run", {}).get("candidate") is True
-    # A source candidate's budgets are the same defaults, read from its own
-    # revision (tests/test_worker_lifecycle_qualification.py checks them).
     receipt["run"]["budgets"] = {
-        "source": {"repository": "durable-workflow/sdk-python",
-                   "revision": receipt["run"]["source"]["revision"] if candidate else RELEASE_SOURCE},
+        "source": {"repository": "durable-workflow/sdk-python", "revision": identity["run"]["sdk_source"]},
         "values_ms": {"shutdown_timeout_ms": SHUTDOWN_TIMEOUT_MS, **BUDGET_MS},
-        **({} if candidate else {"lines": BUDGET_SOURCES}),
     }
     deadline = now() + 90
     async with httpx.AsyncClient(base_url=args.endpoint, timeout=2) as probe:

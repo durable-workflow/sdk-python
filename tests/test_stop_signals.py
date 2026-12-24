@@ -22,6 +22,7 @@ PROGRAM = textwrap.dedent("""
     from unittest.mock import AsyncMock
     from durable_workflow import Client, Worker, activity, serializer
     from tests.test_worker import compatible_cluster_info
+    from tests.fake_server import accepts_registration
 
     @activity.defn(name="slow")
     {definition}
@@ -30,7 +31,8 @@ PROGRAM = textwrap.dedent("""
         client = AsyncMock(spec=Client)
         client.namespace = "default"
         client.get_cluster_info.return_value = compatible_cluster_info()
-        client.register_worker.{registration}
+        accepts_registration(client)
+        {registration}
         tasks = [{{"task_id": "t1", "activity_attempt_id": "a1", "activity_type": "slow",
                    "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
                    "attempt_number": 1, "lease_owner": "w1"}}]
@@ -55,7 +57,7 @@ ASYNC = "async def slow():\n    print('running', flush=True)\n    await asyncio.
 
 
 def _start(definition: str = SYNC, *, setup: str = "", after: str = "",
-           registration: str = 'return_value = {"registered": True}') -> subprocess.Popen[str]:
+           registration: str = "") -> subprocess.Popen[str]:
     program = PROGRAM.format(definition=definition, setup=setup, after=after, registration=registration)
     return subprocess.Popen(
         [sys.executable, "-c", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -127,7 +129,7 @@ def test_a_program_that_goes_on_still_ends() -> None:
 
 @pytest.mark.parametrize("number", SIGNALS)
 def test_a_worker_that_never_reached_the_server_ends_quietly(number: signal.Signals) -> None:
-    process = _start(registration="side_effect = __import__('httpx').ConnectError('refused')")
+    process = _start(registration="client.register_worker.side_effect = __import__('httpx').ConnectError('refused')")
     _wait_for_error_line(process, "can't register yet")
     process.send_signal(number)
     output, errors = process.communicate(timeout=30)

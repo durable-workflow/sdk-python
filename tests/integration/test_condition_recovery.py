@@ -72,7 +72,6 @@ async def execute_one() -> None:
         print(json.dumps({
             "task_id": task["task_id"], "run_id": task["run_id"],
             "attempt": task["workflow_task_attempt"], "commands": commands,
-            "update_id": task.get("workflow_update_id"),
             "fingerprint": worker.workflow_definition_fingerprints,
             "sdk_version": importlib.metadata.version("durable-workflow"),
             "replay_source_sha256": hashlib.sha256(
@@ -155,15 +154,15 @@ async def test_bad_deployment_then_cold_replacement_resumes_original_run(
         resumed = await cold_worker(server_url, server_token, queue, "correct")
         assert resumed["run_id"] == handle.run_id
         assert resumed["fingerprint"] == initial["fingerprint"]
-        expected_command = "complete_update" if consumer == "update" else "open_condition_wait"
-        assert [command["type"] for command in resumed["commands"]] == [expected_command]
-        if consumer == "update":
-            assert resumed["update_id"] == rejected["update_id"]
-            assert resumed["update_id"] is not None
+        # The wait stays open, so there is nothing to say about it.
+        expected = ["complete_update"] if consumer == "update" else []
+        assert [command["type"] for command in resumed["commands"]] == expected
         assert resumed["attempt"] > rejected["attempt"]
         await handle.signal("approve")
         finished = await cold_worker(server_url, server_token, queue, "correct")
-        assert [command["type"] for command in finished["commands"]] == ["complete_workflow"]
+        assert [command["type"] for command in finished["commands"]] == [
+            "resolve_condition_wait", "complete_workflow",
+        ]
         assert await handle.result(timeout=15) == "approved"
         final_history = history_events(await handle.get_history())
         assert final_history[:len(original_history)] == original_history

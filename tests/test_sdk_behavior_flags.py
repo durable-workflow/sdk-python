@@ -244,28 +244,17 @@ async def test_reader_is_offered_and_acknowledged_with_tracked_turns(mock_client
     await worker._register()
     manifest = mock_client.register_worker.call_args.kwargs["capability_manifest"]
     assert manifest["sdk_behavior_flags_reader"] == READER["sdk_behavior_flags_reader"]
-    assert worker._flag_reader_registered is True
 
 
-@pytest.mark.parametrize(("patch_ids", "advertised"), [(None, {**TURNS, **READER}), ([], TURNS)])
 @pytest.mark.asyncio
-async def test_reader_is_not_offered_without_tracked_turns_or_server_support(
-    mock_client: AsyncMock, patch_ids: list[str] | None, advertised: dict[str, Any],  # noqa: F811
+async def test_reader_is_not_offered_without_tracked_turns(
+    mock_client: AsyncMock,  # noqa: F811
 ) -> None:
-    worker = _worker(mock_client, patch_ids=patch_ids, advertised=advertised)
-    mock_client.register_worker.return_value = _ack(advertised)
+    worker = _worker(mock_client, patch_ids=None, advertised={**TURNS, **READER})
+    mock_client.register_worker.return_value = _ack({**TURNS, **READER})
     await worker._register()
     manifest = mock_client.register_worker.call_args.kwargs.get("capability_manifest") or {}
     assert "sdk_behavior_flags_reader" not in manifest
-    assert worker._flag_reader_registered is False
-
-
-@pytest.mark.asyncio
-async def test_unacknowledged_reader_fails_registration(mock_client: AsyncMock) -> None:  # noqa: F811
-    worker = _worker(mock_client, patch_ids=[], advertised={**TURNS, **READER})
-    mock_client.register_worker.return_value = _ack(TURNS)
-    with pytest.raises(RuntimeError, match="sdk_behavior_flags_reader_registration_mismatch"):
-        await worker._register()
 
 
 # --- release -----------------------------------------------------------------
@@ -301,7 +290,7 @@ async def test_release_posts_the_incompatibility_and_checks_every_receipt_field(
 
 @pytest.mark.asyncio
 async def test_worker_releases_at_the_claims_turn(mock_client: AsyncMock) -> None:  # noqa: F811
-    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver])
+    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver], supported_patch_ids=[])
     document = claim(history(), effective=[FLAG])
 
     async def unexpected_page(token: str) -> None:
@@ -312,10 +301,6 @@ async def test_worker_releases_at_the_claims_turn(mock_client: AsyncMock) -> Non
     mock_client._release_unsupported_sdk_behavior_flag = AsyncMock(return_value=True)
     error = UnsupportedSdkBehaviorFlag(FLAG, 2)
 
-    assert await worker._release_behavior_flag(task, "flag-task", 1, error) is False
-    mock_client._release_unsupported_sdk_behavior_flag.assert_not_awaited()
-
-    worker._flag_reader_registered = True
     worker._registration_token = "a" * 32
     assert await worker._release_behavior_flag(task, "flag-task", 1, error) is True
     assert mock_client._release_unsupported_sdk_behavior_flag.await_args.kwargs == {
@@ -326,7 +311,7 @@ async def test_worker_releases_at_the_claims_turn(mock_client: AsyncMock) -> Non
 
 @pytest.mark.asyncio
 async def test_release_transport_error_leaves_the_claim_to_its_lease(mock_client: AsyncMock) -> None:  # noqa: F811
-    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver])
+    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver], supported_patch_ids=[])
     document = claim(history(), effective=[FLAG])
 
     async def unexpected_page(token: str) -> None:
@@ -334,7 +319,6 @@ async def test_release_transport_error_leaves_the_claim_to_its_lease(mock_client
 
     task = {**document, "run_id": "run-1", "lease_owner": "w-test",
             "_tracked_turn_history": await read_tracked_history(document, unexpected_page)}
-    worker._flag_reader_registered = True
     worker._registration_token = "a" * 32
     mock_client._release_unsupported_sdk_behavior_flag = AsyncMock(side_effect=RuntimeError("connection reset"))
     assert await worker._release_behavior_flag(task, "flag-task", 1, UnsupportedSdkBehaviorFlag(FLAG, 2)) is False
@@ -346,8 +330,8 @@ async def test_release_transport_error_leaves_the_claim_to_its_lease(mock_client
 
 @pytest.mark.asyncio
 async def test_query_is_refused_before_workflow_code(mock_client: AsyncMock) -> None:  # noqa: F811
-    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver])
-    worker._staged_turns_registered = True
+    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver],
+                    supported_patch_ids=[])
     task = {
         "query_task_id": "qt-flag", "query_task_attempt": 1, "workflow_type": "tests.behavior-flags.observer",
         "query_name": "seen", "workflow_arguments": serializer.envelope([], codec="avro"),
@@ -365,8 +349,8 @@ async def test_query_is_refused_before_workflow_code(mock_client: AsyncMock) -> 
 
 @pytest.mark.asyncio
 async def test_update_validation_is_refused_before_the_validator(mock_client: AsyncMock) -> None:  # noqa: F811
-    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver])
-    worker._staged_turns_registered = True
+    worker = Worker(mock_client, task_queue="q1", worker_id="w-test", workflows=[FlagObserver],
+                    supported_patch_ids=[])
     task = {
         "update_validation_task_id": "uv-flag", "update_validation_attempt": 1,
         "workflow_type": "tests.behavior-flags.observer", "update_name": "note", "payload_codec": "avro",

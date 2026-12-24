@@ -33,6 +33,9 @@ from durable_workflow.workflow import (
     WorkflowContext,
     commands_to_server_commands,
 )
+from tests.applied_messages import applied
+from tests.fake_server import query_status
+from tests.query_task_helpers import leased_query_task
 
 
 @workflow.defn(name="external-storage-replay")
@@ -287,7 +290,7 @@ async def test_worker_query_task_replay_fetches_external_history_payload(tmp_pat
             "query_task_attempt": 1,
             "workflow_type": "external-storage-query",
             "query_name": "message",
-            "history_events": [
+            "history_events": applied([
                 {
                     "event_type": "SignalReceived",
                     "payload": {
@@ -295,7 +298,7 @@ async def test_worker_query_task_replay_fetches_external_history_payload(tmp_pat
                         "value": signal_args,
                     },
                 },
-            ],
+            ]),
             "workflow_arguments": serializer.envelope([], codec="avro"),
             "query_arguments": query_args,
             "payload_codec": "avro",
@@ -393,15 +396,13 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
             external_storage=storage,
             external_storage_threshold_bytes=1,
         )
-        from tests.query_task_helpers import leased_query_task
-
-        outcome = await worker._run_query_task(leased_query_task(worker,
+        task = leased_query_task(worker,
             {
                 "query_task_id": "query-external-result",
                 "query_task_attempt": 1,
                 "workflow_type": "external-storage-query",
                 "query_name": "message",
-                "history_events": [
+                "history_events": applied([
                     {
                         "event_type": "SignalReceived",
                         "payload": {
@@ -409,12 +410,14 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
                             "value": serializer.envelope([message], codec="avro"),
                         },
                     },
-                ],
+                ]),
                 "workflow_arguments": serializer.envelope([], codec="avro"),
                 "query_arguments": serializer.envelope(["!"], codec="avro"),
                 "payload_codec": "avro",
             }
-        ))
+        )
+        client.query_task_status = AsyncMock(return_value=query_status(task))  # type: ignore[method-assign]
+        outcome = await worker._run_query_task(task)
     finally:
         await client.aclose()
 
@@ -716,10 +719,10 @@ def test_fetch_external_payload_rejects_mutated_bytes(tmp_path: Path) -> None:
 def test_external_payload_references_reject_json_codec(tmp_path: Path) -> None:
     storage = LocalFilesystemExternalStorage(tmp_path)
 
-    with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+    with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
         store_external_payload(storage, b'{"stale":true}', codec="json")
 
-    with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+    with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
         ExternalPayloadReference.from_dict(
             {
                 "schema": EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,

@@ -93,7 +93,7 @@ def test_policy_enum_types_are_not_interchangeable() -> None:
 
 
 def test_existing_positional_constructor_and_omitted_wire_fields_are_preserved() -> None:
-    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancel", None, 60, 30)
+    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancellation", None, 60, 30)
     assert child.execution_timeout_seconds == 60
     assert child.run_timeout_seconds == 30
     assert child.cancellation_policy is None
@@ -111,27 +111,31 @@ def test_existing_positional_constructor_and_omitted_wire_fields_are_preserved()
 @pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
 @pytest.mark.parametrize("field", ["parent_close_policy", "cancellation_policy"])
 @pytest.mark.parametrize("delivered", [False, True])
-def test_changed_policies_fail_cold_replay_and_cancellation_delivery(mode: str, field: str, delivered: bool) -> None:
+def test_a_changed_policy_leaves_the_recorded_child_open(mode: str, field: str, delivered: bool) -> None:
     policies = options()
     history = scheduled(replay(workflow(mode, policies), [], []).commands)
     if delivered:
         history += [request(), marker(1, "child" if mode == "sequential" else "parallel", sequence_span=len(history))]
-        assert replay(workflow(mode, policies), history, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
-    else:
-        cold = replay(workflow(mode, policies), history, [])
-        assert cold.commands == []
-    policies[field] = "abandon"
-    with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed") as captured:
-        replay(workflow(mode, policies), history, [], run_id="run-1")
-    assert captured.value.workflow_sequence == 1
+    for current in (policies, {**policies, field: "abandon"}, {}):
+        outcome = replay(workflow(mode, current), history, [], run_id="run-1")
+        assert outcome.commands == ([CompleteWorkflow("request-1")] if delivered else [])
 
 
-@pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
-@pytest.mark.parametrize("field", ["parent_close_policy", "cancellation_policy"])
-def test_historical_defaults_cannot_change_to_cooperative_policies(mode: str, field: str) -> None:
-    history = scheduled(replay(workflow(mode, {}), [], []).commands)
-    with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed"):
-        replay(workflow(mode, {field: options()[field]}), history, [])
+def test_a_child_recorded_with_request_cancel_goes_on() -> None:
+    # Up to 2.63, this policy closed the child without cleanup.
+    history = scheduled(replay(workflow("sequential", options()), [], []).commands)
+    history[0]["payload"]["parent_close_policy"] = "request_cancel"
+    history += [
+        {"event_type": "ChildRunStarted", "payload": {
+            "sequence": 1, "child_workflow_type": "child", "parent_close_policy": "request_cancel",
+        }},
+        {"event_type": "ChildRunCompleted", "payload": {"sequence": 1, "result": serializer.envelope("done")}},
+    ]
+    author = workflow("sequential", {**options(), "parent_close_policy": "request_cancellation"})
+    assert replay(author, history[:-1], []).commands == []
+    assert replay(author, history, []).commands == [CompleteWorkflow("done")]
+    with pytest.raises(ValueError, match="parent_close_policy"):
+        StartChildWorkflow("child", parent_close_policy="request_cancel")
 
 
 @pytest.mark.parametrize("event", [
@@ -157,7 +161,7 @@ def test_later_start_and_terminal_events_preserve_the_scheduled_snapshot() -> No
     assert replay(workflow("sequential", options()), history, []).commands == [CompleteWorkflow("done")]
 
 
-def test_selection_handle_keeps_the_loser_policy_after_the_winner_and_during_cancellation() -> None:
+def test_a_changed_policy_of_a_loser_leaves_the_recorded_child_open() -> None:
     def authoring(second_policy: CancellationPolicy) -> type:
         class AwaitSecond:
             def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -187,50 +191,18 @@ def test_selection_handle_keeps_the_loser_policy_after_the_winner_and_during_can
             "resolution_event_id": "child-completed", "resolution_event_type": "ChildRunCompleted",
         }},
     ]
-    assert replay(original, history, [], run_id="run-1").commands == []
-    for delivered in (False, True):
-        current = list(history)
-        if delivered:
-            current += [request(), marker(3, "selection_handle", operation_sequence=2, operation_sequence_span=1)]
-            assert replay(original, current, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
-        with pytest.raises(NonDeterministicReplayError, match="child_workflow_policy_changed") as captured:
-            replay(authoring(CancellationPolicy.TRY_CANCEL), current, [], run_id="run-1")
-        assert captured.value.workflow_sequence == 2
-
-
-@pytest.mark.parametrize("protocol", ["1.19", "1.20"])
-@pytest.mark.parametrize("policies", [
-    {"parent_close_policy": ParentClosePolicy.REQUEST_CANCELLATION},
-    {"cancellation_policy": CancellationPolicy.TRY_CANCEL},
-    {"cancellation_policy": CancellationPolicy.WAIT_CANCELLATION_COMPLETED},
-])
-async def test_worker_without_opt_in_refuses_cooperative_child_commands(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, policies: dict[str, Any],
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", protocol)
-    cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", policies))
-    server = ClaimServer(history=[])
-    worker = Worker(server.client, task_queue="queue", worker_id="cooperative-worker", workflows=[cls])
-    await worker._register()
-    result = await worker._run_workflow_task({
-        **claimed_task(observed=False), "workflow_type": "child-policy-worker", "arguments": serializer.envelope([]),
-    })
-    assert result is None
-    server.client.complete_workflow_task.assert_not_awaited()
-    failure = server.client.fail_workflow_task.await_args.kwargs
-    assert failure["failure_type"] == "RuntimeCapabilityUnsupported"
-    assert "child_cancellation_policy_not_supported" in failure["message"]
-    assert "cooperative-worker" in failure["message"]
-    assert "1.20" in failure["message"]
+    cancelled = [*history, request(), marker(3, "selection_handle", operation_sequence=2, operation_sequence_span=1)]
+    for author in (original, authoring(CancellationPolicy.TRY_CANCEL)):
+        assert replay(author, history, [], run_id="run-1").commands == []
+        assert replay(author, cancelled, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]
 
 
 @pytest.mark.parametrize("parent", [
-    ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCEL, ParentClosePolicy.TERMINATE,
+    ParentClosePolicy.ABANDON, ParentClosePolicy.REQUEST_CANCELLATION, ParentClosePolicy.TERMINATE,
 ])
-async def test_legacy_child_policies_remain_available_without_cooperation(
-    monkeypatch: pytest.MonkeyPatch, parent: ParentClosePolicy,
+async def test_a_worker_sends_the_parent_close_policy(
+    parent: ParentClosePolicy,
 ) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", {
         "parent_close_policy": parent, "cancellation_policy": CancellationPolicy.ABANDON,
     }))
@@ -244,10 +216,10 @@ async def test_legacy_child_policies_remain_available_without_cooperation(
     server.client.fail_workflow_task.assert_not_awaited()
 
 
-async def test_capable_worker_transmits_both_typed_child_policies(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_capable_worker_transmits_both_typed_child_policies() -> None:
     cls = workflow_module.defn(name="child-policy-worker")(workflow("sequential", options()))
     server = ClaimServer(history=[])
-    worker = await server.worker(monkeypatch, workflows=[cls])
+    worker = await server.worker(workflows=[cls])
     result = await worker._run_workflow_task({
         **claimed_task(observed=False), "workflow_type": "child-policy-worker", "arguments": serializer.envelope([]),
     })

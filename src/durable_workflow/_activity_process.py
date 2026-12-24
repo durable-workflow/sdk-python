@@ -1,4 +1,4 @@
-"""Owned callback processes for the unfinished cooperative worker.
+"""Activities in processes of their own.
 
 The supervisor never unpickles or invokes the serialized application callback.
 Single-byte control messages keep owner disconnect observable even if an
@@ -42,7 +42,7 @@ from .activity import ActivityContext, ActivityInfo, _set_context
 from .errors import ActivityCancelled
 from .interceptors import ActivityInterceptorContext, WorkerInterceptor
 
-# A cooperative callback is two spawn-context interpreters (supervisor, then
+# An activity in its own process is two spawn-context interpreters (supervisor, then
 # callback) that import the SDK and the handler before reporting readiness. On
 # a busy host that takes far longer than an idle start, so the default wait is
 # generous; Worker.activity_spawn_timeout or ACTIVITY_SPAWN_TIMEOUT_ENV changes it.
@@ -75,7 +75,7 @@ class CallbackSpawnTimeout(CallbackProcessLost):
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
         super().__init__(
-            f"cooperative activity callback did not report spawn readiness within {timeout:g}s. If your script "
+            f"the process of the activity did not report spawn readiness within {timeout:g}s. If your script "
             'starts without `if __name__ == "__main__":`, add it: each activity process runs the script again. '
             "Otherwise the host may be overloaded: raise Worker.activity_spawn_timeout "
             "(DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT) or lower max_concurrent_activity_tasks"
@@ -120,7 +120,7 @@ class CallbackInvocation:
             return pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as error:
             raise ValueError(
-                f"cooperative activity {self.info.activity_type!r} requires a spawn-compatible "
+                f"activity {self.info.activity_type!r} requires a spawn-compatible "
                 "importable handler, arguments and interceptors"
             ) from error
 

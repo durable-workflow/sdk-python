@@ -531,6 +531,49 @@ class Worker:
 
         self.assertFalse(self._replay_guard_matches())
 
+    def test_only_the_text_of_the_codec_error_is_exempt_in_the_serializer(self) -> None:
+        name = "src/durable_workflow/serializer.py"
+        policy = json.loads((Path(__file__).parents[2] / "regression-corpus-policy.json").read_text())
+        (guard,) = (guard for guard in policy["categories"]["codec"]["guards"] if guard["glob"] == name)
+        before = (
+            'CODECS = ("avro",)\n\n\n'
+            "def _validate_payload_codec(codec):\n    if codec not in CODECS:\n"
+            "        raise _unsupported_payload_codec(codec)\n\n\n"
+            'def _unsupported_payload_codec(codec):\n    return ValueError("old text")\n'
+        )
+        (self.root / name).write_text(before, encoding="utf-8")
+        self._git("add", name)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "serializer")
+        text = before.replace("old text", "new text")
+        for source, related in (
+            (text, False),
+            (text.replace('("avro",)', '("avro", "json")'), True),
+            (text.replace("not in", "in"), True),
+            (text.replace("raise _unsupported_payload_codec(codec)", "return"), True),
+        ):
+            (self.root / name).write_text(source, encoding="utf-8")
+            self.assertEqual(VALIDATOR._guard_matches(self.root, "HEAD", {name}, guard), related, source)
+
+    def test_only_apply_update_is_exempt_beside_the_replay_of_a_workflow(self) -> None:
+        name = "src/durable_workflow/workflow.py"
+        policy = json.loads((Path(__file__).parents[2] / "regression-corpus-policy.json").read_text())
+        (guard,) = (guard for guard in policy["categories"]["replay"]["guards"] if guard["glob"] == name)
+        before = (
+            "def apply_update(history):\n    return history[0]\n\n\n"
+            "def next_step(history):\n    return history[1]\n"
+        )
+        (self.root / name).write_text(before, encoding="utf-8")
+        self._git("add", name)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "workflow")
+        update = before.replace("history[0]", "history[2]")
+        for source, related in (
+            (update, False),
+            (before.replace("history[1]", "history[3]"), True),
+            (update.replace("history[1]", "history[3]"), True),
+        ):
+            (self.root / name).write_text(source, encoding="utf-8")
+            self.assertEqual(VALIDATOR._guard_matches(self.root, "HEAD", {name}, guard), related, source)
+
     def test_docstring_only_edit_inside_replay_symbol_is_neutral(self) -> None:
         source = self.root / "src/durable_workflow/worker.py"
         source.write_text(
@@ -1366,6 +1409,69 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         self.assertEqual(result["counts"]["codec"]["added"], 1)
         self.assertTrue(result["counts"]["codec"]["related_change"])
         self.assertEqual(result["counts"]["codec"]["revision_verified"], 1)
+
+    def _add_replay_cases_to_base(self) -> Path:
+        old = "tests/fixtures/replay_regressions/old.json"
+        self.policy["categories"]["replay"] = {
+            "fixtures": [{"glob": "tests/fixtures/replay_regressions/*.json", "format": "replay-regression-v1"}],
+            "guards": [{"glob": "src/durable_workflow/replay.py"}],
+        }
+        self._write_json("regression-corpus-policy.json", self.policy)
+        self._write_json(old, _replay_fixture("old"))
+        self._write_json("tests/fixtures/replay_regressions/kept.json", _replay_fixture("kept", "golden.other"))
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'old and new'\n")
+        self._git("add", ".")
+        self._git(
+            "-c", "user.name=Regression Corpus Test", "-c", "user.email=regression-corpus@example.invalid",
+            "commit", "--quiet", "--message=replay-baseline",
+        )
+        return self.root / old
+
+    def test_a_case_can_be_retired(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+
+        self.assertEqual(self._validate()["status"], "pass")
+
+    def test_a_changed_replay_needs_a_new_case_also_when_one_is_retired(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
+            self._validate()
+
+        self._write_json("tests/fixtures/replay_regressions/new.json", _replay_fixture("new", "golden.new"))
+        self.assertEqual(self._validate()["status"], "pass")
+
+    def test_a_changed_replay_needs_a_case_when_none_goes(self) -> None:
+        self._add_replay_cases_to_base()
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
+            self._validate()
+
+    def test_a_case_cannot_be_changed(self) -> None:
+        old = self._add_replay_cases_to_base()
+        changed = _replay_fixture("old")
+        changed["expected"]["result"] = "hello Grace"
+        old.write_text(json.dumps(changed), encoding="utf-8")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed"):
+            self._validate()
+
+    def test_a_case_cannot_be_changed_under_another_file_name(self) -> None:
+        self._add_replay_cases_to_base().unlink()
+        changed = _replay_fixture("old")
+        changed["expected"]["result"] = "hello Grace"
+        self._write_json("tests/fixtures/replay_regressions/renamed.json", changed)
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "old was moved or changed"):
+            self._validate()
+
+    def test_a_codec_case_stays(self) -> None:
+        (self.root / "tests/fixtures/codec_regressions/base.json").unlink()
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed or removed"):
+            self._validate()
 
 
 if __name__ == "__main__":

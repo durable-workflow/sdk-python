@@ -97,20 +97,9 @@ scope that `ctx.cancellation_scope_id()` names to
 update's result. See
 [cancel some steps and go on](../guides/cancellation.md#cancel-some-steps-and-go-on).
 
-An exception from a signal handler faults the workflow task instead of failing
-the run. While history has no record of the signal's application
-(`SignalApplied`, a `ConditionWaitSatisfied` naming the signal, or the instance
-message cursor advanced to it), the fault is `SignalHandlerFailed`
-(`reason: signal_handler_failed`), and a worker with a fixed handler resumes
-the run. Once history records the application, it is a
-`NonDeterministicReplayError` with `reason: recorded_command_detail_mismatch`,
-and the Server holds the run for repair. A missing handler faults the task
-only when a `SignalApplied` or a `ConditionWaitSatisfied` names the signal.
-Otherwise the signal is skipped. Starting with Native Server 3.38.1, a
-handled signal leaves a `SignalApplied` event when its task completes
-successfully and the worker declared the handler at registration, including
-when the condition stays false. Histories from older versions can have only a
-cursor advance for these signals on runs started without a signal contract.
+An exception from a signal handler faults the workflow task with
+`SignalHandlerFailed` (`reason: signal_handler_failed`), and a signal without a
+handler faults it too. The run waits for a worker whose handler takes the signal.
 Keep a signal handler registered while runs that used it are open. See
 [signals, updates and queries](../guides/messages.md#when-arguments-dont-fit).
 Update-handler exceptions fail the update, validator exceptions reject it,
@@ -144,22 +133,11 @@ then replay returns `NexusOperationResult` or raises `NexusOperationFailed`
 at the yield point. Use `ctx.start_nexus_operation(...)` to return after
 acceptance. Older recorded Nexus side-effect results still replay.
 
-A Nexus call needs a Server that lists `start_service_operation` in its worker
-`supported_workflow_task_commands`. Native Server releases through 3.56.0 do
-not. Against such a Server, a call with nothing recorded raises
-`ServiceOperationsUnavailable` at the yield, and nothing is sent. Uncaught, it
-fails the run once with that type and the message
-`service_operations_unavailable: the connected runtime did not advertise
-start_service_operation support.` The refusal is not recorded in history, so a
-run that catches it and continues replays differently once the Server runs
-the command.
-
 Use `ctx.signal_external_workflow(workflow_id, signal_name, args)` to signal
 another workflow durably. The yield resumes with an `ExternalSignalResult`
 whose `outcome` is `delivered`, `target_not_found`, `target_closed` or
 `rejected`. Undelivered signals are returned values, not exceptions. The
-signal is recorded once in history and replay never sends it again. It needs
-native Server 3.15.0 or later, which advertises `signal_external_workflow`.
+signal is recorded once in history and replay never sends it again.
 
 Yield a list for deterministic parallel composition. Lists may nest and may
 mix activity, child-workflow, and timer commands; the resolved value has the
@@ -170,6 +148,6 @@ Use `ctx.saga().run(forward)` for sequential reverse-order compensation.
 Register each compensation only after its forward activity completes. The
 helper compensates on failure and raises
 `SagaCompensationFailed` if compensation itself fails.
-Terminal `Client.cancel_workflow` does not resume workflow code to run it.
+A cancelled workflow can run it too. A terminated one can't.
 
 ::: durable_workflow.workflow

@@ -2,13 +2,12 @@
 
 Starts one disposable Native server and one harness container that shares
 only the server's network namespace, so the runtime is reached on loopback
-and no port is published. The harness container installs the exact published
-wheel from the hash-locked ``requirements.txt`` (or, with ``--sdk-wheel``, a
-candidate wheel built from this checkout over the same hash-locked
-dependencies) and runs ``harness.py``. A worker that negotiates provisional
-activity delivery runs the provisional matrix. The receipt is then checked
-with the lifecycle validator from the pinned ``durable-workflow/.github``
-commit. Both containers are removed by exact name.
+and no port is published. The harness container installs a wheel built from
+this checkout (``--sdk-wheel``) or the exact published one (``--sdk-version``)
+over the hash-locked dependencies and runs ``harness.py``. A worker that
+negotiates provisional activity delivery runs the provisional matrix. The
+receipt is then checked with the lifecycle validator from the pinned
+``durable-workflow/.github`` commit. Both containers are removed by exact name.
 """
 
 from __future__ import annotations
@@ -32,15 +31,10 @@ CONTRACT_REPOSITORY = "durable-workflow/.github"
 # 6a0e1b21: .github#668, the shutdown_provisional_expiry cell and --provisional-matrix.
 CONTRACT_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
-# The newest published release. Move it with the replay corpus pin after each
-# release (scripts/release/cross_release_replay/README.md, "After publication");
-# tests/test_worker_lifecycle_qualification.py refuses a release prep that
-# leaves it behind.
-SDK = {"name": "durable-workflow", "version": "2.63.0",
-       "sha256": "33b18cd901254f6e6472260bd52f83d88e3103a0bb41235df613398cd9a61184"}
-NATIVE_INDEX = "4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3"
-RUNTIME = {"name": "ghcr.io/durable-workflow/server", "version": "3.76.0", "sha256": NATIVE_INDEX}
-NATIVE_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{NATIVE_INDEX}"
+RELEASES = ROOT / ".github" / "release-candidates"
+DEPENDENCIES = ROOT / "scripts" / "release" / "cross_release_replay" / "requirements.txt"
+SERVER_VERSION, SERVER_INDEX = "3.77.1", "a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418"
+SERVER_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{SERVER_INDEX}"
 # The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
                 "935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df")
@@ -48,8 +42,8 @@ PYTHON_IMAGE = ("docker.io/library/python@sha256:"
 # defaults to 300 s. The SDK keeps its own defaults; it renews within the lease.
 RUNTIME_CONFIGURATION = {"DB_CONNECTION": "sqlite", "DW_ACTIVITY_TASK_TIMEOUT": "10"}
 COMMAND = "python scripts/conformance/worker_lifecycle/run.py --contract-checkout <.github checkout> --out <dir>"
-CANDIDATE_COMMAND = COMMAND + " --sdk-wheel <wheel built from the source revision>"
 WHEEL = re.compile(r"durable_workflow-([0-9][0-9A-Za-z.+]*)-py3-none-any\.whl")
+PIP = "/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check"
 LIMITS = ["--init", "--cpus", "2", "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "512",
           "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 
@@ -95,24 +89,29 @@ def run(args: argparse.Namespace) -> int:
         case_arguments.extend(("--case", case))
     source = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, capture_output=True,
                             check=False).stdout.strip()
-    sdk, wheel = SDK, None
     if args.sdk_wheel:
         wheel = Path(args.sdk_wheel).resolve()
         match = WHEEL.fullmatch(wheel.name)
         if match is None or not wheel.is_file():
             raise SystemExit("--sdk-wheel must name a durable_workflow-<version>-py3-none-any.whl file")
         if not source:
-            raise SystemExit("a candidate wheel needs the checkout's source revision")
-        sdk = {"name": "durable-workflow", "version": match.group(1),
+            raise SystemExit("a source wheel needs the checkout's source revision")
+        # No release can have this version: PyPI refuses a local version label.
+        sdk = {"name": "durable-workflow", "version": f"{match.group(1)}+source.{source[:12]}",
                "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}
+        artifact = {"test_build": f"built from commit {source}, not the published {match.group(1)}"}
+        option, sdk_source = "--sdk-wheel <wheel built from the source revision>", source
+    else:
+        wheel, (sdk, sdk_source) = None, published(args.sdk_version)
+        artifact, option = {}, f"--sdk-version {sdk['version']}"
+    image, runtime = server()
     identity = {
-        "sdk": sdk, "runtime": RUNTIME,
+        "sdk": sdk, "runtime": runtime,
         "run": {
             "source": {"repository": "durable-workflow/sdk-python", "revision": source or None},
             "contract": {"repository": CONTRACT_REPOSITORY, "revision": CONTRACT_COMMIT, "validator": VALIDATOR},
-            "runtime_image": NATIVE_IMAGE, "runtime_configuration": RUNTIME_CONFIGURATION,
-            "harness_image": PYTHON_IMAGE, "command": CANDIDATE_COMMAND if wheel else COMMAND,
-            **({"candidate": True} if wheel else {}),
+            "runtime_image": image, "runtime_configuration": RUNTIME_CONFIGURATION,
+            "harness_image": PYTHON_IMAGE, "command": f"{COMMAND} {option}", "sdk_source": sdk_source, **artifact,
         },
     }
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
@@ -127,27 +126,22 @@ def run(args: argparse.Namespace) -> int:
                    "--tmpfs", f"/fixture:rw,size=100m,uid={os.getuid()},gid={os.getgid()},mode=0700",
                    "--mount", f"type=bind,src={token},dst=/fixture-token,readonly",
                    *environment, "-e", "DB_DATABASE=/fixture/server.sqlite",
-                   "--entrypoint", "/bin/sh", NATIVE_IMAGE, "-ec",
+                   "--entrypoint", "/bin/sh", image, "-ec",
                    "DW_AUTH_TOKEN=$(cat /fixture-token); export DW_AUTH_TOKEN; "
                    "exec /usr/local/bin/durable-workflow-server")
             if docker("port", native, check=False).stdout.strip():
                 raise RuntimeError("Native must not publish a port")
-            mounts = []
+            requirements = DEPENDENCIES.read_text()
+            mounts, install_wheel = [], ""
             if wheel is None:
-                install = ("/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
-                           "--require-hashes --only-binary :all: --no-deps -r /app/harness/requirements.txt; ")
+                requirements += f"durable-workflow=={sdk['version']} --hash=sha256:{sdk['sha256']}\n"
             else:
-                # The same hash-locked dependencies, without the published SDK
-                # line, then the candidate wheel itself.
-                dependencies = Path(secret, "dependencies.txt")
-                dependencies.write_text(candidate_dependencies((HERE / "requirements.txt").read_text()))
                 mounts = ["--mount", f"type=bind,src={wheel},dst=/app/wheel/{wheel.name},readonly"]
-                install = ("/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
-                           "--require-hashes --only-binary :all: --no-deps -r /app/secret/dependencies.txt; "
-                           "/tmp/sdk/bin/python -m pip install --quiet --no-cache-dir --disable-pip-version-check "
-                           f"--no-deps /app/wheel/{wheel.name}; ")
+                install_wheel = f"{PIP} --no-deps /app/wheel/{wheel.name}; "
+            Path(secret, "requirements.txt").write_text(requirements)
             script = (
-                "set -eu; python -m venv /tmp/sdk; " + install +
+                f"set -eu; python -m venv /tmp/sdk; {PIP} --require-hashes --only-binary :all: --no-deps "
+                f"-r /app/secret/requirements.txt; {install_wheel}"
                 "/tmp/sdk/bin/python -m pip check --disable-pip-version-check; "
                 "exec /tmp/sdk/bin/python -I /app/harness/harness.py --endpoint http://127.0.0.1:8080 "
                 '--token-file /app/secret/token --out /app/out --identity /app/out/identity.json "$@"'
@@ -184,21 +178,27 @@ def run(args: argparse.Namespace) -> int:
     return validation.returncode
 
 
-def candidate_dependencies(requirements: str) -> str:
-    """``requirements.txt`` without its ``durable-workflow`` requirement and hashes."""
-    kept, skipping = [], False
-    for line in requirements.splitlines():
-        if line.startswith("durable-workflow=="):
-            skipping = True
-            continue
-        if skipping and line.startswith("    --hash="):
-            continue
-        skipping = False
-        kept.append(line)
-    text = "\n".join(kept) + "\n"
-    if "durable-workflow" in text.replace("durable-workflow-", ""):
-        raise SystemExit("the dependency lock still names the published SDK")
-    return text
+def published(version: str) -> tuple[dict[str, str], str]:
+    """The approved wheel of a release and the commit it was built from."""
+    approval = RELEASES / f"{version}.json"
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not approval.is_file():
+        raise SystemExit(f"this checkout has no approved release {version}")
+    release = json.loads(approval.read_text())
+    return {"name": "durable-workflow", "version": version,
+            "sha256": release["files"][f"durable_workflow-{version}-py3-none-any.whl"]}, release["source_commit"]
+
+
+def server() -> tuple[str, dict[str, str]]:
+    """The Server image and its entry in the receipt."""
+    # The second image is for a trial with a Server that isn't published.
+    trial = os.environ.get("DW_LIFECYCLE_SERVER_IMAGE")
+    if trial is None:
+        docker("pull", "--quiet", SERVER_IMAGE, timeout=600)
+        image, digest = SERVER_IMAGE, SERVER_INDEX
+    else:
+        image, digest = trial, docker("image", "inspect", "--format", "{{.Id}}", trial).stdout.strip()[7:]
+    docker("pull", "--quiet", PYTHON_IMAGE, timeout=600)
+    return image, {"name": image.partition("@")[0], "version": SERVER_VERSION, "sha256": digest}
 
 
 def main() -> int:
@@ -210,8 +210,9 @@ def main() -> int:
     parser.add_argument("--case", action="append", help="run and validate a focused subset")
     parser.add_argument("--provisional-matrix", action="store_true",
                         help="refuse unless the worker negotiates provisional delivery and runs that matrix")
-    parser.add_argument("--sdk-wheel", help="qualify this candidate wheel, built from the checkout, "
-                                            "instead of the published one")
+    sdk = parser.add_mutually_exclusive_group(required=True)
+    sdk.add_argument("--sdk-wheel", help="qualify this wheel, built from the checkout")
+    sdk.add_argument("--sdk-version", help="qualify this published release")
     return run(parser.parse_args())
 
 

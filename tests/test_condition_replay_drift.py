@@ -7,7 +7,8 @@ import pytest
 from durable_workflow import Worker, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
-from durable_workflow.workflow import WorkflowContext, apply_update, query_state, replay
+from durable_workflow.workflow import WorkflowContext, query_state, replay
+from tests.applied_messages import answer_update
 
 
 @workflow.defn(name="tests.replay.condition-identity")
@@ -29,7 +30,7 @@ def condition_history(field: str) -> list[dict]:
     return [{
         "event_type": "ConditionWaitOpened",
         "payload": {
-            "sequence": 7,
+            "sequence": 1,
             "condition_wait_id": "wait-original",
             "condition_key": "approved",
             field: "old-key" if field == "condition_key" else "sha256:different",
@@ -46,13 +47,13 @@ def test_condition_drift_is_not_a_business_failure(field: str, consumer: str) ->
         if consumer == "query":
             query_state(ConditionIdentityWorkflow, history, [], "state")
         elif consumer == "update":
-            apply_update(ConditionIdentityWorkflow, history, [], "update-original")
+            answer_update(ConditionIdentityWorkflow, history, [], "update-original")
         else:
             replay(ConditionIdentityWorkflow, history, [])
 
     mismatch = captured.value.__cause__ if consumer == "query" else captured.value
     assert isinstance(mismatch, NonDeterministicReplayError)
-    assert mismatch.workflow_sequence == 7
+    assert mismatch.workflow_sequence == 1
     assert "wait-original" in str(mismatch)
     assert "changed" in str(mismatch)
 

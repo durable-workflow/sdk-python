@@ -18,6 +18,7 @@ https://github.com/temporalio/sdk-python/issues/1292.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
@@ -37,11 +38,22 @@ class DurableWorkflowError(Exception):
 
 
 class PayloadProtectionError(DurableWorkflowError, ValueError):
-    """A protected payload could not be written or safely opened."""
+    """A protected payload could not be written or safely opened.
 
-    def __init__(self, reason: str) -> None:
+    ``reason`` is a fixed code. The message is the same code, or says which
+    step of the workflow payload protection doesn't cover.
+    """
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(message or reason)
+
+
+def _unprotected_step(what: str, does: str) -> PayloadProtectionError:
+    return PayloadProtectionError(
+        "payload_envelope_unsupported",
+        f"Payload protection doesn't cover {what}, so this workflow can't {does} one while protection is on.",
+    )
 
 
 class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
@@ -70,15 +82,6 @@ class AvroDecodeLimitExceeded(DurableWorkflowError, ValueError):
         #: The configured value limit that was exceeded, or ``None`` for a
         #: block count that exceeds the remaining input.
         self.limit = limit
-
-
-class ContinueAsNewTargetUnsupported(DurableWorkflowError):
-    """The current worker registration cannot send a continue-as-new target."""
-
-    reason = "unsupported_target_build"
-
-    def __init__(self) -> None:
-        super().__init__(f"{self.reason}: the Server did not advertise build selection for this worker session")
 
 
 class ActivityHeartbeatResumeUnavailable(DurableWorkflowError):
@@ -521,8 +524,8 @@ WORKFLOW_TASK_COMPLETION_BYTES = "workflow_task_completion_bytes"
 class WorkflowTaskCompletionTooLarge(ServerError):
     """The Server refused a workflow-task completion as too large (typed 413).
 
-    Server 3.6.0 and later accept a workflow-task completion of up to 16
-    payload limits (32 MiB by default) and refuse a larger one with ``413
+    The Server accepts a workflow-task completion of up to 16
+    payload limits (32 MiB by default) and refuses a larger one with ``413
     payload_too_large`` and ``limit_kind: workflow_task_completion_bytes``.
     The worker may re-encode the same commands once under a refreshed payload
     policy. If the current policy still cannot fit the completion, the worker
@@ -665,42 +668,6 @@ class NexusOperationFailed(DurableWorkflowError):
         self.caller_observed_error_type = caller_observed_error_type
         self.typed_error_message = typed_error_message
         self.body = body
-
-
-class ServiceOperationsUnavailable(DurableWorkflowError):
-    """The connected Server cannot run a Nexus call from workflow code.
-
-    Raised at the ``yield`` of
-    :meth:`~durable_workflow.workflow.WorkflowContext.call_nexus_service` or
-    ``start_nexus_operation`` when the Server does not list
-    ``start_service_operation`` in its worker
-    ``supported_workflow_task_commands``. Nothing is sent and nothing is
-    recorded. Uncaught, it fails the workflow run with this type and the same
-    ``service_operations_unavailable`` message the PHP SDK uses. Native Server
-    releases through 3.56.0 do not run authored Nexus calls (server#1746).
-
-    The refusal is not in history. If workflow code catches it and continues,
-    that run replays differently once the Server runs the command.
-    """
-
-    reason = "service_operations_unavailable"
-    non_retryable = True
-
-    def __init__(
-        self,
-        message: str = (
-            "service_operations_unavailable: the connected runtime did not advertise "
-            "start_service_operation support."
-        ),
-        *,
-        endpoint_name: str | None = None,
-        service_name: str | None = None,
-        operation_name: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.endpoint_name = endpoint_name
-        self.service_name = service_name
-        self.operation_name = operation_name
 
 
 class UnsupportedSdkBehaviorFlag(DurableWorkflowError):
@@ -890,8 +857,7 @@ class TimeoutCleanupNotSupported(ServerError):
 
     Native Server refuses a start, a signal-with-start or a child start that
     sets ``timeout_cleanup_seconds`` with HTTP 422
-    ``timeout_cleanup_not_supported`` until a worker that delivers cooperative
-    cancellation polls the queue (Python workers with cooperative cancellation enabled do from 2.24.0). The refusal
+    ``timeout_cleanup_not_supported`` until a worker with workflows polls the queue. The refusal
     is atomic, so the same call can be sent again once such a worker runs.
     :attr:`task_queue` names the queue, from the Server's answer or else the
     one the caller asked for; :attr:`status` and :attr:`body` keep the
@@ -1159,7 +1125,6 @@ class NonDeterministicReplayError(DurableWorkflowError):
         detail: str | None = None,
         reason: str | None = None,
         history_sequence: int | None = None,
-        recorded_signal_application: bool = False,
     ) -> None:
         position = (
             f"workflow sequence {workflow_sequence}" if workflow_sequence > 0 or history_sequence is None
@@ -1185,9 +1150,6 @@ class NonDeterministicReplayError(DurableWorkflowError):
         #: The history sequence of the event the mismatch concerns, when it has
         #: one (for example the ``SignalReceived`` of a recorded signal application).
         self.history_sequence = history_sequence
-        #: Whether a signal handler raised while replaying a signal that history
-        #: records as applied. The handler's exception is the ``__cause__``.
-        self.recorded_signal_application = recorded_signal_application
         self.workflow_source: WorkflowSourceLocation | None = None
 
     def __str__(self) -> str:
@@ -1578,9 +1540,11 @@ class SagaCompensationFailed(DurableWorkflowError):
         compensation_activity_type: str,
         compensation_registration_order: int,
     ) -> None:
+        from ._failure_reporting import exception_message
+
         super().__init__(
-            f"saga compensation {compensation_activity_type!r} failed after "
-            f"{type(initiating_failure).__name__}: {initiating_failure}"
+            f"saga compensation {compensation_activity_type!r} failed: {exception_message(compensation_failure)} "
+            f"(after {type(initiating_failure).__name__}: {exception_message(initiating_failure)})"
         )
         self.initiating_failure = initiating_failure
         self.compensation_failure = compensation_failure
@@ -1596,13 +1560,21 @@ class WorkflowCancelled(BaseException):
     cancellation outcome. Callers that want to treat a cancelled workflow
     differently from a failed one (e.g. to skip alerting) must catch this
     class by name.
+
+    If the workflow's cleanup failed, a client gets the error in
+    ``cleanup_failure``, with ``type`` and ``message``, and in the text.
     """
 
     def __init__(
         self, message: str = "workflow was cancelled", *, request_id: str | None = None,
         context: CancellationContext | ScopedCancellationContext | None = None,
+        cleanup_failure: Mapping[str, Any] | None = None,
     ) -> None:
+        if cleanup_failure is not None:
+            error = ": ".join(str(cleanup_failure[part]) for part in ("type", "message") if cleanup_failure.get(part))
+            message = f"{message} (the cleanup failed: {error or 'no error was recorded'})"
         super().__init__(message)
+        self.cleanup_failure = dict(cleanup_failure) if cleanup_failure is not None else None
         self.request_id = request_id
         self.context = context
 
@@ -1629,18 +1601,10 @@ class CancellationScopeNotSupported(DurableWorkflowError):
 
     ``reason`` is the portable refusal code:
 
-    - ``cancellation_scope_execution_not_supported``: the Server did not
-      advertise ``cancellation_scopes`` version 1, or the worker did not
-      register ``cooperative_cancellation``;
-    - ``cancellation_scope_member_not_supported``: a signal wait, condition
-      wait or local activity was started inside a scope, or the Server does not
-      list the member kind;
-    - ``cancellation_scope_activity_abandon_not_supported``: a scoped activity
-      uses ``cancellation_policy="abandon"`` and the Server does not list
-      ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 lists
-      it);
-    - ``cancellation_scope_policy_not_supported``: a scoped activity or child
-      uses another cancellation policy the Server does not list.
+    - ``cancellation_scope_execution_not_supported``: the scope was opened
+      outside the code of a running workflow;
+    - ``cancellation_scope_member_not_supported``: a local activity was
+      started inside a scope.
 
     This worker can't run the step, so the workflow task fails with this error,
     and the workflow's code doesn't get it. The Server retries the task, and a
@@ -1868,7 +1832,7 @@ class PayloadTypeMismatch(DurableWorkflowError):
 
 
 class UpdateHandlerUnavailable(DurableWorkflowError):
-    """A committed successful update has no registered handler; the workflow task faults.
+    """An applied update has no registered handler; the workflow task faults.
 
     Raised by the replayer when history records ``UpdateApplied`` for an
     update name that this worker's workflow class does not register. This is
@@ -1885,7 +1849,7 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
 
     def __init__(self, update_name: str, workflow_sequence: int, history_sequence: int | None) -> None:
         super().__init__(
-            f"workflow history records a successful update {update_name!r} at workflow sequence "
+            f"workflow history records the update {update_name!r} at workflow sequence "
             f"{workflow_sequence}, but this worker registers no handler for it. Run this workflow on a build "
             "that registers the update handler."
         )
@@ -1900,7 +1864,7 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
         stack trace, never here.
         """
         return (
-            f"The recorded successful update at workflow sequence {int(self.workflow_sequence)} has no handler "
+            f"The recorded update at workflow sequence {int(self.workflow_sequence)} has no handler "
             "registered on this worker. A worker that registers the update handler can resume the run."
         )
 
@@ -1944,20 +1908,14 @@ class SignalHandlerUnavailable(DurableWorkflowError):
 
 
 class SignalHandlerFailed(DurableWorkflowError):
-    """A signal handler raised on the signal's first application; the workflow task faults.
+    """A signal handler raised; the workflow task faults.
 
-    Raised by the replayer when a signal handler raises while it applies a
-    received signal that history does not yet record as applied. The worker
-    reports a fenced workflow-task failure with ``reason`` and the history
-    ``sequence`` of the signal's ``SignalReceived`` event. It does not fail the
-    run and does not block replay, so a worker with a fixed handler can resume
-    the run. Workflow code never receives it. The handler's exception is the
-    ``__cause__``; its text goes only in the bounded stack trace, and under
-    payload protection only its class name.
-
-    A recorded application whose handler now raises is a replay-blocking
-    :class:`NonDeterministicReplayError` with ``reason`` set to
-    ``recorded_command_detail_mismatch`` instead.
+    The worker reports a fenced workflow-task failure with ``reason`` and the
+    history ``sequence`` of the signal's ``SignalReceived`` event. It does not
+    fail the run and does not block replay, so a worker with a fixed handler
+    can resume the run. Workflow code never receives it. The handler's
+    exception is the ``__cause__``; its text goes only in the bounded stack
+    trace, and under payload protection only its class name.
     """
 
     reason = "signal_handler_failed"

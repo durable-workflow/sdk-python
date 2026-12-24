@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.client import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST, Client
+from durable_workflow.client import Client
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.worker import MESSAGE_STREAMS_CAPABILITY, _workflow_command_contract
 from durable_workflow.workflow import (
@@ -17,6 +17,7 @@ from durable_workflow.workflow import (
     CompleteWorkflow,
     replay,
 )
+from tests.applied_messages import applied
 
 
 @workflow.defn(name="message-stream-workflow")
@@ -75,12 +76,12 @@ def _cursor(through_position: int) -> dict[str, object]:
 def test_replay_consumes_a_bounded_ordered_batch_and_reports_one_cursor() -> None:
     outcome = replay(
         MessageStreamWorkflow,
-        [_message("message-1", 1, ["one"]), _message("message-2", 2, ["two"])],
+        applied([_message("message-1", 1, ["one"]), _message("message-2", 2, ["two"])]),
         [],
     )
 
-    assert isinstance(outcome.commands[0], CompleteWorkflow)
-    assert outcome.commands[0].result == [
+    assert isinstance(outcome.commands[-1], CompleteWorkflow)
+    assert outcome.commands[-1].result == [
         ["message-1", 1, ["one"]],
         ["message-2", 2, ["two"]],
     ]
@@ -91,16 +92,16 @@ def test_replay_consumes_a_bounded_ordered_batch_and_reports_one_cursor() -> Non
 def test_replay_deduplicates_repeated_internal_delivery_by_position_and_identity() -> None:
     outcome = replay(
         MessageStreamWorkflow,
-        [
+        applied([
             _message("message-1", 1, ["one"]),
             _message("message-1", 1, ["one"]),
             _message("message-2", 2, ["two"]),
-        ],
+        ]),
         [],
     )
 
     assert outcome.message_stream_cursors == [{"stream_name": "orders", "through_position": 2}]
-    assert len(outcome.commands[0].result) == 2  # type: ignore[union-attr]
+    assert len(outcome.commands[-1].result) == 2  # type: ignore[union-attr]
 
 
 def test_empty_stream_opens_a_durable_wait_and_reports_the_pending_position() -> None:
@@ -112,7 +113,7 @@ def test_empty_stream_opens_a_durable_wait_and_reports_the_pending_position() ->
 
 
 def test_continue_as_new_cursor_checkpoint_preserves_the_global_pending_position() -> None:
-    outcome = replay(MessageStreamWorkflow, [_cursor(2)], [])
+    outcome = replay(MessageStreamWorkflow, applied([_cursor(2)]), [])
 
     assert outcome.commands[0].condition_key == "message-stream:orders:2"  # type: ignore[union-attr]
     assert outcome.message_stream_cursors == [{"stream_name": "orders", "through_position": 2}]
@@ -139,13 +140,13 @@ def test_replay_preserves_typed_avro_arguments_across_worker_replacement() -> No
         _message("message-2", 2, ["two"]),
     ]
 
-    first_worker = replay(MessageStreamWorkflow, history, [])
-    replacement_worker = replay(MessageStreamWorkflow, history, [])
+    first_worker = replay(MessageStreamWorkflow, applied(history), [])
+    replacement_worker = replay(MessageStreamWorkflow, applied(history), [])
 
-    assert first_worker.commands[0].result == replacement_worker.commands[0].result  # type: ignore[union-attr]
-    assert replacement_worker.commands[0].result[0][2] == values  # type: ignore[union-attr]
-    assert isinstance(replacement_worker.commands[0].result[0][2][1], int)  # type: ignore[union-attr]
-    assert isinstance(replacement_worker.commands[0].result[0][2][2], float)  # type: ignore[union-attr]
+    assert first_worker.commands[-1].result == replacement_worker.commands[-1].result  # type: ignore[union-attr]
+    assert replacement_worker.commands[-1].result[0][2] == values  # type: ignore[union-attr]
+    assert isinstance(replacement_worker.commands[-1].result[0][2][1], int)  # type: ignore[union-attr]
+    assert isinstance(replacement_worker.commands[-1].result[0][2][2], float)  # type: ignore[union-attr]
     assert MESSAGE_STREAMS_CAPABILITY == "message_streams"
 
 
@@ -159,12 +160,12 @@ def test_replay_resolves_reference_backed_message_payload_without_changing_ident
     )
     outcome = replay(
         MessageStreamWorkflow,
-        [_message("message-1", 1, [], payload_envelope=payload_envelope)],
+        applied([_message("message-1", 1, [], payload_envelope=payload_envelope)]),
         [],
         external_storage=storage,
     )
 
-    assert outcome.commands[0].result == [["message-1", 1, [b"bytes", 7, 7.0]]]  # type: ignore[union-attr]
+    assert outcome.commands[-1].result == [["message-1", 1, [b"bytes", 7, 7.0]]]  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
@@ -206,34 +207,3 @@ async def test_worker_completion_sends_cursor_and_wait_metadata() -> None:
     assert body["message_stream_waits"] == [{"stream_name": "approval", "after_position": 0}]
 
 
-@pytest.mark.asyncio
-async def test_prefeature_worker_protocol_cannot_advertise_message_streams(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.14")
-    client = Client("http://localhost:8080", token="token", namespace="default")
-
-    with pytest.raises(ValueError, match="require worker protocol 1.15"):
-        await client.register_worker(
-            worker_id="worker-1",
-            task_queue="queue",
-            capabilities=[MESSAGE_STREAMS_CAPABILITY],
-            capability_manifest=PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
-        )
-
-
-@pytest.mark.asyncio
-async def test_prefeature_worker_protocol_cannot_submit_message_stream_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.14")
-    client = Client("http://localhost:8080", token="token", namespace="default")
-
-    with pytest.raises(ValueError, match="requires worker protocol 1.15"):
-        await client.complete_workflow_task(
-            task_id="task-1",
-            lease_owner="worker-1",
-            workflow_task_attempt=1,
-            commands=[{"type": "complete_workflow"}],
-            message_stream_cursors=[{"stream_name": "orders", "through_position": 2}],
-        )

@@ -19,6 +19,7 @@ PASSED_OVER = {
     "StartRejected": "a duplicate start that the Server refused",
     "RepairRequested": "a repair replaces a task and leaves the steps as they are",
     "WorkflowTimeoutCleanupStarted": "the cancellation request that comes with it starts the cleanup",
+    "SelectionCandidateReady": "SelectionResolved says which member won",
     # Recorded with a run's outcome or after it, where replay has ended.
     "CancelRequested": "the outcome follows",
     "TerminateRequested": "the outcome follows",

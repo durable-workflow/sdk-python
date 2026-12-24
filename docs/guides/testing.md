@@ -33,7 +33,8 @@ def test_too_late():
 
 - **Timers** take no time. The run has a clock of its own, which jumps to the next timer.
 - **An activity that fails:** `register_activity(name, function)` calls your function. It
-  can raise an error to test the retries and the cleanup.
+  can raise an error to test the retries and the cleanup. An activity without `max_attempts`
+  is tried again as on the Server, and after 100 failures in a row the test fails.
 - **Child workflows:** `register_child_workflow_result(name, result)`, or
   `register_child_workflow(name, function)`.
 - **Signals:** `signal(name, args, after=60)` sends one after 60 seconds of the run's clock.

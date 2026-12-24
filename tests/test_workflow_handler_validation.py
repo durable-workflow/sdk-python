@@ -90,6 +90,7 @@ def test_sync_wrapper_cannot_return_an_async_or_generator_result(kind: str, shap
     definition = workflow.defn(name="handler-validation")(_definition(kind, receive, False))
     if kind == "signal":
         from durable_workflow import serializer
+        from tests.applied_messages import applied
 
         history = [{"event_type": "SignalReceived", "payload": {
             "signal_name": "change", "value": serializer.envelope([]), "payload_codec": "avro",
@@ -100,7 +101,7 @@ def test_sync_wrapper_cannot_return_an_async_or_generator_result(kind: str, shap
 
         definition.run = run
         with pytest.raises(InvalidWorkflowDefinition, match="unsupported_workflow_handler_result.*receive"):
-            workflow.replay(definition, history, [])
+            workflow.replay(definition, applied(history), [])
     elif kind == "query":
         from durable_workflow.errors import QueryFailed
 
@@ -108,8 +109,9 @@ def test_sync_wrapper_cannot_return_an_async_or_generator_result(kind: str, shap
             workflow.query_state(definition, [], [], "change")
     elif kind == "update":
         from durable_workflow import serializer
+        from tests.applied_messages import answer_update
 
-        result = workflow.apply_update(definition, [{"event_type": "UpdateAccepted", "payload": {
+        result = answer_update(definition, [{"event_type": "UpdateAccepted", "payload": {
             "update_id": "update-1", "update_name": "change", "value": serializer.envelope([]),
             "payload_codec": "avro",
         }}], [], "update-1")

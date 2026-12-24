@@ -52,21 +52,13 @@ class ObservationWorkflow:
         self.status = "active" if decision else "legacy"
 
 
-@workflow.defn(name="tests.staged.condition-update")
-class ConditionUpdateWorkflow:
-    def __init__(self) -> None:
-        self.note = ""
-
-    @workflow.update("note")
-    def set_note(self, note: str) -> str:
-        self.note = note
-        return note
-
-    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, list[bool | str]]:
-        enabled = yield ctx.patched("release-check")
-        yield ctx.side_effect(lambda: pytest.fail("a recorded side effect must not execute on replay"))
-        yield ctx.wait_condition(lambda: self.note == "confirmed", key="release-check-finish", timeout=300)
-        return [enabled, self.note]
+@workflow.defn(name="tests.staged.true-condition")
+class TrueConditionWorkflow:
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, bool]:
+        yield ctx.wait_condition(lambda: True, key="ready")
+        decision = yield ctx.patched("rate")
+        yield ctx.start_timer(1)
+        return bool(decision)
 
 
 def event(position: int, kind: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -161,6 +153,21 @@ async def test_recorded_inactive_decision_beats_the_current_active_state() -> No
     assert outcome.commands == [CompleteWorkflow(result=[False, False])]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, -1])
+async def test_a_condition_that_left_no_record_stays_in_the_turn_of_the_next_step(version: int) -> None:
+    # 2.63 passed a condition that was already true without recording it.
+    events = [
+        event(1, "WorkflowStarted"),
+        marker(2, 1, version),
+        event(3, "TimerScheduled", {"sequence": 2, "delay_seconds": 1}),
+        event(4, "TimerFired", {"sequence": 2, "delay_seconds": 1}),
+    ]
+    claim = claim_with_turns(events, closed_cut=3, pending=4, states={"rate": "active"})
+    outcome = replay(TrueConditionWorkflow, events, [], tracked_turns=await claim_replay(claim, ("rate",)))
+    assert outcome.commands == [CompleteWorkflow(result=version == 1)]
+
+
 def test_declared_staged_patch_follows_legacy_history_without_recording_a_new_decision() -> None:
     started = event(1, "WorkflowStarted")
     fresh = replay(DecisionWorkflow, [started], [], staged_patch_ids=frozenset({"rate"}))
@@ -180,47 +187,6 @@ async def test_unknown_recorded_staged_marker_signals_worker_incompatibility() -
         await claim_replay(claim, ())
     assert blocked.value.change_id == "rate"
     assert blocked.value.recorded_version == 1
-
-
-@pytest.mark.asyncio
-async def test_timer_outcome_cannot_advance_without_its_turn_application() -> None:
-    events = [
-        event(1, "WorkflowStarted"),
-        event(2, "SideEffectRecorded", {"sequence": 1, "result": serializer.envelope("recorded", codec="avro")}),
-        event(3, "TimerScheduled", {"sequence": 2, "delay_seconds": 1}),
-        event(4, "TimerFired", {"sequence": 2, "delay_seconds": 1}),
-    ]
-    claim = claim_with_turns(events, closed_cut=3, states={"earlier": "active", "fresh": "active"})
-    cursor = await claim_replay(claim, ("earlier", "fresh"))
-    with pytest.raises(NonDeterministicReplayError, match="without a recorded or pending turn application"):
-        replay(TurnTailWorkflow, events, [], tracked_turns=cursor)
-
-
-@pytest.mark.asyncio
-async def test_condition_evaluation_enters_its_open_turn_after_replaying_the_update() -> None:
-    applied = event(2, "UpdateApplied")
-    applied["id"] = "update-application"
-    events = [event(1, "WorkflowStarted"), applied, event(3, "MessageCursorAdvanced")]
-    claim = claim_with_turns(events, closed_cut=3, states={"rate": "active"})
-    claim.update(
-        resume_source_kind="condition_input",
-        resume_source_id="update-application",
-        open_wait_id="original-wait",
-        workflow_task_turn_inputs=[{"history_sequence": 2, "turn_sequence": 1}],
-    )
-    cursor = await claim_replay(claim, ("rate",))
-    cursor.enter_condition_evaluation_turn("original-wait")
-    with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
-        cursor.require_live_turn()
-
-    cursor.apply(applied, required=True)
-    cursor.enter_condition_evaluation_turn("another-wait")
-    with pytest.raises(NonDeterministicReplayError, match="did not reach the open workflow turn"):
-        cursor.require_live_turn()
-
-    cursor.enter_condition_evaluation_turn("original-wait")
-    cursor.require_live_turn()
-    assert cursor.new_decision("rate") == (1, True)
 
 
 @pytest.mark.asyncio

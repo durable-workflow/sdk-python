@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
-from ._activity_lease import current_activity_authority
+from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
+from ._payload_protection import PayloadProtection
 from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost
 
 if TYPE_CHECKING:
@@ -100,6 +102,19 @@ class ActivityInfo:
         execution_id = task.get("activity_execution_id")
         object.__setattr__(self, "activity_execution_id",
                            execution_id if isinstance(execution_id, str) and execution_id.strip() else None)
+
+
+log = logging.getLogger("durable_workflow.activity")
+
+
+def heartbeat_details(client: Client, details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The details that a heartbeat may carry: none while payload protection is on."""
+    if details is None or not isinstance(getattr(client, "_payload_protection", None), PayloadProtection):
+        return details
+    if not client._left_out_heartbeat_details:
+        client._left_out_heartbeat_details = True
+        log.warning("sent a heartbeat without its details, because payload protection doesn't cover them")
+    return None
 
 
 class ActivityContext:
@@ -201,8 +216,15 @@ class ActivityContext:
         client's transport retries. The heartbeat is not retried further, so
         the activity can choose to keep working and heartbeat again later,
         waiting at least its ``retry_after`` when set.
+
+        While payload protection is on, the heartbeat goes out without its
+        ``details``, and the log says so once.
         """
         self._raise_if_cannot_continue()
+        authority = self._authority()
+        if authority is not None and authority.cancelled:
+            self._cancel_requested = True
+            raise ActivityCancelled()
         if self._heartbeat_callback is not None:
             try:
                 await self._heartbeat_callback(details)
@@ -215,7 +237,7 @@ class ActivityContext:
                 task_id=self._info.task_id,
                 activity_attempt_id=self._info.activity_attempt_id,
                 lease_owner=self._info.worker_id,
-                details=details,
+                details=heartbeat_details(self._client, details),
             )
         except Exception as error:
             # The worker's classification; imported here because worker imports this module.
@@ -228,20 +250,29 @@ class ActivityContext:
             raise
         if isinstance(resp, dict) and resp.get("cancel_requested"):
             self._cancel_requested = True
+            if authority is not None:
+                authority.cancelled = True
             raise ActivityCancelled()
         if isinstance(resp, dict) and resp.get("can_continue") is False:
             reason = resp.get("reason")
             self._cannot_continue_reason = reason if isinstance(reason, str) and reason else "activity_cannot_continue"
             self._raise_if_cannot_continue()
 
+    def _authority(self) -> ActivityLeaseAuthority | None:
+        """The lease of this very attempt."""
+        authority = current_activity_authority.get()
+        if (authority is not None and authority.client is self._client
+                and authority.task_id == self._info.task_id
+                and authority.identity["activity_attempt_id"] == self._info.activity_attempt_id
+                and authority.identity["attempt_number"] == self._info.attempt_number
+                and authority.identity["lease_owner"] == self._info.worker_id):
+            return authority
+        return None
+
     def _raise_if_cannot_continue(self) -> None:
         if self._cannot_continue_reason is not None:
-            authority = current_activity_authority.get()
-            if (authority is not None and authority.client is self._client
-                    and authority.task_id == self._info.task_id
-                    and authority.identity["activity_attempt_id"] == self._info.activity_attempt_id
-                    and authority.identity["attempt_number"] == self._info.attempt_number
-                    and authority.identity["lease_owner"] == self._info.worker_id):
+            authority = self._authority()
+            if authority is not None:
                 authority.lost_reason = authority.lost_reason or self._cannot_continue_reason
             raise ActivityWorkerLost(self._info.task_id, self._cannot_continue_reason)
 

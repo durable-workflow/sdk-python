@@ -1,31 +1,24 @@
+"""What the worker's log says after an activity failed: whether and when the next attempt follows."""
+
 from __future__ import annotations
 
-import logging
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import serializer
-from durable_workflow.client import Client
-from durable_workflow.worker import Worker
+from durable_workflow.worker import _what_follows
+
+LIMITED = {"max_attempts": 3, "backoff_seconds": [1, 5]}
 
 
-def reserve(order: str) -> None:
-    raise ValueError(f"no stock for {order}")
-
-
-async def test_the_log_of_a_failed_activity_starts_at_the_activity(caplog: pytest.LogCaptureFixture) -> None:
-    worker = Worker(AsyncMock(spec=Client), task_queue="queue", worker_id="owner")
-    worker.activities["reserve"] = reserve
-    work: dict[str, Any] = {
-        "task_id": "task", "activity_attempt_id": "attempt", "activity_type": "reserve", "payload_codec": "avro",
-        "arguments": serializer.envelope(["A-17"], codec="avro"),
-    }
-    with caplog.at_level(logging.ERROR, logger="durable_workflow.worker"):
-        assert await worker._run_activity_task_body(work) == "failed"
-    record = next(record for record in caplog.records if record.exc_info)
-    text = logging.Formatter().format(record)
-    assert "ValueError: no stock for A-17" in text
-    assert 'raise ValueError(f"no stock for {order}")' in text
-    assert "durable_workflow/worker.py" not in text
+@pytest.mark.parametrize("attempt,policy,expected", [
+    (1, LIMITED, "the next attempt follows in 1 s"),
+    (2, LIMITED, "the next attempt follows in 5 s"),
+    (3, LIMITED, "this was the last attempt"),
+    (250, {**LIMITED, "max_attempts": None}, "the next attempt follows in 5 s"),
+    (1, {**LIMITED, "non_retryable_error_types": ["ValueError"]}, "non-retryable, so this was the last attempt"),
+    (1, None, "it runs again if its retry policy allows it"),
+])
+def test_the_log_says_what_follows_a_failure(attempt: int, policy: dict[str, Any] | None, expected: str) -> None:
+    claim = {"attempt_number": attempt, "retry_policy": policy}
+    assert _what_follows(claim, False, {"ValueError", None}) == expected

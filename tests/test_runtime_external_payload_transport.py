@@ -38,6 +38,7 @@ from durable_workflow.workflow import (
     WorkflowContext,
     commands_to_server_commands,
 )
+from tests.fake_server import activity_claim, lifecycle_answer, server_time
 
 
 @workflow.defn(name="runtime-payload-replay")
@@ -131,6 +132,11 @@ class FakeRuntimePayloadServer:
         path = request.url.path
         if path == "/api/cluster/info":
             return httpx.Response(200, json=self.cluster_info())
+        claim = next((response["task"] for (_, polled), response in self.responses.items()
+                      if polled.endswith("/poll") and isinstance(response, dict) and "task" in response), None)
+        answer = lifecycle_answer(request, claim)
+        if answer is not None:
+            return answer
 
         if method == "POST" and path == "/api/external-payloads/v1":
             self.upload_count += 1
@@ -455,9 +461,8 @@ def runtime_envelope(server: FakeRuntimePayloadServer, value: Any) -> dict[str, 
     return {"codec": "avro", "external_payload": server.seed(blob)}
 
 
-def payload_worker(client: Client, *, capabilities: list[str] | None = None) -> Worker:
-    worker = Worker(client, task_queue="billing", worker_id="worker-1", workflows=[RuntimePayloadReplayWorkflow],
-                    capabilities=capabilities or [])
+def payload_worker(client: Client) -> Worker:
+    worker = Worker(client, task_queue="billing", worker_id="worker-1", workflows=[RuntimePayloadReplayWorkflow])
     worker._begin_run()
     worker._registration_done.set()
     return worker
@@ -531,8 +536,7 @@ async def test_payload_renewal_preserves_new_cancellation_for_canonical_delivery
 
     server = FakeRuntimePayloadServer()
     client = runtime_client(server)
-    worker = payload_worker(client, capabilities=["cooperative_cancellation"])
-    worker._cooperative_cancellation_supported = True
+    payload_worker(client)
     original = observation()
     server.responses[("POST", "/api/worker/workflow-tasks/poll")] = {"task": {
         "task_id": "task-1", "lease_owner": "worker-1", "workflow_task_attempt": 3,
@@ -895,17 +899,23 @@ async def test_query_response_hydrates_user_result_from_externalized_envelope() 
 async def test_worker_restart_uses_a_new_bounded_cache_and_fetches_again() -> None:
     server = FakeRuntimePayloadServer()
     envelope = runtime_envelope(server, {"restart": "safe"})
-    server.responses[("GET", "/api/worker/activity-tasks/poll")] = {"task": {"arguments": envelope}}
+    server.responses[("GET", "/api/worker/activity-tasks/poll")] = {
+        "task": activity_claim(arguments=envelope), "server_time": server_time(),
+    }
 
     first = runtime_client(server, cache=ExternalPayloadCache(max_entries=1, max_bytes=1024))
     try:
-        first_poll = await first._request("GET", "/worker/activity-tasks/poll", worker=True)
+        first_poll = await first._request(
+            "GET", "/worker/activity-tasks/poll", worker=True, json={"worker_id": "worker", "task_queue": "queue"},
+        )
     finally:
         await first.aclose()
 
     second = runtime_client(server, cache=ExternalPayloadCache(max_entries=1, max_bytes=1024))
     try:
-        second_poll = await second._request("GET", "/worker/activity-tasks/poll", worker=True)
+        second_poll = await second._request(
+            "GET", "/worker/activity-tasks/poll", worker=True, json={"worker_id": "worker", "task_queue": "queue"},
+        )
     finally:
         await second.aclose()
 

@@ -26,7 +26,6 @@ import json
 import json as json_module
 import logging
 import math
-import os
 import re
 import ssl
 import time
@@ -91,7 +90,6 @@ from .env_config import client_options_from_env
 from .errors import (
     REQUEST_ID_AMBIGUOUS,
     REQUEST_ID_CONFLICT,
-    ContinueAsNewTargetUnsupported,
     DurableWorkflowError,
     ExternalPayloadIntegrityMismatch,
     ExternalPayloadOversized,
@@ -115,6 +113,7 @@ from .errors import (
     WorkflowTimedOut,
     _raise_for_status,
     _raise_for_update_outcome_read,
+    _unprotected_step,
     connection_problem,
     without_frames,
 )
@@ -125,6 +124,7 @@ from .external_storage import (
     ExternalPayloadStoragePolicy,
     ExternalStorageDriver,
     RuntimeExternalPayloadReference,
+    _unsupported_payload_codec,
     fetch_external_payload,
 )
 from .history_bundle_verify import verified_portable_envelope_body
@@ -143,7 +143,6 @@ from .version_usage import VersionUsageState, WorkflowVersionUsagePage
 from .worker_session import WorkerSessionOptions
 
 PROTOCOL_VERSION = "1.20"
-MINIMUM_WORKER_PROTOCOL_VERSION = "1.19"
 CONTROL_PLANE_VERSION = "2"
 PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST: dict[str, dict[str, str | bool]] = {
     "local_activities": {
@@ -162,24 +161,15 @@ PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST: dict[str, dict[str, str | bool]] =
         "reason": "sticky_cache_disabled",
     },
 }
-_MESSAGE_STREAMS_CAPABILITY = "message_streams"
-_MESSAGE_STREAMS_MINIMUM_WORKER_PROTOCOL = (1, 15)
 log = logging.getLogger("durable_workflow.client")
 #: A ``failure.codec_error`` code: lower-case ASCII words joined by underscores.
 _CODEC_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
-_QUERY_TASKS_DISCOVERY_PATH = "worker_protocol.server_capabilities.query_tasks"
-_COOPERATIVE_CANCELLATION_DISCOVERY_PATH = "worker_protocol.server_capabilities.cooperative_cancellation"
-_UPDATE_OUTCOME_READS_DISCOVERY_PATH = "capabilities.update_outcome_reads"
-_SIGNAL_WITH_START_DISCOVERY_PATH = "capabilities.signal_with_start"
 _CLOSED_RUN_POLICIES = ("reject", "start_new_run")
 _UPDATE_OUTCOME_WAIT_STAGES = ("accepted", "completed")
 # Client-side headroom beyond a requested completion wait, so the HTTP timeout
 # never cuts off a Server that is still legitimately waiting.
 _UPDATE_OUTCOME_WAIT_HEADROOM_SECONDS = 30.0
-_UPDATE_WAIT_STAGES_DISCOVERY_PATH = (
-    "control_plane.request_contract.operations.update.fields.wait_for.canonical_values"
-)
 _RUNTIME_EXTERNAL_PAYLOAD_DISCOVERY_PATH = (
     "namespace.external_payload_storage.transport"
 )
@@ -275,33 +265,6 @@ def _worker_poll_http_timeout(timeout: float | None) -> float | None:
     return max(float(timeout), float(timeout_seconds) + _WORKER_POLL_HTTP_TIMEOUT_GRACE_SECONDS)
 
 
-def _protocol_version_from_env(name: str, default: str) -> str:
-    value = os.environ.get(name)
-    if value is None or value.strip() == "":
-        return default
-
-    return value.strip()
-
-
-def _worker_protocol_supports_message_streams() -> bool:
-    version = _protocol_version_from_env(
-        "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION",
-        PROTOCOL_VERSION,
-    )
-    parts = version.split(".")
-    if len(parts) != 2 or not all(part.isdigit() for part in parts):
-        return False
-
-    return (int(parts[0]), int(parts[1])) >= _MESSAGE_STREAMS_MINIMUM_WORKER_PROTOCOL
-
-
-def _supports_cooperative_cancellation_protocol(version: Any) -> bool:
-    if not isinstance(version, str):
-        return False
-    match = re.fullmatch(r"1\.([0-9]{1,4})", version)
-    return match is not None and int(match.group(1)) >= 20
-
-
 def _workflow_failed(
     workflow_id: str, run_id: str, payload: dict[str, Any], events: Sequence[dict[str, Any]],
 ) -> WorkflowFailed:
@@ -322,6 +285,15 @@ def _workflow_failed(
     if hasattr(error, "add_note"):  # Python 3.11
         error.add_note(note)
     return error
+
+
+def _workflow_cancelled(payload: dict[str, Any]) -> WorkflowCancelled:
+    """A run's cancellation, which names the error of a cleanup that failed."""
+    cleanup = payload.get("cancellation_cleanup")
+    failure = None
+    if isinstance(cleanup, dict) and cleanup.get("outcome") == "failed":
+        failure = cleanup["failure"] if isinstance(cleanup.get("failure"), dict) else {}
+    return WorkflowCancelled(payload.get("reason") or "workflow was cancelled", cleanup_failure=failure)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -855,6 +827,8 @@ class WorkflowRun:
     closed_at: str | None = None
     last_progress_at: str | None = None
     closed_reason: str | None = None
+    #: The error of a cancelled run's cleanup, with ``type`` and ``message``.
+    cleanup_failure: dict[str, Any] | None = None
     wait_kind: str | None = None
     wait_reason: str | None = None
     execution_timeout_seconds: int | None = None
@@ -893,6 +867,7 @@ class WorkflowRun:
             closed_at=data.get("closed_at"),
             last_progress_at=data.get("last_progress_at"),
             closed_reason=data.get("closed_reason"),
+            cleanup_failure=data.get("cleanup_failure") if isinstance(data.get("cleanup_failure"), dict) else None,
             wait_kind=data.get("wait_kind"),
             wait_reason=data.get("wait_reason"),
             execution_timeout_seconds=data.get("execution_timeout_seconds"),
@@ -1710,7 +1685,16 @@ _PROTECTED_WRITE_BOUNDARIES: Mapping[str, BoundaryKind] = {
 _WORKFLOW_METADATA_COMMANDS = frozenset({
     "start_timer", "record_version_marker", "upsert_memo", "upsert_search_attributes", "open_condition_wait",
     "resolve_condition_wait", "cancel_selection_operation", "fail_workflow", "fail_update",
+    "request_scope_cancellation",
 })
+
+
+def _is_protected_placeholder(value: Any) -> bool:
+    """Whether the Server shows exactly its stand-in for a result that it can't read."""
+    return (
+        isinstance(value, dict) and set(value) == {"$type", "version"} and value["$type"] == "protected"
+        and type(value["version"]) is int and value["version"] == 1
+    )
 
 
 @dataclass
@@ -1722,6 +1706,21 @@ class _ProtectedWorkerCompletion:
     payloads: dict[tuple[str | int, ...], Any] = dataclass_field(
         default_factory=dict, repr=False,
     )
+    #: The message streams whose names stand in the run's history.
+    message_streams: frozenset[str] = frozenset()
+
+
+def _check_stream_positions(entries: list[dict[str, Any]] | None, field: str, recorded: frozenset[str]) -> None:
+    """Under payload protection, let only positions pass in streams that the Server knows from the run."""
+    for entry in entries or ():
+        if (
+            not isinstance(entry, dict) or set(entry) != {"stream_name", field}
+            or not isinstance(entry["stream_name"], str)
+            or type(entry[field]) is not int or not 0 <= entry[field] < 2**63
+        ):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if entry["stream_name"] not in recorded:
+            raise _unprotected_step("message streams", "read from")
 
 
 def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[tuple[str | int, ...], ...]:
@@ -1738,6 +1737,8 @@ def _protected_workflow_payload_slots(commands: list[dict[str, Any]]) -> tuple[t
         if field is None and kind not in _WORKFLOW_METADATA_COMMANDS:
             raise PayloadProtectionError("payload_envelope_unsupported")
         if any(name in command and name != field for name in ("arguments", "result", "request_payload", "details")):
+            raise PayloadProtectionError("payload_envelope_unsupported")
+        if kind == "request_scope_cancellation" and "reason" in command:
             raise PayloadProtectionError("payload_envelope_unsupported")
         for name in ("exception", "failure"):
             diagnostics = command.get(name)
@@ -1867,21 +1868,20 @@ class WorkflowHandle:
         """Execute a read-only query against this workflow. See :meth:`Client.query_workflow`."""
         return await self._client.query_workflow(self.workflow_id, query_name, args=args)
 
-    async def cancel(self, *, reason: str | None = None) -> None:
-        """Close this workflow's current run as cancelled. See :meth:`Client.cancel_workflow`."""
-        await self._client.cancel_workflow(self.workflow_id, reason=reason)
-
-    async def request_cancellation(
+    async def cancel(
         self, *, reason: str | None = None, cleanup_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Request bounded cleanup for this run. See :meth:`Client.request_workflow_cancellation`."""
-        return await self._client.request_workflow_cancellation(
+        """Ask this run to stop and let it clean up. See :meth:`Client.cancel_workflow`.
+
+        A run with more than 10,000 history events closes at once, without a cleanup.
+        """
+        return await self._client.cancel_workflow(
             self.workflow_id, run_id=self.run_id, reason=reason,
             cleanup_timeout_seconds=cleanup_timeout_seconds,
         )
 
     async def terminate(self, *, reason: str | None = None) -> None:
-        """Forcefully stop this workflow. See :meth:`Client.terminate_workflow`."""
+        """Close this workflow at once, without cleanup. See :meth:`Client.terminate_workflow`."""
         await self._client.terminate_workflow(self.workflow_id, reason=reason)
 
     async def repair(self) -> WorkflowCommandResult:
@@ -1997,10 +1997,10 @@ class StandaloneActivityHandle:
         )
 
     async def cancel(self, *, reason: str | None = None) -> None:
-        """Request graceful cancellation of this standalone activity.
+        """Cancel this standalone activity.
 
-        Cancellation flows through the host run's workflow cancellation
-        path; the next heartbeat or attempt boundary observes the request.
+        It is closed at once. If a worker is running it, the function gets
+        ``ActivityCancelled`` from its next heartbeat.
         """
         await self._client.cancel_workflow(self.activity_id, reason=reason)
 
@@ -2155,8 +2155,7 @@ def _client_options_from_env(
 
 
 # Worker lease requests that prove the lease with the owner's registration
-# token when the server advertises lease_registration_token. The prepared
-# local-activity routes are workflow-task lease requests too.
+# token. The prepared local-activity routes are workflow-task lease requests too.
 _LEASE_REQUEST_PATH = re.compile(
     r"^/worker/(?:workflow|activity|query|update-validation)-tasks/[^/]+/"
     r"(?:complete|fail|heartbeat|history|deliver-cancellation|cancellation-scopes/(?:open|prepare|deliver|checkpoint)"
@@ -2164,17 +2163,8 @@ _LEASE_REQUEST_PATH = re.compile(
     r"|local-activities/(?:prepare|recover|checkpoint|checkpoint-group)"
     r"|local-activities/[^/]+/(?:control|heartbeat|outcome|acknowledge-cancellation))$"
 )
-def _advertised_lease_token(ack: Any, worker_id: str) -> str | None:
-    """The registration token, when the acknowledgement advertises lease tokens."""
+def _registration_token(ack: Any, worker_id: str) -> str | None:
     if not isinstance(ack, dict) or ack.get("worker_id") != worker_id or ack.get("registered") is not True:
-        return None
-    capabilities = ack.get("server_capabilities")
-    descriptor = capabilities.get("lease_registration_token") if isinstance(capabilities, dict) else None
-    if not (
-        isinstance(descriptor, dict)
-        and descriptor.get("supported") is True
-        and descriptor.get("field") == "registration_token"
-    ):
         return None
     token = ack.get("registration_token")
     return token if isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token) else None
@@ -2279,6 +2269,7 @@ class Client:
                 raise TypeError("payload_protection must be a PayloadProtection configuration")
             ProtectionContext(namespace, "workflow_input")
         self._payload_protection = payload_protection
+        self._left_out_heartbeat_details = False
         self.telemetry = telemetry
         self._observability_capability = False
         self.timeout = timeout
@@ -2316,7 +2307,6 @@ class Client:
         self._cluster_info: dict[str, Any] | None = None
         self._cluster_info_lock = asyncio.Lock()
         self._capabilities_digest = ServerCapabilitiesDigest()
-        self._continue_as_new_target_workers: set[tuple[str, str]] = set()
         self._runtime_external_payload_transport_cache: (
             _RuntimeExternalPayloadTransport | None
         ) = None
@@ -2325,8 +2315,7 @@ class Client:
         # Running workers follow the answers to worker requests, by route and status.
         self._worker_answer_observers: dict[str, Callable[[str, int], None]] = {}
         # Registration tokens, by worker id, that this client attaches to the
-        # worker's lease requests. A worker sets its entry only when the
-        # server advertises lease_registration_token.
+        # worker's lease requests.
         self._lease_registration_tokens: dict[str, str] = {}
         self.avro_json = avro_json
         # Ingress members a server refused (422 unsupported_payload_codec);
@@ -2391,8 +2380,8 @@ class Client:
     def _with_lease_credential(self, method: str, path: str, body: Any) -> Any:
         """Attach the lease owner's registration token to a lease request.
 
-        The lease owner and attempt are visible to other workers, so a server
-        that advertises ``lease_registration_token`` verifies this token too.
+        The lease owner and attempt are visible to other workers, so the Server
+        verifies this token too.
         """
         if not isinstance(body, dict) or "registration_token" in body:
             return body
@@ -2424,7 +2413,6 @@ class Client:
         Safe to call multiple times.
         """
         self._workflow_payload_observers.clear()
-        self._continue_as_new_target_workers.clear()
         await self._http.aclose()
 
     async def __aenter__(self) -> Client:
@@ -2442,15 +2430,9 @@ class Client:
             h["Authorization"] = f"Bearer {token}"
         h["X-Namespace"] = self.namespace
         if worker:
-            h["X-Durable-Workflow-Protocol-Version"] = _protocol_version_from_env(
-                "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION",
-                PROTOCOL_VERSION,
-            )
+            h["X-Durable-Workflow-Protocol-Version"] = PROTOCOL_VERSION
         else:
-            h["X-Durable-Workflow-Control-Plane-Version"] = _protocol_version_from_env(
-                "DURABLE_WORKFLOW_CONTROL_PLANE_VERSION",
-                CONTROL_PLANE_VERSION,
-            )
+            h["X-Durable-Workflow-Control-Plane-Version"] = CONTROL_PLANE_VERSION
         return h
 
     def _discovery_headers(self) -> dict[str, str]:
@@ -2597,20 +2579,31 @@ class Client:
         if namespace is not None and namespace != self.namespace:
             raise PayloadProtectionError("payload_authentication_failed")
 
-    def _open_control_result(self, response: Any, kind: BoundaryKind) -> Any:
+    def _open_control_result(self, response: Any, kind: BoundaryKind, asked: Mapping[str, str]) -> Any:
+        """Open the encrypted result of a query or an update.
+
+        ``asked`` holds the identities that the answer has to name. The encryption itself
+        binds a result only to its namespace and kind. A query or an update goes to the
+        workflow, so the answer says which run it was, and has to say it consistently.
+        """
         if not isinstance(response, dict):
             raise PayloadProtectionError("payload_envelope_unsupported")
         self._validate_payload_response_namespace(response)
         projection = response.get("control_plane")
-        if response.get("result") is not None or (
-            isinstance(projection, dict) and projection.get("result") is not None
-        ):
+        answers = [response, projection] if isinstance(projection, dict) else [response]
+        readable = [answer["result"] for answer in answers if answer.get("result") is not None]
+        if not all(_is_protected_placeholder(value) for value in readable):
             raise PayloadProtectionError("payload_protection_required")
         envelope = response.get("result_envelope")
         if envelope is None:
             raise PayloadProtectionError("payload_protection_required")
         if not isinstance(envelope, dict):
             raise PayloadProtectionError("payload_envelope_unsupported")
+        for name, value in {**asked, "run_id": response.get("run_id")}.items():
+            if any(answer.get(name) not in (None, value) for answer in answers) or (
+                readable and response.get(name) is None
+            ):
+                raise PayloadProtectionError("payload_authentication_failed")
         return {
             **response,
             "result": serializer.decode_envelope(
@@ -2876,14 +2869,12 @@ class Client:
                     outcome = "ok"
                     return None
             if activity_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):
-                capabilities = result.get("server_capabilities")
-                if isinstance(capabilities, dict) and capabilities.get("activity_lease_renewal") is True:
-                    activity_authority = await ActivityLeaseAuthority.confirm_delivery(
-                        self, self.namespace, result["task"], owner=request_json["worker_id"],
-                        task_queue=request_json["task_queue"], server_time=result.get("server_time"),
-                        poll_started=request_started,
-                    )
-                    current_activity_authority.set(activity_authority)
+                activity_authority = await ActivityLeaseAuthority.confirm_delivery(
+                    self, self.namespace, result["task"], owner=request_json["worker_id"],
+                    task_queue=request_json["task_queue"], server_time=result.get("server_time"),
+                    poll_started=request_started,
+                )
+                current_activity_authority.set(activity_authority)
             query_authority = None
             if query_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):
                 query_authority = await self._query_delivery_authority(result["task"], request_json)
@@ -2913,7 +2904,7 @@ class Client:
             if activity_poll and activity_authority is not None:
                 activity_authority.remaining()
             if query_authority is not None:
-                await query_authority.confirm()
+                query_authority.remaining()
             outcome = "ok"
             return result
         except asyncio.CancelledError:
@@ -3096,10 +3087,7 @@ class Client:
             and completion.get("schema") == _PAYLOAD_COMPLETION_SCHEMA
             and completion.get("header") == _PAYLOAD_COMPLETION_HEADER,
             prepared_completion_context=isinstance(completion, dict)
-            and completion.get("prepared_schema") == _PREPARED_PAYLOAD_COMPLETION_SCHEMA
-            and _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-                "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-            )),
+            and completion.get("prepared_schema") == _PREPARED_PAYLOAD_COMPLETION_SCHEMA,
         )
         self._runtime_external_payload_transport_cache = transport
         self._runtime_external_payload_transport_resolved = True
@@ -3740,9 +3728,8 @@ class Client:
         """Replace an answer's unknown capabilities digest with discovery's object.
 
         Prefers ``worker_protocol.answer_capabilities`` from ``GET /api/cluster/info``,
-        the object a digest string names (Native 3.72.0 and later), and holds its
+        the object a digest string names, and holds its
         pair when ``answer_capabilities_digest`` matches the unresolved digest.
-        Falls back to ``worker_protocol.server_capabilities`` on older Servers.
         If discovery is unavailable the field is dropped: no caller reads
         capabilities from a non-poll answer.
         """
@@ -3758,14 +3745,8 @@ class Client:
                     candidate_digest = protocol.get("answer_capabilities_digest")
                     if well_formed_digest(candidate_digest):
                         answer_digest = candidate_digest
-                else:
-                    fallback = protocol.get("server_capabilities")
-                    if isinstance(fallback, dict):
-                        capabilities = fallback
             if capabilities is None:
-                raise ServerCapabilitiesDigestError(
-                    "discovery returned neither worker_protocol.answer_capabilities nor server_capabilities"
-                )
+                raise ServerCapabilitiesDigestError("discovery returned no worker_protocol.answer_capabilities")
         except Exception as error:
             log.warning("worker answer from %s named unknown capabilities and discovery failed (%r); "
                         "keeping the answer without them", path, error)
@@ -3830,169 +3811,6 @@ class Client:
                     ),
                     cause=error,
                 ) from (without_frames(error) if problem else error)
-
-    async def _require_query_support(self) -> None:
-        info = await self._runtime_discovery(
-            operation="Client.query_workflow",
-            required_path=_QUERY_TASKS_DISCOVERY_PATH,
-        )
-        worker_protocol = info.get("worker_protocol")
-        capabilities = (
-            worker_protocol.get("server_capabilities")
-            if isinstance(worker_protocol, dict)
-            else None
-        )
-        query_tasks = (
-            capabilities.get("query_tasks")
-            if isinstance(capabilities, dict)
-            else None
-        )
-        if query_tasks is False:
-            raise RuntimeCapabilityUnsupported(
-                "Client.query_workflow",
-                _QUERY_TASKS_DISCOVERY_PATH,
-                (
-                    "Client.query_workflow is unsupported by this runtime because "
-                    f"{_QUERY_TASKS_DISCOVERY_PATH} is false. Upgrade Server or use "
-                    "a runtime that advertises worker-routed query tasks."
-                ),
-            )
-        if query_tasks is not True:
-            raise RuntimeDiscoveryUnavailable(
-                "Client.query_workflow",
-                _QUERY_TASKS_DISCOVERY_PATH,
-                (
-                    "Client.query_workflow is unavailable because GET /api/cluster/info "
-                    f"did not advertise {_QUERY_TASKS_DISCOVERY_PATH}=true. Check Server "
-                    "compatibility and discovery authorization before retrying."
-                ),
-            )
-
-    async def _require_cooperative_cancellation_support(self) -> None:
-        operation = "Client.request_workflow_cancellation"
-        info = await self._runtime_discovery(
-            operation=operation,
-            required_path=_COOPERATIVE_CANCELLATION_DISCOVERY_PATH,
-        )
-        protocol = info.get("worker_protocol")
-        capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-        supported = capabilities.get("cooperative_cancellation") if isinstance(capabilities, dict) else None
-        if supported is False:
-            raise RuntimeCapabilityUnsupported(
-                operation, _COOPERATIVE_CANCELLATION_DISCOVERY_PATH,
-                "This runtime does not support cooperative cancellation. "
-                "Existing cancel and terminate close immediately.",
-            )
-        if supported is not True:
-            raise RuntimeDiscoveryUnavailable(
-                operation, _COOPERATIVE_CANCELLATION_DISCOVERY_PATH,
-                "Runtime discovery did not advertise cooperative cancellation support.",
-            )
-        if not isinstance(protocol, dict) or not _supports_cooperative_cancellation_protocol(protocol.get("version")):
-            raise RuntimeDiscoveryUnavailable(
-                operation, "worker_protocol.version",
-                "Cooperative cancellation requires an advertised compatible worker protocol of at least 1.20.",
-            )
-
-    async def _require_update_wait_stage(self, wait_for: str) -> None:
-        info = await self._runtime_discovery(
-            operation="Client.update_workflow",
-            required_path=_UPDATE_WAIT_STAGES_DISCOVERY_PATH,
-        )
-        control_plane = info.get("control_plane")
-        request_contract = (
-            control_plane.get("request_contract")
-            if isinstance(control_plane, dict)
-            else None
-        )
-        operations = (
-            request_contract.get("operations")
-            if isinstance(request_contract, dict)
-            else None
-        )
-        update = operations.get("update") if isinstance(operations, dict) else None
-        fields = update.get("fields") if isinstance(update, dict) else None
-        wait_for_contract = (
-            fields.get("wait_for") if isinstance(fields, dict) else None
-        )
-        raw_stages = (
-            wait_for_contract.get("canonical_values")
-            if isinstance(wait_for_contract, dict)
-            else None
-        )
-        if (
-            not isinstance(raw_stages, list)
-            or not raw_stages
-            or not all(
-                isinstance(stage, str) and stage
-                for stage in raw_stages
-            )
-        ):
-            raise RuntimeDiscoveryUnavailable(
-                "Client.update_workflow",
-                _UPDATE_WAIT_STAGES_DISCOVERY_PATH,
-                (
-                    "Client.update_workflow is unavailable because GET /api/cluster/info "
-                    "did not publish its supported update wait stages. Check Server "
-                    "compatibility and discovery authorization before retrying."
-                ),
-            )
-
-        supported_stages = tuple(raw_stages)
-        if wait_for not in supported_stages:
-            supported = ", ".join(repr(stage) for stage in supported_stages)
-            raise RuntimeCapabilityUnsupported(
-                "Client.update_workflow",
-                f"update.wait_for={wait_for}",
-                (
-                    f"Client.update_workflow wait stage {wait_for!r} is unsupported by "
-                    f"this runtime. Discovered stages: {supported}. Select a discovered "
-                    "stage or upgrade Server."
-                ),
-                supported_values=supported_stages,
-            )
-
-    async def _require_update_outcome_reads(self, operation: str) -> None:
-        info = await self._runtime_discovery(
-            operation=operation,
-            required_path=_UPDATE_OUTCOME_READS_DISCOVERY_PATH,
-        )
-        capabilities = info.get("capabilities")
-        supported = capabilities.get("update_outcome_reads") if isinstance(capabilities, dict) else None
-        if supported is not True:
-            raise RuntimeCapabilityUnsupported(
-                operation,
-                _UPDATE_OUTCOME_READS_DISCOVERY_PATH,
-                (
-                    f"{operation} is unsupported by this runtime because GET /api/cluster/info "
-                    f"does not advertise {_UPDATE_OUTCOME_READS_DISCOVERY_PATH}=true (native "
-                    "Server 3.6.0 or later), so an update outcome cannot be read by id. The SDK "
-                    "never resubmits an update in place of reading it. Upgrade Server, or retry "
-                    "update_workflow() with the update's original request_id, which returns the "
-                    "retained receipt instead of admitting another update."
-                ),
-            )
-
-    async def _require_signal_with_start(self) -> None:
-        operation = "Client.signal_with_start"
-        info = await self._runtime_discovery(
-            operation=operation,
-            required_path=_SIGNAL_WITH_START_DISCOVERY_PATH,
-        )
-        capabilities = info.get("capabilities")
-        supported = capabilities.get("signal_with_start") if isinstance(capabilities, dict) else None
-        if supported is not True:
-            raise RuntimeCapabilityUnsupported(
-                operation,
-                _SIGNAL_WITH_START_DISCOVERY_PATH,
-                (
-                    f"{operation} is unsupported by this runtime because GET /api/cluster/info "
-                    f"does not advertise {_SIGNAL_WITH_START_DISCOVERY_PATH}=true. Separate "
-                    "start_workflow(duplicate_policy='use-existing') and signal_workflow() calls "
-                    "are not atomic: the run can close between them and the signal is then refused. "
-                    "Upgrade to a native Server that serves signal-with-start."
-                ),
-            )
 
     def get_workflow_handle(
         self, workflow_id: str, *, run_id: str | None = None, workflow_type: str = ""
@@ -4590,34 +4408,16 @@ class Client:
 
         Each page is a live observation, not a snapshot or a deployment
         fence: runs that start, close or record a decision between pages
-        change the counts. It needs a Server that advertises
-        ``workflow_version_usage`` (native Server) and an operator or admin
-        token. The PHP and Go clients have the same read.
+        change the counts. It needs an operator or admin token.
 
         Raises :class:`ValueError` for a blank or oversized type or change
         ID, a minimum outside 32 bits, an unknown state, a limit outside 1 to
-        200 or an empty cursor, before any request;
-        :class:`~durable_workflow.errors.RuntimeCapabilityUnsupported` when
-        the Server doesn't advertise the capability; and
+        200 or an empty cursor, before any request; and
         :class:`~durable_workflow.errors.InvalidVersionUsageResponse` when the
         answer doesn't match the query or doesn't hold together. A cursor the
         Server doesn't accept for this query is its HTTP 422.
         """
         _version_usage.validate_query(workflow_type, change_id, min_version, state, limit, cursor)
-        operation = "Client.workflow_version_usage"
-        required_path = f"capabilities.{_version_usage.CAPABILITY}"
-        info = await self._runtime_discovery(operation=operation, required_path=required_path)
-        capabilities = info.get("capabilities")
-        if not isinstance(capabilities, dict) or capabilities.get(_version_usage.CAPABILITY) is not True:
-            raise RuntimeCapabilityUnsupported(
-                operation,
-                required_path,
-                (
-                    f"{operation} is unsupported by this runtime because GET /api/cluster/info "
-                    f"does not advertise {required_path}=true. Use a native Server that serves "
-                    "workflow version usage."
-                ),
-            )
         query: dict[str, Any] = {
             "workflow_type": workflow_type, "change_id": change_id, "min_version": min_version, "limit": limit,
         }
@@ -4850,7 +4650,6 @@ class Client:
 
     async def deregister_worker(self, worker_id: str) -> dict[str, Any]:
         """Remove a stale or retired worker from the server roster."""
-        self._continue_as_new_target_workers.discard((self.namespace, worker_id))
         data = await self._request("DELETE", f"/workers/{_path_segment(worker_id)}", context=worker_id)
         if not isinstance(data, dict):
             raise ServerError(
@@ -4936,8 +4735,7 @@ class Client:
         run timeout, and must be shorter than each one that is set; anything
         else raises :class:`ValueError` before a request. It is sent only
         when set. If no live worker on ``task_queue`` advertises timeout
-        cleanup (a worker with ``cooperative_cancellation`` enabled does),
-        the Server starts nothing and the call raises
+        cleanup (every worker with workflows does), the Server starts nothing and the call raises
         :class:`~durable_workflow.errors.TimeoutCleanupNotSupported` naming
         the queue.
         """
@@ -5641,9 +5439,8 @@ class Client:
         free-form label that surfaces on the listing/show endpoints — it
         does not affect dispatch.
 
-        Native Server 3.14.0 and later accept ``duplicate_policy="fail"``
-        or ``"use-existing"`` for an active activity ID. Omission uses the
-        Server's default, ``fail``, which raises
+        ``duplicate_policy`` is ``"fail"`` or ``"use-existing"`` for an active
+        activity ID. Omission uses the Server's default, ``fail``, which raises
         :class:`~durable_workflow.errors.ActivityAlreadyStarted`. A
         ``use-existing`` start returns the original execution's handle and
         keeps its original arguments and type. A closed ID starts a new
@@ -5918,8 +5715,6 @@ class Client:
             _validate_prepared_target(
                 operation, namespace, workflow_id, name, key, run_id, wait_for, wait_timeout_seconds,
             )
-            if operation == "update":
-                await self._require_update_wait_stage(wait_for or "accepted")
             if self.namespace != namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
             envelope = self._payload_envelope(
@@ -5960,13 +5755,9 @@ class Client:
                 raise PayloadProtectionError("payload_protection_required")
             if self.namespace != command.namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
-            if command.operation == "update":
-                await self._require_update_wait_stage(command.wait_for or "accepted")
-
             envelope = command._input_envelope()
             body: dict[str, Any] = {"input": envelope, "request_id": key}
             if command.operation == "signal-with-start":
-                await self._require_signal_with_start()
                 signal = command._signal_envelope()
                 await self._verify_prepared_atomic_input(envelope, "workflow_input", command.namespace)
                 await self._verify_prepared_atomic_input(signal, "signal_input", command.namespace)
@@ -5992,7 +5783,9 @@ class Client:
             self._validate_payload_response_namespace(response)
             if response.get("request_id") not in (None, key):
                 raise PayloadProtectionError("payload_envelope_unsupported")
-            receipt = self._open_update_result(response) if command.operation == "update" else response
+            receipt = self._open_update_result(
+                response, {"workflow_id": command.workflow_id, "update_name": command.name},
+            ) if command.operation == "update" else response
             receipt["request_id"] = key
             return receipt
         except Exception as exc:
@@ -6146,10 +5939,7 @@ class Client:
 
         One Server transaction either starts ``workflow_id`` (when it has no
         run) or reuses its open run, and records one ``signal_name`` signal on
-        that run (native Server ``capabilities.signal_with_start``; the client
-        checks discovery first and raises
-        :class:`~durable_workflow.errors.RuntimeCapabilityUnsupported`
-        otherwise). Unlike ``start_workflow(duplicate_policy="use-existing")``
+        that run. Unlike ``start_workflow(duplicate_policy="use-existing")``
         followed by ``signal_workflow()``, the run cannot close in between.
 
         - No run: a new run starts with ``input`` and the start options, and
@@ -6200,7 +5990,6 @@ class Client:
         """
         if closed_run_policy is not None and closed_run_policy not in _CLOSED_RUN_POLICIES:
             raise ValueError("closed_run_policy must be 'reject' or 'start_new_run'")
-        await self._require_signal_with_start()
         key = _command_request_id(request_id, "signal-with-start")
         body = self._atomic_signal_body(
             workflow_id, signal_name, workflow_type=workflow_type, task_queue=task_queue, key=key,
@@ -6327,7 +6116,6 @@ class Client:
         key = _command_request_id(request_id, "signal-with-start")
         _validate_prepared_target("signal-with-start", namespace, workflow_id, signal_name, key, None, None, None)
         try:
-            await self._require_signal_with_start()
             if self.namespace != namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
             body = self._atomic_signal_body(
@@ -6391,7 +6179,6 @@ class Client:
         out. A canonical query timeout is surfaced without automatically
         admitting another query.
         """
-        await self._require_query_support()
         body: dict[str, Any] = {}
         if args or self._payload_protection is not None:
             body["input"] = self._payload_envelope(
@@ -6405,10 +6192,12 @@ class Client:
             "POST", path, json=body, context=workflow_id, protected_payload_slots=(("input",),),
         )
         if self._payload_protection is not None:
-            return self._open_control_result(response, "query_result")
+            return self._open_control_result(
+                response, "query_result", {"workflow_id": workflow_id, "query_name": query_name},
+            )
         return response
 
-    async def request_workflow_cancellation(
+    async def cancel_workflow(
         self,
         workflow_id: str,
         *,
@@ -6416,12 +6205,27 @@ class Client:
         reason: str | None = None,
         cleanup_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Request cancellation with bounded workflow-authored cleanup.
+        """Ask a workflow to stop and let it clean up.
 
-        Requires explicit runtime capability discovery and protocol 1.20.
-        Repeated requests return Server's original request ID and cleanup
-        deadline. No client-generated identity or deadline replaces them.
-        ``run_id`` fences the request to that current run when supplied.
+        The step that it waits for raises ``WorkflowCancelled``, and the run
+        then closes as cancelled. It has ``cleanup_timeout_seconds`` for this,
+        from 1 to 3600. Without it, the Server allows ten minutes. When the
+        time is over, the Server closes the run, and ``closed_reason`` is
+        ``cleanup_timed_out``.
+
+        The answer has ``cancellation_request`` with the request's ID and the
+        end of the cleanup time. Another call changes neither, and its
+        ``duplicate`` is true.
+
+        A run closes at once, without a cleanup, if no worker has ever picked
+        it up, or if its history has more than 10,000 events. Then ``outcome``
+        is ``cancelled`` and ``cancellation_request`` is ``None``. For the long
+        history, the answer also has a ``message`` that says so. Let long
+        workflows continue as new before that.
+
+        With ``run_id``, the Server refuses the request if the workflow has
+        gone on in a later run. :meth:`terminate_workflow` closes a run
+        without cleanup.
         """
         if not isinstance(workflow_id, str) or not workflow_id.strip():
             raise ValueError("workflow_id must be a non-empty string")
@@ -6431,7 +6235,6 @@ class Client:
             type(cleanup_timeout_seconds) is not int or not 1 <= cleanup_timeout_seconds <= 3600
         ):
             raise ValueError("cleanup_timeout_seconds must be an integer from 1 to 3600")
-        await self._require_cooperative_cancellation_support()
         path = f"/workflows/{_path_segment(workflow_id)}"
         if run_id is not None:
             path += f"/runs/{_path_segment(run_id)}"
@@ -6440,44 +6243,30 @@ class Client:
             body["reason"] = reason
         if cleanup_timeout_seconds is not None:
             body["cleanup_timeout_seconds"] = cleanup_timeout_seconds
-        result = await self._request("POST", f"{path}/request-cancellation", json=body, context=workflow_id)
+        result = await self._request(
+            "POST", f"{path}/cancel", json=self._with_observability_context(body), context=workflow_id,
+        )
         if (
             not isinstance(result, dict) or result.get("accepted") is not True
             or type(result.get("duplicate")) is not bool or result.get("workflow_id") != workflow_id
             or not isinstance(result.get("run_id"), str) or not result["run_id"].strip()
             or (run_id is not None and result["run_id"] != run_id)
-            or not isinstance(result.get("cancellation_request"), dict)
+            or "cancellation_request" not in result
+            or (result["cancellation_request"] is None) != (result.get("outcome") == "cancelled")
         ):
-            raise ServerError(200, {"reason": "invalid_cooperative_cancellation_response"})
+            raise ServerError(200, {"reason": "invalid_cancellation_response"})
+        if result["cancellation_request"] is None:
+            return result
         try:
             CancellationRequest.from_observation(result["cancellation_request"])
         except NonDeterministicReplayError as error:
-            raise ServerError(200, {"reason": "invalid_cooperative_cancellation_response"}) from error
+            raise ServerError(200, {"reason": "invalid_cancellation_response"}) from error
         return result
 
-    async def cancel_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
-        """Close the current run as cancelled immediately.
-
-        Server cancels open tasks and timers; it does not resume workflow code
-        to run saga or ``finally`` cleanup. :meth:`terminate_workflow` also
-        closes immediately, with a distinct terminal outcome.
-        For capable runtimes, :meth:`request_workflow_cancellation` separately
-        requests bounded workflow-authored cleanup.
-        """
-        body: dict[str, Any] = {}
-        if reason is not None:
-            body["reason"] = reason
-        await self._request(
-            "POST", f"/workflows/{_path_segment(workflow_id)}/cancel",
-            json=self._with_observability_context(body), context=workflow_id,
-        )
-
     async def terminate_workflow(self, workflow_id: str, *, reason: str | None = None) -> None:
-        """Close the current run as terminated immediately.
+        """Close the current run at once. The workflow can't clean up.
 
-        Like :meth:`cancel_workflow`, this does not resume workflow code for
-        cleanup. Use the distinct terminal outcome when termination is the
-        appropriate operator action.
+        :meth:`cancel_workflow` lets it clean up first.
         """
         body: dict[str, Any] = {}
         if reason is not None:
@@ -6586,7 +6375,6 @@ class Client:
                 wait_for=wait_for, wait_timeout_seconds=wait_timeout_seconds,
             )
             return await self.send_prepared_command(prepared)
-        await self._require_update_wait_stage(wait_for or "accepted")
         key = _command_request_id(request_id, "update")
         body: dict[str, Any] = {}
         if args:
@@ -6616,9 +6404,9 @@ class Client:
             data.setdefault("request_id", key)
         return data
 
-    def _open_update_result(self, response: dict[str, Any]) -> dict[str, Any]:
+    def _open_update_result(self, response: dict[str, Any], asked: Mapping[str, str]) -> dict[str, Any]:
         if response.get("update_status") == "completed":
-            return cast(dict[str, Any], self._open_control_result(response, "update_result"))
+            return cast(dict[str, Any], self._open_control_result(response, "update_result", asked))
         if response.get("result") is not None or response.get("result_envelope") is not None:
             raise PayloadProtectionError("payload_envelope_unsupported")
         return response
@@ -6661,11 +6449,7 @@ class Client:
         ``wait_timeout_seconds``.
 
         The read follows the update across continue-as-new; the receipt's
-        ``run_id`` names the run that owns it now. It needs a Server that
-        advertises ``capabilities.update_outcome_reads`` (native 3.6.0 and
-        later) and otherwise raises
-        :class:`~durable_workflow.errors.RuntimeCapabilityUnsupported` without
-        reading or resubmitting anything.
+        ``run_id`` names the run that owns it now.
         """
         if result_type is not None:
             validate_annotation(result_type, "result_type")
@@ -6693,10 +6477,7 @@ class Client:
 
         Failed, rejected and unknown updates, invalid ids and receipts that do
         not match the request raise as in :meth:`update_outcome`, and long
-        waits extend the HTTP timeout the same way. Without the Server's
-        ``capabilities.update_outcome_reads`` this raises
-        :class:`~durable_workflow.errors.RuntimeCapabilityUnsupported`;
-        resubmitting the update is never a substitute for reading it.
+        waits extend the HTTP timeout the same way.
         """
         return await self._read_update_outcome(
             "Client.update_outcome_receipt", workflow_id, update_id, wait_for, wait_timeout_seconds,
@@ -6729,7 +6510,6 @@ class Client:
         started = clock()
 
         async def read() -> Any:
-            await self._require_update_outcome_reads(operation)
             query: dict[str, Any] = {}
             timeout = None
             if wait_for == "completed":
@@ -6766,7 +6546,7 @@ class Client:
                 body=data,
             )
         if self._payload_protection is not None:
-            return self._open_update_result(data)
+            return self._open_update_result(data, {"workflow_id": workflow_id, "update_id": update_id})
         return cast(dict[str, Any], data)
 
     async def _run_terminal_outcome(
@@ -6806,7 +6586,7 @@ class Client:
                 if etype == "WorkflowTerminated":
                     raise WorkflowTerminated(payload.get("reason", "workflow was terminated"))
                 if etype == "WorkflowCancelled":
-                    raise WorkflowCancelled(payload.get("reason", "workflow was cancelled"))
+                    raise _workflow_cancelled(payload)
                 if etype == "WorkflowTimedOut":
                     raise WorkflowTimedOut()
                 if etype == "WorkflowContinuedAsNew":
@@ -7342,12 +7122,6 @@ class Client:
             raise ValueError("max_concurrent_activity_tasks must be at least 1")
         if max_concurrent_worker_sessions is not None and max_concurrent_worker_sessions < 1:
             raise ValueError("max_concurrent_worker_sessions must be at least 1")
-        if (
-            capabilities
-            and _MESSAGE_STREAMS_CAPABILITY in capabilities
-            and not _worker_protocol_supports_message_streams()
-        ):
-            raise ValueError("message streams require worker protocol 1.15 or newer")
 
         body: dict[str, Any] = {
             "worker_id": worker_id,
@@ -7389,15 +7163,11 @@ class Client:
             body["heartbeat_interval_seconds"] = heartbeat_interval_seconds
         if supported_patch_ids is not None:
             body["supported_patch_ids"] = list(supported_patch_ids)
-        session = (self.namespace, worker_id)
-        self._continue_as_new_target_workers.discard(session)
         ack = await self._request("POST", "/worker/register", worker=True, json=body)
-        if _continue_as_new.registration_supports_target(ack, worker_id, self.namespace, task_queue):
-            self._continue_as_new_target_workers.add(session)
         # Remember the registration token for this worker's later lease
-        # requests when the server verifies it, so low-level callers prove
+        # requests, so low-level callers prove
         # their leases the same way a Worker does.
-        self._set_lease_registration_token(worker_id, _advertised_lease_token(ack, worker_id))
+        self._set_lease_registration_token(worker_id, _registration_token(ack, worker_id))
         avro_json_token = _avro_json_transport.registration_token(ack, worker_id) if avro_json_responses else None
         if avro_json_token is None:
             self._avro_json_response_tokens.pop(worker_id, None)
@@ -7439,8 +7209,7 @@ class Client:
                 )
             except Exception:  # noqa: BLE001 - binary needs no discovery
                 return False
-        return (_avro_json_transport.discovery_activity_arguments_advertised(info)
-                and _activity_delivery.discovery_advertised(info))
+        return _avro_json_transport.discovery_activity_arguments_advertised(info)
 
     def activity_delivery_negotiated(self, worker_id: str) -> bool:
         """Whether ``worker_id``'s live registration negotiated provisional activity delivery.
@@ -7486,8 +7255,9 @@ class Client:
         ))
 
     async def close_worker_session(
-        self, worker_id: str, session_id: str, reason: str = "worker_shutdown"
+        self, worker_id: str, session_id: str, reason: str = "closed_by_activity"
     ) -> dict[str, Any]:
+        """End a session for good. With the reason ``worker_shutdown``, another worker may take it over."""
         return cast(dict[str, Any], await self._request(
             "DELETE", f"/worker/sessions/{_path_segment(session_id)}", worker=True,
             json={"worker_id": worker_id, "reason": reason},
@@ -7520,7 +7290,6 @@ class Client:
             not isinstance(registration_token, str) or re.fullmatch(r"[a-f0-9]{32}", registration_token) is None
         ):
             raise ValueError("registration_token must contain exactly 32 lowercase hexadecimal characters")
-        self._continue_as_new_target_workers.discard((self.namespace, worker_id))
         fenced = registration_token is not None
         try:
             data = await self._request(
@@ -7637,8 +7406,7 @@ class Client:
         contract. Validator-capable workers pass ``("workflow",
         "update_validation")`` so one admission reservation and one long poll
         can discover either kind without leasing more work than the worker can
-        execute. Servers advertise this additive request shape through
-        ``worker_protocol.server_capabilities.synchronous_update_validation``.
+        execute.
         """
         body: dict[str, Any] = {
             "worker_id": worker_id,
@@ -7725,7 +7493,6 @@ class Client:
         message_stream_cursors: list[dict[str, Any]] | None = None,
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
-        condition_wait_resolution_clock_wait_id: str | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
         worker_protocol_version: str | None = None,
     ) -> Any:
@@ -7735,24 +7502,19 @@ class Client:
         ``commands`` is the list of serialized commands the workflow yielded
         for this task. An empty list acknowledges waiting for already scheduled
         history without reporting a workflow failure or scheduling another operation.
-        ``condition_wait_resolution_clock_wait_id`` confirms the marked
-        condition wait this task first ran past (server#1424). With it, an
-        empty list is still sent as a completion that carries the
-        confirmation, so the satisfaction is recorded.
         """
         protected_slots: tuple[tuple[str | int, ...], ...] = ()
         expected_namespace = None
         if self._payload_protection is not None:
-            if message_stream_cursors or message_stream_waits:
-                raise PayloadProtectionError("payload_envelope_unsupported")
+            streams = _protected_completion.message_streams if _protected_completion else frozenset()
+            _check_stream_positions(message_stream_cursors, "through_position", streams)
+            _check_stream_positions(message_stream_waits, "after_position", streams)
             protected_slots = _protected_workflow_payload_slots(commands)
             expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
-        if (message_stream_cursors or message_stream_waits) and not _worker_protocol_supports_message_streams():
-            raise ValueError("message stream completion metadata requires worker protocol 1.15 or newer")
 
-        if not commands and condition_wait_resolution_clock_wait_id is None:
+        if not commands:
             if message_stream_cursors or message_stream_waits:
                 raise ValueError("Message stream completion metadata requires nonempty commands.")
             return await self.fail_workflow_task(
@@ -7764,16 +7526,14 @@ class Client:
                 worker_protocol_version=worker_protocol_version,
             )
 
-        supports_target = (self.namespace, lease_owner) in self._continue_as_new_target_workers
         continuation_protocol = None
         for command in commands:
             is_continuation = command.get("type") == "continue_as_new"
-            if "target_build" in command:
-                if not is_continuation or not _continue_as_new.valid_target(command["target_build"]):
-                    raise ValueError("invalid_target_build: use the exact inherited or promoted continuation target")
-                if not supports_target:
-                    raise ContinueAsNewTargetUnsupported()
-            if is_continuation and supports_target:
+            if "target_build" in command and not (
+                is_continuation and _continue_as_new.valid_target(command["target_build"])
+            ):
+                raise ValueError("invalid_target_build: use the exact inherited or promoted continuation target")
+            if is_continuation:
                 continuation_protocol = _continue_as_new.WORKER_PROTOCOL
 
         body: dict[str, Any] = {
@@ -7791,8 +7551,6 @@ class Client:
             body["message_stream_waits"] = message_stream_waits
         if sticky_cache is not None:
             body["sticky_cache"] = sticky_cache
-        if condition_wait_resolution_clock_wait_id is not None:
-            body["condition_wait_resolution_clock_wait_id"] = condition_wait_resolution_clock_wait_id
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/complete", worker=True, json=body,
             context="task_completion",
@@ -7827,8 +7585,6 @@ class Client:
         """
         continuation_protocol = None
         if failure_reason == _continue_as_new.PROMOTED_BUILD_UNAVAILABLE:
-            if (self.namespace, lease_owner) not in self._continue_as_new_target_workers:
-                raise ContinueAsNewTargetUnsupported()
             continuation_protocol = _continue_as_new.WORKER_PROTOCOL
         failure: dict[str, Any] = {"message": message}
         if failure_type is not None:
@@ -7951,16 +7707,12 @@ class Client:
     ) -> dict[str, Any]:
         """Commit delivery at one authored call using the current task lease.
 
-        Requires worker protocol 1.20 and a capable recorded claim. Retry
-        with the same request, attempt and operation range after a lost
+        Retry with the same request, attempt and operation range after a lost
         acknowledgment, then reload canonical history before cleanup replay.
         A child wait may explicitly release the claim. Return to polling and
         replay the boundary on the successor claim when the child finishes.
         Successful delivery does not release or renew the lease.
         """
-        version = _protocol_version_from_env("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION)
-        if not _supports_cooperative_cancellation_protocol(version):
-            raise ValueError("cooperative cancellation delivery requires worker protocol 1.20 or newer")
         if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError("task_id must be a non-empty string")
         if not isinstance(lease_owner, str) or not lease_owner.strip():
@@ -8034,15 +7786,9 @@ class Client:
     ) -> CancellationScopeOpenReceipt:
         """Prove a scope opening using complete history on its original claim.
 
-        Requires explicit candidate worker protocol 1.20. All retries and
-        history pages share one bounded request budget. The returned proof
-        preserves the Server's scope identity and does not advertise scoped
-        cancellation execution support.
+        All retries and history pages share one bounded request budget. The
+        returned proof preserves the Server's scope identity.
         """
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("cancellation scope opening requires explicit worker protocol 1.20")
         if not all(scope_identity(value) for value in (task_id, run_id, lease_owner, parent_scope_id, self.namespace)):
             raise ValueError("scope opening requires bounded nonempty original claim, run and parent identities")
         if any(type(value) is not int or not 1 <= value <= 2**63 - 1 for value in (workflow_task_attempt, sequence)):
@@ -8150,7 +7896,10 @@ class Client:
             "checkpointed": True, "reason": None, "task_id": task_id, "workflow_run_id": run_id,
             "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
             "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
-            "next_sequence": start_sequence + len(commands),
+            # A resolve_condition_wait ends a wait and takes no sequence of its own.
+            "next_sequence": start_sequence + sum(
+                command.get("type") != "resolve_condition_wait" for command in commands
+            ),
         }
         if not isinstance(receipt, dict) or any(
             key not in receipt or receipt[key] != value for key, value in expected.items()
@@ -8170,10 +7919,6 @@ class Client:
         Delivery requires an earlier proved preparation and does not advertise
         scope execution or grant callback authority.
         """
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("scope boundaries require explicit worker protocol 1.20")
         delivering = phase == "deliver"
         if (not all(scope_identity(value) for value in (
             task_id, run_id, workflow_id, lease_owner, scope_id, boundary.request_id, self.namespace,
@@ -8340,43 +8085,21 @@ class Client:
         )
 
     async def _query_delivery_authority(self, task: dict[str, Any], request: Any) -> QueryTaskAuthority:
-        # Worker registration establishes discovery before it polls. Advanced
-        # callers without discovery retain only the exposed local lease checks.
-        info = self._cluster_info or {}
-        protocol = info.get("worker_protocol")
-        capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-        observed = (isinstance(capabilities, dict) and capabilities.get("query_task_authority") is True
-                    and _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-                        "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION)))
         request = request if isinstance(request, dict) else {}
         authority = QueryTaskAuthority.delivery(self, self.namespace, task, owner=request.get("worker_id", ""),
-                                               task_queue=request.get("task_queue", ""), observed=observed)
-        if observed:
-            authority.observer = lambda: self.query_task_status(query_task_id=authority.task_id,
-                lease_owner=authority.owner, query_task_attempt=authority.attempt)
+                                               task_queue=request.get("task_queue", ""))
+        authority.observer = lambda: self.query_task_status(query_task_id=authority.task_id,
+            lease_owner=authority.owner, query_task_attempt=authority.attempt)
         await authority.confirm()
         return authority
 
     async def query_task_status(self, *, query_task_id: str, lease_owner: str,
                                 query_task_attempt: int) -> Any:
-        """Observe a protocol 1.20 query claim without renewing it.
+        """Observe a query claim without renewing it.
 
-        Requires ``query_task_authority=true`` discovery. A positive observation
+        A positive observation
         does not reserve authority for later execution or completion.
         """
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("query task observation requires worker protocol 1.20")
-        capability_path = "worker_protocol.server_capabilities.query_task_authority"
-        info = await self._runtime_discovery(operation="Client.query_task_status", required_path=capability_path)
-        protocol = info.get("worker_protocol")
-        capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-        supported = capabilities.get("query_task_authority") if isinstance(capabilities, dict) else None
-        if supported is not True:
-            error_type = RuntimeCapabilityUnsupported if supported is False else RuntimeDiscoveryUnavailable
-            raise error_type("Client.query_task_status", capability_path,
-                             "Query task observation requires Server query_task_authority=true discovery.")
         query = urlencode({"lease_owner": lease_owner, "query_task_attempt": query_task_attempt})
         return await self._request("GET", f"/worker/query-tasks/{_path_segment(query_task_id)}/status?{query}",
                                    worker=True, timeout=5.0)
@@ -8396,10 +8119,6 @@ class Client:
         must route a control-plane query to a non-PHP workflow runtime.
         ``timeout`` controls the server long-poll window; the HTTP request
         uses a small grace margin.
-
-        Worker registration establishes capability discovery. Custom workers
-        should call ``get_cluster_info()`` first to enable advertised query
-        status checks; without discovery only supplied local lease bounds apply.
         """
         body: dict[str, Any] = {
             "worker_id": worker_id,
@@ -8455,12 +8174,7 @@ class Client:
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
         if codec != serializer.AVRO_CODEC:
-            raise ValueError(
-                "unsupported_payload_codec: workflow payload codec "
-                f"{codec!r} is not supported by Durable Workflow 2.0; use codec='avro' "
-                "with the fixed Avro Value schema and single-object framing. JSON remains "
-                "the HTTP document transport, not a workflow payload codec."
-            )
+            raise _unsupported_payload_codec(codec)
         body: dict[str, Any] = {
             "lease_owner": lease_owner,
             "query_task_attempt": query_task_attempt,
@@ -8879,10 +8593,9 @@ class Client:
     ) -> Any:
         """Renew one live activity claim without recording application progress.
 
-        Requires affirmative ``activity_lease_renewal`` discovery. The caller
-        must validate the returned original identity and grant before using it.
-        This neither revives an expired claim nor extends business timeouts.
-        Discovery, retries and transport share the supplied bounded window.
+        The caller must validate the returned original identity and grant before
+        using it. This neither revives an expired claim nor extends business
+        timeouts. Retries and transport share the supplied bounded window.
         """
         for field, value in (
             ("task_id", task_id), ("activity_attempt_id", activity_attempt_id), ("lease_owner", lease_owner),
@@ -8892,24 +8605,10 @@ class Client:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 5:
             raise ValueError("activity lease renewal timeout must be greater than zero and at most five seconds")
 
-        async def renew() -> Any:
-            operation = "Client.renew_activity_task_lease"
-            path = "worker_protocol.server_capabilities.activity_lease_renewal"
-            info = await self._runtime_discovery(operation=operation, required_path=path)
-            protocol = info.get("worker_protocol")
-            capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-            supported = capabilities.get("activity_lease_renewal") if isinstance(capabilities, dict) else None
-            if supported is False:
-                raise RuntimeCapabilityUnsupported(operation, path, f"This runtime does not support {path}.")
-            if supported is not True:
-                raise RuntimeDiscoveryUnavailable(operation, path, f"Runtime discovery must advertise {path}=true.")
-
-            return await self._request(
-                "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/renew-lease", worker=True,
-                json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner}, timeout=timeout,
-            )
-
-        return await asyncio.wait_for(renew(), timeout=timeout)
+        return await asyncio.wait_for(self._request(
+            "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/renew-lease", worker=True,
+            json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner}, timeout=timeout,
+        ), timeout=timeout)
 
     async def activity_task_status(
         self,
@@ -8920,14 +8619,10 @@ class Client:
     ) -> Any:
         """Observe one cooperative activity claim without recording progress.
 
-        Requires explicit worker protocol 1.20. This readonly observation does
-        not renew the activity lease or its heartbeat deadline. A positive reply
+        This readonly observation does not renew the activity lease or its
+        heartbeat deadline. A positive reply
         is not a reservation of ownership for a subsequent completion.
         """
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("activity ownership observation requires explicit worker protocol 1.20")
         return await asyncio.wait_for(self._request(
             "POST", f"/worker/activity-tasks/{_path_segment(task_id)}/status", worker=True,
             json={"activity_attempt_id": activity_attempt_id, "lease_owner": lease_owner}, timeout=5.0,
@@ -8945,13 +8640,9 @@ class Client:
 
         The caller must stop and join the callback before calling this method.
         The receipt records diagnostic evidence and does not renew a lease,
-        heartbeat, publication authority or cleanup budget. Requires explicit
-        worker protocol 1.20. Retries share one five-second transport budget.
+        heartbeat, publication authority or cleanup budget. Retries share one
+        five-second transport budget.
         """
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("activity cancellation acknowledgment requires explicit worker protocol 1.20")
         identities = {
             "task_id": task_id,
             "activity_attempt_id": activity_attempt_id,
@@ -8997,16 +8688,11 @@ class Client:
     ) -> dict[str, Any]:
         """Perform one prepared-local operation on its original workflow claim.
 
-        Source protocol 1.20 only. This transport does not grant permission to
-        invoke a callback. The worker must discover the installed bridge and
-        validate its original admission receipt, deadlines and canonical history.
+        This transport does not grant permission to invoke a callback. The
+        worker must validate its original admission receipt, deadlines and canonical history.
         Every retry and payload transfer shares this total authority budget.
         """
         self._refuse_unprotected_payload_operation()
-        if not _supports_cooperative_cancellation_protocol(_protocol_version_from_env(
-            "DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", PROTOCOL_VERSION,
-        )):
-            raise ValueError("prepared local operations require explicit worker protocol 1.20")
         admission = {"checkpoint", "checkpoint-group", "prepare", "recover"}
         attempts = {"control", "heartbeat", "outcome", "acknowledge-cancellation"}
         if operation not in admission | attempts:

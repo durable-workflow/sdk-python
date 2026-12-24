@@ -85,7 +85,6 @@ def test_integration_runs_the_pinned_native_server_image_without_php_source() ->
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
     assert "server_commit" not in inputs
     assert "native_commit" not in inputs
-    assert inputs["cooperative_qualification"]["type"] == "boolean"
 
     job = workflow["jobs"]["integration"]
     runs = "\n".join(step.get("run", "") for step in job["steps"])

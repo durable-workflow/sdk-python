@@ -17,7 +17,6 @@ import pytest
 from durable_workflow import _waiting, serializer
 from durable_workflow.client import Client, WorkflowHandle
 from durable_workflow.errors import (
-    RuntimeCapabilityUnsupported,
     ServerError,
     TypedValueError,
     UnrecognizedUpdateOutcome,
@@ -30,8 +29,6 @@ from durable_workflow.metrics import CLIENT_REQUESTS, InMemoryMetrics
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.sync import Client as SyncClient
 from durable_workflow.sync import SyncWorkflowHandle
-
-CLUSTER = {"version": "3.6.0", "capabilities": {"update_outcome_reads": True}}
 
 
 def _envelope(value: Any) -> dict[str, str]:
@@ -93,7 +90,6 @@ async def connect() -> AsyncIterator[Any]:
 async def test_waiting_for_the_outcome_outlasts_an_outage(connect: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_waiting, "_FIRST_OUTAGE_DELAY_SECONDS", 0.01)
     server = Server(
-        (503, {"reason": "storage_unavailable"}), (200, CLUSTER),
         (503, {"reason": "storage_unavailable"}), (502, None),
         (200, _receipt(result_envelope=_envelope("renamed"))),
         (503, {"reason": "storage_unavailable"}),
@@ -107,7 +103,6 @@ async def test_waiting_for_the_outcome_outlasts_an_outage(connect: Any, monkeypa
 
 async def test_completed_reads_return_the_decoded_result_including_none(connect: Any) -> None:
     server = Server(
-        (200, CLUSTER),
         (200, _receipt(result_envelope=_envelope("renamed"))),
         (200, _receipt(update_id="upd-2", result_envelope=_envelope(None))),
     )
@@ -116,9 +111,9 @@ async def test_completed_reads_return_the_decoded_result_including_none(connect:
     assert await client.update_outcome("order 1", "upd-1", wait_timeout_seconds=10) == "renamed"
     assert await client.update_outcome("order 1", "upd-2") is None
 
-    # Discovery runs once; each read is a body-less GET on the update, never a POST.
+    # Each read is a body-less GET on the update, never a POST.
     assert [_path(request) for request in server.requests] == [
-        "/api/cluster/info", "/api/workflows/order%201/updates/upd-1", "/api/workflows/order%201/updates/upd-2",
+        "/api/workflows/order%201/updates/upd-1", "/api/workflows/order%201/updates/upd-2",
     ]
     assert all(request.method == "GET" and request.content == b"" for request in server.reads)
     assert parse_qs(server.reads[0].url.query.decode()) == {"wait_for": ["completed"], "wait_timeout_seconds": ["10"]}
@@ -126,7 +121,7 @@ async def test_completed_reads_return_the_decoded_result_including_none(connect:
 
 
 async def test_a_result_type_decodes_the_completed_result(connect: Any) -> None:
-    server = Server((200, CLUSTER), (200, _receipt(result_envelope=_envelope(7))), (200, _receipt(
+    server = Server((200, _receipt(result_envelope=_envelope(7))), (200, _receipt(
         result_envelope=_envelope("seven"),
     )))
     client = await connect(server)
@@ -138,7 +133,7 @@ async def test_a_result_type_decodes_the_completed_result(connect: Any) -> None:
 
 async def test_a_pending_read_raises_and_points_at_reading_again(connect: Any) -> None:
     pending = _receipt(update_status="accepted", wait_timed_out=True)
-    server = Server((200, CLUSTER), (202, pending))
+    server = Server((202, pending))
     client = await connect(server)
 
     with pytest.raises(UpdateStillPending) as excinfo:
@@ -156,7 +151,7 @@ async def test_a_pending_read_raises_and_points_at_reading_again(connect: Any) -
 
 
 async def test_a_plain_pending_read_is_not_a_none_result(connect: Any) -> None:
-    server = Server((200, CLUSTER), (202, _receipt(update_status="accepted")))
+    server = Server((202, _receipt(update_status="accepted")))
     client = await connect(server)
 
     with pytest.raises(UpdateStillPending) as excinfo:
@@ -168,7 +163,6 @@ async def test_a_plain_pending_read_is_not_a_none_result(connect: Any) -> None:
 
 async def test_reading_again_after_pending_returns_the_result(connect: Any) -> None:
     server = Server(
-        (200, CLUSTER),
         (202, _receipt(update_status="accepted", wait_timed_out=True)),
         (200, _receipt(result_envelope=_envelope({"ok": True}))),
     )
@@ -183,7 +177,7 @@ async def test_reading_again_after_pending_returns_the_result(connect: Any) -> N
 
 async def test_an_accepted_receipt_read_returns_the_receipt_without_waiting(connect: Any) -> None:
     pending = _receipt(update_status="accepted")
-    server = Server((200, CLUSTER), (202, pending))
+    server = Server((202, pending))
     client = await connect(server)
 
     assert await client.update_outcome_receipt("order 1", "upd-1") == pending
@@ -193,7 +187,7 @@ async def test_an_accepted_receipt_read_returns_the_receipt_without_waiting(conn
 
 
 async def test_a_completed_receipt_carries_the_decoded_result(connect: Any) -> None:
-    server = Server((200, CLUSTER), (200, _receipt(result_envelope=_envelope(None))))
+    server = Server((200, _receipt(result_envelope=_envelope(None))))
     client = await connect(server)
 
     receipt = await client.update_outcome_receipt("order 1", "upd-1", wait_for="completed", wait_timeout_seconds=5)
@@ -207,7 +201,7 @@ async def test_a_completed_receipt_carries_the_decoded_result(connect: Any) -> N
 
 async def test_a_failed_update_raises_update_failed(connect: Any) -> None:
     body = _receipt(update_status="failed", failure_id="failure-1", failure_message="inventory unavailable")
-    server = Server((200, CLUSTER), (422, body))
+    server = Server((422, body))
     client = await connect(server)
 
     with pytest.raises(UpdateFailed) as excinfo:
@@ -222,7 +216,7 @@ async def test_a_failed_update_raises_update_failed(connect: Any) -> None:
 async def test_an_unknown_or_pruned_update_raises_update_not_found(connect: Any) -> None:
     body = {"reason": "update_not_found", "message": "Update [upd-1] is not retained for workflow [workflow-1].",
             "workflow_id": "workflow-1", "update_id": "upd-1"}
-    server = Server((200, CLUSTER), (404, body))
+    server = Server((404, body))
     client = await connect(server)
 
     # The workflow id contains "workflow"; the read must not be mistaken for WorkflowNotFound.
@@ -241,7 +235,7 @@ async def test_an_unknown_or_pruned_update_raises_update_not_found(connect: Any)
 )
 async def test_a_rejected_update_raises_update_rejected(connect: Any, status: int, reason: str) -> None:
     body = _receipt(update_status="rejected", reason=reason, rejection_reason=reason, accepted=False)
-    server = Server((200, CLUSTER), (status, body))
+    server = Server((status, body))
     client = await connect(server)
 
     with pytest.raises(UpdateRejected) as excinfo:
@@ -249,31 +243,6 @@ async def test_a_rejected_update_raises_update_rejected(connect: Any, status: in
 
     assert excinfo.value.body == body
     assert reason in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "cluster",
-    [
-        {"version": "3.5.0", "capabilities": {}},
-        {"version": "3.5.0", "capabilities": {"update_outcome_reads": False}},
-        {"version": "2.4.0"},
-    ],
-)
-@pytest.mark.parametrize("method", ["update_outcome", "update_outcome_receipt"])
-async def test_a_server_without_the_capability_is_refused_before_any_read(
-    connect: Any, cluster: dict[str, Any], method: str,
-) -> None:
-    server = Server((200, cluster))
-    client = await connect(server)
-
-    with pytest.raises(RuntimeCapabilityUnsupported) as excinfo:
-        await getattr(client, method)("order 1", "upd-1")
-
-    assert excinfo.value.capability == "capabilities.update_outcome_reads"
-    assert excinfo.value.operation == f"Client.{method}"
-    assert "update_outcome_reads" in str(excinfo.value)
-    # Only discovery ran: nothing was read, and nothing was posted or resubmitted.
-    assert [(request.method, request.url.path) for request in server.requests] == [("GET", "/api/cluster/info")]
 
 
 @pytest.mark.parametrize("wait_for", ["validated", "", "COMPLETED"])
@@ -327,7 +296,7 @@ DESCRIBE_BODY = {"workflow_id": "order 1", "run_id": "run-9", "status": "running
 )
 @pytest.mark.parametrize("method", ["update_outcome", "update_outcome_receipt"])
 async def test_a_receipt_that_does_not_match_the_request_is_refused(connect: Any, body: Any, method: str) -> None:
-    server = Server((200, CLUSTER), (200, body))
+    server = Server((200, body))
     client = await connect(server)
 
     with pytest.raises(UnrecognizedUpdateOutcome) as excinfo:
@@ -346,7 +315,7 @@ async def test_a_receipt_that_does_not_match_the_request_is_refused(connect: Any
 async def test_a_receipt_without_a_workflow_echo_is_accepted(connect: Any) -> None:
     body = _receipt(result_envelope=_envelope(3))
     del body["workflow_id"]
-    server = Server((200, CLUSTER), (200, body))
+    server = Server((200, body))
     client = await connect(server)
 
     assert await client.update_outcome("order 1", "upd-1") == 3
@@ -354,7 +323,7 @@ async def test_a_receipt_without_a_workflow_echo_is_accepted(connect: Any) -> No
 
 @pytest.mark.parametrize("status", ["applied", "unknown", ""])
 async def test_a_non_completed_success_receipt_never_returns_a_value(connect: Any, status: str) -> None:
-    server = Server((200, CLUSTER), (200, _receipt(update_status=status, result="looks like a result")))
+    server = Server((200, _receipt(update_status=status, result="looks like a result")))
     client = await connect(server)
 
     with pytest.raises(UnrecognizedUpdateOutcome) as excinfo:
@@ -377,7 +346,7 @@ async def test_a_non_completed_success_receipt_never_returns_a_value(connect: An
 async def test_long_waits_extend_the_http_timeout_and_short_ones_keep_it(
     connect: Any, wait_timeout_seconds: int | None, client_timeout: float, expected: float,
 ) -> None:
-    server = Server((200, CLUSTER), (200, _receipt(result_envelope=_envelope(1))))
+    server = Server((200, _receipt(result_envelope=_envelope(1))))
     client = await connect(server)
     client.timeout = client_timeout
 
@@ -388,7 +357,7 @@ async def test_long_waits_extend_the_http_timeout_and_short_ones_keep_it(
 
 async def test_reads_use_a_bounded_metrics_route(connect: Any) -> None:
     metrics = InMemoryMetrics()
-    server = Server((200, CLUSTER), (200, _receipt(result_envelope=_envelope(1))))
+    server = Server((200, _receipt(result_envelope=_envelope(1))))
     client = await connect(server, metrics=metrics)
 
     await client.update_outcome("order 1", "upd-1")
@@ -400,7 +369,6 @@ async def test_reads_use_a_bounded_metrics_route(connect: Any) -> None:
 
 async def test_handle_reads_forward_to_the_client(connect: Any) -> None:
     server = Server(
-        (200, CLUSTER),
         (200, _receipt(result_envelope=_envelope("renamed"))),
         (202, _receipt(update_status="accepted")),
     )
@@ -414,7 +382,6 @@ async def test_handle_reads_forward_to_the_client(connect: Any) -> None:
 
 def test_sync_client_and_handle_read_outcomes() -> None:
     server = Server(
-        (200, CLUSTER),
         (200, _receipt(result_envelope=_envelope(None))),
         (202, _receipt(update_status="accepted", wait_timed_out=True)),
         (202, _receipt(update_status="accepted")),
@@ -430,4 +397,4 @@ def test_sync_client_and_handle_read_outcomes() -> None:
             handle.update_outcome("upd-1", wait_timeout_seconds=1)
         assert client.update_outcome_receipt("order 1", "upd-1")["update_status"] == "accepted"
 
-    assert [request.method for request in server.requests] == ["GET"] * 4
+    assert [request.method for request in server.requests] == ["GET"] * 3

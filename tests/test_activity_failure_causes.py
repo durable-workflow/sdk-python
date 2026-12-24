@@ -39,6 +39,7 @@ from durable_workflow._failure_reporting import (
     failure_cause_candidates,
 )
 from durable_workflow.workflow import LocalActivityExecutionAborted
+from tests.fake_server import accepts_registration
 from tests.test_cooperative_remote_worker import status, stop_receipt, task
 from tests.test_replay import PortableActivityCauses, _portable_cause_bundle, _seal_portable_cause_bundle
 from tests.test_worker import compatible_cluster_info, mock_client  # noqa: F401
@@ -190,11 +191,11 @@ def test_escapes_are_measured_as_server_measures_them() -> None:
 
 def registered_ack(descriptor: Any = DESCRIPTOR) -> dict[str, Any]:
     capabilities = {} if descriptor is None else {"activity_failure_cause_chain": descriptor}
-    return {"worker_id": "w1", "registered": True, "server_capabilities": capabilities}
+    return {"server_capabilities": capabilities}
 
 
 async def activity_worker(client: AsyncMock, descriptor: Any = DESCRIPTOR) -> Worker:
-    client.register_worker = AsyncMock(return_value=registered_ack(descriptor))
+    accepts_registration(client, registered_ack(descriptor))
     worker = Worker(client, task_queue="queue", worker_id="owner")
     await worker._register()
     worker.activities["remote"] = raise_fixture_error
@@ -224,20 +225,6 @@ async def test_producer_sends_no_causes_without_the_v1_descriptor(
     report = mock_client.fail_activity_task.await_args.kwargs
     assert "causes" not in report
     assert report["failure_type"] == "ledger.limit_exceeded"
-
-
-async def test_producer_uses_discovery_when_registration_has_no_capabilities(
-    mock_client: AsyncMock,  # noqa: F811
-) -> None:
-    mock_client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info(worker_protocol={
-        "version": "1.20", "server_capabilities": {"activity_failure_cause_chain": DESCRIPTOR},
-    }))
-    mock_client.register_worker = AsyncMock(return_value={"worker_id": "w1", "registered": True})
-    worker = Worker(mock_client, task_queue="queue", worker_id="owner")
-    await worker._register()
-    worker.activities["remote"] = raise_fixture_error
-    await worker._run_activity_task(task(False))
-    assert mock_client.fail_activity_task.await_args.kwargs["causes"] == CAUSES
 
 
 @pytest.mark.parametrize(("status_code", "body"), [
@@ -273,17 +260,16 @@ async def test_a_second_refusal_is_not_retried_again(mock_client: AsyncMock) -> 
     assert mock_client.fail_activity_task.await_count == 2
 
 
-async def test_supervised_callback_reports_the_same_causes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", raising=False)
+async def test_supervised_callback_reports_the_same_causes() -> None:
     client = AsyncMock(spec=Client)
     client.get_cluster_info.return_value = compatible_cluster_info(worker_protocol={
         "version": "1.20", "server_capabilities": {"cooperative_cancellation": True},
     })
-    client.register_worker.return_value = registered_ack()
+    accepts_registration(client, registered_ack())
     client.activity_task_status.return_value = status()
     client.heartbeat_activity_task.return_value = status()
     client.acknowledge_activity_cancellation.return_value = stop_receipt()
-    worker = Worker(client, task_queue="queue", worker_id="owner", capabilities=["cooperative_cancellation"],
+    worker = Worker(client, task_queue="queue", worker_id="owner", activity_processes=True,
                     max_concurrent_activity_tasks=1)
     await worker._register()
     worker.activities["remote"] = raise_fixture_error

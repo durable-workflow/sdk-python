@@ -23,7 +23,7 @@ from tests.integration.test_selection_pairs import PAIRS, SelectionPairsWorkflow
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
 CASES = (
     "child-beats-timer", "group-beats-timer", "condition-beats-timer", "timer-beats-child", "timer-beats-group",
-    "timer-beats-condition", "ordered-condition-wins", "ordered-timer-wins", "scoped-child-beats-timer",
+    "timer-beats-condition", "scoped-child-beats-timer",
     "scoped-timer-beats-child", "scoped-timer-beats-group", "scoped-timer-beats-condition",
 )
 
@@ -72,9 +72,6 @@ def test_a_timer_and_a_condition_go_out_as_one_selection() -> None:
     assert (timer["type"], condition["type"]) == ("start_timer", "open_condition_wait")
     assert selection(timer)[-1] == "timer" and selection(condition)[-1] == "condition"
     assert "condition_wait_input_order" not in condition
-    ordered = wire("ordered-timer-wins", allow_ordered_condition_inputs=True, author_ordered_condition_inputs=True)
-    assert ordered[1]["condition_wait_input_order"] == "durable_receipt_order"
-    assert ordered[1]["timeout_seconds"] == 3600
 
 
 @pytest.mark.parametrize("case", ["child-beats-timer", "group-beats-timer", "condition-beats-timer"])
@@ -95,45 +92,18 @@ def test_the_losing_timer_is_cancelled_at_its_own_selection_position(case: str) 
     assert complete["type"] == "complete_workflow"
 
 
-@pytest.mark.parametrize(("case", "satisfied"), [("ordered-condition-wins", True), ("ordered-timer-wins", False)])
-def test_a_receipt_ordered_condition_decides_over_inputs_before_the_racing_timer(case: str, satisfied: bool) -> None:
-    value = export(case)
-    history = value["history"]
-    kinds = [event["event_type"] for event in history]
-    # The claim that decides: the fire is only a candidate, and no winner is recorded yet.
-    cut = kinds.index("SignalApplied") + 1
-    assert "SelectionResolved" not in kinds[:cut]
-    candidate = history[kinds.index("SelectionCandidateReady")]["payload"]
-    assert (candidate["operation_kind"], candidate["resolution_event_type"]) == ("timer", "TimerFired")
-    fired = history[kinds.index("TimerFired")]
-    received = history[kinds.index("SignalReceived")]
-    (decision,) = wire(case, deepcopy(history[:cut]), allow_ordered_condition_inputs=True,
-                       pending_condition_input=(None,))
-    wait_id = history[kinds.index("ConditionWaitOpened")]["payload"]["condition_wait_id"]
-    if satisfied:
-        assert decision == {"type": "resolve_condition_wait", "condition_wait_id": wait_id, "satisfied": True,
-                            "input_receipt_sequence": received["sequence"]}
-    else:
-        assert decision == {"type": "resolve_condition_wait", "condition_wait_id": wait_id, "satisfied": False,
-                            "competing_resolution_event_id": fired["id"]}
-    # Until the Server reports the signal applied, the condition waits for it.
-    pending = wire(case, deepcopy(history[:kinds.index("SelectionCandidateReady") + 1]),
-                   allow_ordered_condition_inputs=True, pending_condition_input=(received["sequence"],))
-    assert pending == []
-
-
 @pytest.mark.parametrize("case", CASES)
 def test_native_3_67_selection_pair_exports_replay_to_their_recorded_result(case: str) -> None:
     value = export(case)
     run = value["workflow"]
     outcome = Replayer(workflows=[SelectionPairsWorkflow]).replay(
         deepcopy(value["history"]), run["input"], workflow_type=PAIRS, workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
     expected = value["expected"]["command_sequence"][-1]["result"]
     assert outcome.commands[-1] == workflow.CompleteWorkflow(result=expected)
     winner = {"child-beats-timer": "child", "group-beats-timer": "children", "condition-beats-timer": "ready",
-              "ordered-condition-wins": "ready", "scoped-child-beats-timer": "child"}.get(case, "delay")
+              "scoped-child-beats-timer": "child"}.get(case, "delay")
     assert expected["winner"] == winner
     if case.startswith("scoped-"):
         assert expected["scope"] == "cancelled at handle"

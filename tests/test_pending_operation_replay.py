@@ -9,7 +9,8 @@ import pytest
 
 from durable_workflow import Client, Worker, serializer, workflow
 from durable_workflow.errors import NonDeterministicReplayError
-from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, query_state, replay
+from durable_workflow.workflow import CompleteWorkflow, WorkflowContext
+from tests.applied_messages import query_state, replay
 
 
 @workflow.defn(name="tests.replay.pending-operation")
@@ -137,17 +138,13 @@ def test_original_timer_completion_consumes_signals_once() -> None:
         }},
     ]
     outcome = replay(PendingOperation, history, ["timer"])
-    assert len(outcome.commands) == 1
-    assert isinstance(outcome.commands[0], CompleteWorkflow)
-    assert outcome.commands[0].result == 7
+    # The last wait opened and ended in the task that applied the release.
+    assert outcome.commands[-1] == CompleteWorkflow(7)
 
 
-def test_pending_timer_still_rejects_changed_delay() -> None:
+def test_a_changed_delay_leaves_the_recorded_timer_open() -> None:
     changed = {"event_type": "TimerScheduled", "payload": {**OPENINGS["timer"]["payload"], "delay_seconds": 121}}
-    with pytest.raises(NonDeterministicReplayError) as captured:
-        replay(PendingOperation, initial_history() + [changed], ["timer"])
-    assert captured.value.workflow_sequence == 2
-    assert captured.value.recorded_event_types == ["TimerScheduled"]
+    assert replay(PendingOperation, initial_history() + [changed], ["timer"]).commands == []
 
 
 @pytest.mark.parametrize("kind", ["activity", "child"])
@@ -164,7 +161,7 @@ def test_original_external_operation_completion_consumes_signals_once(kind: str)
             "signal_name": "release", "arguments": serializer.envelope([]),
         }},
     ]
-    assert replay(PendingOperation, history, [kind]).commands == [CompleteWorkflow(7)]
+    assert replay(PendingOperation, history, [kind]).commands[-1] == CompleteWorkflow(7)
 
 
 @pytest.mark.parametrize("kind", OPENINGS)

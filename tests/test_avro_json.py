@@ -24,6 +24,7 @@ import base64
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from durable_workflow import (
 from durable_workflow.errors import DurableWorkflowError, ServerError
 from durable_workflow.sync import Client as SyncClient
 from durable_workflow.workflow import WorkflowContext
+from tests.fake_server import lease_renewal
 from tests.test_worker import compatible_cluster_info
 
 FIXTURE = Path(__file__).parent / "fixtures" / "avro_json" / "avro-json-value-v1.json"
@@ -306,6 +308,14 @@ class FakeServer:
             })
         if path in self.answers:
             return httpx.Response(200, json=self.answers[path])
+        if path.endswith("/renew-lease"):
+            claim = self.answers["/worker/activity-tasks/poll"]
+            admission = self.answers.get(path.replace("/renew-lease", "/admit"), {})
+            polled = datetime.fromisoformat(claim["server_time"].replace("Z", "+00:00"))
+            return httpx.Response(200, json=lease_renewal(
+                claim["task"], server_time=(polled + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                lease_expires_at=admission.get("lease_expires_at"),
+            ))
         if path.startswith("/workflows") and path.endswith("/query/status"):
             return httpx.Response(200, json={"result": None})
         if path == "/workflows":

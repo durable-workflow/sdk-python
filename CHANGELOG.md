@@ -6,6 +6,219 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.64.0]
+
+**This release needs Durable Workflow Server 3.77.1 or later.** Stop the workers, update the
+Server, then start the workers with this release. A worker checks the version once, when it
+starts, and says what it found. Its message names 3.77.0, for which there is no image:
+
+```text
+This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
+```
+
+- **Runs that are open during the upgrade** go on if they began under 2.63. Let runs that an
+  earlier release began end before you update: some of them can't be replayed any more.
+- **Upgrade all workers of a task queue together.** A run that a new worker has continued can't
+  go back to an older one.
+
+These public names are gone:
+
+| Gone | Use instead |
+| --- | --- |
+| `ContinueAsNewTargetUnsupported`, `ServiceOperationsUnavailable` | Nothing. The Server has these features, so nothing raises them. Remove the imports |
+| `Worker(require_query_task_authority=...)` | Leave it out. The worker always requires it |
+| `workflow.apply_update()` | `workflow.replay()`. It runs every update that history has applied, and `update_answers` holds the answers that are still missing |
+| `Client.request_workflow_cancellation()`, `WorkflowHandle.request_cancellation()` | `Client.cancel_workflow()`, `WorkflowHandle.cancel()`. To close a run at once, as `cancel()` did before, use `terminate_workflow()` or `terminate()` |
+| `ParentClosePolicy.REQUEST_CANCEL`, `parent_close_policy="request_cancel"` | `REQUEST_CANCELLATION`, which lets the child clean up, or `TERMINATE` |
+| `Worker(capabilities=["cooperative_cancellation"])`, also with `"timeout_cleanup"` or `"nexus_cooperative_cancellation"` | Leave them out: every worker can do it. If activities that send no heartbeats must stop when they are cancelled, set `activity_processes=True` |
+| `workflow.replay()` with `allow_cancellation_scopes`, `allow_cancellation_scope_authoring`, `allow_cancellation_scope_delivery` or `cancellation_scope_capability`, and `Replayer.replay()` with `cancellation_scopes` | Leave them out |
+| `workflow.replay()` with `replay_clock_entry` or `condition_resolution_task` | `task_started_at`, the start of the workflow task as a timestamp |
+| `workflow.replay()` with `allow_condition_deadlines`, `allow_continue_as_new_target_build`, `allow_ordered_condition_inputs`, `author_ordered_condition_inputs`, `pending_condition_input` or `service_operations_supported` | Leave them out |
+| `Replayer.replay()`, `replay_history()` and `replay_history_file()` with `replay_clock_entry` or `service_operations_supported` | Leave them out |
+| `Client.complete_workflow_task(condition_wait_resolution_clock_wait_id=...)` | The command `resolve_condition_wait` with the wait's `sequence` |
+| `NexusOperationResult.to_recorded_payload()` and `.from_recorded_payload()`, `NEXUS_OPERATION_RESULT_SCHEMA`, `NEXUS_OPERATION_RESULT_VERSION` | `dataclasses.asdict(result)`, if you store results yourself |
+| The commands `durable-workflow-replay-conformance` and `durable-workflow-workflow-updates-conformance`, with their modules | `durable-workflow-replay-verify`, to replay your own runs |
+| The environment variables `DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION` and `DURABLE_WORKFLOW_CONTROL_PLANE_VERSION` | Remove them. The SDK sends the versions that it was written for |
+| `server_compatibility.json` in the package | The version in the first line of these notes |
+
+### Changed
+
+- **`cancel()` lets the workflow clean up.** It closed the run at once before. That is what
+  `terminate()` does, and the run's status is then `terminated`. `cancel()` takes `cleanup_timeout_seconds`
+  and returns the Server's answer. If the cleanup takes longer, the Server closes the run with the
+  status `cancelled` and the `closed_reason` `cleanup_timed_out`. The synchronous client has it too.
+  A run that no worker has picked up closes at once. A run with more than 10,000 history events does as
+  well, without a cleanup. Let long workflows continue as new before that. In both cases the answer's
+  `cancellation_request` is `None`.
+- **`handle.cancel()` cancels the handle's own run.** If the workflow has gone on in a later run, the
+  Server refuses it with `selected_run_not_current`. `client.cancel_workflow(workflow_id)` cancels
+  whichever run is current.
+- **Update the programs that cancel workflows together with the workers.** With Server 3.77.1,
+  `request_cancellation()` of an earlier SDK gets a 404.
+- **A cancelled workflow can clean up, without a setting.** After `cancel()`, the step
+  that the workflow waits for raises `WorkflowCancelled`, and scopes, cancellation policies and
+  `timeout_cleanup_seconds` work with every worker. A workflow without an `except` for it is
+  closed as cancelled.
+- **A cancelled run says when its cleanup failed.** If the workflow ends with another error than the
+  cancellation, for example because a refund failed, the run's `closed_reason` is `cleanup_failed`.
+  The `WorkflowCancelled` that `handle.result()` raises names the error, also in `cleanup_failure`.
+  `WorkflowEnvironment` does the same. It raised `WorkflowFailed` before.
+- **Activities stay in the worker's process.** A worker with `cooperative_cancellation` ran each
+  activity in a process of its own. Now `Worker(activity_processes=True)` does that, and it is off
+  unless you set it. Without it, a cancelled activity gets `ActivityCancelled` from its next
+  heartbeat, and one that sends no heartbeats runs to its end.
+- **A cancellation no longer interrupts an async activity at any `await`.** It could, when the
+  worker renewed the lease before the next heartbeat. The heartbeat also raised
+  `ActivityWorkerLost` in that case, and raises `ActivityCancelled` now.
+- **A local activity that has begun ends before the cancellation arrives.** Its result is
+  recorded, and the next step raises `WorkflowCancelled`. If it sends a heartbeat and stops
+  because of `ActivityCancelled`, its own step raises.
+- **A local activity without `async` runs in a thread,** no longer on the worker's event loop. It
+  can use `heartbeat_sync()`, and the worker keeps its workflow task while it runs.
+- **An activity without a retry policy is tried again until it succeeds.** Server 3.77.1 does that:
+  after 1 second, then after twice as long each time, up to 100 seconds. Say
+  `retry_policy=ActivityRetryPolicy(max_attempts=1)` for a step that must not run twice.
+  `ActivityRetryPolicy` still allows 3 attempts unless you say otherwise.
+- **`WorkflowEnvironment` retries like the Server.** A test whose mock always fails, without a
+  retry policy in the workflow, now ends with a `RuntimeError` after 100 failures. Set
+  `max_attempts` in the workflow, or raise `NonRetryableError` in the mock.
+- **A condition that is already true when the workflow reaches it is part of the history,** as a
+  wait that ends at once. A wait is opened once, however many signals arrive that don't end it.
+- **`ctx.now()` after a condition** is the time at which the worker found it true, also when it
+  was true at once or won a race.
+- **Signal and update handlers run where the Server says so,** with `SignalApplied` and
+  `UpdateApplied`. A workflow that reads `self` without waiting sees all messages that were
+  applied before its next step.
+- **A task answers all open updates and then goes on with the workflow,** where it needed a task
+  for each of them before.
+- **An update keeps its answer.** If its handler raises an error on replay, or would answer
+  something else, the run goes on. Before, the run stopped.
+
+- **With payload protection, a local activity, a signal to another workflow, a Nexus call, a write
+  to a workflow stream or a read from a message stream ends the run.** The error says which step it was:
+  `Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.`
+  It said `payload_envelope_unsupported` before, and an `except` in the workflow could catch it.
+  Now it can't, and compensation for earlier steps doesn't run. Use an ordinary activity instead.
+  Steps that a run took before you turned protection on stay valid.
+
+- The error for a step that a group or the worker doesn't support names only the kind of step, no
+  longer its arguments.
+
+- **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.1. Before, a
+  run that still needed the session stood still. `WorkerSession.close()` and
+  `Client.close_worker_session()` end a session for good. Their default reason is now
+  `closed_by_activity`.
+- **With payload protection, `heartbeat()` with details sends the heartbeat without them,** and the
+  log says so once. Before, the activity failed and was tried again.
+
+### Added
+
+- `ActivityRetryPolicy(max_attempts=None)` for no limit, also in `ActivityRetryPolicy.exponential()`.
+- The worker's log says when the next attempt of a failed activity follows, or that it was the last.
+- A cancellation reaches a workflow that waits for a race or a group that includes a condition, a
+  signal or a child workflow.
+
+### Fixed
+
+- **A local activity could run twice when the Server was away for a few seconds.** The worker gave up
+  its workflow task if a renewal of the lease failed for longer than its short retry, or if the
+  completion failed after the time that the lease had at first. It now repeats every request about a
+  workflow task until the renewed lease is over, also after a 503 whose reason it doesn't know.
+- **A worker could stay idle after the Server had heard nothing from it for about a minute**, for
+  example because the computer slept. If another worker got one of its workflow tasks meanwhile, the
+  first worker never took a task again, although its process went on. You recognize it by the
+  warning `worker heartbeat failed` with `worker_registration_superseded`, again and again. The
+  worker now finishes the tasks that it has, registers again and goes on. With an earlier release,
+  restart the worker.
+- **Two worker processes with the same `worker_id` held each other's runs up**, for example two
+  replicas with a fixed ID. The Server takes the report of a workflow task only from the process that
+  registered last, but the other one went on taking tasks, and each of those waited for its lease to
+  end. You recognize it by `lease_credential_mismatch` in the log. The process that registered first
+  now stops: it finishes the activities that it runs, and `run()` raises an error that names the ID.
+  Leave `worker_id` out, or give each process its own.
+- **`SagaCompensationFailed` says why the compensation failed.** The message was `saga compensation
+  'refund' failed after …`, without the error of the compensation. It's now `saga compensation
+  'refund' failed: no funds (after …)`.
+- **A query on a cancelled run failed with `workflow replay failed before query`** if the
+  cancellation came through a scope, or if the cleanup still waited for an activity when its time was
+  over.
+- **`yield [ctx.local_activity(...), ctx.local_activity(...)]` works without a setting.** It
+  failed again and again with `local groups require negotiated atomic prepared admission`. A list
+  that also has other kinds of steps needs two capabilities, and the error now names them.
+- **With `capabilities=["prepared_local_activities"]`, a cancelled run could lose its cleanup.** A
+  local activity never ran if the cancellation came through a scope
+  ([#655](https://github.com/durable-workflow/sdk-python/issues/655)) or if the cleanup had no
+  `ctx.cancellation_shield()`. The worker's log said `prepared cleanup requires a shield after
+  canonical cancellation delivery`. These cleanups now run.
+- With `"prepared_local_activity_groups"`, a list of local activities stood still with
+  `NonDeterministicReplayError` if a later member ended before an earlier one. It now goes on, also
+  if it already stood still before the upgrade.
+- **You can change the options of a step while runs are open:** how long a timer runs, the
+  cancellation policy of an activity or a child workflow, a child's parent close policy, the
+  shielding of a scope, and `on_failure` of `ctx.parallel`, except from or to `"settle"`. Before,
+  a run in which this step had begun stood still with `NonDeterministicReplayError`. A step that
+  has begun keeps what it began with. A run that stands still because of this goes on after the
+  upgrade.
+- A prepared local activity whose timeouts, retry policy or cancellation policy changed between
+  two attempts never got its next attempt. It now runs with the options of its first attempt.
+- A run that was cancelled just when a condition in `ctx.select()` became true stood still. It now
+  gets the cancellation at its next step, also if it already stood still before the upgrade.
+- `yield handle.cancel()` on a member that had ended before was sent again in every task, and a
+  run that then opened a cancellation scope stood still. Nothing is sent now. Wake a run that
+  stands still because of this once after the upgrade:
+  `await client.get_workflow_handle(workflow_id).repair()`.
+- `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
+  because the wait has ended.
+- A run stood still when it was cancelled, or its scope was, after a race in `ctx.select` that a
+  condition had won at once. The worker looked for the cancellation at the race that the workflow
+  had already left. It now arrives at the step where the workflow waits, also in runs that already
+  stood still.
+- **A cancelled run stopped a refund, or another cleanup, that was running in a scope.** It
+  happened if the run was cancelled while a `ctx.cancellation_shield()`, or a `ctx.saga()` that was
+  undoing steps, was open inside `ctx.cancellation_scope()`. The shield's steps now finish first, as
+  they do outside a scope. If the workflow cancels the scope itself, that still arrives in the
+  shield. A run whose cleanup was stopped before the upgrade goes on from there as it was.
+- **A run stood still, without its cleanup, when it was cancelled at the step right after one of
+  these calls:** reading a handle of `ctx.select()`, as in `yield race.handles["shipment"]`,
+  cancelling a member with `yield race.handles["deadline"].cancel()`, or `yield []`, an empty list of
+  steps. The same happened if its scope was cancelled there. You recognize it by
+  `NonDeterministicReplayError` with `committed cancellation call kind or range changed` or `scoped
+  delivery changes its original call kind or range`, and for the empty list also by `group contains
+  an unqualified member`. The cleanup now runs. A run that stood still before the upgrade goes on too,
+  unless its cleanup time is over.
+- **With 2.63.1, an update didn't decide a race in `ctx.select()`.** If an update made the condition
+  true while the condition raced a timer, the workflow only went on when the timer fired, and the timer
+  won. The same happened with a signal if a message of a stream had arrived earlier in the race.
+  `wait_condition` alone was right, also with a `timeout`. The condition now wins at once. After the
+  upgrade, look for runs that wait in such a race although its condition is true, and send them any
+  signal or update that the workflow has a handler for: the run then goes on, and the condition wins.
+  `repair()` doesn't help. If the timer has already won, the run keeps that result.
+- **`receive(max_items)` could lose a message.** If more messages arrived after a batch that had room
+  for them, a later replay added them to that batch, and the workflow never acted on them. A batch now
+  keeps its size, and a later message goes to the next `receive()`. This only concerns `max_items`
+  above 1; `receive_one()` was right. A run in which it had already happened can stand still after the
+  upgrade. You recognize it by `NonDeterministicReplayError` with `recorded ['ConditionWaitOpened']` or
+  `condition_key_changed` at a step where the workflow reads a stream. Terminate it and start the
+  workflow again with the messages that it hasn't handled. To avoid that, let runs that read batches
+  finish before you upgrade.
+- **A run that stood still with 2.63.1 after a race can stay that way.** It had waited for a signal that
+  was already there, went on into `ctx.select()` with a condition, and got another message while the
+  race was open. Its history has a `SelectionResolved` for a condition that wasn't true, followed by
+  `ConditionWaitOpened` for the earlier wait. Terminate it and start the workflow again.
+- A run from 2.63.1 can stand still if a signal arrived in the moment in which the worker opened a scope
+  or delivered a cancellation, and you upgraded before the worker's next task for that run. It only
+  concerns a run that had not waited for a condition or received a signal or an update before. You
+  recognize it by `NonDeterministicReplayError` at the step after that signal. Terminate it and start
+  the workflow again.
+- A run with payload protection that cancelled one of its scopes stood still. The worker now sends
+  the cancellation, without the reason, because nothing encrypts it.
+- When the Server refuses a worker, the worker's log shows the Server's reason in words, for example
+  which SDK version it needs. It showed only a code.
+- With payload protection, every query and every update that you waited for raised
+  `PayloadProtectionError: payload_protection_required`, although the handler had run. The client took
+  the Server's placeholder for an encrypted result to be readable text. It now opens the
+  encrypted result, if the answer names the workflow and the query or update that you asked for.
+
 ## [2.63.1]
 
 **Exported history files with an empty map are accepted.** Since 3.0, the Server computes a wrong
@@ -22,9 +235,9 @@ checksum for them, so the SDK refused them, although nobody had changed them.
 
 ### Fixed
 
-- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+- Servers 3.0 to 3.76.0 compute the checksum as if an empty map were `[]`. Server 3.77.1 computes
   it over the file as it is. The SDK accepts both. A changed file still fails.
-- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.0 does.
+- An empty memo may be `[]`, as Servers up to 3.76.0 write it, or `{}`, as Server 3.77.1 does.
 
 ## [2.63.0]
 

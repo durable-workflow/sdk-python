@@ -55,12 +55,7 @@ def _same_deadline(actual: Any, expected: Any) -> bool:
 
 
 def _cleanup_deadline(cleanup: Mapping[str, str]) -> datetime:
-    deadline = _timestamp(cleanup["cleanup_deadline_at"])
-    if "authority_deadline_at" in cleanup:
-        authority = _timestamp(cleanup["authority_deadline_at"])
-        _require(authority <= deadline, "local cleanup authority exceeds its original deadline")
-        deadline = authority
-    return deadline
+    return _timestamp(cleanup["cleanup_deadline_at"])
 
 
 class PreparedCancellationObserved(LocalActivityExecutionAborted):
@@ -132,19 +127,12 @@ class PreparedAttempt:
             _require(actual is None, "local receipt invented cleanup authority")
             return
         fields = {"request_id", "root_request_id", "delivery_history_event_id", "cleanup_deadline_at"}
-        if "scope_id" in self.cleanup:
-            fields |= {"scope_id", "operation_scope_id", "preparation_history_event_id", "authority_deadline_at"}
         if not isinstance(actual, Mapping) or set(actual) != fields or set(self.cleanup) != fields:
             raise LocalActivityExecutionAborted("local receipt changed canonical cleanup authority")
         for field in fields:
             _require(_same_deadline(actual[field], self.cleanup[field]) if field.endswith("deadline_at")
                      else _text(actual[field]) == _text(self.cleanup[field]),
                      "local receipt changed canonical cleanup authority")
-        if "scope_id" in self.cleanup:
-            _require(self.cleanup["scope_id"] != "root" and self.cleanup["operation_scope_id"] != "root",
-                     "local cleanup requires its original scoped delivery and operation")
-            _require(receipt.get("cancellation_scope_id", self.cleanup["operation_scope_id"])
-                     == self.cleanup["operation_scope_id"], "local receipt changed its original operation scope")
         _cleanup_deadline(self.cleanup)
 
     def validate_identity(self, receipt: Mapping[str, Any]) -> None:
@@ -231,8 +219,6 @@ class PreparedAttempt:
         )]
         if self.cleanup is not None:
             values.append(self.cleanup["cleanup_deadline_at"])
-            if "authority_deadline_at" in self.cleanup:
-                values.append(self.cleanup["authority_deadline_at"])
         self.authority_deadline = min(
             min(self.clock_origin + _timestamp(value).timestamp(),
                 started + _timestamp(value).timestamp() - server_time)

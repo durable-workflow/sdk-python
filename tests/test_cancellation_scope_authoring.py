@@ -9,10 +9,9 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow._cancellation_scope import CancellationScopeHistory, CancellationScopeOpenReceipt
 from durable_workflow.client import Client
-from durable_workflow.errors import CancellationScopeNotSupported, NonDeterministicReplayError
+from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted
-from tests.test_cooperative_cancellation import request
 
 
 def event(kind: str, payload: dict[str, Any], index: int) -> dict[str, Any]:
@@ -32,11 +31,10 @@ def opening(sequence: int = 1, scope_id: str = "scope-one", parent: str = "root"
 
 
 def run(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
-    return workflow.replay(cls, history, [], run_id="run-one", payload_codec="avro",
-                           allow_cancellation_scope_authoring=True)
+    return workflow.replay(cls, history, [], run_id="run-one", payload_codec="avro")
 
 
-def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
+def test_body_waits_for_original_opening() -> None:
     calls: list[str] = []
 
     class Probe:
@@ -46,8 +44,6 @@ def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
                 return "done"
             return (yield from ctx.cancellation_scope(body))
 
-    with pytest.raises(CancellationScopeNotSupported):
-        workflow.replay(Probe, [started()], [], run_id="run-one")
     outcome = run(Probe, [started()])
     assert outcome.commands == []
     assert outcome.cancellation_scope_opening == workflow.CancellationScopeOpening(1, "root", False)
@@ -61,7 +57,6 @@ def test_body_waits_for_original_opening_and_default_remains_disabled() -> None:
 
 @pytest.mark.parametrize("factory", [
     lambda ctx: workflow.ScheduleActivity("remote", []),
-    lambda ctx: ctx.local_activity("local", []),
     lambda ctx: workflow.StartTimer(1),
     lambda ctx: ctx.start_child_workflow("child"),
     lambda ctx: workflow.WaitCondition(lambda: False, condition_key="waiting"),
@@ -74,19 +69,15 @@ def test_deferred_operations_retain_creation_membership_and_root_omits_wire_fiel
             scoped = yield from ctx.cancellation_scope(lambda: factory(ctx))
             root = factory(ctx)
             commands.extend([scoped, root])
-            yield scoped
+            return "done"
 
     run(Probe, [started(), opening()])
     scoped, root = commands
     assert scoped._cancellation_scope_id == "scope-one"
     assert root._cancellation_scope_id == "root"
-    if isinstance(scoped, workflow.RecordLocalActivity):
-        descriptor = workflow.PreparedLocalActivityCall(scoped, 2).descriptor("avro")
-        assert descriptor["cancellation_scope_id"] == "scope-one"
-    else:
-        wire = workflow.commands_to_server_commands(commands, "queue", size_warning=None)
-        assert wire[0]["cancellation_scope_id"] == "scope-one"
-        assert "cancellation_scope_id" not in wire[1]
+    wire = workflow.commands_to_server_commands(commands, "queue", size_warning=None)
+    assert wire[0]["cancellation_scope_id"] == "scope-one"
+    assert "cancellation_scope_id" not in wire[1]
 
 
 def test_nested_shielding_reuses_original_ids_and_restores_parent_after_body_failure() -> None:
@@ -154,7 +145,7 @@ def test_parallel_copy_keeps_scope_membership_and_original_sequence_after_openin
     assert [command["parallel_group_index"] for command in wire] == [0, 1]
 
 
-@pytest.mark.parametrize("change", [{"parent_scope_id": "scope-other"}, {"shield_parent": True}, {"sequence": 2}])
+@pytest.mark.parametrize("change", [{"parent_scope_id": "scope-other"}, {"sequence": 2}])
 def test_changed_opening_cannot_enter_body(change: dict[str, Any]) -> None:
     calls: list[str] = []
 
@@ -167,6 +158,16 @@ def test_changed_opening_cannot_enter_body(change: dict[str, Any]) -> None:
     with pytest.raises((LocalActivityExecutionAborted, NonDeterministicReplayError)):
         run(Probe, [started(), row])
     assert calls == []
+
+
+def test_the_recorded_shielding_of_an_open_scope_applies() -> None:
+    class Probe:
+        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+            return (yield from ctx.cancellation_scope(lambda: "body"))
+
+    row = opening()
+    row["payload"]["shield_parent"] = True
+    assert run(Probe, [started(), row]).commands == [workflow.CompleteWorkflow("body")]
 
 
 @pytest.mark.parametrize("change", [
@@ -192,13 +193,11 @@ def test_invalid_opening_tree_refuses_before_application_factory(change: dict[st
 
 
 @pytest.mark.parametrize("mutation", [
-    "namespace", "id", "order", "missing_start", "duplicate_scope", "duplicate_sequence",
+    "id", "order", "missing_start", "duplicate_scope", "duplicate_sequence",
 ])
 def test_invalid_canonical_history_cannot_supply_a_scope(mutation: str) -> None:
     history = [started(), opening()]
-    if mutation == "namespace":
-        history[1]["namespace"] = "foreign"
-    elif mutation == "id":
+    if mutation == "id":
         history[1]["id"] = history[0]["id"]
     elif mutation == "order":
         history.reverse()
@@ -233,35 +232,19 @@ def test_operation_cannot_change_scope_between_admission_and_completion(terminal
         CancellationScopeHistory.read(history + [event("TimerFired", terminal, 4)], "run-one")
 
 
-@pytest.mark.parametrize("root_command", [False, True])
-def test_timer_replay_checks_original_membership_and_consumes_scope_as_authored_call(root_command: bool) -> None:
+def test_timer_replay_checks_original_membership() -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             timer = yield from ctx.cancellation_scope(lambda: ctx.start_timer(1))
-            yield ctx.start_timer(1) if root_command else timer
+            assert timer is not None
+            yield ctx.start_timer(1)
             return "done"
 
     history = [started(), opening(), event("TimerScheduled", {
         "sequence": 2, "duration_seconds": 1, "cancellation_scope_id": "scope-one",
     }, 3), event("TimerFired", {"sequence": 2}, 4)]
-    if root_command:
-        with pytest.raises(NonDeterministicReplayError, match="cancellation_scope_membership_changed"):
-            run(Probe, history)
-    else:
-        assert run(Probe, history).commands[0].result == "done"
-
-
-@pytest.mark.parametrize("kind", [
-    "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
-    "CancellationScopeRequestConflicted",
-])
-def test_candidate_authoring_still_refuses_unimplemented_scope_delivery_before_factory(kind: str) -> None:
-    class Probe:
-        def __init__(self) -> None:
-            pytest.fail("unqualified cancellation cannot enter application code")
-
-    with pytest.raises(LocalActivityExecutionAborted, match="cancellation_scope_execution_not_supported"):
-        run(Probe, [started(), opening(), event(kind, {}, 3)])
+    with pytest.raises(NonDeterministicReplayError, match="cancellation_scope_membership_changed"):
+        run(Probe, history)
 
 
 async def test_worker_replays_proved_opening_on_same_claim_before_body() -> None:
@@ -274,8 +257,7 @@ async def test_worker_replays_proved_opening_on_same_claim_before_body() -> None
 
     client = AsyncMock(spec=Client)
     worker = Worker(client, task_queue="queue", worker_id="original", workflows=[Probe])
-    worker._allow_cancellation_scope_authoring = True
-    worker._cooperative_cancellation_supported = True
+    worker._cooperative_cancellation = True
     canonical = [started(), opening()]
     client.open_cancellation_scope_on_claim.return_value = CancellationScopeOpenReceipt(
         "scope-one", "event-2", 1, "root", False, False, tuple(deepcopy(canonical)),
@@ -306,8 +288,7 @@ async def test_worker_commits_prefix_before_opening_and_does_not_fabricate_body_
     client = AsyncMock(spec=Client)
     client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = RuntimeError("stop at the checkpoint")
     worker = Worker(client, task_queue="queue", worker_id="original")
-    worker._allow_cancellation_scope_authoring = True
-    worker._cooperative_cancellation_supported = True
+    worker._cooperative_cancellation = True
     with pytest.raises(RuntimeError, match="stop at the checkpoint"):
         await worker._replay_workflow_claim(
             Probe, {"task_id": "task-one", "run_id": "run-one", "workflow_task_attempt": 4}, [started()], [],
@@ -330,19 +311,7 @@ def test_closed_history_cannot_admit_an_unrecorded_scope(kind: str) -> None:
         run(Probe, [started(), event(kind, {}, 2)])
 
 
-def test_candidate_authoring_refuses_root_cancellation_until_scope_delivery_is_implemented() -> None:
-    class Probe:
-        def __init__(self) -> None:
-            pytest.fail("unqualified cancellation cannot enter application code")
-
-    row = request()
-    row["payload"]["workflow_run_id"] = "run-one"
-    row.update(id="request-event", sequence=3, namespace="tenant")
-    with pytest.raises(LocalActivityExecutionAborted, match="candidate authoring lacks scope delivery"):
-        run(Probe, [started(), opening(), row])
-
-
-@pytest.mark.parametrize("root_command,sequence", [(False, 2), (True, 2), (False, 3)])
+@pytest.mark.parametrize("root_command,sequence", [(True, 2), (False, 3)])
 def test_condition_wait_requires_original_scope_and_authored_position(root_command: bool, sequence: int) -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
@@ -355,13 +324,8 @@ def test_condition_wait_requires_original_scope_and_authored_position(root_comma
         "sequence": sequence, "condition_wait_id": "wait-one", "condition_key": "wait",
         "cancellation_scope_id": "scope-one",
     }, 3)]
-    if root_command or sequence != 2:
-        with pytest.raises(NonDeterministicReplayError):
-            run(Probe, history)
-    else:
-        outcome = run(Probe, history)
-        assert len(outcome.commands) == 1
-        assert outcome.commands[0]._cancellation_scope_id == "scope-one"
+    with pytest.raises(NonDeterministicReplayError):
+        run(Probe, history)
 
 
 def test_changed_nested_parent_cannot_enter_nested_body() -> None:

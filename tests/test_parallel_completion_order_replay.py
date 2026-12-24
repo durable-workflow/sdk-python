@@ -8,6 +8,7 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import ActivityFailed, ChildWorkflowFailed
 from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, replay
+from tests.applied_messages import applied
 
 THREE_SIBLING_ORDERS = list(permutations(range(3)))
 
@@ -320,7 +321,7 @@ def test_signal_keeps_chronological_position_between_reverse_order_terminals() -
         {"sequence": 102, **earlier_position},
     ]
 
-    assert _completed_result(ParallelCompletionOrderSignalInterleaving, history) == {
+    assert _completed_result(ParallelCompletionOrderSignalInterleaving, applied(history)) == {
         "results": ["result-a", "result-b"],
         "markers": ["between"],
     }

@@ -81,7 +81,6 @@ from .errors import (
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
     ChildWorkflowTerminated,
-    ContinueAsNewTargetUnsupported,
     DuplicateRegistrationError,
     DurableOperationCancelled,
     DurableWorkflowError,
@@ -116,7 +115,6 @@ from .errors import (
     ScheduleListError,
     ScheduleNotFound,
     ServerError,
-    ServiceOperationsUnavailable,
     SignalFailed,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -232,8 +230,6 @@ from .metrics import (
 )
 from .nexus import (
     NEXUS_CALLER_SDK_LANGUAGE,
-    NEXUS_OPERATION_RESULT_SCHEMA,
-    NEXUS_OPERATION_RESULT_VERSION,
     NexusOperationResult,
 )
 from .prepared_payload import PreparedPayloadCommand
@@ -332,7 +328,6 @@ __all__ = [
     "EnvironmentConfig",
     "ContinueAsNew",
     "ContinueAsNewTargetBuild",
-    "ContinueAsNewTargetUnsupported",
     "DurableOperationCancelled",
     "DurableOperationHandle",
     "MessageStream",
@@ -340,8 +335,6 @@ __all__ = [
     "NamespaceDescription",
     "NamespaceList",
     "NEXUS_CALLER_SDK_LANGUAGE",
-    "NEXUS_OPERATION_RESULT_SCHEMA",
-    "NEXUS_OPERATION_RESULT_VERSION",
     "NonRetryableError",
     "TypedValueError",
     "ReplayOutcome",
@@ -456,7 +449,6 @@ __all__ = [
     "MetricsRecorder",
     "NamespaceNotFound",
     "NexusOperationFailed",
-    "ServiceOperationsUnavailable",
     "NexusOperationResult",
     "NexusServiceCall",
     "ExternalSignalResult",

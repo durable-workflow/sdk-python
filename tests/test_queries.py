@@ -5,6 +5,7 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import QueryFailed
 from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, query_state, replay
+from tests.applied_messages import applied
 
 
 @workflow.defn(name="queryable-counter")
@@ -78,27 +79,27 @@ class TestQueryDecoratorRegistry:
 
 class TestQueryStateReplay:
     def test_query_state_replays_signal_mutations_before_invoking_handler(self) -> None:
-        history = [
+        history = applied([
             _signal_received_event("increment", [3]),
             _activity_completed_event(None),
             _signal_received_event("increment", [4]),
-        ]
+        ])
 
         assert query_state(QueryableCounter, history, [], "current_count") == 7
 
     def test_query_state_passes_query_arguments(self) -> None:
-        history = [
+        history = applied([
             _signal_received_event("increment", [5]),
-        ]
+        ])
 
         assert query_state(QueryableCounter, history, [], "is_at_least", [5]) is True
         assert query_state(QueryableCounter, history, [], "is_at_least", [6]) is False
 
     def test_query_state_does_not_change_regular_replay_result(self) -> None:
-        history = [
+        history = applied([
             _signal_received_event("increment", [2]),
             _activity_completed_event(None),
-        ]
+        ])
 
         outcome = replay(QueryableCounter, history, [])
 

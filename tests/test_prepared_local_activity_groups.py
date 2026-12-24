@@ -16,6 +16,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
+from tests.fake_server import accepts_registration
 from tests.test_activity_process import blocked_without_python_progress, wait_for_exit, wait_for_file
 from tests.test_cancellation_context import delivery, request, snapshot
 from tests.test_prepared_local_activity_worker import admission, control, timestamp
@@ -174,7 +175,7 @@ class GroupServer:
                 "cooperative_cancellation": True,
             },
         })
-        self.client.register_worker.return_value = {"registered": True}
+        accepts_registration(self.client)
         self.client.complete_workflow_task.return_value = {"outcome": "completed"}
         self.client.prepared_local_activity_operation.side_effect = self.operation
         self.client.workflow_task_history.side_effect = self.page
@@ -251,10 +252,9 @@ class GroupServer:
                 "event_type": "ActivityCompleted", "workflow_run_id": "run-1", "recorded_at": timestamp(),
                 "claim_released": False, "created_task_ids": [], "history_refresh_page_token": "canonical-page"}
 
-    async def worker(self, monkeypatch: pytest.MonkeyPatch, *, handler: Any = concurrent_callback) -> Worker:
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
+    async def worker(self, *, handler: Any = concurrent_callback) -> Worker:
         worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoLocals],
-                        capabilities=["cooperative_cancellation", "prepared_local_activities",
+                        capabilities=["prepared_local_activities",
                                       "prepared_local_activity_groups"])
         await worker._register()
         worker.activities["prepared.group"] = handler
@@ -271,10 +271,10 @@ def server(tmp_path: Path) -> GroupServer:
 
 
 async def test_atomic_batch_then_complete_admission_precedes_concurrent_callbacks_and_canonical_results(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     fixture = server(tmp_path)
-    worker = await fixture.worker(monkeypatch)
+    worker = await fixture.worker()
     commands = await worker._run_workflow_task(fixture.task())
     assert commands is not None and [command["type"] for command in commands] == ["complete_workflow"]
     result = serializer.decode_envelope(commands[0]["result"])
@@ -289,11 +289,11 @@ async def test_atomic_batch_then_complete_admission_precedes_concurrent_callback
 
 @pytest.mark.parametrize("failure", ["bad_checkpoint", "partial_checkpoint_history", "bad_second_admission"])
 async def test_incomplete_admission_never_spawns_or_publishes_application_work(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+    tmp_path: Path, failure: str,
 ) -> None:
     fixture = server(tmp_path)
     setattr(fixture, failure, True)
-    worker = await fixture.worker(monkeypatch)
+    worker = await fixture.worker()
     assert await worker._run_workflow_task(fixture.task()) is None
     assert all(not marker.exists() for marker in fixture.markers)
     assert not any(name == "outcome" for name, _ in fixture.trace)
@@ -303,11 +303,11 @@ async def test_incomplete_admission_never_spawns_or_publishes_application_work(
 
 @pytest.mark.parametrize("failure", ["lost_outcome", "omit_second_outcome"])
 async def test_unknown_or_noncanonical_group_result_joins_siblings_and_never_reinvokes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+    tmp_path: Path, failure: str,
 ) -> None:
     fixture = server(tmp_path)
     setattr(fixture, failure, True)
-    worker = await fixture.worker(monkeypatch)
+    worker = await fixture.worker()
     assert await worker._run_workflow_task(fixture.task()) is None
     assert sum(name == "prepare" for name, _ in fixture.trace) == 2
     for marker in fixture.markers:
@@ -318,10 +318,10 @@ async def test_unknown_or_noncanonical_group_result_joins_siblings_and_never_rei
 
 
 async def test_cancellation_joins_both_blocked_callbacks_without_application_heartbeats_before_replay(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     fixture = server(tmp_path)
-    worker = await fixture.worker(monkeypatch, handler=blocked_without_python_progress)
+    worker = await fixture.worker(handler=blocked_without_python_progress)
     task = fixture.task()
     initial = capture(history=fixture.history, inputs=[str(tmp_path / "callback")])
     fixture.history = await worker._execute_prepared_local_activity_group(task, [], initial)
@@ -347,10 +347,10 @@ async def test_cancellation_joins_both_blocked_callbacks_without_application_hea
 
 
 async def test_cancel_during_second_admission_acks_unstarted_first_attempt_without_spawning(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
 ) -> None:
     fixture = server(tmp_path)
-    worker = await fixture.worker(monkeypatch)
+    worker = await fixture.worker()
     task = fixture.task()
     fixture.history = await worker._execute_prepared_local_activity_group(task, [], capture())
     fixture.admission_cancelled = True
@@ -365,17 +365,11 @@ async def test_cancel_during_second_admission_acks_unstarted_first_attempt_witho
     assert sum(name == "acknowledge-cancellation" for name, _ in fixture.trace) == 1
 
 
-async def test_group_capability_is_explicit_and_requires_the_installed_atomic_bridge(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
+async def test_group_capability_is_explicit(tmp_path: Path) -> None:
     fixture = server(tmp_path)
-    worker = await fixture.worker(monkeypatch)
+    await fixture.worker()
     manifest = fixture.client.register_worker.await_args.kwargs["capability_manifest"]
     assert manifest["prepared_local_activity_groups"]["implementation"] == "durable_atomic_all_admission"
-    capabilities = fixture.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"]
-    del capabilities["prepared_local_activity_groups"]
-    with pytest.raises(RuntimeError, match="installed atomic bridge"):
-        await worker._register()
 
 
 def test_immutable_atomic_group_fixture_recovers_only_the_unfinished_original_sibling() -> None:

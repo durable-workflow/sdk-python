@@ -7,6 +7,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import math
 import random
 import re
 import threading
@@ -140,14 +141,6 @@ def _timestamp(value: Any) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def activity_lease_renewal_supported(client: Any) -> bool:
-    """Use the same cached discovery that validates actual renewal requests."""
-    info = getattr(client, "_cluster_info", None)
-    protocol = info.get("worker_protocol") if isinstance(info, Mapping) else None
-    capabilities = protocol.get("server_capabilities") if isinstance(protocol, Mapping) else None
-    return isinstance(capabilities, Mapping) and capabilities.get("activity_lease_renewal") is True
-
-
 def _heartbeat_terms(task: Mapping[str, Any], deadlines: Mapping[str, Any],
                      reference: datetime) -> tuple[datetime | None, int | None]:
     heartbeat = _timestamp(deadlines["heartbeat"]) if deadlines.get("heartbeat") is not None else None
@@ -186,6 +179,9 @@ class ActivityLeaseAuthority:
     # this claim. A release waits until every one has actually stopped.
     executions: list[Any] = field(default_factory=list, init=False)
     execution_started: bool = field(default=False, init=False)
+    # The Server has cancelled the attempt, so no other worker gets it. The activity learns of it
+    # at its next heartbeat, and runs until then without a lease.
+    cancelled: bool = field(default=False, init=False)
 
     @classmethod
     async def confirm_delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
@@ -362,6 +358,8 @@ class ActivityLeaseAuthority:
     def remaining(self) -> float:
         if self.lost_reason is not None:
             raise ActivityWorkerLost(self.task_id, self.lost_reason)
+        if self.cancelled:
+            return math.inf
         bounds = [self.lease_until, *(value for value in (self.business_until, self.heartbeat_until)
                                      if value is not None)]
         remaining = min(bounds) - time.monotonic()
@@ -397,9 +395,13 @@ class ActivityLeaseAuthority:
         self.track(run)
         return run.wrap(fn)
 
+    def stopped(self) -> bool:
+        """Whether every tracked execution has ended."""
+        return all(_execution_stopped(execution) for execution in self.executions)
+
     async def confirm_stopped(self, deadline: float) -> bool:
         """Wait until every tracked execution has stopped, or ``deadline`` passes."""
-        while not all(_execution_stopped(execution) for execution in self.executions):
+        while not self.stopped():
             left = deadline - time.monotonic()
             if left <= 0:
                 return False
@@ -480,6 +482,11 @@ class ActivityLeaseAuthority:
         except ActivityWorkerLost:
             raise
         except Exception as error:
+            if isinstance(error, ServerError) and isinstance(error.body, dict) and (
+                error.status == 409 and error.body.get("cancel_requested") is True
+            ):
+                self.cancelled = True
+                return False
             if _transient(error):
                 # A failed exchange grants nothing. The existing lease may
                 # still authorize work until its original local bound.
@@ -491,6 +498,9 @@ class ActivityLeaseAuthority:
 
     async def _maintain(self, stopped: asyncio.Event) -> None:
         while not stopped.is_set():
+            if self.cancelled:
+                await stopped.wait()
+                return
             lease_left = max(0.0, self.lease_until - time.monotonic())
             if self.renewal_failures:
                 # Back off with full jitter on a struggling link, but keep
@@ -521,7 +531,8 @@ class ActivityLeaseAuthority:
         maintenance = asyncio.create_task(self._maintain(stopped))
         try:
             while True:
-                done, _ = await asyncio.wait({execution, maintenance}, timeout=self.remaining(),
+                left = self.remaining()
+                done, _ = await asyncio.wait({execution, maintenance}, timeout=None if self.cancelled else left,
                                              return_when=asyncio.FIRST_COMPLETED)
                 if maintenance in done:
                     await maintenance

@@ -30,6 +30,7 @@ import random
 import re
 import uuid
 import weakref
+from bisect import bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -39,29 +40,23 @@ from pathlib import PureWindowsPath
 from typing import Any, TypeVar, cast
 
 from . import (
+    _applied_messages,
     _argument_comparison,
     _behavior_flags,
-    _condition_input_order,
-    _condition_reading,
-    _condition_resolution_clock,
     _decided_selection,
-    _reopened_member,
-    _signal_view,
+    _earlier_histories,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
     serializer,
 )
-from ._cancellation_scope import DEFAULT_DELIVERY_CALL_KINDS as _SCOPE_DELIVERY_CALL_KINDS
 from ._cancellation_scope import (
-    CancellationScopeCapability,
     CancellationScopeHistory,
     opened_scopes,
     scope_identity,
     update_scope_requests,
     waited_scope,
 )
-from ._cancellation_scope import offline_capability as _offline_scope_capability
 from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
@@ -69,7 +64,7 @@ from ._cancellation_scope_history import (
     scoped_wait_cancellation,
 )
 from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
-from ._condition_fingerprint import fingerprint_verdict, is_legacy
+from ._condition_fingerprint import fingerprint_verdict
 from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
 from ._cooperative_cancellation import CancellationDelivery, read_cancellation_history
@@ -110,17 +105,16 @@ from .errors import (
     ChildWorkflowCancelled,
     ChildWorkflowFailed,
     ChildWorkflowTerminated,
-    ContinueAsNewTargetUnsupported,
     DuplicateRegistrationError,
     DurableOperationCancelled,
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
+    NonRetryableError,
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
     SagaCompensationFailed,
-    ServiceOperationsUnavailable,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
     TypedValueError,
@@ -129,8 +123,8 @@ from .errors import (
     WorkflowEntryArgumentsMismatchError,
     WorkflowPayloadDecodeError,
     WorkflowSourceLocation,
-    WorkflowTimeoutCleanupRequested,
     _cancellation_requested,
+    _unprotected_step,
     validate_signal_name,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
@@ -161,6 +155,50 @@ def _authored_shieldable_scope() -> str:
     if context._cancellation_shield_depth > context._cancellation_scope_shield_depth:
         return context._uncancelled_scope(context._cancellation_scope_id)
     return context._cancellation_scope_id
+
+
+def _without_scope_reason(
+    context: CancellationContext | ScopedCancellationContext,
+) -> CancellationContext | ScopedCancellationContext:
+    """Leave out a reason that workflow code gave for cancelling a scope.
+
+    With payload protection it isn't sent, so an earlier history that has one
+    replays like a new one. The reason of a client's ``cancel()`` stays.
+    """
+    if isinstance(context, ScopedCancellationContext):
+        if context.root_scope_id == "root":
+            return context
+        return replace(context, root_context=replace(context.root_context, reason=None))
+    origin = context.scope_origin
+    if origin is None or origin.root_scope_id == "root":
+        return context
+    return replace(
+        context, reason=None,
+        scope_origin=replace(origin, root_context=replace(origin.root_context, reason=None)),
+    )
+
+
+def _step_name(value: object) -> str:
+    """Name a step for an error. The Server stores the error, so it leaves out the step's arguments."""
+    named = getattr(value, "activity_type", None) or getattr(value, "workflow_type", None)
+    ours = type(value).__module__ == __name__ and isinstance(named, str)
+    return f"{type(value).__name__} {named!r}" if ours else type(value).__name__
+
+
+def _recorded_message_streams(events: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The streams that a run read, from the positions and the waits that its history holds."""
+    names: set[str] = set()
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if _history_event_type(event) == "MessageCursorAdvanced" and isinstance(payload.get("stream_key"), str):
+            names.add(payload["stream_key"])
+        elif _history_event_type(event) == "ConditionWaitOpened" and isinstance(payload.get("condition_key"), str):
+            wait = re.fullmatch(r"message-stream:(.+):\d+", payload["condition_key"])
+            if wait is not None:
+                names.add(wait[1])
+    return names
 
 
 def _authored_scope_cleanup() -> dict[str, str] | None:
@@ -379,11 +417,6 @@ def query(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     mutate ``self`` or perform I/O. The server-routed worker query path uses
     this decorator's receiver metadata and :func:`query_state` to select and
     invoke the handler after replaying durable history.
-
-    Workers advertise ``query_tasks`` only after Server discovery reports
-    ``worker_protocol.server_capabilities.query_tasks: true``. Clients check
-    the same capability before dispatch and raise a typed capability or
-    discovery error when the query path is unavailable.
     """
 
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -403,10 +436,6 @@ def update(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 
         @approve.validator
         def validate_approve(self, approved: bool) -> None: ...
-
-    The worker advertises validator metadata during registration and refuses
-    to register validator-bearing workflows against a server that cannot
-    enforce synchronous validation before acceptance.
     """
 
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -461,12 +490,18 @@ class ActivityRetryPolicy:
     retry budget. An activity worker can also report ``non_retryable=True`` on
     a failure to stop retrying that activity execution.
 
+    ``max_attempts`` counts the first attempt and is 3 unless you set it.
+    ``None`` means no limit. An activity that is scheduled without any policy
+    has no limit either: the Server tries it again after 1 second, then after
+    twice as long each time, up to 100 seconds. A child workflow without a
+    policy runs once.
+
     Use :meth:`exponential` for generated backoff with a finite default cap.
     Without ``maximum_interval_seconds``, the constructor lets the interval
     grow up to a year.
     """
 
-    max_attempts: int = 3
+    max_attempts: int | None = 3
     initial_interval_seconds: float = 1.0
     backoff_coefficient: float = 2.0
     maximum_interval_seconds: float | None = None
@@ -477,7 +512,7 @@ class ActivityRetryPolicy:
     def exponential(
         cls,
         *,
-        max_attempts: int = 3,
+        max_attempts: int | None = 3,
         initial_interval_seconds: float = 1.0,
         backoff_coefficient: float = 2.0,
         maximum_interval_seconds: float = 60.0,
@@ -485,13 +520,12 @@ class ActivityRetryPolicy:
     ) -> ActivityRetryPolicy:
         """Generate capped backoff, counting the first attempt in ``max_attempts``.
 
-        The maximum defaults to 60 seconds and must be finite and non-negative.
-        Generated fractional intervals retain the constructor's rounding to
-        whole command seconds. This factory does not change existing policies
-        or the legacy constructor's defaults.
+        ``max_attempts=None`` means no limit. The maximum defaults to 60 seconds
+        and must be finite and non-negative. Fractional intervals are rounded up
+        to whole seconds.
         """
-        if type(max_attempts) is not int or max_attempts < 1:
-            raise ValueError("max_attempts must be an integer >= 1")
+        if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
+            raise ValueError("max_attempts must be an integer >= 1, or None for no limit")
         for name, value, minimum in (
             ("initial_interval_seconds", initial_interval_seconds, 0),
             ("backoff_coefficient", backoff_coefficient, 1),
@@ -516,8 +550,8 @@ class ActivityRetryPolicy:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the server command shape for this activity retry policy."""
-        if self.max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
+        if self.max_attempts is not None and self.max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1, or None for no limit")
         if self.initial_interval_seconds < 0:
             raise ValueError("initial_interval_seconds must be >= 0")
         if self.backoff_coefficient < 1:
@@ -543,7 +577,7 @@ class ActivityRetryPolicy:
         maximum = _LONGEST_WAIT if self.maximum_interval_seconds is None else self.maximum_interval_seconds
         seconds: list[int] = []
         current = self.initial_interval_seconds
-        for _ in range(min(self.max_attempts - 1, 1000)):
+        for _ in range(1000 if self.max_attempts is None else min(self.max_attempts - 1, 1000)):
             seconds.append(math.ceil(min(current, maximum)))
             if current >= maximum or self.backoff_coefficient == 1:
                 break
@@ -733,7 +767,7 @@ class ChildWorkflowRetryPolicy(ActivityRetryPolicy):
 
     This is recorded with the child workflow command and controls durable
     server-side child attempts. It is separate from SDK HTTP transport retry
-    and from activity retry.
+    and from activity retry. A child workflow needs a number of attempts.
     """
 
 
@@ -913,9 +947,6 @@ class RecordLocalActivity:
         default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
     )
     outcome: dict[str, Any] | None = field(default=None, init=False, repr=False)
-    _cancellation_cleanup: dict[str, str] | None = field(
-        default_factory=_authored_scope_cleanup, init=False, repr=False, compare=False,
-    )
     arguments_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     result_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _parallel_group_path: list[dict[str, Any]] | None = field(default=None, init=False, repr=False, compare=False)
@@ -1026,8 +1057,6 @@ class PreparedLocalActivityCall:
                 "request_id": self.cleanup["request_id"],
                 "delivery_history_event_id": self.cleanup["delivery_history_event_id"],
             }
-            if "scope_id" in self.cleanup:
-                descriptor["cancellation_cleanup"]["scope_id"] = self.cleanup["scope_id"]
         _apply_parallel_group_metadata(command, descriptor)
         return descriptor
 
@@ -1056,6 +1085,10 @@ class PreparedLocalActivityGroup:
 
 class LocalActivityExecutionAborted(Exception):
     """The workflow task lease could not be trusted after local execution began."""
+
+
+class LocalActivityCancelled(LocalActivityExecutionAborted):
+    """The run was cancelled, and the local activity didn't start, or stopped because of it."""
 
 
 def _canonical_local_retry_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -1167,7 +1200,7 @@ class FailWorkflow:
     failed_step_sequence: int | None = None
     failed_activity_execution_id: str | None = None
     interruption: str | None = None
-    """``"timeout_cleanup"`` when the delivered timeout interruption escaped workflow code (server#1201)."""
+    """``"timeout_cleanup"`` or ``"cancellation"`` when the delivered interruption escaped workflow code."""
 
     def to_server_command(
         self,
@@ -1199,16 +1232,10 @@ class FailWorkflow:
 
 @dataclass
 class CompleteUpdate:
-    """Worker command completing an accepted workflow update.
-
-    ``scope_requests`` holds the scope cancellations the update handler
-    requested with :meth:`WorkflowContext.request_scope_cancellation`. The
-    worker sends them ahead of ``complete_update`` in the same completion.
-    """
+    """Worker command completing an accepted workflow update."""
 
     update_id: str
     result: Any
-    scope_requests: tuple[RequestScopeCancellation, ...] = ()
 
     def to_server_command(
         self,
@@ -1284,9 +1311,6 @@ class ContinueAsNew:
     def __post_init__(self) -> None:
         if self.target_build is not None and not _valid_continue_as_new_target(self.target_build):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        context = _ACTIVE_WORKFLOW_REPLAY.get()
-        if self.target_build is not None and context is not None and not context._allow_continue_as_new_target_build:
-            raise ContinueAsNewTargetUnsupported()
 
     def to_server_command(
         self,
@@ -1557,6 +1581,8 @@ class StartChildWorkflow:
             "cancellation_policy": self.cancellation_policy,
         })
         _validate_child_workflow_id(self.workflow_id)
+        if isinstance(self.retry_policy, ActivityRetryPolicy) and self.retry_policy.max_attempts is None:
+            raise ValueError("the retry policy of a child workflow needs a number for max_attempts")
         self._validate_timeout_cleanup()
 
     def _validate_timeout_cleanup(self) -> None:
@@ -1714,21 +1740,6 @@ class NexusServiceCall:
                 "duplicate_start_policy": self.duplicate_start_policy,
             }.items() if value is not None},
         }
-
-    def expected_recorded_metadata(self) -> dict[str, Any]:
-        return {
-            "endpoint_name": self.endpoint_name,
-            "service_name": self.service_name,
-            "operation_name": self.operation_name,
-            "idempotency_key": self.idempotency_key,
-            "target_namespace": self.target_namespace,
-        }
-
-    def recorded_result(self, value: Any) -> NexusOperationResult:
-        return NexusOperationResult.from_recorded_payload(
-            value,
-            expected=self.expected_recorded_metadata(),
-        )
 
 
 EXTERNAL_SIGNAL_DELIVERED = "delivered"
@@ -2181,21 +2192,19 @@ class WaitCondition:
     """Command that yields execution until a workflow-defined predicate becomes true.
 
     The replayer evaluates ``predicate`` locally against in-memory workflow state
-    (typically mutated by signal/update handlers). The server records a
-    ``ConditionWaitOpened`` history event and re-drives the workflow when any
-    signal arrives or, if ``timeout_seconds`` is provided, when the timeout
-    elapses (a ``TimerFired`` history event with ``timer_kind=condition_timeout``).
+    (typically mutated by signal/update handlers), in every workflow task in
+    which the wait is open. The wait opens once (``ConditionWaitOpened``). It
+    ends when the condition is true (``ConditionWaitSatisfied``) or, if
+    ``timeout_seconds`` is provided, when that time is over (``TimerFired``
+    with ``timer_kind=condition_timeout``).
     """
 
     predicate: Callable[[], bool]
     condition_key: str | None = None
     condition_definition_fingerprint: str | None = None
     timeout_seconds: int | None = None
+    #: Which of the workflow's conditions this is. Only histories from before Server 3.77.0 record it.
     condition_wait_occurrence_id: str | None = None
-    _ordered_inputs: bool = field(default=False, init=False, repr=False, compare=False)
-    _resolution_clock: bool = field(default=False, init=False, repr=False, compare=False)
-    # The authored time limit, when the Server keeps the first opening's deadline.
-    _deadline_budget: int | None = field(default=None, init=False, repr=False, compare=False)
     _cancellation_scope_id: str = field(
         default_factory=_authored_shieldable_scope, init=False, repr=False, compare=False,
     )
@@ -2224,17 +2233,6 @@ class WaitCondition:
             cmd["condition_definition_fingerprint"] = self.condition_definition_fingerprint
         if self.timeout_seconds is not None:
             cmd["timeout_seconds"] = self.timeout_seconds
-            budget = self._deadline_budget
-            if self._ordered_inputs:
-                cmd[_condition_input_order.CAPABILITY] = _condition_input_order.ORDER
-                budget = self.timeout_seconds
-            if budget is not None:
-                cmd["deadline_policy"] = "occurrence"
-                cmd["condition_wait_timeout_budget_seconds"] = budget
-        if self.condition_wait_occurrence_id is not None:
-            cmd["condition_wait_occurrence_id"] = self.condition_wait_occurrence_id
-        if self._resolution_clock and _condition_resolution_clock.authorable(self):
-            cmd[_condition_resolution_clock.POLICY_FIELD] = _condition_resolution_clock.POLICY
         return cmd
 
 
@@ -2279,14 +2277,14 @@ class DurableOperationHandle:
 
 
 def _decided_selection_result(
-    group: SelectGroup, winner_index: int, start: Callable[[Any], Any], kind: Callable[[Any], str],
+    group: SelectGroup, winner_index: int, value: Any, start: Callable[[Any], Any], kind: Callable[[Any], str],
 ) -> SelectionResult:
-    """The result of a selection whose condition at ``winner_index`` held when it began."""
+    """The result of a selection whose member at ``winner_index`` was decided when it began."""
     handles: dict[int | str, DurableOperationHandle] = {}
     for index, (key, operation) in enumerate(group.operations):
         member = _decided_selection.UnstartedMember(functools.partial(start, operation))
         if index == winner_index:
-            member.settle(True, failed=False)
+            member.settle(value, failed=False)
         handles[key] = DurableOperationHandle(
             key=key,
             index=index,
@@ -2304,7 +2302,7 @@ def _decided_selection_result(
         index=winner.index,
         kind=winner.kind,
         identity=winner.identity,
-        value=True,
+        value=value,
         failure=None,
         winner=winner,
         handles=handles,
@@ -2386,20 +2384,30 @@ class CancelDurableOperation:
 
 @dataclass(frozen=True)
 class _ResolveConditionWait:
-    wait_id: str
-    satisfied: bool
-    receipt: int | None
-    competing_resolution_event_id: str | None = None
+    """The condition of an open wait is true. The wait is named by the sequence of its opening."""
+
+    sequence: int
 
     def to_server_command(self, task_queue: str, **_: Any) -> dict[str, Any]:
-        command: dict[str, Any] = {
-            "type": "resolve_condition_wait", "condition_wait_id": self.wait_id, "satisfied": self.satisfied,
-        }
-        if self.receipt is not None:
-            command["input_receipt_sequence"] = self.receipt
-        if self.competing_resolution_event_id is not None:
-            command["competing_resolution_event_id"] = self.competing_resolution_event_id
-        return command
+        return {"type": "resolve_condition_wait", "sequence": self.sequence}
+
+
+class _GoOnInTheNextTask(BaseException):
+    """An update's handler cancelled a scope. The task ends with the answers to the updates."""
+
+
+class _ConditionRaised(BaseException):
+    """A condition's predicate raised, which fails the workflow."""
+
+
+@dataclass(eq=False)
+class _WaitsAlone:
+    """Conditions that the workflow awaits one by one, for a step that starts nothing else."""
+
+    waits: list[WaitCondition]
+    #: What the workflow gets for the values of all these waits.
+    finish: Callable[[list[bool]], Any]
+    values: list[bool] = field(default_factory=list)
 
 
 def _condition_predicate_fingerprint(predicate: Callable[[], bool]) -> str | None:
@@ -2684,6 +2692,10 @@ def commands_to_server_commands(
         ))
 
     if payload_protection is not None:
+        for server_command in server_commands:
+            if server_command["type"] == "request_scope_cancellation":
+                # Nothing encrypts this text of the workflow's code, so it stays here.
+                server_command.pop("reason", None)
         for index, key, value, context in envelope_jobs:
             _, boundary = PROTECTED_WORKFLOW_PAYLOADS[server_commands[index]["type"]]
             server_commands[index][key] = _payload_envelope(
@@ -2738,6 +2750,7 @@ def commands_to_server_commands(
 # ── Context passed to the workflow's run() ───────────────────────────
 
 _REPLAY_LOGGER = logging.getLogger("durable_workflow.workflow.replay")
+_LOG = logging.getLogger("durable_workflow.workflow")
 
 
 class _ReplayLogger:
@@ -2777,6 +2790,13 @@ class MessageStreamMessage:
     arguments: list[Any]
 
 
+@dataclass(frozen=True)
+class _ReadProtectedMessageStream:
+    """Asks whether a read is new. Its messages aren't encrypted, so a new one ends the run."""
+
+    name: str
+
+
 class MessageStream:
     """Replay-safe receiver for repeated, ordered workflow input."""
 
@@ -2793,6 +2813,8 @@ class MessageStream:
         ):
             raise ValueError(f"max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}")
 
+        if self._context._protected_payloads:
+            yield cast(Command, _ReadProtectedMessageStream(self.name))
         while not self._context._message_stream_pending(self.name):
             cursor = self._context._message_stream_cursor(self.name)
             self._context._message_stream_waits[self.name] = cursor
@@ -2919,8 +2941,6 @@ class CancellationScopeOpening:
 class _OpenCancellationScope:
     parent_scope_id: str
     shield_parent: bool
-    # Whether the workflow left the flag out and a shield set it.
-    opened_in_shield: bool = False
 
 
 @dataclass
@@ -2936,8 +2956,6 @@ class _HandlerScopeAccess:
     history: Sequence[dict[str, Any]]
     run_id: str
     requests: list[RequestScopeCancellation] = field(default_factory=list)
-    # Set when this worker can't do what the handler asked for: the task fails.
-    refusal: CancellationScopeNotSupported | None = None
 
 
 @dataclass(frozen=True)
@@ -3014,10 +3032,8 @@ class WorkflowContext:
         external_storage_cache: ExternalPayloadCache | None = None,
         workflow_command_id: str | None = None,
         cancel_requested: bool = False,
-        allow_cancellation_scope_authoring: bool = False,
-        _allow_wall_clock: bool = True,
+            _allow_wall_clock: bool = True,
         _protected_payloads: bool = False,
-        allow_continue_as_new_target_build: bool = False,
     ) -> None:
         self._workflow_id = workflow_id
         self._run_id = run_id
@@ -3026,26 +3042,21 @@ class WorkflowContext:
         if self._current_time is None and _allow_wall_clock:
             self._current_time = datetime.now(timezone.utc)
         self._replay_clock_error: str | None = None
-        self._clock = replay_clock.Clock()
-        self._clock.begin(self._current_time)
+        self._clock = replay_clock.Clock(self._current_time)
         self._workflow_command_id = workflow_command_id or run_id or workflow_id
         # The workflow task's history budget figures (sdk-python#599).
         self._task_history_budget: HistoryBudget | None = None
         self._cancel_requested = bool(cancel_requested)
         self._cancellation_request_id: str | None = None
         self._cancellation_context: CancellationContext | ScopedCancellationContext | None = None
-        # Timeout interruptions this runtime raised, compared by identity (server#1201).
-        self._delivered_timeout_interruptions: list[WorkflowCancelled] = []
+        # The cancellations that this runtime raised, compared by identity (server#1201).
+        self._delivered_cancellations: list[WorkflowCancelled] = []
         self._scope_cancellation_states: dict[str, ScopedCancellationContext] = {}
         self._cancellation_scope_parents: dict[str, str] = {}
         self._scope_cleanup_proofs: dict[str, dict[str, str]] = {}
         self._cancellation_shield_depth = 0
         # The depth at which the current scope opened. Shields above it are the scope's own.
         self._cancellation_scope_shield_depth = 0
-        self._allow_cancellation_scope_authoring = allow_cancellation_scope_authoring
-        # Native's discovered scope contract; None in candidate replay tests.
-        self._cancellation_scope_capability: CancellationScopeCapability | None = None
-        self._allow_continue_as_new_target_build = allow_continue_as_new_target_build
         self._cancellation_scope_id = "root"
         # Set while an update or query handler runs (sdk-python#548).
         self._handler_scope_access: _HandlerScopeAccess | None = None
@@ -3059,6 +3070,8 @@ class WorkflowContext:
         self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
+        #: The streams whose names stand in the run's history.
+        self._recorded_message_streams: set[str] = set()
         self._external_storage = external_storage
         self._external_storage_cache = external_storage_cache
         self._workflow_stream_command_counter = 0
@@ -3124,17 +3137,12 @@ class WorkflowContext:
         after the delivery returns a result recorded before the delivery, and
         otherwise raises the scoped cancellation.
 
-        Scopes need a Server that advertises ``cancellation_scopes`` version 1
-        and a worker registered with ``cooperative_cancellation``. Otherwise the
-        workflow task fails with
-        :class:`~durable_workflow.errors.CancellationScopeNotSupported`, which
-        the workflow's code can't catch: the Server retries the task, and a worker
-        that supports scopes goes on with the run. The body starts only after
-        replay proves the scope's recorded opening.
+        The body starts only after replay proves the scope's recorded opening.
 
         After the scope's cancellation arrived, no new step starts in it: each
         one raises the same ``CancellationScopeCancelled`` at once. Run cleanup
-        after the scope, or inside ``cancellation_shield()``.
+        inside ``cancellation_shield()``, also after the scope: if the whole run
+        is cancelled, the first step after the scope is interrupted once more.
         """
         if _ACTIVE_WORKFLOW_REPLAY.get() is not self:
             raise CancellationScopeNotSupported(
@@ -3151,9 +3159,7 @@ class WorkflowContext:
         shielded = self._cancellation_shield_depth > self._cancellation_scope_shield_depth
         # The Server opens nothing in a cancelled scope, so a shielded scope belongs further out.
         opening_parent = self._uncancelled_scope(parent) if shield_parent or shielded else parent
-        scope_id = yield _OpenCancellationScope(
-            opening_parent, shield_parent or shielded, shielded and not shield_parent,
-        )
+        scope_id = yield _OpenCancellationScope(opening_parent, shield_parent or shielded)
         if not scope_identity(scope_id) or scope_id == "root":
             raise LocalActivityExecutionAborted("scope body requires its original canonical opening identity")
         self._cancellation_scope_parents[scope_id] = opening_parent
@@ -3220,11 +3226,7 @@ class WorkflowContext:
 
         ``reason`` and ``cleanup_timeout_seconds`` (1 to 3600) are validated as
         :meth:`CancellationScope.cancel` validates them. A scope the run did
-        not open raises ``ValueError``. Without a Server that advertises
-        ``cancellation_scopes`` version 1 to a worker registered with
-        ``cooperative_cancellation``, the workflow task fails with
-        :class:`~durable_workflow.errors.CancellationScopeNotSupported`, and
-        the Server retries it. Query handlers
+        not open raises ``ValueError``. Query handlers
         are read-only and get ``RuntimeError``, as do ``run()`` and signal
         handlers: workflow code yields :meth:`CancellationScope.cancel`.
         """
@@ -3234,13 +3236,6 @@ class WorkflowContext:
                 "only an update handler can request a cancellation scope's cancellation; query handlers are "
                 "read-only, and workflow code yields scope.cancel()",
             )
-        if self._cancellation_scope_capability is None:
-            access.refusal = CancellationScopeNotSupported(
-                "cancellation_scope_execution_not_supported",
-                "cancelling a scope needs a Server that advertises cancellation_scopes version 1 and a worker "
-                "registered with cooperative_cancellation",
-            )
-            raise access.refusal
         request = RequestScopeCancellation(scope_id, reason, cleanup_timeout_seconds)
         if scope_id not in opened_scopes(access.history, access.run_id):
             raise ValueError(f"an update handler can only cancel a scope this run opened; {scope_id!r} is not one")
@@ -3248,17 +3243,12 @@ class WorkflowContext:
 
     def message_stream(self, name: str) -> MessageStream:
         """Open an instance-scoped durable input stream by its portable name."""
-        self._require_unprotected_payloads()
         if not isinstance(name, str) or not name or len(name) > 128:
             raise ValueError("message stream name must contain 1-128 characters")
         allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
         if any(character not in allowed for character in name):
             raise ValueError("message stream name contains unsupported characters")
         return MessageStream(self, name)
-
-    def _require_unprotected_payloads(self) -> None:
-        if self._protected_payloads:
-            raise PayloadProtectionError("payload_envelope_unsupported")
 
     def _message_stream_pending(self, name: str) -> bool:
         return bool(self._message_stream_messages.get(name))
@@ -3271,6 +3261,8 @@ class WorkflowContext:
             return
         envelope = arguments[0]
         stream_name = envelope.get("stream_name")
+        if isinstance(stream_name, str):
+            self._recorded_message_streams.add(stream_name)
         if (
             envelope.get("schema") == MESSAGE_STREAM_CURSOR_SCHEMA
             and isinstance(stream_name, str)
@@ -3341,17 +3333,24 @@ class WorkflowContext:
         self, message: str, *, request_id: str | None,
         context: CancellationContext | ScopedCancellationContext | None,
     ) -> WorkflowCancelled:
-        """The exception the runtime raises for a delivered request, remembered when it is a timeout."""
+        """The exception that the runtime raises for a delivered request."""
         exception = _cancellation_requested(message, request_id=request_id, context=context)
-        if isinstance(exception, WorkflowTimeoutCleanupRequested):
-            self._delivered_timeout_interruptions.append(exception)
+        self._delivered_cancellations.append(exception)
         return exception
 
-    def _workflow_failure(self, exception: BaseException) -> FailWorkflow:
+    def _delivered_scope_cancellation(self, context: ScopedCancellationContext) -> CancellationScopeCancelled:
+        exception = CancellationScopeCancelled(
+            "scope cancellation was requested", request_id=context.request_id, context=context,
+        )
+        self._delivered_cancellations.append(exception)
+        return exception
+
+    def _workflow_failure(self, exception: BaseException, *, cancelled: bool) -> FailWorkflow:
         """The ``fail_workflow`` command for an exception that escaped workflow code."""
         command = _fail_workflow_from_exception(exception)
         command.interruption = _timeout_cleanup.failure_interruption(
-            exception, delivered=self._delivered_timeout_interruptions, run_id=self._run_id,
+            exception, delivered=self._delivered_cancellations, run_id=self._run_id,
+            cancelled=cancelled,
         )
         return command
 
@@ -3363,6 +3362,8 @@ class WorkflowContext:
     def _bind_cancellation_context(
         self, context: CancellationContext | ScopedCancellationContext, *, authority_deadline: datetime | None = None,
     ) -> CancellationContext | ScopedCancellationContext:
+        if self._protected_payloads:
+            context = _without_scope_reason(context)
         reference = weakref.ref(self)
 
         def replay_time() -> datetime:
@@ -3379,12 +3380,13 @@ class WorkflowContext:
     def cancellation_shield(self) -> Generator[None, None, None]:
         """Hold back the run's cancellation while its body runs, for cleanup work.
 
-        The cancellation arrives at the first call after the shield. A scope
-        opened inside the shield isn't reached by it either, but takes its own
-        cancellation at once. The cancellation of a scope *around* the shield
-        still arrives inside it. A step that starts in a shield after that
-        belongs to the nearest scope that isn't cancelled, or to the run. Timers
-        and prepared local activities stay in the cancelled scope as its cleanup.
+        The cancellation arrives at the first call after the shield, also if
+        the shield is inside a scope. A scope opened inside the shield isn't
+        reached by it either. A cancellation that the workflow itself asks for,
+        of a scope inside or *around* the shield, arrives at once. A step that
+        starts in a shield after that belongs to the nearest scope that isn't
+        cancelled, or to the run. Timers and prepared local activities stay in
+        the cancelled scope as its cleanup.
 
         The Server still enforces the original cleanup deadline, task lease
         and termination fence. This scope does not extend any of them.
@@ -3456,7 +3458,6 @@ class WorkflowContext:
         cancellation_policy: str | CancellationPolicy | None = None,
     ) -> RecordLocalActivity:
         """Yield an activity executed in this workflow worker process."""
-        self._require_unprotected_payloads()
         return RecordLocalActivity(
             activity_type,
             list(arguments),
@@ -3494,23 +3495,18 @@ class WorkflowContext:
     ) -> WaitCondition:
         """Yield execution until ``predicate()`` returns truthy.
 
-        A wait whose predicate already holds returns ``True`` at once and
-        records nothing in history.
+        A wait whose predicate already holds returns ``True`` at once.
 
-        The predicate is evaluated against the workflow's in-memory state on
-        every replay tick — typically mutated by ``@signal`` / ``@update``
+        The predicate is evaluated against the workflow's in-memory state in
+        every workflow task — typically mutated by ``@signal`` / ``@update``
         handlers as external events arrive. If ``timeout`` is provided and
         elapses before the predicate becomes true, the yield resolves to
         ``False`` (otherwise ``True``). The fractional ``timeout`` is rounded
         up to the next whole second to match the server's integer-second
         timer resolution.
 
-        The deadline is fixed when the wait first opens. A signal that leaves
-        the predicate false re-drives the workflow, and the wait reopens with
-        only the time left before that deadline, so signals never extend it.
-
-        Each authored call gets a deterministic occurrence ID. Reopens keep
-        the first recorded ID, including its absence in legacy histories.
+        The time limit starts when the wait opens. A signal that leaves the
+        predicate false changes nothing about it.
         """
         timeout_seconds: int | None = None
         if timeout is not None:
@@ -3624,7 +3620,6 @@ class WorkflowContext:
         workflow command identity is used to derive stable per-item idempotency
         keys.
         """
-        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if not items:
@@ -3700,7 +3695,6 @@ class WorkflowContext:
         error_reason: str | None,
         retention_seconds: int | None,
     ) -> RecordSideEffect:
-        self._require_unprotected_payloads()
         if not stream_name:
             raise ValueError("stream_name must not be empty")
         if retention_seconds is not None and retention_seconds < 1:
@@ -3749,9 +3743,6 @@ class WorkflowContext:
         runs in the parent's namespace and keeps the ID across retries and
         continue-as-new.
 
-        The Server must advertise ``child_workflow_explicit_id``, as Native
-        does. Otherwise the Worker fails the workflow task with
-        ``child_workflow_explicit_id_unavailable`` before submitting anything.
         An ID that already names a workflow in the namespace, open or closed,
         is refused with HTTP 409 ``child_workflow_id_unavailable``: the
         Server rolls back the whole workflow task completion, so nothing is
@@ -3827,7 +3818,6 @@ class WorkflowContext:
         ``target_namespace`` addresses a service in another namespace and
         participates in the durable call identity and replay checks.
         """
-        self._require_unprotected_payloads()
         if target_namespace is not None and not target_namespace.strip():
             raise ValueError("target_namespace must be nonempty")
         args = list(arguments) if arguments is not None else []
@@ -3912,13 +3902,9 @@ class WorkflowContext:
         recorded once in this run's history; replay returns the recorded
         outcome and never sends it again.
 
-        The connected Server must advertise ``signal_external_workflow``.
-        Otherwise the Worker fails the workflow task with
-        ``signal_external_workflow_unavailable`` before submitting the command.
         The command must be yielded on its own, not in a parallel group or
         selection.
         """
-        self._require_unprotected_payloads()
         return SignalExternalWorkflow(
             workflow_id=workflow_id,
             signal_name=signal_name,
@@ -3984,8 +3970,6 @@ class WorkflowContext:
         """Start the successor on the inherited build or opt into the promotion."""
         if target_build is not None and not _valid_continue_as_new_target(target_build):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        if target_build is not None and not self._allow_continue_as_new_target_build:
-            raise ContinueAsNewTargetUnsupported()
         return ContinueAsNew(
             workflow_type=workflow_type, arguments=list(args), task_queue=task_queue, target_build=target_build,
         )
@@ -4010,13 +3994,11 @@ class WorkflowContext:
         is when the wait ended. A replay gives the same times. Between two steps the
         time stands still, however long the code runs.
         """
-        time = self._clock.now()
-        return self.start_time if time is None else time
+        return self.start_time if self._clock.time is None else self._clock.time
 
     def replay_now(self) -> datetime:
         """The same as :meth:`now`."""
-        time = self._clock.replay_now()
-        return self.start_time if time is None else time
+        return self.now()
 
     def random(self) -> random.Random:
         return self._rng
@@ -4107,15 +4089,18 @@ class _ReplayLifetime:
 
 @dataclass
 class ReplayOutcome:
+    #: The next steps of the workflow.
     commands: list[Command]
+    #: The answers to the applied updates that have none, in order. They go before ``commands``.
+    update_answers: list[Command] = field(default_factory=list)
     message_stream_cursors: list[dict[str, Any]] = field(default_factory=list)
     message_stream_waits: list[dict[str, Any]] = field(default_factory=list)
+    recorded_message_streams: frozenset[str] = frozenset()
     cancellation_delivery: CancellationDelivery | None = None
     prepared_local_activity: PreparedLocalActivityCall | None = None
     prepared_local_activity_group: PreparedLocalActivityGroup | None = None
     cancellation_scope_opening: CancellationScopeOpening | None = None
     cancellation_scope_delivery: CancellationScopeDeliveryIntent | None = None
-    condition_wait_resolution_clock_wait_id: str | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
     arguments_not_compared: tuple[str, ...] = ()
@@ -4242,22 +4227,10 @@ class Replayer:
         cancel_requested: bool = False,
         record_parallel_failure_order: bool = False,
         parallel_group_policies: tuple[str, ...] = (),
-        replay_clock_entry: Mapping[str, Any] | None = None,
         signing_key: str | None = None,
         staged_patch_ids: Iterable[str] = (),
-        service_operations_supported: bool = True,
-        cancellation_scopes: bool = False,
     ) -> ReplayOutcome:
-        """Replay ``history``; pass the task's ``replay_clock`` to reproduce entry reads.
-
-        Pass ``service_operations_supported=False`` for a run recorded against a
-        Server without ``start_service_operation``, so a refused Nexus call
-        raises at its yield as it did live (sdk-python#517).
-
-        Pass ``cancellation_scopes=True`` to replay a run recorded by a worker
-        whose Server advertised ``cancellation_scopes`` version 1. Without it,
-        a history with cancellation scopes is refused.
-        """
+        """Replay ``history``."""
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
         portable_arguments = None
@@ -4283,6 +4256,10 @@ class Replayer:
             portable_arguments = payloads["arguments"]["data"]
         else:
             events = _history_events_from_export(history)
+            exported_run = history.get("workflow") if isinstance(history, Mapping) else None
+            if isinstance(exported_run, Mapping):
+                workflow_id = workflow_id or exported_run.get("instance_id")
+                run_id = run_id or exported_run.get("run_id") or ""
         selected_workflow_type = workflow_type or _workflow_type_from_history(events)
         workflow_cls = self._workflow_cls(selected_workflow_type)
         if start_input is not None:
@@ -4330,20 +4307,9 @@ class Replayer:
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
             parallel_group_policies=parallel_group_policies,
-            replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scopes,
-            allow_cancellation_scope_delivery=cancellation_scopes,
-            cancellation_scope_capability=_offline_scope_capability(events) if cancellation_scopes else None,
         )
-        if tracked_turns is not None:
-            try:
-                tracked_turns.require_committed_inputs()
-            except NonDeterministicReplayError:
-                outcome.close()
-                raise
         outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
         return outcome
 
@@ -4365,9 +4331,6 @@ class _ReplayState:
     outcome: ReplayOutcome
     instance: Any
     context: WorkflowContext
-    #: The sequences of the conditions that hold in a selection that is still
-    #: open. Only ``read_open_conditions`` asks for them.
-    held_conditions: tuple[int, ...] = ()
 
 
 def _authored_source(generator: Any) -> WorkflowSourceLocation | None:
@@ -4405,154 +4368,15 @@ def _consume_replay_result(state: _ReplayState, result: Any) -> Any:
         state.outcome.close()
 
 
-@dataclass
-class _PendingReceiver:
-    history_index: int
-    result_index: int
-    selection_marker_index: int
-    kind: str
-    name: str
-    args: list[Any]
-    condition_wait_id: str | None = None
-    after_cancellation_delivery: bool = False
-    receipt_sequence: int | None = None
-    update: _RecordedUpdate | None = None
-    signal: _ReceivedSignal | None = None
-
-
 #: Replay faults that are never workflow failures: the workflow task faults and
 #: the run stays open for a compatible worker.
 _WORKFLOW_TASK_FAULTS = (PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed)
-
-
-@dataclass(frozen=True)
-class _ReceivedSignal:
-    """A ``SignalReceived`` row whose handler replay applies."""
-
-    #: History sequence of the ``SignalReceived`` row.
-    history_sequence: int | None
-    #: Workflow sequence recorded on the receipt, when it has one.
-    workflow_sequence: int | None
-    #: Whether history records the signal as applied (see
-    #: :class:`_SignalApplicationEvidence`), so a completed workflow task
-    #: already committed its handler's effect.
-    applied: bool
-    #: Whether that record also shows the signal was handled: a
-    #: ``SignalApplied`` (the run's contract declared it) or a
-    #: ``ConditionWaitSatisfied`` naming it. An instance cursor advance alone
-    #: is written for a signal no handler takes, too.
-    handled: bool = False
-
-
-@dataclass(frozen=True)
-class _SignalApplicationEvidence:
-    """History rows that record a received signal as applied by a completed workflow task.
-
-    The Server writes each of these only in the completion of the task that
-    applied the signal, and never for a faulted task:
-
-    * ``SignalApplied`` names the signal (``signal_id``, ``workflow_command_id``).
-      Native writes it when the run's captured contract declares the signal or
-      a named signal wait takes it.
-    * ``ConditionWaitSatisfied`` names the signal that satisfied the wait
-      (``workflow_signal_id``), including on a run without a captured contract.
-    * ``MessageCursorAdvanced`` on the instance stream moves the cursor to the
-      signal's message position, whichever of the above was written. It is
-      also written for a signal that no handler takes, so it proves the
-      application but not that a handler existed.
-    """
-
-    signal_ids: frozenset[str]
-    command_ids: frozenset[str]
-    cursor_positions: frozenset[tuple[str, int]]
-
-    @classmethod
-    def read(cls, events: list[dict[str, Any]]) -> _SignalApplicationEvidence:
-        signal_ids: set[str] = set()
-        command_ids: set[str] = set()
-        cursor_positions: set[tuple[str, int]] = set()
-        for event in events:
-            kind = _history_event_type(event)
-            payload = event.get("payload")
-            if not isinstance(payload, Mapping):
-                continue
-            if kind == "SignalApplied":
-                signal_ids.update(_nonempty_strings(payload.get("signal_id")))
-                command_ids.update(_nonempty_strings(
-                    payload.get("workflow_command_id") or event.get("workflow_command_id"),
-                ))
-            elif kind == "ConditionWaitSatisfied":
-                signal_ids.update(_nonempty_strings(payload.get("workflow_signal_id"), payload.get("signal_id")))
-            elif kind == "MessageCursorAdvanced":
-                stream = payload.get("stream_key")
-                position = payload.get("new_position")
-                if isinstance(stream, str) and stream.startswith("instance:") and type(position) is int:
-                    cursor_positions.add((stream, position))
-        return cls(frozenset(signal_ids), frozenset(command_ids), frozenset(cursor_positions))
-
-    def handled(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
-        """Whether a ``SignalApplied`` or ``ConditionWaitSatisfied`` names this ``SignalReceived`` row's signal."""
-        if any(signal_id in self.signal_ids for signal_id in _nonempty_strings(payload.get("signal_id"))):
-            return True
-        command_id = payload.get("workflow_command_id") or event.get("workflow_command_id")
-        return any(command in self.command_ids for command in _nonempty_strings(command_id))
-
-    def records(self, event: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
-        """Whether this ``SignalReceived`` row's signal is recorded as applied."""
-        if self.handled(event, payload):
-            return True
-        command = payload.get("command")
-        position = command.get("message_sequence") if isinstance(command, Mapping) else None
-        instance = payload.get("workflow_instance_id")
-        return (
-            type(position) is int and isinstance(instance, str) and bool(instance)
-            and (f"instance:{instance}", position) in self.cursor_positions
-        )
-
-
-def _nonempty_strings(*values: Any) -> list[str]:
-    return [value for value in values if isinstance(value, str) and value]
-
-
-@dataclass(frozen=True)
-class _RecordedUpdate:
-    """A committed successful update, which replay must reproduce."""
-
-    workflow_sequence: int
-    #: History sequence of the update's ``UpdateAccepted`` (``UpdateApplied`` when absent).
-    receipt_history_sequence: int | None
-    completion: Mapping[str, Any] | None = None
-    completion_history_sequence: int | None = None
 
 
 def _history_row_sequence(event: Mapping[str, Any]) -> int | None:
     """A history row's valid signed 64-bit sequence, or ``None``."""
     candidate = event.get("sequence")
     return candidate if type(candidate) is int and 0 < candidate <= 2**63 - 1 else None
-
-
-def _committed_update_rows(
-    events: list[dict[str, Any]],
-) -> tuple[dict[str, int], dict[str, tuple[Mapping[str, Any], int | None]]]:
-    """Index each update's ``UpdateAccepted`` sequence and ``UpdateCompleted`` row by update ID."""
-    receipts: dict[str, int] = {}
-    completions: dict[str, tuple[Mapping[str, Any], int | None]] = {}
-    for event in events:
-        kind = _history_event_type(event)
-        if kind not in ("UpdateAccepted", "update_accepted", "UpdateCompleted", "update_completed"):
-            continue
-        payload = event.get("payload")
-        update_id = payload.get("update_id") if isinstance(payload, Mapping) else None
-        if not isinstance(update_id, str) or not update_id:
-            continue
-        assert isinstance(payload, Mapping)
-        if kind in ("UpdateAccepted", "update_accepted"):
-            sequence = _history_row_sequence(event)
-            if sequence is not None:
-                receipts.setdefault(update_id, sequence)
-        else:
-            completions.setdefault(update_id, (payload, _history_row_sequence(event)))
-    return receipts, completions
 
 
 @dataclass(frozen=True)
@@ -4589,7 +4413,19 @@ def _validated_replay_payload_codec(
 
 def _history_event_time(event: Mapping[str, Any]) -> datetime | None:
     """The recorded time of a history event, or None if it has none."""
-    return _signal_view.event_time(event)
+    value = event.get("timestamp")
+    return _recorded_time(event.get("recorded_at") if value is None else value)
+
+
+def _recorded_time(value: Any) -> datetime | None:
+    """A recorded time with its zone, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
 
 
 def _typed_activity_result(command: Any, value: Any) -> Any:
@@ -4971,25 +4807,15 @@ def replay(
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
-    local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
+    local_activity_executor: Callable[[Any], Any] | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
-    allow_cancellation_scope_authoring: bool = False,
-    allow_cancellation_scope_delivery: bool = False,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
     record_parallel_failure_order: bool = False,
-    allow_continue_as_new_target_build: bool = False,
-    allow_ordered_condition_inputs: bool = False,
-    allow_condition_deadlines: bool = False,
-    author_ordered_condition_inputs: bool = False,
-    pending_condition_input: tuple[int | None] | None = None,
-    replay_clock_entry: Mapping[str, Any] | None = None,
-    condition_resolution_task: Mapping[str, Any] | None = None,
+    task_started_at: str | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> ReplayOutcome:
@@ -5001,27 +4827,12 @@ def replay(
     default to recording off. Workers pass their configured setting. Replay
     always follows a marker already present in history.
 
-    ``replay_clock_entry`` is the workflow task's ``replay_clock`` object
-    (``WorkerReplayClock`` v1, server#1156). When it validates for ``run_id``,
-    ``WorkflowContext.replay_now()`` reads its ``started_at`` at ordinary
-    entry; otherwise entry stays unavailable. Workers pass the task's object.
-
-    ``condition_resolution_task`` is the workflow task itself when the worker
-    registered ``condition_wait_resolution_clock`` (server#1424). Its lease
-    lets new root condition waits author ``task_start_v1``, and its offered
-    candidate becomes ``replay_now()`` after the bound wait is satisfied. The
-    outcome then names that wait in ``condition_wait_resolution_clock_wait_id``
-    for the completion. Offline replay reads the recorded clock instead.
+    ``task_started_at`` is the workflow task's ``started_at``: the workflow's
+    time after a condition that became true in this task. Without it, that is
+    the time of the last recorded event.
 
     ``tracked_turns`` binds the replay to the validated claim that supplied the
-    history, its durable input applications, and its frozen patch decisions.
-
-    ``service_operations_supported`` is false when the connected Server does
-    not list ``start_service_operation`` in ``supported_workflow_task_commands``.
-    A Nexus call with no recorded history then raises
-    :class:`~durable_workflow.errors.ServiceOperationsUnavailable` at its yield
-    instead of authoring a command the Server would refuse (sdk-python#517).
-    Offline replay keeps the default.
+    history, and to its frozen patch decisions.
 
     ``history_budget_task`` is the workflow task whose history budget figures
     a new :meth:`WorkflowContext.history_budget` reading records. Without it,
@@ -5046,20 +4857,10 @@ def replay(
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
         parallel_group_policies=parallel_group_policies,
-        allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
-        allow_cancellation_scope_delivery=allow_cancellation_scope_delivery,
-        cancellation_scope_capability=cancellation_scope_capability,
         record_parallel_failure_order=record_parallel_failure_order,
-        allow_continue_as_new_target_build=allow_continue_as_new_target_build,
-        allow_ordered_condition_inputs=allow_ordered_condition_inputs,
-        allow_condition_deadlines=allow_condition_deadlines,
-        author_ordered_condition_inputs=author_ordered_condition_inputs,
-        pending_condition_input=pending_condition_input,
-        replay_clock_entry=replay_clock_entry,
-        condition_resolution_task=condition_resolution_task,
+        task_started_at=task_started_at,
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
-        service_operations_supported=service_operations_supported,
         history_budget_task=history_budget_task,
         argument_check=argument_check,
     ).outcome
@@ -5079,13 +4880,17 @@ def _is_the_end_of_the_run(
         if not isinstance(payload, Mapping):
             continue
         if event_type == "WorkflowCancelled":
-            # A cancelled run closes as cancelled whatever its workflow raises.
+            # A cancelled run closes as cancelled whatever its workflow raises. If the
+            # cancellation didn't reach the workflow itself, a scope got it, or the
+            # Server closed the run.
             cleanup = payload.get("cancellation_cleanup")
-            return cancelled and isinstance(cleanup, Mapping) and cleanup.get("outcome") == "completed"
+            ended = isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
+            return ended and cancelled or not steps_left
         if event_type == "WorkflowTimedOut":
-            return failure.interruption is not None
+            return failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
-            return payload.get("message") == failure.message
+            recorded = payload.get("message")
+            return recorded == failure.message or _earlier_histories.names_this_saga(recorded, failure.exception)
     return not steps_left
 
 
@@ -5106,11 +4911,8 @@ def _prepare_query_state(
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
-    replay_clock_entry: Mapping[str, Any] | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     history_events = list(history_events)
@@ -5131,13 +4933,8 @@ def _prepare_query_state(
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
             parallel_group_policies=parallel_group_policies,
-            replay_clock_entry=replay_clock_entry,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
-            cancellation_scope_capability=cancellation_scope_capability,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -5220,156 +5017,6 @@ def query_state(
         raise QueryFailed(str(exc)) from exc
 
 
-def apply_update(
-    workflow_cls: type,
-    history_events: Iterable[dict[str, Any]],
-    start_input: list[Any],
-    update_id: str,
-    *,
-    workflow_id: str | None = None,
-    run_id: str = "",
-    payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
-    payload_protection: NamespacePayloadProtection | None = None,
-    prepare_local_activities: bool = False,
-    prepare_local_activity_groups: bool = False,
-    local_activity_cancellation_policies: tuple[str, ...] = (),
-    parallel_group_policies: tuple[str, ...] = (),
-    replay_clock_entry: Mapping[str, Any] | None = None,
-    tracked_turns: WorkflowTurnReplay | None = None,
-    staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
-    argument_check: _argument_comparison.ArgumentCheck | None = None,
-) -> CompleteUpdate | FailUpdate:
-    """Replay current workflow state and run one accepted update handler.
-
-    The server remains the durable authority: it accepts the update, sends a
-    workflow task carrying ``workflow_update_id``, and records
-    ``UpdateApplied`` / ``UpdateCompleted`` when this helper's worker command
-    is submitted. Python only reconstructs in-memory state and runs the
-    registered receiver method for the accepted update.
-    """
-    events = list(history_events)
-    try:
-        state = _replay_state(
-            workflow_cls,
-            events,
-            start_input,
-            reconstruction_only=True,
-            workflow_id=workflow_id,
-            run_id=run_id,
-            payload_codec=payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
-            payload_protection=payload_protection,
-            prepare_local_activities=prepare_local_activities,
-            prepare_local_activity_groups=prepare_local_activity_groups,
-            local_activity_cancellation_policies=local_activity_cancellation_policies,
-            parallel_group_policies=parallel_group_policies,
-            replay_clock_entry=replay_clock_entry,
-            tracked_turns=tracked_turns,
-            staged_patch_ids=staged_patch_ids,
-            service_operations_supported=service_operations_supported,
-            allow_cancellation_scope_authoring=cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=cancellation_scope_capability is not None,
-            cancellation_scope_capability=cancellation_scope_capability,
-            argument_check=argument_check,
-        )
-    except (
-        NonDeterministicReplayError, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
-        SignalHandlerFailed,
-    ):
-        raise
-    except Exception as exc:
-        return _fail_update_from_exception(
-            update_id,
-            "workflow replay failed before update",
-            exc,
-        )
-
-    if state.outcome.commands and isinstance(state.outcome.commands[0], FailWorkflow):
-        failure = state.outcome.commands[0]
-        return FailUpdate(
-            update_id=update_id,
-            message=f"workflow replay failed before update: {failure.message}",
-            exception_type=failure.exception_type,
-        )
-
-    accepted = _accepted_update_payload(events, update_id)
-    if accepted is None:
-        return FailUpdate(
-            update_id=update_id,
-            message=f"accepted update {update_id!r} was not present in workflow history",
-            exception_type="UpdateNotFound",
-        )
-
-    update_name = accepted.get("update_name")
-    if not isinstance(update_name, str) or update_name == "":
-        return FailUpdate(
-            update_id=update_id,
-            message=f"accepted update {update_id!r} is missing an update name",
-            exception_type="InvalidUpdate",
-        )
-
-    try:
-        args = _decode_receiver_args(
-            {"event_type": "UpdateAccepted", "payload": accepted},
-            receiver_kind="update",
-            receiver_name=update_name,
-            workflow_id=workflow_id or _workflow_id_from_history(events),
-            run_id=run_id,
-            payload_codec=payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
-            payload_protection=payload_protection,
-        )
-    except Exception as exc:
-        state.outcome.close()
-        return _update_argument_decode_failed(update_id, exc)
-
-    update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
-    method_name = update_registry.get(update_name)
-    if method_name is None:
-        return FailUpdate(
-            update_id=update_id,
-            message=f"unknown update {update_name!r}",
-            exception_type="UnknownUpdate",
-        )
-
-    handler = getattr(state.instance, method_name, None)
-    if handler is None:
-        return FailUpdate(
-            update_id=update_id,
-            message=f"update handler {update_name!r} is not available",
-            exception_type="UnknownUpdate",
-        )
-
-    try:
-        try:
-            bound, args = _bind_handler_arguments(handler, args)
-        except TypedValueError as exc:
-            return _update_argument_decode_failed(update_id, exc)
-        if state.outcome._lifetime is not None:
-            state.outcome._lifetime.logger._set_replaying(False)
-        # The handler may request scope cancellations; they ride in this
-        # update's completion, and a failed update sends none (sdk-python#548).
-        access = _HandlerScopeAccess("update", events, run_id)
-        state.context._handler_scope_access = access
-        result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-        if access.refusal is not None:
-            raise access.refusal
-        return CompleteUpdate(update_id=update_id, result=deepcopy(result), scope_requests=tuple(access.requests))
-    except Exception as exc:
-        if state.context._handler_scope_access is not None and state.context._handler_scope_access.refusal is not None:
-            raise state.context._handler_scope_access.refusal from None
-        return _fail_update_from_exception(update_id, "update handler failed", exc)
-    finally:
-        state.context._handler_scope_access = None
-        state.outcome.close()
-
-
 @dataclass(frozen=True)
 class _UpdateValidationReplayOptions:
     workflow_id: str | None = None
@@ -5382,11 +5029,8 @@ class _UpdateValidationReplayOptions:
     prepare_local_activity_groups: bool = False
     local_activity_cancellation_policies: tuple[str, ...] = ()
     parallel_group_policies: tuple[str, ...] = ()
-    replay_clock_entry: Mapping[str, Any] | None = None
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
-    service_operations_supported: bool = True
-    cancellation_scope_capability: CancellationScopeCapability | None = None
 
 
 def validate_update(
@@ -5461,13 +5105,8 @@ def _prepare_update_validation(
             prepare_local_activity_groups=replay_options.prepare_local_activity_groups,
             local_activity_cancellation_policies=replay_options.local_activity_cancellation_policies,
             parallel_group_policies=replay_options.parallel_group_policies,
-            replay_clock_entry=replay_options.replay_clock_entry,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
-            service_operations_supported=replay_options.service_operations_supported,
-            allow_cancellation_scope_authoring=replay_options.cancellation_scope_capability is not None,
-            allow_cancellation_scope_delivery=replay_options.cancellation_scope_capability is not None,
-            cancellation_scope_capability=replay_options.cancellation_scope_capability,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -5538,20 +5177,7 @@ def _invoke_update_validator(
         ) from exc
 
 
-def _accepted_update_payload(
-    events: list[dict[str, Any]],
-    update_id: str,
-) -> dict[str, Any] | None:
-    for event in reversed(events):
-        if event.get("event_type") not in ("UpdateAccepted", "update_accepted"):
-            continue
-        payload = event.get("payload") or {}
-        if payload.get("update_id") == update_id:
-            return payload
-    return None
-
-
-#: ``exception_type`` of a claimed update whose arguments do not decode or bind.
+#: ``exception_type`` of an update whose arguments do not decode or bind.
 UPDATE_ARGUMENT_DECODE_FAILED = "update_argument_decode_failed"
 _UPDATE_ARGUMENT_DECODE_FAILED_MESSAGE = (
     "The update arguments could not be decoded for the update handler. The update was not applied."
@@ -5657,10 +5283,34 @@ def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = No
         exception_type=exception_type,
         exception_class=exception_class,
         exception=exception,
-        non_retryable=isinstance(exc, ServiceOperationsUnavailable),
         failed_step_sequence=failed_step_sequence,
         failed_activity_execution_id=failed_activity_execution_id,
+        # Another run with the same worker would end at the same step.
+        non_retryable=isinstance(exc, PayloadProtectionError) and exc.reason == "payload_envelope_unsupported",
     )
+
+
+def _refuse_unprotected_steps(operation: Any) -> None:
+    """End the run at a step whose values would leave the worker as plain text."""
+    if isinstance(operation, RecordLocalActivity):
+        raise _unprotected_step("local activities", "run")
+    if isinstance(operation, SignalExternalWorkflow):
+        raise _unprotected_step("signals to other workflows", "send")
+    if isinstance(operation, NexusServiceCall):
+        raise _unprotected_step("Nexus operations", "start")
+    if isinstance(operation, _ReadProtectedMessageStream):
+        raise _unprotected_step("message streams", "read from")
+    if isinstance(operation, RecordSideEffect) and operation.workflow_stream is not None:
+        raise _unprotected_step("workflow streams", "write to")
+    members: Iterable[Any] = ()
+    if isinstance(operation, SelectGroup):
+        members = (member for _, member in operation.operations)
+    elif isinstance(operation, _ParallelGroup):
+        members = operation.operations
+    elif isinstance(operation, list):
+        members = operation
+    for member in members:
+        _refuse_unprotected_steps(member)
 
 
 def _history_event_type(event: Mapping[str, Any]) -> str | None:
@@ -5722,12 +5372,26 @@ PARALLEL_FAILURE_DECISION = "durable_workflow.parallel_failure_decision"
 PARALLEL_FAILURE_ORDER_MARKER = "durable_workflow.parallel_failure_order"
 
 
-def _settled_at_close(event: Any) -> bool:
+def _settled_at_close(event: Any, closed_at: datetime | None) -> bool:
     """Whether this is an activity cancellation recorded by its run's close."""
     if not isinstance(event, Mapping) or _history_event_type(event) != "ActivityCancelled":
         return False
     payload = event.get("payload")
-    return isinstance(payload, Mapping) and payload.get("cancellation_reason") == RUN_CLOSED_CANCELLATION_REASON
+    if isinstance(payload, Mapping) and payload.get("cancellation_reason") == RUN_CLOSED_CANCELLATION_REASON:
+        return True
+    recorded_at = _history_event_time(event)
+    return closed_at is not None and recorded_at is not None and recorded_at >= closed_at
+
+
+def _closed_by_the_server_at(events: Sequence[Any]) -> datetime | None:
+    """When the Server closed a cancelled run whose workflow hadn't ended, for example after its cleanup time."""
+    for event in reversed(events):
+        if isinstance(event, Mapping) and _history_event_type(event) == "WorkflowCancelled":
+            payload = event.get("payload")
+            cleanup = payload.get("cancellation_cleanup") if isinstance(payload, Mapping) else None
+            if isinstance(cleanup, Mapping) and cleanup.get("outcome") not in ("completed", "failed"):
+                return _recorded_time(cleanup.get("finished_at"))
+    return None
 
 
 def _workflow_sequence(payload: Mapping[str, Any]) -> int | None:
@@ -6125,148 +5789,10 @@ def _durable_command_kinds_compatible(kinds: frozenset[str]) -> bool:
     return len(kinds) == 1 or not kinds & _UPSERT_COMMAND_KINDS
 
 
-def _internal_timeout_timer_kind(
-    payload: Mapping[str, Any],
-    condition_wait_ids_by_sequence: Mapping[int, str] | None = None,
-) -> str | None:
-    """Identify internal wait timers without adding them to the command cursor."""
-    timer_kind = payload.get("timer_kind")
-    if timer_kind in ("condition_timeout", "signal_timeout"):
-        return str(timer_kind)
-    if _optional_str(payload.get("condition_wait_id")) is not None:
-        return "condition_timeout"
-    if _optional_str(payload.get("signal_wait_id")) is not None:
-        return "signal_timeout"
-
-    sequence = _workflow_sequence(payload)
-    if (
-        sequence is not None
-        and condition_wait_ids_by_sequence is not None
-        and sequence in condition_wait_ids_by_sequence
-    ):
-        return "condition_timeout"
-    return None
-
-
-def _condition_timeout_wait_id(
-    payload: Mapping[str, Any],
-    condition_wait_ids_by_sequence: Mapping[int, str],
-) -> str | None:
-    if _internal_timeout_timer_kind(payload, condition_wait_ids_by_sequence) != "condition_timeout":
-        return None
-    wait_id = _optional_str(payload.get("condition_wait_id"))
-    if wait_id is not None:
-        return wait_id
-    sequence = _workflow_sequence(payload)
-    return condition_wait_ids_by_sequence.get(sequence) if sequence is not None else None
-
-
-def _legacy_condition_timeout_timer_sequence_aliases(
-    events: Iterable[Mapping[str, Any]],
-    condition_wait_ids_by_sequence: Mapping[int, str],
-) -> dict[int, str]:
-    """Read the metadata-poor condition-timer shape emitted by older servers.
-
-    The legacy row must have its own sequence, a timer id, and a delay equal to
-    the open condition's positive timeout. Current histories identify the timer
-    directly and never enter this adjacency-based compatibility path.
-    """
-    aliases: dict[int, str] = {}
-    active_wait_id: str | None = None
-    active_wait_sequence: int | None = None
-    active_wait_timeout: int | None = None
-
-    for event in events:
-        event_type = _history_event_type(event)
-        payload = event.get("payload") or {}
-        if not isinstance(payload, Mapping):
-            payload = {}
-
-        if event_type == "ConditionWaitOpened":
-            active_wait_id = _optional_str(payload.get("condition_wait_id"))
-            active_wait_sequence = _workflow_sequence(payload)
-            timeout_seconds = payload.get("timeout_seconds")
-            if isinstance(timeout_seconds, bool):
-                active_wait_timeout = None
-            elif isinstance(timeout_seconds, int) and timeout_seconds > 0:
-                active_wait_timeout = timeout_seconds
-            elif isinstance(timeout_seconds, str) and timeout_seconds.isdigit() and int(timeout_seconds) > 0:
-                active_wait_timeout = int(timeout_seconds)
-            else:
-                active_wait_timeout = None
-            continue
-
-        if event_type == "TimerScheduled":
-            sequence = _workflow_sequence(payload)
-            explicit_kind = _internal_timeout_timer_kind(payload)
-            timer_kind = _optional_str(payload.get("timer_kind"))
-            if explicit_kind == "condition_timeout":
-                continue
-            if (
-                sequence is not None
-                and active_wait_id is not None
-                and active_wait_sequence is not None
-                and sequence != active_wait_sequence
-                and active_wait_timeout is not None
-                and payload.get("delay_seconds") == active_wait_timeout
-                and _optional_str(payload.get("timer_id")) is not None
-                and timer_kind is None
-                and _optional_str(payload.get("signal_wait_id")) is None
-            ):
-                aliases[sequence] = active_wait_id
-                continue
-
-            active_wait_id = None
-            active_wait_sequence = None
-            active_wait_timeout = None
-            continue
-
-        if event_type in ("TimerFired", "TimerCancelled"):
-            sequence = _workflow_sequence(payload)
-            if (sequence is not None and sequence in aliases) or _internal_timeout_timer_kind(
-                payload, condition_wait_ids_by_sequence
-            ) == "condition_timeout":
-                active_wait_id = None
-                active_wait_sequence = None
-                active_wait_timeout = None
-            continue
-
-        if event_type in ("ConditionWaitSatisfied", "ConditionWaitTimedOut"):
-            resolved_wait_id = _optional_str(payload.get("condition_wait_id"))
-            if resolved_wait_id is None or resolved_wait_id == active_wait_id:
-                active_wait_id = None
-                active_wait_sequence = None
-                active_wait_timeout = None
-            continue
-
-        if event_type in (
-            "WorkflowCompleted",
-            "WorkflowFailed",
-            "WorkflowContinuedAsNew",
-            "ActivityScheduled",
-            "ChildWorkflowScheduled",
-        ):
-            active_wait_id = None
-            active_wait_sequence = None
-            active_wait_timeout = None
-
-    return aliases
-
-
-def _has_metadata_poor_timer_schedule(events: Iterable[Mapping[str, Any]]) -> bool:
-    for event in events:
-        if _history_event_type(event) != "TimerScheduled":
-            continue
-        payload = event.get("payload") or {}
-        if not isinstance(payload, Mapping):
-            continue
-        if (
-            _internal_timeout_timer_kind(payload) is None
-            and _optional_str(payload.get("timer_id")) is not None
-            and _optional_str(payload.get("timer_kind")) is None
-        ):
-            return True
-    return False
+def _internal_timeout_timer_kind(payload: Mapping[str, Any]) -> str | None:
+    """The kind of a timer that ends a wait, or None for one that the workflow started."""
+    kind = payload.get("timer_kind")
+    return str(kind) if kind in ("condition_timeout", "signal_timeout") else None
 
 
 def _activity_type_from_payload(payload: Mapping[str, Any]) -> str | None:
@@ -6325,7 +5851,6 @@ def _recorded_step_details(payload: Mapping[str, Any]) -> dict[str, Any]:
     for key in (
         "workflow_type",
         "child_workflow_type",
-        "parent_close_policy",
         "cancellation_policy",
         "timer_kind",
         "change_id",
@@ -6380,7 +5905,6 @@ def _decode_memo_history_map(
 def _is_resolved_step_event(
     event_type: str | None,
     payload: Mapping[str, Any],
-    condition_wait_ids_by_sequence: Mapping[int, str] | None = None,
 ) -> bool:
     if event_type in (
         "CancellationScopeOpened",
@@ -6407,7 +5931,7 @@ def _is_resolved_step_event(
     if event_type == "ServiceCallStarted":
         return payload.get("wait_for") == "accepted" or payload.get("operation_mode") == "async"
     if event_type == "TimerFired":
-        return _internal_timeout_timer_kind(payload, condition_wait_ids_by_sequence) is None
+        return _internal_timeout_timer_kind(payload) is None
     return False
 
 
@@ -6459,38 +5983,16 @@ def _command_diagnostic_shape(command: Any) -> str:
 RECORDED_COMMAND_DETAIL_MISMATCH = "recorded_command_detail_mismatch"
 
 
-def _recorded_update_mismatch(recorded: _RecordedUpdate, cause: str) -> NonDeterministicReplayError:
-    """A recorded successful update that replay no longer reproduces; this blocks replay."""
-    return NonDeterministicReplayError(
-        recorded.workflow_sequence,
-        "a different update outcome",
-        ["UpdateApplied", "UpdateCompleted"],
-        detail=f"{RECORDED_COMMAND_DETAIL_MISMATCH}: {cause} for a recorded successful update.",
-        reason=RECORDED_COMMAND_DETAIL_MISMATCH,
-    )
-
-
-def _recorded_signal_mismatch(signal: _ReceivedSignal) -> NonDeterministicReplayError:
-    """A recorded signal application whose handler now raises; this blocks replay."""
-    # Named by the SignalReceived row: the record of its application differs
-    # by run (SignalApplied, ConditionWaitSatisfied or a cursor advance).
-    return NonDeterministicReplayError(
-        0,
-        "a different signal application",
-        ["SignalReceived"],
-        detail=(
-            f"{RECORDED_COMMAND_DETAIL_MISMATCH}: the signal handler no longer reproduces the recorded "
-            "signal application."
-        ),
-        reason=RECORDED_COMMAND_DETAIL_MISMATCH,
-        history_sequence=signal.history_sequence,
-        recorded_signal_application=True,
-    )
-
-
 def _recorded_detail_mismatch(
     command: Any, step: _RecordedStep, argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> str | None:
+    """How the workflow's step differs from the recorded one, or None.
+
+    Its type, name, place and scope have to match. Its options don't: for
+    timeouts, retry and cancellation policies, the task queue, a timer's
+    duration, a condition's limit and a scope's shielding, the recorded value
+    applies.
+    """
     if isinstance(command, SignalExternalWorkflow):
         recorded = step.details.get("external_signal")
         return command._recorded_mismatch(
@@ -6511,9 +6013,7 @@ def _recorded_detail_mismatch(
             recorded = step.details.get(key)
             if recorded is not None and current is not None and recorded != current:
                 return f"nexus_{key}_changed: recorded waiting policy differs from the workflow command"
-    if isinstance(command, StartTimer) or isinstance(command, RecordLocalActivity) and (
-        command._cancellation_scope_id != "root"
-    ):
+    if isinstance(command, StartTimer):
         snapshot = step.details.get("cancellation_cleanup")
         proof = ({field: snapshot[field] for field in ("scope_id", "request_id", "delivery_history_event_id")}
                  if isinstance(snapshot, dict) else None)
@@ -6521,13 +6021,8 @@ def _recorded_detail_mismatch(
             return "cancellation_scope_cleanup_changed: operation changed its original delivery or shielding"
     if isinstance(command, RequestScopeCancellation) and step.details.get("scope_id") != command.scope_id:
         return "cancellation_scope_request_changed: workflow requested a different scope's cancellation"
-    if isinstance(command, _OpenCancellationScope) and (
-        step.details.get("parent_scope_id") != command.parent_scope_id
-        # Before 2.56.6 a scope opened inside a shield didn't say so. The recorded opening counts.
-        or step.details.get("shield_parent") is not command.shield_parent
-        and not (command.opened_in_shield and step.details.get("shield_parent") is False)
-    ):
-        return "cancellation_scope_opening_changed: original parent or shielding changed"
+    if isinstance(command, _OpenCancellationScope) and step.details.get("parent_scope_id") != command.parent_scope_id:
+        return "cancellation_scope_opening_changed: the scope has another parent"
     if isinstance(command, (
         ScheduleActivity, RecordLocalActivity, StartTimer, StartChildWorkflow, WaitCondition,
     )) and (
@@ -6554,13 +6049,6 @@ def _recorded_detail_mismatch(
                 f"Recorded activity_type {recorded!r}, but current workflow "
                 f"scheduled {command.activity_type!r}."
             )
-        actual_policy = _canonical_activity_policy(command.cancellation_policy) or "try_cancel"
-        recorded_policy = step.details.get("cancellation_policy", "try_cancel")
-        if recorded_policy != actual_policy:
-            return (
-                f"activity_cancellation_policy_changed: recorded {recorded_policy!r}, "
-                f"but current workflow requested {actual_policy!r}."
-            )
     elif isinstance(command, RecordLocalActivity):
         if step.details.get("execution_mode") != "local":
             return "Recorded remote activity cannot replay as a local activity."
@@ -6570,13 +6058,6 @@ def _recorded_detail_mismatch(
                 f"Recorded local activity_type {recorded!r}, but current workflow "
                 f"requested {command.activity_type!r}."
             )
-        actual_policy = command.cancellation_policy or "try_cancel"
-        recorded_policy = step.details.get("cancellation_policy", "try_cancel")
-        if recorded_policy != actual_policy:
-            return (
-                f"local_activity_cancellation_policy_changed: recorded {recorded_policy!r}, "
-                f"but current workflow requested {actual_policy!r}."
-            )
     elif isinstance(command, StartChildWorkflow):
         recorded = step.details.get("workflow_type") or step.details.get("child_workflow_type")
         if isinstance(recorded, str) and recorded != command.workflow_type:
@@ -6584,30 +6065,10 @@ def _recorded_detail_mismatch(
                 f"Recorded child workflow_type {recorded!r}, but current workflow "
                 f"started {command.workflow_type!r}."
             )
-        actual_policies = {
-            "parent_close_policy": "abandon", "cancellation_policy": "abandon",
-            **_canonical_child_policies({
-                "parent_close_policy": command.parent_close_policy,
-                "cancellation_policy": command.cancellation_policy,
-            }),
-        }
-        for field, actual_policy in actual_policies.items():
-            recorded_policy = step.details.get(field, "abandon")
-            if recorded_policy != actual_policy:
-                return (
-                    f"child_workflow_policy_changed: recorded {field} {recorded_policy!r}, "
-                    f"but current workflow requested {actual_policy!r}."
-                )
         if _REQUESTED_CHILD_ID in step.details and step.details[_REQUESTED_CHILD_ID] != command.workflow_id:
             return (
                 f"child_workflow_id_changed: recorded {_shown_child_id(step.details[_REQUESTED_CHILD_ID])}, "
                 f"but current workflow requested {_shown_child_id(command.workflow_id)}."
-            )
-    elif isinstance(command, StartTimer):
-        if "delay_seconds" in step.details and step.details["delay_seconds"] != command.delay_seconds:
-            return (
-                f"Recorded delay_seconds {step.details['delay_seconds']!r}, but current workflow "
-                f"requested {command.delay_seconds!r}."
             )
     elif isinstance(command, RecordVersionMarker):
         recorded = step.details.get("change_id")
@@ -6810,33 +6271,6 @@ def _selection_operation_cancelled(event: Mapping[str, Any], sequence: int) -> b
     return type(base) is int and type(size) is int and base >= 1 and base <= sequence < base + size
 
 
-def _assert_cancellation_scope_replay_supported(
-    events: list[dict[str, Any]], *, allow_authoring: bool = False, allow_delivery: bool = False,
-) -> None:
-    """Refuse unqualified scope execution before constructing application code."""
-    for event in events:
-        unsupported = not allow_delivery and _history_event_type(event) in {
-            "CancellationScopeRequested",
-            "CancellationScopeDeliveryPrepared",
-            "CancellationScopeDelivered",
-            "CancellationScopeRequestConflicted",
-        }
-        unsupported = unsupported or (_history_event_type(event) == "CancellationScopeOpened" and not allow_authoring)
-        payload = event.get("payload")
-        if isinstance(payload, Mapping):
-            for container in (payload, *(payload.get(name) for name in ("activity", "timer", "child_workflow"))):
-                if isinstance(container, Mapping) and "cancellation_scope_id" in container:
-                    unsupported = unsupported or (container["cancellation_scope_id"] != "root" and not allow_authoring)
-        if unsupported:
-            raise LocalActivityExecutionAborted(
-                "cancellation_scope_execution_not_supported: Python worker cannot replay scoped cancellation history",
-            )
-
-
-@replay_clock.choose_now
-@_signal_view.choose_view
-@_condition_reading.choose_delivery
-@_condition_reading.choose_reading
 def _replay_state(
     workflow_cls: type,
     history_events: Iterable[dict[str, Any]],
@@ -6851,41 +6285,24 @@ def _replay_state(
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
-    local_activity_executor: Callable[[RecordLocalActivity], Any] | None = None,
+    local_activity_executor: Callable[[Any], Any] | None = None,
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
-    allow_cancellation_scope_authoring: bool = False,
-    allow_cancellation_scope_delivery: bool = False,
-    cancellation_scope_capability: CancellationScopeCapability | None = None,
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
-    allow_continue_as_new_target_build: bool = False,
-    allow_ordered_condition_inputs: bool = False,
-    allow_condition_deadlines: bool = False,
-    author_ordered_condition_inputs: bool = False,
-    pending_condition_input: tuple[int | None] | None = None,
-    replay_clock_entry: Mapping[str, Any] | None = None,
-    condition_resolution_task: Mapping[str, Any] | None = None,
+    task_started_at: str | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
-    service_operations_supported: bool = True,
     history_budget_task: Mapping[str, Any] | None = None,
-    condition_reading: _condition_reading.ConditionReading | None = None,
-    passed_local_activity: bool = False,
-    signals_by_lease: bool = True,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
-    read_open_conditions: bool = False,
-    clock: replay_clock.Clock | None = None,
 ) -> _ReplayState:
     if argument_check is not None:
         argument_check.start()
     _validate_workflow_entrypoint(workflow_cls)
     _workflow_handler_registries(workflow_cls)
-    if allow_cancellation_scope_delivery and not allow_cancellation_scope_authoring:
-        raise LocalActivityExecutionAborted("scope delivery requires canonical scope authoring")
     if prepare_local_activity_groups and not prepare_local_activities:
         raise LocalActivityExecutionAborted("prepared groups require prepared local activity admission")
     if payload_codec is not None and payload_codec != serializer.AVRO_CODEC:
@@ -6918,99 +6335,51 @@ def _replay_state(
             detail="SDK behavior flag history requires recorded workflow turns",
         )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
-    can_author_target = (
-        allow_continue_as_new_target_build or recorded_continuation is not None or reconstruction_only
-    )
     recorded_group_policies = _read_parallel_group_policies(retained_events, parallel_group_policies)
     # A run-close cancellation never resolves a select() member, never fails
     # an all() group and never supplies replay time: the workflow had closed
     # past it. Every history reader below sees the activity as still open.
-    events = [event for event in retained_events if not _settled_at_close(event)]
-    # A condition that a selection opened again stays the member the workflow
-    # wrote. Its later openings took sequences that no authored step has.
-    # The Server lists them in a scope's cancellation, whose records are
-    # therefore read from the rows as they are.
+    closed_at = _closed_by_the_server_at(retained_events)
+    events = [event for event in retained_events if not _settled_at_close(event, closed_at)]
+    # A scope's cancellation lists the sequences of waits as the Server knows
+    # them, so its records are read from the rows as they are.
     physical_events = events
-    events, reopened_members = _reopened_member.read(events)
+    earlier = _earlier_histories.EarlierHistory(events, _recorded_time)
+    events = earlier.events
     # Scope requests an update handler made are not workflow code's steps,
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)
-    ordered_condition_history = _condition_input_order.read(events)
     if len(events) != len(retained_events):
         recorded_group_policies = _read_parallel_group_policies(events, parallel_group_policies)
     # A malformed delivery span refuses replay before any history parser can
     # read it more permissively.
     _assert_delivery_spans(events)
-    _assert_cancellation_scope_replay_supported(
-        events, allow_authoring=allow_cancellation_scope_authoring, allow_delivery=allow_cancellation_scope_delivery,
-    )
     try:
-        scope_history = (
-            CancellationScopeHistory.read(physical_events, run_id) if allow_cancellation_scope_authoring
-            else CancellationScopeHistory({}, {})
-        )
+        scope_history = CancellationScopeHistory.read(physical_events, run_id)
     except ValueError as error:
         raise LocalActivityExecutionAborted(str(error)) from error
     cancellation = read_cancellation_history(
-        events, run_id=run_id, observation=cancellation_request, passed_local_activity=passed_local_activity,
+        events, run_id=run_id, observation=cancellation_request
     )
-    if (allow_cancellation_scope_authoring and cancellation.request is not None
-        and not allow_cancellation_scope_delivery):
-        raise LocalActivityExecutionAborted(
-            "cancellation_scope_execution_not_supported: candidate authoring lacks scope delivery",
-        )
     cancellation_consumed = False
     cancellation_intent: CancellationDelivery | None = None
-    condition_resolution_offer = _condition_resolution_clock.offer(condition_resolution_task)
-    # The physical wait this task confirms satisfied (server#1424).
-    condition_resolution_confirmation: str | None = None
     scope_intent: CancellationScopeDeliveryIntent | None = None
     consumed_scope_deliveries: set[int] = set()
     # Each scope a consumed delivery reached, with that delivery's history index.
     scope_delivery_indexes: dict[str, int] = {}
     workflow_id = workflow_id or _workflow_id_from_history(events)
     try:
-        committed_scopes = (
-            CommittedCancellationScopeHistory.read(physical_events, run_id, workflow_id or "", scope_history)
-            if allow_cancellation_scope_delivery else CommittedCancellationScopeHistory({}, {}, {})
+        committed_scopes = CommittedCancellationScopeHistory.read(
+            physical_events, run_id, workflow_id or "", scope_history,
         )
     except (ValueError, TypeError, KeyError) as error:
         raise LocalActivityExecutionAborted(str(error)) from error
     scope_states: dict[str, dict[str, tuple[ScopedCancellationContext, datetime]]] = {}
     for prepared in committed_scopes.preparations.values():
-        if prepared.boundary.call_kind == "local_activity":
-            raise LocalActivityExecutionAborted(
-                "cancellation_scope_execution_not_supported: scope local callbacks "
-                "require their qualified replay consumers",
-            )
         try:
             scope_states[prepared.context.scope_id] = committed_scopes.scope_states_for_boundary(prepared)
         except (ValueError, TypeError, KeyError) as error:
             raise LocalActivityExecutionAborted(str(error)) from error
-        for event in events[:events.index(prepared.event)]:
-            member = event.get("payload") or {}
-            sequence = _workflow_sequence(member)
-            if (_history_event_type(event) == "ActivityScheduled"
-                and sequence is not None
-                and scope_history.memberships.get(sequence, "root") in scope_states[prepared.context.scope_id]
-                and (member.get("local_activity") is True or member.get("execution_mode") == "local")):
-                raise LocalActivityExecutionAborted(
-                    "cancellation_scope_execution_not_supported: subtree local callbacks "
-                    "require their qualified replay consumer",
-                )
-        if prepared.boundary.call_kind == "parallel":
-            for event in events[:events.index(prepared.event)]:
-                member = event.get("payload") or {}
-                sequence = _workflow_sequence(member)
-                if sequence is None or not prepared.boundary.interrupts(sequence):
-                    continue
-                if (_history_event_type(event) == "SignalWaitOpened"
-                    or _history_event_type(event) == "ActivityScheduled" and (
-                        member.get("local_activity") is True or member.get("execution_mode") == "local"
-                    )):
-                    raise LocalActivityExecutionAborted(
-                        "cancellation_scope_execution_not_supported: group contains an unqualified member",
-                    )
     delivered_scopes: set[str] = set()
     for delivery in committed_scopes.deliveries.values():
         states = scope_states[delivery.context.scope_id]
@@ -7028,8 +6397,6 @@ def _replay_state(
     child_policies_by_sequence: dict[int, dict[str, str]] = {}
     activity_policies_by_sequence: dict[int, str] = {}
     resolved_sequences: set[int] = set()
-    condition_wait_ids_by_sequence: dict[int, str] = {}
-    selected_condition_wait_ids_by_sequence: dict[int, str] = {}
     command_kinds_by_sequence: dict[int, frozenset[str]] = {}
     search_attribute_sequences: set[int] = set()
     upsert_sequences: set[int] = set()
@@ -7043,7 +6410,7 @@ def _replay_state(
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         sequence = _workflow_sequence(payload) if isinstance(payload, Mapping) else None
-        if sequence is not None and event_type in _DURABLE_COMMAND_KINDS:
+        if sequence is not None and event_type in _DURABLE_COMMAND_KINDS and event_type != "SignalApplied":
             first_command_index_by_sequence.setdefault(sequence, event_index)
         if authored_close_index is None and event_type in (
             "WorkflowCompleted", "WorkflowFailed", "WorkflowContinuedAsNew",
@@ -7149,7 +6516,10 @@ def _replay_state(
             "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
         ):
             try:
-                incoming_policies = _canonical_child_policies(payload)
+                # The parent close policy concerns only the Server.
+                incoming_policies = _canonical_child_policies({
+                    "cancellation_policy": payload.get("cancellation_policy"),
+                })
             except ValueError as error:
                 raise NonDeterministicReplayError(
                     sequence, "child workflow", [event_type],
@@ -7163,7 +6533,7 @@ def _replay_state(
                         detail=f"child_workflow_policy_history_conflict: {field} changed between history events.",
                     )
             child_policies_by_sequence[sequence] = {
-                "parent_close_policy": "abandon", "cancellation_policy": "abandon",
+                "cancellation_policy": "abandon",
                 **(previous_policies or {}), **incoming_policies,
             }
             details_by_sequence[sequence].update(child_policies_by_sequence[sequence])
@@ -7189,20 +6559,6 @@ def _replay_state(
                 "arguments": payload.get("arguments"),
                 "payload_codec": payload.get("payload_codec"),
             }
-        if event_type == "ConditionWaitOpened":
-            wait_id = payload.get("condition_wait_id")
-            if isinstance(wait_id, str) and wait_id:
-                condition_wait_ids_by_sequence[sequence] = wait_id
-                if _selection_group_metadata(payload) is not None:
-                    selected_condition_wait_ids_by_sequence[sequence] = wait_id
-
-    if _has_metadata_poor_timer_schedule(events):
-        condition_wait_ids_by_sequence.update(
-            _legacy_condition_timeout_timer_sequence_aliases(
-                events,
-                condition_wait_ids_by_sequence,
-            )
-        )
 
     for event in events:
         event_type = _history_event_type(event)
@@ -7213,11 +6569,10 @@ def _replay_state(
         if sequence is not None and _is_resolved_step_event(
             event_type,
             payload,
-            condition_wait_ids_by_sequence,
         ):
             resolved_sequences.add(sequence)
 
-    # The latest recorded time in this history: when a re-driven wait reopens.
+    # The latest recorded time in this history.
     history_time = max(
         (time for time in (_history_event_time(ev) for ev in events) if time is not None), default=None,
     )
@@ -7247,6 +6602,9 @@ def _replay_state(
                         workflow_start_time = parsed_time
             break
 
+    # When a condition becomes true that this replay finds true.
+    task_time = _recorded_time(task_started_at) or history_time
+
     for sequence, membership in scope_history.memberships.items():
         details_by_sequence.setdefault(sequence, {})["cancellation_scope_id"] = membership
 
@@ -7259,29 +6617,21 @@ def _replay_state(
         external_storage_cache=external_storage_cache,
         workflow_command_id=workflow_command_id,
         cancel_requested=cancel_requested,
-        allow_cancellation_scope_authoring=allow_cancellation_scope_authoring,
         _allow_wall_clock=not events,
         _protected_payloads=payload_protection is not None,
-        allow_continue_as_new_target_build=can_author_target,
     )
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
-    ctx._cancellation_scope_capability = (
-        cancellation_scope_capability if allow_cancellation_scope_authoring else None
-    )
     ctx._schedule_origin = _schedule_origin(events)
     ctx._task_history_budget = HistoryBudget._from_task(history_budget_task or {}, events)
     if tracked_turns is not None:
         ctx._behavior_flag = tracked_turns.behavior_flag
-    ctx._clock = clock or ctx._clock
-    ctx._clock.begin(workflow_start_time, replay_clock_entry, run_id)
+    ctx._clock = replay_clock.Clock(workflow_start_time)
     lifetime = _ReplayLifetime(ctx.logger)
 
     def _set_replaying(replaying: bool) -> None:
         ctx.logger._set_replaying(replaying or reconstruction_only)
 
-    def _decode_received_signal_args(
-        event: Mapping[str, Any], signal_name: str, received: _ReceivedSignal | None,
-    ) -> list[Any]:
+    def _decode_received_signal_args(event: Mapping[str, Any], signal_name: str) -> list[Any]:
         """Decode a ``SignalReceived`` row's arguments, or fault the workflow task.
 
         Recorded signal arguments that this worker cannot read, including a
@@ -7302,23 +6652,20 @@ def _replay_state(
                 payload_protection=payload_protection,
             )
         except WorkflowPayloadDecodeError as error:
-            history_sequence = received.history_sequence if received is not None else _history_row_sequence(event)
-            workflow_sequence = received.workflow_sequence if received is not None else None
-            raise PayloadTypeMismatch(
-                workflow_sequence or 0, history_sequence, error, recorded="signal_arguments",
-            ) from error
+            raise PayloadTypeMismatch(0, _history_row_sequence(event), error, recorded="signal_arguments") from error
 
     # Continue-as-new cursor checkpoints describe instance state that predates
     # this run. Seed them before the workflow opens its first stream wait so
     # both the durable wait key and worker acknowledgement use the global
     # position rather than restarting at zero.
+    ctx._recorded_message_streams = _recorded_message_streams(events)
     for event in events:
         if _history_event_type(event) != "SignalReceived":
             continue
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping) or payload.get("signal_name") != MESSAGE_STREAM_SIGNAL:
             continue
-        arguments = _decode_received_signal_args(event, MESSAGE_STREAM_SIGNAL, None)
+        arguments = _decode_received_signal_args(event, MESSAGE_STREAM_SIGNAL)
         if (
             len(arguments) == 1
             and isinstance(arguments[0], Mapping)
@@ -7326,26 +6673,19 @@ def _replay_state(
         ):
             ctx._accept_message_stream(arguments)
 
-    held_conditions: list[int] = []
-
     def _state(
         commands: list[Command], prepared_local_activity: PreparedLocalActivityCall | None = None,
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
         cancellation_scope_opening: CancellationScopeOpening | None = None,
     ) -> _ReplayState:
-        if open_losers and not (
-                commands and isinstance(commands[-1], CompleteWorkflow | FailWorkflow | ContinueAsNew)
-                or prepared_local_activity or prepared_local_activity_group or cancellation_scope_opening
-                or cancellation_intent or scope_intent or reconstruction_only):
-            commands = [*commands, *_open_loser_again(commands)]
+        nonlocal cancellation_intent, scope_intent
+        try:
+            _apply_messages(everything=True)
+        except _GoOnInTheNextTask:
+            commands, prepared_local_activity, prepared_local_activity_group = [], None, None
+            cancellation_scope_opening, cancellation_intent, scope_intent = None, None, None
         if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
             ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
-        if tracked_turns is not None:
-            if reconstruction_only:
-                tracked_turns.require_committed_inputs()
-            elif (commands or prepared_local_activity or prepared_local_activity_group
-                    or cancellation_scope_opening or cancellation_intent or scope_intent):
-                tracked_turns.require_live_turn()
         if prepared_local_activity is not None:
             prepared_local_activity = _snapshot_local_call(prepared_local_activity)
         if prepared_local_activity_group is not None:
@@ -7356,12 +6696,12 @@ def _replay_state(
             )
         outcome = ReplayOutcome(
             commands=[_snapshot_command(command) for command in commands],
+            update_answers=update_answers,
             cancellation_delivery=cancellation_intent,
             prepared_local_activity=prepared_local_activity,
             prepared_local_activity_group=prepared_local_activity_group,
             cancellation_scope_opening=cancellation_scope_opening,
             cancellation_scope_delivery=scope_intent,
-            condition_wait_resolution_clock_wait_id=condition_resolution_confirmation,
             message_stream_cursors=[
                 {"stream_name": name, "through_position": position}
                 for name, position in sorted(ctx._message_stream_cursors.items())
@@ -7370,11 +6710,10 @@ def _replay_state(
                 {"stream_name": name, "after_position": position}
                 for name, position in sorted(ctx._message_stream_waits.items())
             ],
+            recorded_message_streams=frozenset(ctx._recorded_message_streams),
         )
         outcome._lifetime = lifetime
-        return _ReplayState(
-            outcome=outcome, instance=instance, context=ctx, held_conditions=tuple(held_conditions),
-        )
+        return _ReplayState(outcome=outcome, instance=instance, context=ctx)
 
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
@@ -7434,32 +6773,16 @@ def _replay_state(
     recorded_pending_steps: list[_RecordedStep] = []
     pending_sequences_added: set[int] = set()
     memo_sequences_added: set[int] = set()
-    # External receivers normally apply by resolved-result cursor. Receivers
-    # observed while a condition wait is open are pinned to that wait so
-    # sequential signal-driven waits do not collapse to the same cursor.
-    #
-    # Each receiver records the ordinary-result and selection-marker cursors at
-    # its history position. Replay applies it only after the generator consumes
-    # every preceding boundary, preserving interleaving with selected winners.
-    pending_receivers: list[_PendingReceiver] = []
     # Ordered ``ConditionWaitOpened`` payloads, used by ``WaitCondition`` yields
     # to match against their corresponding opened wait in history
     # (Nth yield ↔ Nth opened).
     wait_opened: list[dict[str, Any]] = []
-    # The recorded time of each ``wait_opened`` row, or None when history
-    # carries no parseable time. A reopened wait keeps its first open's deadline.
-    wait_opened_times: list[datetime | None] = []
-    # The history index of each ``wait_opened`` row.
-    wait_opened_event_indexes: list[int] = []
     # Map condition_wait_id → resolution: 'satisfied' (from ConditionWaitSatisfied
     # in history, future server-recorded) or 'timed_out' (from a matching
     # condition_timeout TimerFired event).
     wait_resolutions: dict[str, str] = {}
-    # Event index of the terminal history row for each physical condition wait.
-    # Receiver replay uses this exact boundary so interleaved input is applied
-    # in durable order without leaking input recorded after the terminal row.
+    # Event index of the terminal history row for each condition wait.
     condition_wait_terminal_indexes: dict[str, int] = {}
-    condition_wait_opened_indexes: dict[str, int] = {}
     # Selection members are bound by their durable sequence instead of being
     # inserted into the ordinary completion-order cursor. This is what lets a
     # loser complete before or after unrelated successor work without changing
@@ -7478,8 +6801,8 @@ def _replay_state(
     cancelled_selection_indexes: dict[tuple[str, int], int] = {}
     validated_selection_cancellations: set[tuple[str, int]] = set()
     authored_selection_handles: dict[int, DurableOperationHandle] = {}
-    # Condition waits that lost their selection and are not in receipt order.
-    open_losers: dict[str, WaitCondition] = {}
+    # The indexes of recorded cancellations of a member that the workflow has not authored yet.
+    member_cancellations_left: list[int] = []
 
     def _append_resolved_result(value: Any, shape: str, event: Mapping[str, Any]) -> None:
         payload = event.get("payload") or {}
@@ -7512,6 +6835,9 @@ def _replay_state(
             _append_selection_step(shape, event, fallback_sequence=workflow_sequence)
             return
         resolved_results.append(value)
+        if "parallel_group_path" in details and not payload.get("parallel_group_path"):
+            # The end of a prepared local activity doesn't name its group. Its opening does.
+            payload = {**payload, "parallel_group_path": details["parallel_group_path"]}
         resolved_parallel_members.append(
             None if any(frame.get("parallel_group_policy") is not None
                         for frame in (payload.get("parallel_group_path") or []) if isinstance(frame, Mapping))
@@ -7613,16 +6939,15 @@ def _replay_state(
             event,
             fallback_sequence=selection_sequence,
         )
-        selection_resolutions[selection_sequence] = value
-        selection_resolution_indexes[selection_sequence] = event_index
+        selection_resolutions.setdefault(selection_sequence, value)
+        selection_resolution_indexes.setdefault(selection_sequence, event_index)
         return True
 
     def _assert_step_matches(command: Any, step: _RecordedStep) -> None:
         expected_shape = _command_history_shape(command)
         if expected_shape is None:
             return
-        legacy_nexus_result = isinstance(command, NexusServiceCall) and step.shape == "side effect"
-        if step.shape != expected_shape and not legacy_nexus_result:
+        if step.shape != expected_shape:
             raise NonDeterministicReplayError(
                 step.workflow_sequence,
                 expected_shape,
@@ -7637,14 +6962,6 @@ def _replay_state(
                 step.event_types,
                 detail=mismatch,
             )
-        if condition_reading is not None:
-            if (condition_reading.compare_arguments and condition_reading.uncertain
-                    and isinstance(command, ScheduleActivity | RecordLocalActivity)
-                    and _recorded_arguments_differ(command, step.workflow_sequence)):
-                raise _condition_reading.RecordedArgumentsDiffer(
-                    step.workflow_sequence, _command_diagnostic_shape(command), step.event_types,
-                )
-            condition_reading.agreed_through = max(condition_reading.agreed_through, step.workflow_sequence)
         if argument_check is not None and isinstance(command, ScheduleActivity | RecordLocalActivity):
             argument_check.activity(
                 "activity" if isinstance(command, ScheduleActivity) else "local activity",
@@ -7660,45 +6977,58 @@ def _replay_state(
             if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
                 yield sequence, activity["arguments"]
 
-    def _recorded_arguments_differ(command: ScheduleActivity | RecordLocalActivity, sequence: int) -> bool:
-        """Whether history shows other arguments for this activity. Unreadable ones don't count."""
-        for event in events:
-            payload = event.get("payload")
-            if (_history_event_type(event) != "ActivityScheduled" or not isinstance(payload, Mapping)
-                    or _workflow_sequence(payload) != sequence):
-                continue
-            activity = payload.get("activity")
-            recorded = activity.get("arguments") if isinstance(activity, Mapping) else None
-            if not isinstance(recorded, Mapping):
-                return False
-            try:
-                current = serializer.encode(command.arguments, codec=serializer.AVRO_CODEC, size_warning=None)
-                return bool(
-                    serializer.decode_envelope(recorded, codec=serializer.AVRO_CODEC)
-                    != serializer.decode(current, codec=serializer.AVRO_CODEC)
-                )
-            except Exception:
-                return False
-        return False
-
-    opened_occurrences: tuple[frozenset[str], frozenset[Any]] | None = None
+    def _unrecorded_member(group: SelectGroup) -> int | None:
+        """The member with which this selection ended at once, if history goes on behind it without recording it."""
+        return earlier.decided_member(
+            [operation for _, operation in group.operations], _next_index(), closed=has_terminal_history,
+        )
 
     def _decided_member(group: SelectGroup) -> int | None:
-        """The first condition that already holds, unless history shows that this selection opened its members."""
-        nonlocal opened_occurrences
-        if opened_occurrences is None:
-            opened_occurrences = _decided_selection.opened_occurrences(events)
-        ids, keys_without_id = opened_occurrences
-        conditions = [(index, operation) for index, (_, operation) in enumerate(group.operations)
-                      if isinstance(operation, WaitCondition)]
-        if any(condition.condition_wait_occurrence_id in ids or condition.condition_key in keys_without_id
-               for _, condition in conditions):
-            return None
+        """The first member that is decided when this selection begins, or None if its members were or will be opened.
+
+        That is a condition that is true or has no time to wait, or a group of
+        them. The workflow awaits it alone, and no other member starts.
+        """
+        members = [operation for _, operation in group.operations]
+        next_sequence = _next_sequence()
+        if next_sequence in selection_opening_payloads:
+            leaves = [leaf for member in members
+                      for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
+            if all(not isinstance(leaf, WaitCondition)
+                   or earlier.records(selection_opening_payloads.get(sequence, {}), leaf)
+                   for sequence, leaf in enumerate(leaves, start=next_sequence)):
+                return None
+        unrecorded = _unrecorded_member(group)
+        if unrecorded is not None:
+            return unrecorded
+
+        def decided(condition: Any) -> bool:
+            if not isinstance(condition, WaitCondition):
+                return False
+            try:
+                return condition.timeout_seconds == 0 or bool(condition.predicate())
+            except Exception:
+                # The opened wait reports it.
+                return False
+
+        return next((index for index, member in enumerate(members) if all(
+            map(decided, _parallel_leaves(member) if isinstance(member, list) else [member]),
+        )), None)
+
+    def _left_nothing(command: Any) -> bool:
+        """Whether this condition is already true and has no place in history.
+
+        That is so in a scope whose cancellation the workflow already received:
+        the Server admits no step there, and the workflow goes on.
+        """
+        if not isinstance(command, WaitCondition):
+            return False
+        if _cancelled_scope(command) is None:
+            return earlier.left_nothing(command, _next_index(), closed=has_terminal_history)
         try:
-            return next((index for index, condition in conditions if condition.predicate()), None)
+            return bool(command.predicate())
         except Exception:
-            # The opened wait reports it.
-            return None
+            return False
 
     def _start_after_selection(operation: Any) -> Any:
         if not isinstance(operation, WaitCondition):
@@ -7709,8 +7039,8 @@ def _replay_state(
         return started
 
     def _same_call(delivered: CancellationDelivery, boundary: CancellationDelivery) -> bool:
-        return (delivered.sequence, delivered.call_kind, delivered.sequence_span) == (
-            boundary.sequence, boundary.call_kind, boundary.sequence_span)
+        return (delivered.sequence, delivered.call_kind, delivered.sequence_span, delivered.operation_sequence) == (
+            boundary.sequence, boundary.call_kind, boundary.sequence_span, boundary.operation_sequence)
 
     def _cancellation_due(boundary: CancellationDelivery | None) -> bool:
         """Whether a cancellation is delivered at this call. It goes before a decided selection."""
@@ -7725,63 +7055,19 @@ def _replay_state(
         if cancellation.delivery is not None:
             return _same_call(cancellation.delivery, boundary)
         return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
-                and cancellation.eligible(boundary.sequence, boundary.sequence_span))
+                and cancellation.eligible(boundary.sequence, boundary.sequence_span)
+                and _unrecorded_member(cmd) is None
+                # A race that a condition won at once: history holds that condition alone.
+                and (boundary.sequence in selection_opening_payloads or boundary.sequence
+                     not in cancellation.resolved_before_request | cancellation.passed.sequences))
 
     awaited_member: _decided_selection.UnstartedMember | None = None
-    already_true_call: tuple[WaitCondition, int, bool] | None = None
-
-    def _already_true_and_unrecorded(command: WaitCondition) -> bool:
-        """Whether this wait holds and the next recorded wait belongs to a later call.
-
-        The answer is kept for the call, so that the cancellation boundary and
-        the wait itself read the history the same way.
-        """
-        nonlocal already_true_call
-        if already_true_call is None or already_true_call[0] is not command or already_true_call[1] != wait_yield_count:
-            already_true_call = command, wait_yield_count, _reads_as_already_true(command)
-        return already_true_call[2]
-
-    def _reads_as_already_true(command: WaitCondition) -> bool:
-        if wait_yield_count >= len(wait_opened):
-            return False
-        opened = wait_opened[wait_yield_count]
-        if not _condition_reading.belongs_to_later_call(opened, command.condition_wait_occurrence_id):
-            return False
-        try:
-            if not command.predicate():
-                return False
-        except Exception:
-            # The ordinary path reports it.
-            return False
-        if _condition_wait_mismatch(opened, command) is not None:
-            # Before 2.56.3 an already-true wait took a cancellation delivered
-            # at the next wait, whatever its key. The steps after it decide.
-            return not _wait_cancelled_at(current_call_sequence) or _read_as_corrected()
-        if _condition_reading.reopened_after_timeout(
-            wait_yield_count, wait_opened, wait_opened_event_indexes, wait_resolutions, condition_wait_terminal_indexes,
-        ):
-            return False
-        return _read_as_corrected()
-
-    def _read_as_corrected() -> bool:
-        return condition_reading is None or not condition_reading.read_earlier()
-
-    def _wait_cancelled_at(sequence: int) -> bool:
-        """Whether history delivers a cancellation at a condition wait with this sequence."""
-        scoped = committed_scopes.deliveries.get(sequence)
-        return any(
-            boundary is not None and boundary.sequence == sequence and boundary.call_kind == "condition"
-            for boundary in (cancellation.delivery, scoped.boundary if scoped is not None else None)
-        )
 
     def _assert_next_step_matches(command: Any, offset: int = 0) -> None:
         step_index = result_cursor + offset
         if step_index >= len(recorded_steps):
             return
-        if (
-            (cancellation.request is not None or prepare_local_activities or allow_cancellation_scope_authoring)
-            and recorded_steps[step_index].workflow_sequence != current_call_sequence + offset
-        ):
+        if recorded_steps[step_index].workflow_sequence != current_call_sequence + offset:
             raise NonDeterministicReplayError(
                 current_call_sequence + offset, _command_diagnostic_shape(command),
                 recorded_steps[step_index].event_types,
@@ -7806,18 +7092,11 @@ def _replay_state(
             return None
         return candidates[0]
 
-    def _service_call_unrecorded() -> bool:
-        # A recorded call (or a legacy side-effect result) replays as before;
-        # only a call with nothing recorded at its position can be refused.
-        step = _next_unconsumed_recorded_step()
-        return step is None or step.shape not in {"service operation", "side effect"}
-
     def _assert_pending_step_matches(command: Any, offset: int = 0) -> None:
         candidates = _unconsumed_recorded_steps()
         if offset >= len(candidates):
             return
-        if (allow_cancellation_scope_authoring
-                and candidates[offset].workflow_sequence != current_call_sequence + offset):
+        if candidates[offset].workflow_sequence != current_call_sequence + offset:
             raise NonDeterministicReplayError(
                 current_call_sequence + offset, _command_diagnostic_shape(command), candidates[offset].event_types,
                 detail="recorded operation belongs to a different authored call",
@@ -7891,180 +7170,6 @@ def _replay_state(
                 detail=f"cancellation group {group_id!r} does not match replayed workflow code",
             )
 
-    def _is_external_receiver_event(event_type: str | None) -> bool:
-        return event_type in ("SignalReceived", "UpdateApplied")
-
-    def _receiver_binding_boundary_kind(event_type: str | None, payload: Mapping[str, Any]) -> str | None:
-        if event_type == "CooperativeCancellationDelivered":
-            return "condition" if payload.get("call_kind") == "condition" else "step"
-        if event_type in (
-            "ConditionWaitSatisfied",
-            "ConditionWaitTimedOut",
-        ):
-            return "condition"
-        if (
-            event_type in ("TimerFired", "TimerCancelled")
-            and _internal_timeout_timer_kind(
-                payload,
-                condition_wait_ids_by_sequence,
-            )
-            == "condition_timeout"
-        ):
-            if _condition_input_order.marked(payload):
-                return None
-            return "condition"
-        if event_type in (
-            "WorkflowCompleted",
-            "WorkflowFailed",
-            "WorkflowContinuedAsNew",
-            "ActivityScheduled",
-            "ActivityStarted",
-            "ChildWorkflowScheduled",
-            "ChildRunStarted",
-        ):
-            return "step"
-        if event_type == "TimerScheduled":
-            return (
-                "step"
-                if _internal_timeout_timer_kind(
-                    payload,
-                    condition_wait_ids_by_sequence,
-                )
-                is None
-                else None
-            )
-        return (
-            "step"
-            if _is_resolved_step_event(
-                event_type,
-                payload,
-                condition_wait_ids_by_sequence,
-            )
-            else None
-        )
-
-    def _seen_by_opening_task(receiver_index: int, opened: Mapping[str, Any]) -> bool:
-        return signals_by_lease and _signal_view.seen_by_opening_task(events[receiver_index], opened)
-
-    def _receiver_condition_wait_bindings() -> dict[int, str | None]:
-        bindings: dict[int, str | None] = {}
-        active_ordered_waits: dict[str, None] = {}
-        prefix_receivers: list[int] = []
-        prefix_can_bind_to_first_wait = True
-        current_wait_id: str | None = None
-        receivers_since_wait: list[int] = []
-
-        for index, event in enumerate(events):
-            event_type = _history_event_type(event)
-            payload = event.get("payload") or {}
-            if not isinstance(payload, Mapping):
-                payload = {}
-
-            if event_type == "ConditionWaitOpened":
-                wait_id = payload.get("condition_wait_id")
-                if not isinstance(wait_id, str) or not wait_id:
-                    continue
-                condition_wait_opened_indexes.setdefault(wait_id, index)
-                if wait_id in ordered_condition_history.waits:
-                    active_ordered_waits[wait_id] = None
-
-                if current_wait_id is None:
-                    for receiver_index in prefix_receivers:
-                        late = prefix_can_bind_to_first_wait and not _seen_by_opening_task(receiver_index, payload)
-                        bindings[receiver_index] = wait_id if late else None
-                else:
-                    # When multiple signals arrive while the task woken by the
-                    # first signal is still leased, the server records those
-                    # later SignalReceived rows before the task's next
-                    # ConditionWaitOpened row. Replay them at that next wait
-                    # even if their stored workflow_sequence still points at
-                    # the wait that was open when the signal was accepted.
-                    for receiver_index in receivers_since_wait[1:]:
-                        if receiver_index is not None:
-                            seen = _seen_by_opening_task(receiver_index, payload)
-                            bindings[receiver_index] = current_wait_id if seen else wait_id
-
-                prefix_receivers = []
-                prefix_can_bind_to_first_wait = True
-                current_wait_id = wait_id
-                receivers_since_wait = []
-                continue
-
-            if _is_external_receiver_event(event_type):
-                if active_ordered_waits:
-                    bindings[index] = next(reversed(active_ordered_waits))
-                    continue
-                explicit_sequence = _workflow_sequence(payload)
-                explicit_selected_wait_id = (
-                    selected_condition_wait_ids_by_sequence.get(explicit_sequence)
-                    if explicit_sequence is not None
-                    else None
-                )
-                if explicit_selected_wait_id is not None:
-                    # Selected conditions may be open concurrently, so their
-                    # durable sequence is a stronger binding than whichever
-                    # wait happens to occur latest in history. Sequential
-                    # repeated waits keep the positional fallback below.
-                    bindings[index] = explicit_selected_wait_id
-                    continue
-                if current_wait_id is None:
-                    if prefix_can_bind_to_first_wait or explicit_sequence is None:
-                        prefix_receivers.append(index)
-                    else:
-                        # A durable step separated this receiver from the last
-                        # condition. Record that boundary so a stale sequence
-                        # cannot bind it back to the completed wait.
-                        bindings[index] = None
-                    continue
-
-                receivers_since_wait.append(index)
-                if len(receivers_since_wait) == 1:
-                    bindings[index] = current_wait_id
-                continue
-
-            boundary_kind = _receiver_binding_boundary_kind(event_type, payload)
-            if event_type in ("ConditionWaitSatisfied", "ConditionWaitTimedOut", "ConditionWaitCancelled"):
-                wait_id = payload.get("condition_wait_id")
-                if isinstance(wait_id, str):
-                    active_ordered_waits.pop(wait_id, None)
-            if boundary_kind is None:
-                continue
-
-            if current_wait_id is None:
-                if boundary_kind == "step":
-                    for receiver_index in prefix_receivers:
-                        bindings[receiver_index] = None
-                    prefix_receivers = []
-                    prefix_can_bind_to_first_wait = False
-                continue
-
-            for receiver_index in receivers_since_wait:
-                if receiver_index is not None and receiver_index not in bindings:
-                    if boundary_kind == "condition":
-                        # A terminal row can precede the next physical reopen.
-                        # Later inputs admitted during the first receiver's
-                        # leased replay belong to that reopen, not the wait
-                        # already resolved by the first receiver.
-                        prefix_receivers.append(receiver_index)
-                    else:
-                        bindings[receiver_index] = current_wait_id
-            current_wait_id = None
-            receivers_since_wait = []
-            prefix_can_bind_to_first_wait = boundary_kind == "condition"
-
-        for receiver_index in prefix_receivers:
-            bindings[receiver_index] = None
-        if current_wait_id is not None:
-            for receiver_index in receivers_since_wait:
-                if receiver_index is not None and receiver_index not in bindings:
-                    bindings[receiver_index] = current_wait_id
-
-        return bindings
-
-    receiver_condition_wait_ids = _receiver_condition_wait_bindings()
-    committed_update_receipts, committed_update_completions = _committed_update_rows(retained_events)
-    signal_application_evidence = _SignalApplicationEvidence.read(retained_events)
-
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
         etype = _history_event_type(ev)
@@ -8130,8 +7235,6 @@ def _replay_state(
             if _workflow_sequence(payload) not in update_requests:
                 _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
-            if payload_protection is not None and payload.get("execution_mode") == "local":
-                raise PayloadProtectionError("payload_envelope_unsupported")
             _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
             _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
@@ -8142,30 +7245,19 @@ def _replay_state(
                 selection_opening=etype == "ActivityScheduled",
             )
         elif etype == "TimerFired":
-            timer_kind = _internal_timeout_timer_kind(
-                payload,
-                condition_wait_ids_by_sequence,
-            )
+            timer_kind = _internal_timeout_timer_kind(payload)
             if timer_kind == "condition_timeout":
-                wait_id = _condition_timeout_wait_id(
-                    payload,
-                    condition_wait_ids_by_sequence,
-                )
+                wait_id = _optional_str(payload.get("condition_wait_id"))
                 if wait_id is not None:
-                    if wait_id in ordered_condition_history.waits:
-                        continue
                     condition_wait_terminal_indexes.setdefault(wait_id, event_index)
                     if not _append_selection_condition_resolution(ev, wait_id, False):
-                        wait_resolutions[wait_id] = "timed_out"
+                        wait_resolutions.setdefault(wait_id, "timed_out")
                 continue
             if timer_kind == "signal_timeout":
                 continue
             _append_resolved_result(None, "timer", ev)
         elif etype == "TimerScheduled":
-            timer_kind = _internal_timeout_timer_kind(
-                payload,
-                condition_wait_ids_by_sequence,
-            )
+            timer_kind = _internal_timeout_timer_kind(payload)
             if timer_kind is None:
                 _append_pending_step("timer", ev, selection_opening=True)
         elif etype == "ConditionWaitOpened":
@@ -8178,20 +7270,18 @@ def _replay_state(
                 else:
                     recorded_wait_steps.append(_recorded_step("condition wait", ev))
                     wait_opened.append(dict(payload))
-                    wait_opened_times.append(_history_event_time(ev))
-                    wait_opened_event_indexes.append(event_index)
         elif etype == "ConditionWaitSatisfied":
             wait_id = payload.get("condition_wait_id")
             if isinstance(wait_id, str) and wait_id:
                 condition_wait_terminal_indexes.setdefault(wait_id, event_index)
                 if not _append_selection_condition_resolution(ev, wait_id, True):
-                    wait_resolutions[wait_id] = "satisfied"
+                    wait_resolutions.setdefault(wait_id, "satisfied")
         elif etype == "ConditionWaitTimedOut":
             wait_id = payload.get("condition_wait_id")
             if isinstance(wait_id, str) and wait_id:
                 condition_wait_terminal_indexes.setdefault(wait_id, event_index)
                 if not _append_selection_condition_resolution(ev, wait_id, False):
-                    wait_resolutions[wait_id] = "timed_out"
+                    wait_resolutions.setdefault(wait_id, "timed_out")
         elif etype == "SelectionResolved":
             if isinstance(payload.get("selection_group_id"), str):
                 selection_markers.append((dict(payload), event_index))
@@ -8210,7 +7300,9 @@ def _replay_state(
                         detail="conflicting cancellation markers target the same durable member",
                     )
                 cancelled_selection_members[cancellation_key] = cancellation_payload
-                cancelled_selection_indexes.setdefault(cancellation_key, event_index)
+                if cancellation_key not in cancelled_selection_indexes:
+                    cancelled_selection_indexes[cancellation_key] = event_index
+                    member_cancellations_left.append(event_index)
         elif etype in ("ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed", "ServiceCallCancelled"):
             if etype != "ServiceCallStarted" or _is_resolved_step_event(etype, payload):
                 _append_resolved_result(_ServiceCallDelivery(payload), "service operation", ev)
@@ -8325,103 +7417,6 @@ def _replay_state(
             if "attribute_types" in payload:
                 upsert_details["search_attribute_types"] = payload["attribute_types"]
             _append_resolved_result(None, "search attributes upsert", ev)
-        elif etype == "SignalReceived":
-            signal_name = payload.get("signal_name")
-            if isinstance(signal_name, str) and signal_name:
-                workflow_sequence = _workflow_sequence(payload)
-                if event_index in receiver_condition_wait_ids:
-                    condition_wait_id = receiver_condition_wait_ids[event_index]
-                elif workflow_sequence is not None:
-                    condition_wait_id = condition_wait_ids_by_sequence.get(workflow_sequence)
-                else:
-                    condition_wait_id = None
-                receipt_sequence = _condition_input_order.positive_sequence(ev.get("sequence"))
-                if (condition_wait_id in ordered_condition_history.waits
-                    and receipt_sequence not in ordered_condition_history.applied_signal_receipts):
-                    continue
-                received_signal = _ReceivedSignal(
-                    history_sequence=_history_row_sequence(ev),
-                    workflow_sequence=workflow_sequence,
-                    applied=signal_application_evidence.records(ev, payload),
-                    handled=signal_application_evidence.handled(ev, payload),
-                )
-                pending_receivers.append(_PendingReceiver(
-                    history_index=event_index,
-                    result_index=len(resolved_results),
-                    selection_marker_index=len(selection_markers),
-                    kind="signal",
-                    name=signal_name,
-                    args=_decode_received_signal_args(ev, signal_name, received_signal),
-                    condition_wait_id=condition_wait_id,
-                    receipt_sequence=receipt_sequence,
-                    after_cancellation_delivery=(
-                        cancellation.delivery_index is not None and event_index > cancellation.delivery_index
-                    ),
-                    signal=received_signal,
-                ))
-        elif etype == "UpdateApplied":
-            update_name = payload.get("update_name")
-            if isinstance(update_name, str) and update_name:
-                applied_sequence = _condition_input_order.positive_sequence(ev.get("sequence"))
-                receipt_sequence = (
-                    ordered_condition_history.update_receipts.get(applied_sequence)
-                    if applied_sequence is not None else None
-                )
-                workflow_sequence = _workflow_sequence(payload)
-                if event_index in receiver_condition_wait_ids:
-                    condition_wait_id = receiver_condition_wait_ids[event_index]
-                elif workflow_sequence is not None:
-                    condition_wait_id = condition_wait_ids_by_sequence.get(workflow_sequence)
-                else:
-                    condition_wait_id = None
-                applied_update_id = payload.get("update_id")
-                completion = (
-                    committed_update_completions.get(applied_update_id)
-                    if isinstance(applied_update_id, str) else None
-                )
-                recorded_update = _RecordedUpdate(
-                    workflow_sequence=workflow_sequence if workflow_sequence is not None else 0,
-                    receipt_history_sequence=(
-                        committed_update_receipts.get(applied_update_id)
-                        if isinstance(applied_update_id, str) else None
-                    ) or _history_row_sequence(ev),
-                    completion=completion[0] if completion is not None else None,
-                    completion_history_sequence=completion[1] if completion is not None else None,
-                )
-                try:
-                    update_args = _decode_receiver_args(
-                        ev,
-                        receiver_kind="update",
-                        receiver_name=update_name,
-                        workflow_id=workflow_id,
-                        run_id=run_id,
-                        payload_codec=payload_codec,
-                        external_storage=external_storage,
-                        external_storage_cache=external_storage_cache,
-                        payload_protection=payload_protection,
-                    )
-                except WorkflowPayloadDecodeError as error:
-                    # Committed history this worker cannot decode: a fenced task
-                    # fault that leaves the run open for a compatible worker.
-                    raise PayloadTypeMismatch(
-                        recorded_update.workflow_sequence, recorded_update.receipt_history_sequence, error,
-                        recorded="update_arguments",
-                    ) from error
-                pending_receivers.append(_PendingReceiver(
-                    history_index=event_index,
-                    result_index=len(resolved_results),
-                    selection_marker_index=len(selection_markers),
-                    kind="update",
-                    name=update_name,
-                    args=update_args,
-                    condition_wait_id=condition_wait_id,
-                    receipt_sequence=receipt_sequence,
-                    after_cancellation_delivery=(
-                        cancellation.delivery_index is not None and event_index > cancellation.delivery_index
-                    ),
-                    update=recorded_update,
-                ))
-
     resolved_results, recorded_steps = _reorder_completed_parallel_groups(
         resolved_results,
         recorded_steps,
@@ -8432,282 +7427,184 @@ def _replay_state(
     )
 
     signal_registry: dict[str, str] = getattr(workflow_cls, "__workflow_signals__", {}) or {}
+    # The signals that the run's first worker had handlers for.
+    declared_signals = next((
+        names for event in events if _history_event_type(event) == "WorkflowStarted"
+        and isinstance(names := (event.get("payload") or {}).get("declared_signals"), list)
+    ), [])
     update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
 
-    def _apply_receiver(receiver: _PendingReceiver) -> None:
-        if tracked_turns is not None:
-            tracked_turns.apply(events[receiver.history_index], required=True)
-        if receiver.kind == "signal":
-            if receiver.name == MESSAGE_STREAM_SIGNAL:
-                ctx._accept_message_stream(receiver.args)
-                return
-            _apply_received_signal(receiver)
-            return
-        _replay_committed_update(receiver)
+    def _in_stream(received: Mapping[str, Any]) -> tuple[str, int]:
+        """The stream of a received message, and its position there."""
+        arguments = _decode_received_signal_args(received, MESSAGE_STREAM_SIGNAL)
+        envelope = arguments[0] if arguments and isinstance(arguments[0], Mapping) else {}
+        return envelope.get("stream_name", ""), envelope.get("position") or 0
 
-    def _apply_received_signal(receiver: _PendingReceiver) -> None:
-        """Run a received signal's handler, or fault the workflow task.
+    # Where each step of the workflow begins in history, by its sequence. The
+    # second list has the first index of all steps from there on.
+    steps_begin = {
+        sequence: index for sequence, index in first_command_index_by_sequence.items()
+        if sequence not in update_requests and sequence not in earlier.skipped
+    }
+    for recorded in [*recorded_steps, *recorded_wait_steps, *recorded_pending_steps]:
+        if recorded.history_index is not None:
+            steps_begin.setdefault(recorded.workflow_sequence, recorded.history_index)
+    step_sequences = sorted(steps_begin)
+    steps_from = [steps_begin[sequence] for sequence in step_sequences]
+    for position in range(len(steps_from) - 2, -1, -1):
+        steps_from[position] = min(steps_from[position], steps_from[position + 1])
+    # A step up to here has begun in an earlier task, so payload protection doesn't refuse it.
+    last_recorded_sequence = max([
+        *step_sequences, *selection_steps, *committed_scopes.deliveries,
+        cancellation.delivery.sequence if cancellation.delivery is not None else 0,
+    ], default=0)
+    # The last sequence that the workflow has passed.
+    passed_sequence = 0
+    passed_results = passed_waits = 0
+    messages = _applied_messages.AppliedMessages(earlier.place(_applied_messages.read(events), _in_stream), earlier)
+    # The recorded event with which the workflow goes on.
+    resumed_by: int | None = None
+    update_answers: list[Command] = []
+    # An update's handler cancelled a scope. The next task brings the cancellation.
+    refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
+    scope_requested = False
+
+    def _pass(sequence: int) -> None:
+        nonlocal passed_sequence
+        passed_sequence = max(passed_sequence, sequence)
+
+    def _pass_consumed_steps() -> None:
+        nonlocal passed_results, passed_waits, resumed_by
+        while passed_results < result_cursor:
+            _pass(recorded_steps[passed_results].workflow_sequence)
+            if resumed_by is None:
+                resumed_by = recorded_steps[passed_results].history_index
+            passed_results += 1
+        while passed_waits < wait_yield_count:
+            _pass(recorded_wait_steps[passed_waits].workflow_sequence)
+            passed_waits += 1
+
+    def _next_sequence() -> int | None:
+        """The sequence of the workflow's next recorded step."""
+        _pass_consumed_steps()
+        position = bisect_right(step_sequences, passed_sequence)
+        return step_sequences[position] if position < len(step_sequences) else None
+
+    def _next_index() -> int | None:
+        """Where the workflow's next recorded step begins in history, or None if none follows."""
+        _pass_consumed_steps()
+        position = bisect_right(step_sequences, passed_sequence)
+        begins = steps_from[position:position + 1] + member_cancellations_left[:1]
+        return min(begins) if begins else None
+
+    def _apply_messages(*, everything: bool = False, resumed: bool = False) -> None:
+        """Run the handlers of what was applied before the workflow's next recorded step."""
+        nonlocal resumed_by
+        outcome = None
+        end = None if everything else _next_index()
+        if resumed:
+            outcome, resumed_by = resumed_by, None
+            if tracked_turns is not None:
+                # Without an outcome, a step ended with nothing recorded, in the turn that recorded the next one.
+                enters = end if outcome is None or earlier.went_on_later(outcome) else outcome
+                tracked_turns.enter(None if enters is None else events[enters], recorded_by_turn=enters != outcome)
+        for message in messages.before(end, outcome):
+            if message.kind == "update":
+                _run_update(message)
+            elif message.name == MESSAGE_STREAM_SIGNAL:
+                ctx._accept_message_stream(_decode_received_signal_args(message.event, message.name))
+            else:
+                _run_signal(message)
+        if scope_requested:
+            raise _GoOnInTheNextTask
+
+    def _run_signal(message: _applied_messages.Message) -> None:
+        """Run an applied signal's handler, or fault the workflow task.
 
         Arguments that do not bind to the handler are a payload mismatch. A
-        signal that history records as applied needs its handler: a missing
-        one is a worker incompatibility, and a handler that now raises no
-        longer reproduces the recorded application, which blocks replay. A
-        handler that raises on the signal's first application faults the task
-        without blocking replay, so a fixed worker can resume the run. None of
-        these reaches workflow code or fails the run.
+        signal that the run declared needs its handler: a missing one is a
+        worker incompatibility. A handler that raises faults the task, so a
+        fixed worker can resume the run. None of these reaches workflow code
+        or fails the run.
         """
-        signal = receiver.signal or _ReceivedSignal(history_sequence=None, workflow_sequence=None, applied=False)
-        method_name = signal_registry.get(receiver.name)
+        arguments = _decode_received_signal_args(message.event, message.name)
+        history_sequence = _history_row_sequence(message.event)
+        method_name = signal_registry.get(message.name)
         handler = getattr(instance, method_name, None) if method_name is not None else None
-        if handler is None:
-            if signal.handled:
-                raise SignalHandlerUnavailable(receiver.name, signal.history_sequence)
-            # Nothing shows that a handler took this signal, so no handler
-            # effect is committed: an unregistered signal is skipped.
+        if handler is None or method_name is None:
+            if message.name in declared_signals or not message.condition_open:
+                raise SignalHandlerUnavailable(message.name, history_sequence)
+            # The Server also applies a signal that no handler takes, if a condition is open.
             return
-        assert method_name is not None
         try:
-            bound, args = _bind_handler_arguments(handler, receiver.args)
+            bound, args = _bind_handler_arguments(handler, arguments)
         except TypedValueError as error:
-            raise PayloadTypeMismatch(
-                signal.workflow_sequence or 0, signal.history_sequence, error, recorded="signal_arguments",
-            ) from error
+            raise PayloadTypeMismatch(0, history_sequence, error, recorded="signal_arguments") from error
         _set_replaying(True)
         try:
             _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-        except (
-            NonDeterministicReplayError, InvalidWorkflowDefinition, LocalActivityExecutionAborted,
-            ContinueAsNewTargetUnsupported, PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable,
-            SignalHandlerFailed,
-        ):
+        except (*_WORKFLOW_TASK_FAULTS, NonDeterministicReplayError, InvalidWorkflowDefinition,
+                LocalActivityExecutionAborted):
             raise
         except Exception as error:
-            if signal.applied:
-                raise _recorded_signal_mismatch(signal) from error
-            raise SignalHandlerFailed(receiver.name, signal.history_sequence) from error
+            raise SignalHandlerFailed(message.name, history_sequence) from error
 
-    def _replay_committed_update(receiver: _PendingReceiver) -> None:
-        """Reproduce a recorded successful update, or fault the workflow task.
+    def _run_update(message: _applied_messages.Message) -> None:
+        """Run an applied update's handler. If the update has no answer yet, this task gives it.
 
-        A missing handler is a worker incompatibility and arguments that no
-        longer decode are a payload mismatch; both leave the run open for a
-        compatible worker. A handler that now fails, or whose result cannot be
-        encoded or differs from the recorded one, is a replay-blocking
-        ``recorded_command_detail_mismatch``.
+        A missing handler is a worker incompatibility, unless the update
+        failed. So are arguments that no longer decode, if it succeeded. Both leave the run open for
+        a compatible worker. Any other error is the update's answer, and an
+        answer that is already recorded stays.
         """
-        recorded = receiver.update or _RecordedUpdate(workflow_sequence=0, receipt_history_sequence=None)
-        method_name = update_registry.get(receiver.name)
+        nonlocal scope_requested
+        sequence = _workflow_sequence(message.event.get("payload") or {}) or 0
+        method_name = update_registry.get(message.name)
         handler = getattr(instance, method_name, None) if method_name is not None else None
-        if handler is None:
-            raise UpdateHandlerUnavailable(
-                receiver.name, recorded.workflow_sequence, recorded.receipt_history_sequence,
-            )
-        assert method_name is not None
+        answered, failed = message.answer is not None, "failure_id" in (message.answer or {})
+        if handler is None or method_name is None:
+            if failed:
+                return
+            raise UpdateHandlerUnavailable(message.name, sequence, message.receipt_sequence)
+        # The handler sees the history that it saw when it ran first.
+        access = _HandlerScopeAccess("update", events[:message.index], run_id)
+        answer: Command
         try:
-            bound, args = _bind_handler_arguments(handler, receiver.args)
-        except TypedValueError as error:
-            raise PayloadTypeMismatch(
-                recorded.workflow_sequence, recorded.receipt_history_sequence, error, recorded="update_arguments",
-            ) from error
-        _set_replaying(True)
-        # The handler sees the history it saw when it ran. Its scope requests
-        # were recorded with its completion, so it must make the same ones
-        # (sdk-python#548).
-        applied = events[receiver.history_index]
-        applied_payload = applied.get("payload")
-        applied_update_id = applied_payload.get("update_id") if isinstance(applied_payload, Mapping) else None
-        access = _HandlerScopeAccess("replayed_update", events[:receiver.history_index], run_id)
-        ctx._handler_scope_access = access
-        try:
-            result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-        except (
-            NonDeterministicReplayError, InvalidWorkflowDefinition, PayloadTypeMismatch, UpdateHandlerUnavailable,
-            SignalHandlerUnavailable, SignalHandlerFailed,
-        ):
+            try:
+                bound, args = _bind_handler_arguments(handler, _decode_receiver_args(
+                    message.event,
+                    receiver_kind="update",
+                    receiver_name=message.name,
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    payload_codec=payload_codec,
+                    external_storage=external_storage,
+                    external_storage_cache=external_storage_cache,
+                    payload_protection=payload_protection,
+                ))
+            except (WorkflowPayloadDecodeError, TypedValueError) as error:
+                if answered and not failed:
+                    raise PayloadTypeMismatch(
+                        sequence, message.receipt_sequence, error, recorded="update_arguments",
+                    ) from error
+                answer = _update_argument_decode_failed(message.update_id, error)
+            else:
+                _set_replaying(answered)
+                ctx._handler_scope_access = access
+                result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
+                answer = CompleteUpdate(message.update_id, deepcopy(result))
+        except PayloadTypeMismatch:
             raise
         except Exception as error:
-            raise _recorded_update_mismatch(recorded, "the update handler failed") from error
+            answer = _fail_update_from_exception(message.update_id, "update handler failed", error)
         finally:
             ctx._handler_scope_access = None
-        recorded_requests = [
-            scope_id for _, (update_id, scope_id) in sorted(update_requests.items()) if update_id == applied_update_id
-        ]
-        if [request.scope_id for request in access.requests] != recorded_requests:
-            raise _recorded_update_mismatch(recorded, "the update requested different scope cancellations")
-        try:
-            current = serializer.decode(
-                serializer.encode(to_payload_value(result), size_warning=None), codec=serializer.AVRO_CODEC,
-            )
-        except Exception as error:
-            raise _recorded_update_mismatch(recorded, "the update result cannot be encoded") from error
-        completion = recorded.completion
-        if completion is None or "result" not in completion:
+        if answered or reconstruction_only:
             return
-        if tracked_turns is not None and recorded.completion_history_sequence is not None:
-            tracked_turns.apply(events[recorded.completion_history_sequence - 1])
-        try:
-            expected = serializer.decode_envelope(
-                completion["result"],
-                codec=cast(str | None, completion.get("payload_codec", payload_codec)),
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
-                protection=payload_protection.bind("update_result") if payload_protection else None,
-            )
-        except Exception as error:
-            raise PayloadTypeMismatch(
-                recorded.workflow_sequence, recorded.completion_history_sequence, error, recorded="update_result",
-            ) from error
-        if expected != current:
-            raise _recorded_update_mismatch(recorded, "the update returned a different result")
-
-    def _receiver_due(receiver: _PendingReceiver, *, before_consuming_result: bool) -> bool:
-        if receiver.after_cancellation_delivery and not cancellation_consumed:
-            return False
-        if receiver.condition_wait_id is not None:
-            return False
-        if before_consuming_result:
-            return (
-                receiver.result_index < result_cursor
-                and receiver.selection_marker_index < selection_marker_cursor
-            )
-        return (
-            receiver.result_index <= result_cursor
-            and receiver.selection_marker_index <= selection_marker_cursor
-        )
-
-    def _apply_due_receivers(*, before_consuming_result: bool = False) -> None:
-        while pending_receivers:
-            receiver = pending_receivers[0]
-            if not _receiver_due(receiver, before_consuming_result=before_consuming_result):
-                break
-            _apply_receiver(pending_receivers.pop(0))
-
-    def _held_conditions(leaves: list[Any], base: int) -> list[int]:
-        while pending_receivers:
-            _apply_receiver(pending_receivers.pop(0))
-        return [sequence for sequence, leaf in enumerate(leaves, start=base)
-                if isinstance(leaf, WaitCondition) and leaf.predicate()]
-
-    def _apply_condition_wait_receivers(condition_wait_id: str | None) -> None:
-        if condition_wait_id is None:
-            return
-        terminal_index = condition_wait_terminal_indexes.get(condition_wait_id)
-        if terminal_index is not None:
-            while pending_receivers and pending_receivers[0].history_index < terminal_index:
-                receiver_wait_id = pending_receivers[0].condition_wait_id
-                receiver_wait_index = (condition_wait_opened_indexes.get(receiver_wait_id)
-                                       if receiver_wait_id is not None else None)
-                if receiver_wait_index is not None and receiver_wait_index > terminal_index:
-                    break
-                _apply_receiver(pending_receivers.pop(0))
-            return
-        target_index = next(
-            (
-                index
-                for index, receiver in enumerate(pending_receivers)
-                if receiver.condition_wait_id == condition_wait_id
-            ),
-            None,
-        )
-        if target_index is None:
-            return
-        # Concurrent conditions can leave an earlier receiver at the queue
-        # head. Preserve history order through the winning wait, but leave
-        # receivers beyond that wait for their ordinary replay boundary.
-        boundary = target_index + 1
-        while boundary < len(pending_receivers) and pending_receivers[boundary].condition_wait_id == condition_wait_id:
-            boundary += 1
-        for _ in range(boundary):
-            _apply_receiver(pending_receivers.pop(0))
-
-    def _ordered_condition_result(
-        wait_id: str, wait: _condition_input_order.Wait, predicate: Callable[[], bool],
-        competing: _condition_input_order.CompetingSelection | None = None,
-    ) -> tuple[bool | None, int | None, str | None]:
-        receivers = sorted(
-            (receiver for receiver in pending_receivers
-             if receiver.condition_wait_id == wait_id and receiver.receipt_sequence is not None),
-            key=lambda receiver: cast(int, receiver.receipt_sequence),
-        )
-        consumed: set[int] = set()
-
-        def apply(receiver: _PendingReceiver) -> None:
-            _apply_receiver(receiver)
-            consumed.add(id(receiver))
-
-        try:
-            if wait.settled is not None:
-                cutoff = (
-                    (wait.satisfying_receipt or wait.opening_sequence)
-                    if wait.settled else cast(int, wait.fired_sequence) - 1
-                )
-                for receiver in receivers:
-                    if cast(int, receiver.receipt_sequence) > cutoff:
-                        break
-                    apply(receiver)
-                return wait.settled, wait.satisfying_receipt, None
-
-            if reconstruction_only:
-                for receiver in receivers:
-                    apply(receiver)
-                return None, None, None
-
-            first_pending: int | None
-            if allow_ordered_condition_inputs and pending_condition_input is not None:
-                first_pending = pending_condition_input[0]
-            elif pending_condition_input is None and ordered_condition_history.inputs_applied:
-                # Offline, a history that applied every input it received
-                # determines the snapshot a claim of it carried: no pending
-                # input (sdk-python#583).
-                first_pending = None
-            else:
-                raise LocalActivityExecutionAborted("ordered condition replay requires the Server input snapshot")
-            terminal_boundary = min(
-                wait.fired_sequence if wait.fired_sequence is not None else math.inf,
-                competing.sequence if competing is not None else math.inf,
-            )
-            boundary = min(first_pending, terminal_boundary) if first_pending is not None else terminal_boundary
-            eligible = [receiver for receiver in receivers if cast(int, receiver.receipt_sequence) < boundary]
-            entry_count = 0
-            receipt: int | None = None
-            for receiver in eligible:
-                if cast(int, receiver.receipt_sequence) > wait.opening_sequence:
-                    break
-                apply(receiver)
-                receipt = receiver.receipt_sequence
-                entry_count += 1
-
-            def evaluate() -> tuple[bool, Exception | None]:
-                try:
-                    return bool(predicate()), None
-                except Exception as error:
-                    return False, error
-
-            satisfied, predicate_error = evaluate()
-            if satisfied and (receipt is not None or wait.fired_sequence is None):
-                return True, receipt, None
-            for receiver in eligible[entry_count:]:
-                apply(receiver)
-                satisfied, predicate_error = evaluate()
-                if satisfied:
-                    return True, receiver.receipt_sequence, None
-            settled_prefix = first_pending is None or first_pending >= terminal_boundary
-            if settled_prefix and predicate_error is not None:
-                raise predicate_error
-            if settled_prefix and terminal_boundary != math.inf:
-                winner = (
-                    competing.terminal_id
-                    if competing is not None and competing.sequence == terminal_boundary else None
-                )
-                return False, None, winner
-            return None, None, None
-        finally:
-            pending_receivers[:] = [receiver for receiver in pending_receivers if id(receiver) not in consumed]
-
-    def _release_ordered_condition_receivers(wait_id: str) -> None:
-        for receiver in pending_receivers:
-            if receiver.condition_wait_id == wait_id:
-                receiver.condition_wait_id = None
+        if isinstance(answer, CompleteUpdate) and access.requests:
+            update_answers.extend(access.requests)
+            scope_requested = True
+        update_answers.append(answer)
 
     def _condition_wait_mismatch(
         opened: Mapping[str, Any], cmd: WaitCondition,
@@ -8741,52 +7638,7 @@ def _replay_state(
 
     def _fingerprint_verdict(opened: Mapping[str, Any], cmd: WaitCondition) -> str:
         return fingerprint_verdict(
-            opened.get("condition_definition_fingerprint"), cmd.condition_definition_fingerprint, cmd.predicate,
-        )
-
-    def _same_logical_condition_wait(
-        opened: Mapping[str, Any],
-        cmd: WaitCondition,
-        *,
-        chain_first: Mapping[str, Any] | None = None,
-        chain_current: Mapping[str, Any] | None = None,
-        next_index: int | None = None,
-    ) -> bool:
-        if _condition_wait_mismatch(opened, cmd) is not None:
-            return False
-
-        opened_key = opened.get("condition_key")
-        if isinstance(opened_key, str) and opened_key and opened_key == (cmd.condition_key or ""):
-            return True
-
-        opened_fingerprint = opened.get("condition_definition_fingerprint")
-        if not isinstance(opened_fingerprint, str) or not opened_fingerprint:
-            # A keyless wait without source has no identity beyond call order.
-            # Within its own chain (both opens recorded without a fingerprint)
-            # it is the same wait, as 2.14.0 linked it by its process-local v1.
-            first_fingerprint = (
-                chain_first.get("condition_definition_fingerprint") if chain_first is not None else "absent"
-            )
-            return (
-                cmd.condition_definition_fingerprint is None and not cmd.condition_key
-                and chain_first is not None and not first_fingerprint
-            )
-        verdict = _fingerprint_verdict(opened, cmd)
-        if verdict == "match":
-            return True
-        if verdict != "unverifiable":
-            return False
-        # A keyless wait whose fingerprint cannot be checked (a v1 value from
-        # another Python version or process, #258) links only within its own
-        # chain: the same recorded v1 value as the chain's first open, or a
-        # duplicate opened while the current wait was still open (#253). It
-        # never binds a recorded wait to another call.
-        first_fingerprint = chain_first.get("condition_definition_fingerprint") if chain_first is not None else None
-        if is_legacy(opened_fingerprint) and opened_fingerprint == first_fingerprint:
-            return True
-        return (
-            chain_current is not None and next_index is not None
-            and _opened_before_terminal(next_index, chain_current)
+            opened.get("condition_definition_fingerprint"), cmd.condition_definition_fingerprint,
         )
 
     result_cursor = 0
@@ -8799,16 +7651,14 @@ def _replay_state(
     } for event in events)
 
     def _refresh_replay_logging() -> None:
-        # The resumed Python code is live before it yields its next command.
+        # The resumed Python code is live once no recorded step follows.
         # Read-only reconstruction and discarded-generator disposal stay quiet.
         _set_replaying(
             has_terminal_history
-            or (tracked_turns is not None and tracked_turns.current.history_end_sequence is not None)
             or result_cursor < len(recorded_steps)
             or wait_yield_count < len(recorded_wait_steps)
             or pending_step_cursor < len(recorded_pending_steps)
             or selection_marker_cursor < len(selection_markers)
-            or bool(pending_receivers)
             or (cancellation.delivery is not None and not cancellation_consumed)
             or len(consumed_scope_deliveries) < len(committed_scopes.deliveries)
         )
@@ -8829,8 +7679,6 @@ def _replay_state(
         target = command.target_build
         if target is not None and not _valid_continue_as_new_target(target):
             raise ValueError("invalid_target_build: use the exact inherited or promoted target")
-        if target is not None and not can_author_target:
-            raise ContinueAsNewTargetUnsupported()
         if recorded_continuation is None:
             return pending_commands + [command]
         if (target or "inherited") != recorded_continuation:
@@ -8854,7 +7702,7 @@ def _replay_state(
                 detail="continue_as_new_target_changed: workflow finished without its recorded continuation",
             )
 
-    # A run that finished this way before 2.62.0 still replays and answers queries.
+    # A finished run still answers queries.
     finished = reconstruction_only or has_terminal_history
     entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
 
@@ -8878,7 +7726,7 @@ def _replay_state(
         SignalHandlerFailed,
     ):
         raise
-    except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
+    except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
         return _state([_fail_workflow_from_exception(exc)])
@@ -8895,13 +7743,17 @@ def _replay_state(
         return _state([CompleteWorkflow(result=gen)])
 
     lifetime.generator = gen
+    waiting_alone: _WaitsAlone | None = None
 
-    refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
     def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
-        nonlocal awaited_member
+        nonlocal awaited_member, waiting_alone
+        waiting_alone = None
         if awaited_member is not None:
             awaited_member.settle(value, failed=function == gen.throw)
             awaited_member = None
+        if not first:
+            _apply_messages(resumed=True)
+        _refresh_replay_logging()
         # A run that already passed a step without `yield` goes on as it did.
         ctx._beyond_history = not ctx.logger._replaying and all(
             sequence in consumed_selection_sequences for sequence in selection_steps
@@ -8928,11 +7780,6 @@ def _replay_state(
     first = True
     pending: list[Command] = []
     advanced_cmd: Any = None
-    terminal_condition_reopen_cmd: WaitCondition | None = None
-    # The first open of the chain a terminal reopen cleanup belongs to (#258).
-    terminal_condition_chain_first: Mapping[str, Any] | None = None
-    # Its terminal position proves whether a different-process duplicate belongs.
-    terminal_condition_chain_current: Mapping[str, Any] | None = None
     version_decisions: dict[str, int] = {}
     # Whether this run raises an all-group's first recorded member failure
     # (sdk-python#307). Decided once, at the run's first ordinary all-group:
@@ -9066,6 +7913,15 @@ def _replay_state(
         # A group of timers alone cannot fail, so it does not decide the rule.
         return any(isinstance(leaf, ScheduleActivity | StartChildWorkflow) for leaf in leaves)
 
+    def _failure_order_marker() -> _RecordedStep | None:
+        """The failure-order marker, if it is the next recorded step."""
+        # An open select() loser or condition wait recorded earlier can still be unconsumed.
+        step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
+        return step if (
+            step is not None and step.shape == "version marker"
+            and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER
+        ) else None
+
     def _resolve_failure_order() -> bool:
         """Read or record the run's failure-order marker at its first all-group.
 
@@ -9083,11 +7939,8 @@ def _replay_state(
         marker = RecordVersionMarker(
             change_id=PARALLEL_FAILURE_ORDER_MARKER, version=1, min_supported=1, max_supported=1,
         )
-        # The marker is the next authored step; an open select() loser or
-        # condition wait recorded earlier can still be unconsumed.
-        step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
-        if (step is not None and step.shape == "version marker"
-                and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER):
+        step = _failure_order_marker()
+        if step is not None:
             _assert_step_matches(marker, step)
             if _recorded_version(step) != 1:
                 raise _version_error("Unsupported parallel failure order marker version.", step)
@@ -9131,7 +7984,7 @@ def _replay_state(
             raise TypeError("external workflow signals must be yielded one at a time")
         raise TypeError(
             "parallel groups support activities, timers, child workflows, "
-            f"conditions, and nested lists: {command!r}"
+            f"conditions, and nested lists, not {_step_name(command)}"
         )
 
     def _parallel_leaves(commands: list[Any], *, nested: bool = False) -> list[Any]:
@@ -9181,11 +8034,6 @@ def _replay_state(
             policy = None
         else:
             policy = requested
-        if requested is not None and policy != requested:
-            raise NonDeterministicReplayError(
-                base_sequence, f"parallel group using {requested}", [],
-                detail="authored failure policy differs from recorded parallel group policy",
-            )
         if policy is not None:
             entry["parallel_group_policy"] = policy
         return entry
@@ -9199,21 +8047,7 @@ def _replay_state(
         leaves = _parallel_leaves(commands)
         if not leaves:
             return [], []
-        candidates = _unconsumed_recorded_steps()
-        if base_sequence_override is not None:
-            base_sequence = base_sequence_override
-        elif cancellation.request is not None or allow_cancellation_scope_authoring:
-            base_sequence = current_call_sequence
-        elif candidates:
-            base_sequence = candidates[0].workflow_sequence
-        else:
-            recorded_sequences = [
-                step.workflow_sequence for step in recorded_steps + recorded_wait_steps + recorded_pending_steps
-            ]
-            base_sequence = max(
-                [*recorded_sequences, *consumed_policy_sequences, *consumed_selection_sequences,
-                 *reopened_members.sequences], default=0,
-            ) + len(pending) + 1
+        base_sequence = current_call_sequence if base_sequence_override is None else base_sequence_override
 
         def _build(group: list[Any], group_base: int) -> tuple[list[Any], list[Any]]:
             size = len(_parallel_leaves(group, nested=group is not commands))
@@ -9362,22 +8196,27 @@ def _replay_state(
             return True, values[0], None
         return True, _parallel_result_shape(shape, values), None
 
+    def _scope_cancelled_member(handle: DurableOperationHandle) -> int | None:
+        """The sequence of a member's wait that its scope cancelled."""
+        for event in events:
+            sequence = _workflow_sequence(event.get("payload") or {})
+            if (sequence is not None and handle.base_sequence <= sequence < handle.base_sequence + handle.size
+                    and scoped_wait_cancellation(event)):
+                return sequence
+        return None
+
     def _scoped_wait_cancellation_for_handle(handle: DurableOperationHandle) -> ScopedCancellationContext | None:
         """The delivered scope context of a member wait its scope cancelled (Server #1808)."""
-        for event in events:
-            payload = event.get("payload") or {}
-            sequence = _workflow_sequence(payload)
-            if (sequence is None or not handle.base_sequence <= sequence < handle.base_sequence + handle.size
-                    or not scoped_wait_cancellation(event)):
-                continue
-            context = ctx._scope_cancellation_states.get(scope_history.memberships.get(sequence, "root"))
-            if context is None:
-                raise NonDeterministicReplayError(
-                    sequence, "consumed scope delivery", ["CancellationScopeDelivered"],
-                    detail="a selection member's scoped wait cancellation precedes its scope's delivery",
-                )
-            return context
-        return None
+        sequence = _scope_cancelled_member(handle)
+        if sequence is None:
+            return None
+        context = ctx._scope_cancellation_states.get(scope_history.memberships.get(sequence, "root"))
+        if context is None:
+            raise NonDeterministicReplayError(
+                sequence, "consumed scope delivery", ["CancellationScopeDelivered"],
+                detail="a selection member's scoped wait cancellation precedes its scope's delivery",
+            )
+        return context
 
     def _abandoned_activity_cancellation_for_handle(
         handle: DurableOperationHandle,
@@ -9389,9 +8228,8 @@ def _replay_state(
         one, the await raises the scoped cancellation, and an outcome
         recorded later never changes that.
         """
-        operation = handle.operation
-        if (not isinstance(operation, ScheduleActivity)
-                or _canonical_activity_policy(operation.cancellation_policy) != "abandon"):
+        if (not isinstance(handle.operation, ScheduleActivity)
+                or details_by_sequence.get(handle.base_sequence, {}).get("cancellation_policy") != "abandon"):
             return None
         scope_id = scope_history.memberships.get(handle.base_sequence, "root")
         delivered_at = scope_delivery_indexes.get(scope_id)
@@ -9556,7 +8394,6 @@ def _replay_state(
         group: SelectGroup,
         marker: Mapping[str, Any] | None,
     ) -> tuple[list[Any], dict[int | str, DurableOperationHandle], dict[int | str, list[Any] | None]]:
-        candidates = _unconsumed_recorded_steps()
         if marker is not None:
             base_sequence = _parallel_group_integer(marker, "selection_group_base_sequence")
             if base_sequence is None:
@@ -9565,21 +8402,8 @@ def _replay_state(
                     "SelectionResolved with a positive group base sequence",
                     ["SelectionResolved"],
                 )
-        elif cancellation.request is not None or allow_cancellation_scope_authoring:
-            base_sequence = current_call_sequence
-        elif candidates:
-            base_sequence = candidates[0].workflow_sequence
-        elif any(sequence not in consumed_selection_sequences for sequence in selection_steps):
-            base_sequence = min(
-                sequence for sequence in selection_steps if sequence not in consumed_selection_sequences
-            )
         else:
-            recorded_sequences = [
-                step.workflow_sequence for step in recorded_steps + recorded_wait_steps + recorded_pending_steps
-            ]
-            recorded_sequences.extend(consumed_selection_sequences)
-            recorded_sequences.extend(reopened_members.sequences)
-            base_sequence = max(recorded_sequences, default=0) + len(pending) + 1
+            base_sequence = current_call_sequence
 
         member_specs: list[tuple[int | str, int, int, str, Any, list[Any] | None, list[Any]]] = []
         flat_cursor = 0
@@ -9637,7 +8461,7 @@ def _replay_state(
                 annotated_leaves.append(leaf)
             identity = (
                 _selection_identity(member_kind, member_base, member_size)
-                if marker is not None or member_kind == "group"
+                if marker is not None or member_kind == "group" or member_base in selection_opening_payloads
                 else f"{member_kind}:{member_base}"
             )
             handle = DurableOperationHandle(
@@ -9656,6 +8480,7 @@ def _replay_state(
             flat_cursor += member_size
         _validate_selection_cancellations(handles)
         consumed_selection_sequences.update(range(base_sequence, base_sequence + len(all_leaves)))
+        _pass(base_sequence + len(all_leaves) - 1)
         return annotated_leaves, handles, shapes
 
     def _parallel_result_shape(shape: list[Any], values: Iterable[Any]) -> list[Any]:
@@ -9671,39 +8496,14 @@ def _replay_state(
             return result
         raise RuntimeError("parallel result shape did not consume every durable result")
 
-    def _condition_wait_has_pending_receivers(condition_wait_id: str | None) -> bool:
-        if condition_wait_id is None:
-            return False
-        return any(receiver.condition_wait_id == condition_wait_id for receiver in pending_receivers)
-
-    def _consume_terminal_condition_reopens() -> None:
-        nonlocal wait_yield_count
-        if terminal_condition_reopen_cmd is None:
-            return
-        while wait_yield_count < len(wait_opened):
-            opened = wait_opened[wait_yield_count]
-            if not _same_logical_condition_wait(
-                opened, terminal_condition_reopen_cmd, chain_first=terminal_condition_chain_first,
-                chain_current=terminal_condition_chain_current, next_index=wait_yield_count,
-            ):
-                break
-            opened_id = opened.get("condition_wait_id")
-            if not isinstance(opened_id, str):
-                break
-            if opened_id in wait_resolutions or _condition_wait_has_pending_receivers(opened_id):
-                break
-            wait_yield_count += 1
-
     def _skip_update_requests() -> None:
-        """Step past sequences that an update handler's scope requests or a reopened condition took."""
+        """Step past sequences that are no step of the workflow, such as an update handler's scope requests."""
         nonlocal authored_sequence
-        while authored_sequence in update_requests or authored_sequence in reopened_members.sequences:
+        while authored_sequence in update_requests or authored_sequence in earlier.skipped:
             authored_sequence += 1
 
     def _cancellation_boundary(command: Any) -> CancellationDelivery | None:
         nonlocal authored_sequence, current_call_sequence
-        if cancellation.request is None and not prepare_local_activities and not allow_cancellation_scope_authoring:
-            return None
         _skip_update_requests()
         current_call_sequence = authored_sequence
         kind: str | None = None
@@ -9722,25 +8522,10 @@ def _replay_state(
             original = details_by_sequence.get(current_call_sequence, {})
             mode = command.mode if command.mode is not None else original.get("operation_mode", "sync")
             wait_for = command.wait_for if command.wait_for is not None else original.get("wait_for", "completed")
-            legacy_result = any(
-                _history_event_type(event) == "SideEffectRecorded"
-                and _workflow_sequence(event.get("payload") or {}) == current_call_sequence
-                for event in events
-            )
-            if mode == "sync" and wait_for == "completed" and not legacy_result:
+            if mode == "sync" and wait_for == "completed":
                 kind = "service_operation"
         elif isinstance(command, WaitCondition):
-            has_recorded_open = any(
-                _history_event_type(event) == "ConditionWaitOpened"
-                and _workflow_sequence(event.get("payload") or {}) == current_call_sequence
-                for event in events
-            )
-            # A wait that already held recorded nothing. The opening or the
-            # cancellation at this sequence then belongs to the next call.
-            if not _already_true_and_unrecorded(command) and (has_recorded_open or (
-                cancellation.delivery is not None and cancellation.delivery.sequence == current_call_sequence
-                and cancellation.delivery.call_kind == "condition"
-            ) or not command.predicate()):
+            if not _left_nothing(command):
                 kind = "condition"
         elif isinstance(command, list):
             kind = "parallel"
@@ -9758,7 +8543,7 @@ def _replay_state(
             | SignalExternalWorkflow | _OpenCancellationScope | RequestScopeCancellation,
         )):
             authored_sequence += span
-        if kind is None or span == 0 or cancellation.request is None and not allow_cancellation_scope_delivery:
+        if kind is None or span == 0:
             return None
         return CancellationDelivery(
             cancellation.request.request_id if cancellation.request is not None else "candidate-scope-boundary",
@@ -9775,13 +8560,8 @@ def _replay_state(
             return any(_contains_local_activity(member) for _, member in operation.operations)
         return False
 
-    def _cancelled_scope_step(operation: Any) -> ScopedCancellationContext | None:
-        """The cancellation of the scope that a new step joins, if the workflow already received it.
-
-        The Server admits no step there, except cleanup with the delivery's
-        proof, so the step returns the cancellation and isn't sent
-        (durable-workflow/.github#916).
-        """
+    def _cancelled_scope(operation: Any) -> ScopedCancellationContext | None:
+        """The cancellation of the scope that a new step joins, if the workflow already received it."""
         if not ctx._scope_cancellation_states:
             return None
         if isinstance(operation, _OpenCancellationScope):
@@ -9802,31 +8582,24 @@ def _replay_state(
         recorded = _next_unconsumed_recorded_step()
         if recorded is not None and recorded.details.get("cancellation_scope_id") == cancelled:
             return None
-        if isinstance(operation, WaitCondition):
-            try:
-                if operation.predicate():
-                    return None  # A wait that already holds opens nothing.
-            except Exception:
-                return None  # The wait itself reports it.
         return ctx._scope_cancellation_states[cancelled]
 
+    def _cancelled_scope_step(operation: Any) -> ScopedCancellationContext | None:
+        """The cancellation that a new step returns, because its scope is cancelled.
+
+        The Server admits no step there, except cleanup with the delivery's
+        proof, so the step isn't sent (durable-workflow/.github#916).
+        """
+        return None if _left_nothing(operation) else _cancelled_scope(operation)
+
     def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
-        """Refuse what Native's scope contract cannot cancel, at the call that starts it."""
-        if isinstance(operation, _OpenCancellationScope) and not allow_cancellation_scope_authoring:
-            return CancellationScopeNotSupported(
-                "cancellation_scope_execution_not_supported",
-                "cancellation scopes need a Server that advertises cancellation_scopes version 1 and a worker "
-                "registered with the cooperative_cancellation capability",
-            )
-        capability = ctx._cancellation_scope_capability
-        if capability is None:
+        """Refuse what can't be part of a scope, at the call that starts it."""
+        if isinstance(operation, _OpenCancellationScope):
             return None
-        if isinstance(operation, list):
-            members: list[Any] = list(operation)
-        elif isinstance(operation, SelectGroup):
+        if isinstance(operation, SelectGroup):
             members = [member for _, member in operation.operations]
         else:
-            members = [operation]
+            members = operation if isinstance(operation, list) else [operation]
         for member in members:
             if isinstance(member, list | SelectGroup | _ParallelGroup):
                 refusal = _scope_member_refusal(
@@ -9834,63 +8607,15 @@ def _replay_state(
                 )
                 if refusal is not None:
                     return refusal
-                continue
-            scope_id = getattr(member, "_cancellation_scope_id", "root")
-            if scope_id == "root":
-                continue
-            kind: str | None = None
-            policy: str | None = None
-            policies: frozenset[str] = frozenset()
-            if isinstance(member, WaitCondition) and "condition_wait" not in capability.member_kinds:
-                # Native 3.63.0 lists condition_wait (Server #1808).
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_member_not_supported",
-                    "a condition wait can join a cancellation scope only when the Server lists condition_wait "
-                    "as a scope member; wait outside the scope",
-                )
-            if isinstance(member, RecordLocalActivity):
+            elif isinstance(member, RecordLocalActivity) and member._cancellation_scope_id != "root":
                 return CancellationScopeNotSupported(
                     "cancellation_scope_member_not_supported",
                     "a local activity cannot join a cancellation scope; use a remote activity or call it "
                     "outside the scope",
                 )
-            if isinstance(member, ScheduleActivity):
-                kind, policies = "activity", capability.activity_cancellation_policies
-                policy = _canonical_activity_policy(member.cancellation_policy) or "try_cancel"
-                if policy == "abandon" and "abandon" not in policies:
-                    # Native 3.67.0 lists abandon (Server #1808). Its
-                    # schedule_to_close_timeout is required when the call
-                    # is made.
-                    return CancellationScopeNotSupported(
-                        "cancellation_scope_activity_abandon_not_supported",
-                        "a scoped activity can use the abandon cancellation policy only when the Server lists "
-                        "abandon in activity_cancellation_policies; use try_cancel or wait_cancellation_completed, "
-                        "or start it outside the scope",
-                    )
-            elif isinstance(member, StartTimer):
-                kind = "timer"
-            elif isinstance(member, StartChildWorkflow):
-                kind, policies = "child_workflow", capability.child_cancellation_policies
-                policy = _canonical_child_policies({"cancellation_policy": member.cancellation_policy}).get(
-                    "cancellation_policy", "abandon",
-                )
-            if kind is not None and kind not in capability.member_kinds:
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_member_not_supported",
-                    f"the Server does not list {kind} as a cancellation scope member",
-                )
-            if policy is not None and policy not in policies:
-                return CancellationScopeNotSupported(
-                    "cancellation_scope_policy_not_supported",
-                    f"the Server does not list the {policy} policy for a scoped {kind}",
-                )
         return None
 
     def _validate_local_activity_policies(operation: Any) -> None:
-        if isinstance(operation, RecordLocalActivity) and operation._cancellation_cleanup is not None and (
-            not prepare_local_activities
-        ):
-            raise LocalActivityExecutionAborted("scoped cleanup requires prepared callback admission")
         if isinstance(operation, RecordLocalActivity) and operation.cancellation_policy is not None:
             if (
                 not prepare_local_activities
@@ -9907,28 +8632,41 @@ def _replay_state(
             for _, member in operation.operations:
                 _validate_local_activity_policies(member)
 
+    def _with_recorded_options(command: RecordLocalActivity, sequence: int) -> RecordLocalActivity:
+        """A later attempt runs with the options that the first one had."""
+        snapshot = next((
+            event["payload"].get("activity") for event in events
+            if _history_event_type(event) == "ActivityScheduled" and _workflow_sequence(event["payload"]) == sequence
+        ), None)
+        if not isinstance(snapshot, Mapping):
+            return command
+        recorded = copy(command)
+        recorded.cancellation_policy = snapshot.get("cancellation_policy")
+        options = snapshot.get("retry_policy") or {}
+        for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
+            setattr(recorded, name, options.get(name))
+        recorded.retry_policy = {
+            name: options[name] for name in ("max_attempts", "backoff_seconds", "non_retryable_error_types")
+            if name in options
+        } or None
+        return recorded
+
+    def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
+        assert local_activity_executor is not None
+        for command in commands:
+            # The Server takes a group and a policy only for prepared ones.
+            command.cancellation_policy = None
+            command._parallel_group_path = None
+        results = (
+            [local_activity_executor(commands[0])] if len(commands) == 1 else local_activity_executor(commands)
+        )
+        if any(command.outcome is None or command.arguments_envelope is None for command in commands):
+            raise ValueError("local activity executor did not produce a durable outcome")
+        return list(results)
+
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:
         cleanup: dict[str, str] | None = None
-        scoped_context = ctx._cancellation_context
-        if isinstance(scoped_context, ScopedCancellationContext):
-            proof = ctx._scope_cleanup_proofs.get(scoped_context.scope_id)
-            matches = [delivery for number, delivery in committed_scopes.deliveries.items()
-                       if number in consumed_scope_deliveries and proof is not None
-                       and delivery.event["id"] == proof["delivery_history_event_id"]]
-            if (ctx._cancellation_shield_depth < 1 or command._cancellation_cleanup != proof
-                or len(matches) != 1 or proof is None
-                or command._cancellation_scope_id != scoped_context.scope_id
-                or sequence < matches[0].boundary.sequence + matches[0].boundary.sequence_span):
-                raise LocalActivityExecutionAborted("scoped cleanup requires its consumed original delivery")
-            original, authority = scope_states[matches[0].context.scope_id][scoped_context.scope_id]
-            cleanup = {
-                **proof, "operation_scope_id": original.scope_id,
-                "root_request_id": matches[0].context.root_request_id,
-                "preparation_history_event_id": matches[0].event["payload"]["preparation_history_event_id"],
-                "cleanup_deadline_at": matches[0].context.to_dict()["lineage"][-1]["cleanup_deadline_at"],
-                "authority_deadline_at": authority.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-            }
-        elif cancellation.request is not None:
+        if cancellation.request is not None:
             delivery = cancellation.delivery
             context = cancellation.request.context
             delivery_id = (
@@ -9936,13 +8674,12 @@ def _replay_state(
                 if cancellation.delivery_index is not None else None
             )
             if (
-                not cancellation_consumed or ctx._cancellation_shield_depth < 1
-                or delivery is None or context is None
+                not cancellation_consumed or delivery is None or context is None
                 or sequence < delivery.sequence + delivery.sequence_span
                 or not isinstance(delivery_id, str) or not delivery_id.strip()
             ):
                 raise LocalActivityExecutionAborted(
-                    "prepared cleanup requires a shield after canonical cancellation delivery",
+                    "prepared cleanup requires the canonical cancellation delivery",
                 )
             cleanup = {
                 "request_id": context.request_id, "root_request_id": context.root_request_id,
@@ -9957,7 +8694,22 @@ def _replay_state(
                 started = True
             elif _history_event_type(event) == "ActivityRetryScheduled":
                 started = False
-        return PreparedLocalActivityCall(command, sequence, started, cleanup)
+        return PreparedLocalActivityCall(_with_recorded_options(command, sequence), sequence, started, cleanup)
+
+    def _runs_with_the_task(sequence: int) -> bool:
+        """Whether a local activity runs at once and its outcome goes with the task's completion.
+
+        Without prepared local activities, each one does. With them, one does if the cleanup
+        began at a cancelled scope: the Server starts a prepared one only after the run's own
+        delivery (sdk-python#655). So does the next one of the same task, because only the
+        completion can carry the first outcome.
+        """
+        if not prepare_local_activities:
+            return True
+        if sequence in event_types_by_sequence:
+            return False
+        return (cancellation.request is not None and not cancellation_consumed) or any(
+            isinstance(command, RecordLocalActivity) for command in pending)
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
         if not 1 <= len(commands) <= 100:
@@ -10034,9 +8786,7 @@ def _replay_state(
                 payload = event.get("payload") or {}
                 if _workflow_sequence(payload) != sequence or event_type not in opening_shapes:
                     continue
-                if event_type == "TimerScheduled" and _internal_timeout_timer_kind(
-                    payload, condition_wait_ids_by_sequence,
-                ) is not None:
+                if event_type == "TimerScheduled" and _internal_timeout_timer_kind(payload) is not None:
                     continue
                 _assert_step_matches(leaf, _RecordedStep(
                     workflow_sequence=sequence, shape=opening_shapes[event_type],
@@ -10044,21 +8794,14 @@ def _replay_state(
                         **details_by_sequence.get(sequence, {}), **_recorded_step_details(payload),
                     },
                 ))
-                if boundary.call_kind == "parallel" and isinstance(leaf, StartTimer | WaitCondition):
-                    expected = ({"delay_seconds": leaf.delay_seconds} if isinstance(leaf, StartTimer) else {
-                        "condition_key": leaf.condition_key,
-                        "timeout_seconds": leaf.timeout_seconds,
-                    })
-                    fingerprint_changed = isinstance(leaf, WaitCondition) and fingerprint_verdict(
+                if boundary.call_kind == "parallel" and isinstance(leaf, WaitCondition):
+                    fingerprint_changed = fingerprint_verdict(
                         payload.get("condition_definition_fingerprint"), leaf.condition_definition_fingerprint,
-                        leaf.predicate,
                     ) == "mismatch"
-                    if fingerprint_changed or any(
-                        field in payload and payload[field] != actual for field, actual in expected.items()
-                    ):
+                    if fingerprint_changed or payload.get("condition_key", leaf.condition_key) != leaf.condition_key:
                         raise NonDeterministicReplayError(
                             sequence, "original group member", [event_type],
-                            detail="scoped group changed its original timer or condition definition",
+                            detail="scoped group changed its original condition",
                         )
 
     def _scope_call_membership(command: Any) -> str:
@@ -10075,10 +8818,6 @@ def _replay_state(
                       for leaf in (_parallel_leaves(operation) if isinstance(operation, list) else [operation])]
             if all(getattr(leaf, "_cancellation_scope_id", "root") == "root" for leaf in leaves):
                 return "root"
-            if ctx._cancellation_scope_capability is None:
-                raise LocalActivityExecutionAborted(
-                    "cancellation_scope_execution_not_supported: scoped selection requires its qualified consumer",
-                )
             # Native freezes and fences a selection's scoped members one by
             # one, like a parallel group's (server#1800). A member made
             # before the scope opened stays a root member: it is how a
@@ -10117,8 +8856,6 @@ def _replay_state(
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
         _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
         _validate_workflow_result(value, workflow_cls)
-        _apply_due_receivers()
-        _consume_terminal_condition_reopens()
         commands = list(pending) if include_pending else []
         if isinstance(value, ContinueAsNew):
             return _state(_terminal_continuation(value, commands))
@@ -10141,43 +8878,21 @@ def _replay_state(
         if winner is not None and boundary.interrupts(winner):
             selection_marker_cursor += 1
 
-    def _passed_local_activity(command: Any) -> bool:
-        """Whether the workflow already went on past the local activity *command*.
-
-        An inline outcome is recorded with the task's completion. It can stand
-        after a cancellation request although the workflow has already used it
-        and waits for a later call (sdk-python#651).
-        """
-        if not isinstance(command, RecordLocalActivity) or current_call_sequence not in resolved_sequences:
-            return False
-        # A prepared outcome is recorded before the workflow reads it.
-        return not prepare_local_activities or any(
-            sequence > current_call_sequence for sequence in event_types_by_sequence
-        )
-
     def _consume_cancellation(command: Any, boundary: CancellationDelivery) -> _ReplayState | None:
-        nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd
+        nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd, resumed_by
         if ctx._cancellation_scope_id != "root" or _scope_call_membership(command) != "root":
             raise NonDeterministicReplayError(
                 boundary.sequence, "original root operation", ["CooperativeCancellationDelivered"],
                 detail="root cancellation cannot replace a scoped operation",
             )
         _assert_cancellation_call_matches(command, boundary)
-        if boundary.call_kind == "condition":
-            for event in events:
-                payload = event.get("payload") or {}
-                if (
-                    _history_event_type(event) == "ConditionWaitOpened"
-                    and _workflow_sequence(payload) == boundary.sequence
-                ):
-                    _apply_condition_wait_receivers(payload.get("condition_wait_id"))
-            if (
-                wait_yield_count < len(recorded_wait_steps)
-                and recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence
-            ):
-                wait_yield_count += 1
-        else:
-            _skip_cancelled_winner(boundary)
+        if (
+            boundary.call_kind == "condition" and wait_yield_count < len(recorded_wait_steps)
+            and recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence
+        ):
+            wait_yield_count += 1
+        _skip_cancelled_winner(boundary)
+        _pass(boundary.sequence + boundary.sequence_span - 1)
         cancellation_consumed = True
         ctx._cancel_requested = True
         ctx._cancellation_request_id = boundary.request_id
@@ -10186,11 +8901,10 @@ def _replay_state(
             if cancellation.delivery_index is not None:
                 ctx._clock.advance(_history_event_time(events[cancellation.delivery_index]))
             ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
-        _apply_due_receivers()
+        resumed_by = cancellation.delivery_index
         if isinstance(command, DurableOperationHandle):
             authored_sequence += 1
         try:
-            _refresh_replay_logging()
             advanced_cmd = _resume_business(gen.throw, ctx._delivered_cancellation(
                 "workflow cancellation was requested", request_id=boundary.request_id,
                 context=ctx._cancellation_context,
@@ -10199,155 +8913,25 @@ def _replay_state(
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
 
-    def _assert_reopen_within_first_timeout(first_index: int, reopen_index: int) -> None:
-        """A physical reopen keeps the first open's timeout or undercuts it.
+    def _holds(command: WaitCondition) -> bool:
+        try:
+            return bool(command.predicate())
+        except Exception as error:
+            raise _ConditionRaised from error
 
-        Earlier SDKs reopened with the full timeout and later ones with the time
-        remaining, so a reopen may equal or undercut the first open. Anything
-        else, including a reopen that adds or drops the timeout, is not a
-        history this workflow code writes. This is the sdk-php#271 rule.
-        """
-        first = wait_opened[first_index].get("timeout_seconds")
-        reopen = wait_opened[reopen_index].get("timeout_seconds")
-        if first is None and reopen is None:
-            return
-        if (isinstance(first, int) and not isinstance(first, bool) and isinstance(reopen, int)
-                and not isinstance(reopen, bool) and reopen <= first):
-            return
-        sequence = wait_opened[reopen_index].get("sequence")
-        raise NonDeterministicReplayError(
-            sequence if isinstance(sequence, int) else current_call_sequence,
-            "condition wait reopen within its first open's timeout",
-            ["ConditionWaitOpened"],
-            detail="condition_wait_reopen_timeout_exceeded: a reopen records a longer timeout than the wait's "
-            "first open, or adds or drops it",
-        )
-
-    def _opened_before_terminal(next_index: int, opened: Mapping[str, Any] | None) -> bool:
-        """Whether the next open was recorded while *opened* was still open."""
-        wait_id = opened.get("condition_wait_id") if opened is not None else None
-        terminal = condition_wait_terminal_indexes.get(wait_id) if isinstance(wait_id, str) else None
-        return terminal is not None and wait_opened_event_indexes[next_index] < terminal
-
-    def _condition_continuation_committed(opened: Mapping[str, Any]) -> bool:
-        """Whether this physical wait's continuation already committed durable work.
-
-        Only ``run()`` authors durable steps in Python: signal, update and
-        query handlers are synchronous, and a marked wait is never a group or
-        selection member, so no other branch runs while ``run()`` is blocked
-        here. By the time it reaches this wait, replay has consumed every step
-        it authored before it, including outstanding selection members. Any
-        recorded step still unconsumed, other than a reopen of this same
-        occurrence, can only be this wait's continuation.
-        """
-        occurrence = opened.get("condition_wait_occurrence_id")
-        same_occurrence = {
-            sequence for payload in wait_opened
-            if payload.get("condition_wait_occurrence_id") == occurrence
-            and (sequence := _workflow_sequence(payload)) is not None
-        } if isinstance(occurrence, str) and occurrence else set()
-        return any(step.workflow_sequence not in same_occurrence for step in _unconsumed_recorded_steps())
-
-    def _reopened_with_remaining_timeout(command: WaitCondition, first_index: int) -> WaitCondition:
-        """Reopen a logical wait with its first fingerprint and remaining time.
-
-        The deadline is fixed when the wait first opens, as in embedded
-        Workflow: the first ConditionWaitOpened time plus the authored
-        timeout. A non-satisfying signal re-drives the wait, and the reopen
-        carries the remaining whole seconds measured at the latest recorded
-        history time, rounded up and clamped to 0..authored (the sdk-php#269
-        rule). Without recorded times the authored timeout is kept.
-        """
-        if first_index >= len(wait_opened):
-            return command
-        return _reopened(command, wait_opened[first_index], wait_opened_times[first_index])
-
-    def _reopened(command: WaitCondition, first: Mapping[str, Any], opened_at: datetime | None) -> WaitCondition:
-        reopened = copy(command)
-        # An upgraded worker must not add an ID to a legacy chain or inherit
-        # a later physical open's ID when duplicate chains merge (#259).
-        occurrence = first.get("condition_wait_occurrence_id")
-        reopened.condition_wait_occurrence_id = occurrence if isinstance(occurrence, str) and occurrence else None
-        # The occurrence's resolution clock decision is durable in its first
-        # opening; a reopen neither adds nor drops it.
-        reopened._resolution_clock = _condition_resolution_clock.marked(first)
-        # A reopen sends the fingerprint its first open recorded, so a wait
-        # first opened under v1 (2.14.0 and earlier) keeps v1 across the
-        # upgrade and links v1 to v1, never v1 to v2 (#258).
-        recorded = first.get("condition_definition_fingerprint")
-        if isinstance(recorded, str) and recorded:
-            reopened.condition_definition_fingerprint = recorded
-        authored = command.timeout_seconds
-        if command._parallel_group_path is not None:
-            if first.get("deadline_policy") != "occurrence":
-                # The Server only accepts the recorded limit, and it starts again.
-                reopened.timeout_seconds = first.get("timeout_seconds")
-                return reopened
-            authored = reopened._deadline_budget = first.get("condition_wait_timeout_budget_seconds")
-        if authored is None or opened_at is None or history_time is None:
-            return reopened
-        remaining = math.ceil(authored - (history_time - opened_at).total_seconds())
-        reopened.timeout_seconds = min(authored, max(0, remaining))
-        return reopened
-
-    def _undecided_conditions(leaves: Sequence[Any], base: int) -> Iterator[tuple[WaitCondition, Mapping[str, Any]]]:
-        """The open conditions of a selection, with their first opening. Every input has reached its handler.
-        """
-        waits = {}
-        for sequence, leaf in enumerate(leaves, start=base):
-            if isinstance(leaf, WaitCondition) and selection_steps.get(sequence):
-                wait_id = _selection_leaf_identity("condition", sequence)
-                if wait_id not in ordered_condition_history.waits:
-                    waits[wait_id] = leaf
-        for wait_id in waits:
-            _apply_condition_wait_receivers(wait_id)
-        for wait_id in waits:
-            if tracked_turns is not None:
-                tracked_turns.enter_condition_evaluation_turn(reopened_members.newest.get(wait_id, wait_id))
-        # No signal has reached a turn that recorded no input.
-        if tracked_turns is None or tracked_turns.at_live_turn():
-            for wait_id, leaf in waits.items():
-                yield leaf, events[condition_wait_opened_indexes[wait_id]]
-
-    def _open_loser_again(commands: Sequence[Command]) -> list[WaitCondition]:
-        """The condition that lost its selection, if it is what the next signal ends and it is still false.
-
-        The workflow can wait for it later, through its handle.
-        """
-        if (cancellation_consumed or consumed_scope_deliveries
-                or any(isinstance(command, WaitCondition) for command in commands)):
-            return []
-        newest = max(condition_wait_opened_indexes, key=condition_wait_opened_indexes.__getitem__)
-        leaf = open_losers.get(newest)
-        opened_at = condition_wait_opened_indexes[newest]
-        if (leaf is None or newest in condition_wait_terminal_indexes
-                or not any(_is_external_receiver_event(_history_event_type(event)) for event in events[opened_at:])):
-            return []
-        _apply_condition_wait_receivers(newest)
-        if tracked_turns is not None:
-            tracked_turns.enter_condition_evaluation_turn(reopened_members.newest.get(newest, newest))
-            if not tracked_turns.at_live_turn():
-                return []
-        with contextlib.suppress(Exception):  # The handle reports it.
-            if leaf.predicate():
-                return []
-        opening = events[opened_at]
-        return [_reopened(leaf, opening["payload"], _history_event_time(opening))]
-
-    def _apply_receivers_of_reopened(base: int, size: int, decided_at: int) -> None:
-        """Give the workflow the inputs that left a condition false before another member won."""
-        if any(selection_opening_payloads.get(sequence, {}).get("condition_wait_id") in reopened_members.newest
-               for sequence in range(base, base + size)):
-            while pending_receivers and pending_receivers[0].history_index < decided_at:
-                _apply_receiver(pending_receivers.pop(0))
-
-    def _observe_replay_outcomes(indexes: Iterable[int | None], *, tracked_input_required: bool = False) -> None:
+    def _observe_replay_outcomes(indexes: Iterable[int | None]) -> None:
+        nonlocal resumed_by
         ordered = sorted({index for index in indexes if index is not None})
-        if tracked_turns is not None:
-            for index in ordered:
-                tracked_turns.apply(events[index], required=tracked_input_required)
         if ordered:
-            ctx._clock.see(events[ordered[-1]])
+            resumed_by = ordered[-1]
+            ctx._clock.see(events[resumed_by])
+
+    def _observe_condition(satisfied_index: int) -> None:
+        """The workflow goes on after a condition that history records as true."""
+        nonlocal resumed_by
+        resumed_by = satisfied_index
+        payload = events[satisfied_index].get("payload") or {}
+        ctx._clock.advance(_recorded_time(payload.get("resolved_at") or earlier.became_true_at(payload)))
 
     def _assert_scope_delivery_matches(boundary: CancellationDelivery | None, delivery: ScopeBoundary) -> None:
         recorded = delivery.boundary
@@ -10365,12 +8949,17 @@ def _replay_state(
     def _pending_scope_delivery(cmd: Any, boundary: CancellationDelivery) -> bool:
         """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
         nonlocal scope_intent
-        if not allow_cancellation_scope_delivery:
-            return False
         request = committed_scopes.pending_request_for_scope(
             _scope_call_membership(cmd), scope_history,
         )
         if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
+            preparation = committed_scopes.preparations.get(request.context.scope_id)
+            if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+                    and any(entry.scope_id == "root" for entry in request.context.lineage)
+                    and (preparation is None or not _same_call(preparation.boundary, boundary))):
+                # The run's cancellation waits until the shield ends. One that the workflow asked for
+                # doesn't: its cleanup time is short, and the run would stay open (server#2054).
+                return False
             # A selection resolves with its first winner; its losers
             # stay open in the scope and are fenced at a later call.
             settled = any if isinstance(cmd, SelectGroup) else all
@@ -10389,7 +8978,8 @@ def _replay_state(
                      "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
                  }) or _selection_operation_cancelled(event, member_sequence)
                 for event in events[:request.history_index]
-            ) for member_sequence in range(range_start, range_start + range_span))
+            ) or member_sequence in cancellation.passed.sequences
+                for member_sequence in range(range_start, range_start + range_span))
             if isinstance(cmd, list) and requested_parallel_policy != "settle":
                 # A failed member ends an ordinary group for the workflow. Its
                 # other members stay open in the scope, and the cancellation
@@ -10400,14 +8990,11 @@ def _replay_state(
                         "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
                     } and boundary.interrupts(_workflow_sequence(event.get("payload") or {}) or 0)
                     for event in events[:request.history_index]
-                )
+                ) or any(map(boundary.interrupts, cancellation.passed.failed))
             if not resolved_before_request:
-                capability = ctx._cancellation_scope_capability
-                delivers = {"activity", "timer", "condition", "child", "parallel", "selection_handle"} & (
-                    capability.delivery_call_kinds if capability is not None
-                    else _SCOPE_DELIVERY_CALL_KINDS
-                )
-                if boundary.call_kind not in delivers:
+                if boundary.call_kind not in {
+                    "activity", "timer", "condition", "child", "parallel", "selection_handle",
+                }:
                     raise LocalActivityExecutionAborted(
                         "cancellation_scope_execution_not_supported: this boundary needs its scope consumer",
                     )
@@ -10415,7 +9002,6 @@ def _replay_state(
                     request.context.request_id, boundary.sequence, boundary.call_kind,
                     boundary.sequence_span, boundary.operation_sequence, boundary.operation_sequence_span,
                 )
-                preparation = committed_scopes.preparations.get(request.context.scope_id)
                 if preparation is not None and preparation.boundary != scope_boundary:
                     raise NonDeterministicReplayError(
                         boundary.sequence, "original scope preparation",
@@ -10428,7 +9014,7 @@ def _replay_state(
         return False
 
     def _consume_scope_delivery(command: Any, delivery: ScopeBoundary) -> _ReplayState | None:
-        nonlocal advanced_cmd, wait_yield_count, authored_sequence
+        nonlocal advanced_cmd, wait_yield_count, authored_sequence, resumed_by
         boundary = delivery.boundary
         _assert_cancellation_call_matches(command, boundary)
         membership = _scope_call_membership(command)
@@ -10443,15 +9029,10 @@ def _replay_state(
                 boundary.sequence, "original scoped operation", ["CancellationScopeDelivered"],
                 detail="scoped cancellation changed its original operation membership",
             )
-        if boundary.call_kind == "condition":
-            for event in events:
-                payload = event.get("payload") or {}
-                if (_history_event_type(event) == "ConditionWaitOpened"
-                    and _workflow_sequence(payload) == boundary.sequence):
-                    _apply_condition_wait_receivers(payload.get("condition_wait_id"))
-            if (wait_yield_count < len(recorded_wait_steps)
+        if (boundary.call_kind == "condition" and wait_yield_count < len(recorded_wait_steps)
                 and recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence):
-                wait_yield_count += 1
+            wait_yield_count += 1
+        _pass(boundary.sequence + boundary.sequence_span - 1)
         consumed_scope_deliveries.add(boundary.sequence)
         _skip_cancelled_winner(boundary)
         delivery_id = delivery.event.get("id")
@@ -10474,23 +9055,12 @@ def _replay_state(
         ctx._cancel_requested = True
         ctx._cancellation_request_id = active_context.request_id
         ctx._cancellation_context = active_context
-        # A receipt-ordered wait the fence cancelled never decides, so the
-        # applied inputs it held are applied in order from here, before any
-        # later condition evaluates (sdk-python#583).
-        for event in events[:delivery_index]:
-            fenced_wait = (event.get("payload") or {}).get("condition_wait_id")
-            if (_history_event_type(event) == "ConditionWaitCancelled" and isinstance(fenced_wait, str)
-                    and fenced_wait in ordered_condition_history.waits):
-                _release_ordered_condition_receivers(fenced_wait)
-        _apply_due_receivers()
+        resumed_by = delivery_index
         if isinstance(command, DurableOperationHandle):
             # The delivery at a selection handle takes the next sequence.
             authored_sequence += 1
         try:
-            _refresh_replay_logging()
-            advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                "scope cancellation was requested", request_id=active_context.request_id, context=active_context,
-            ))
+            advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(active_context))
             return None
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
@@ -10617,21 +9187,13 @@ def _replay_state(
         steps = [recorded_steps[index] for index in ordered]
         failure = cast(ActivityFailed | ChildWorkflowFailed | None,
                        resolved_results[selected] if selected is not None else None)
-        boundary = (recorded_steps[selected].history_index if selected is not None
-                    else max(cast(int, step.history_index) for step in steps))
-        while pending_receivers and pending_receivers[0].history_index < cast(int, boundary):
-            if pending_receivers[0].condition_wait_id is not None:
-                break
-            _apply_receiver(pending_receivers.pop(0))
         # A late loser can settle on either side of successor work. Remove its
         # outcome by durable sequence so it never occupies the successor cursor.
-        # Keep receiver positions relative to the remaining ordinary outcomes.
-        for receiver in pending_receivers:
-            receiver.result_index -= sum(index < receiver.result_index for index in slots)
         for index in sorted(slots, reverse=True):
             del resolved_results[index]
             del recorded_steps[index]
         consumed_policy_sequences.update(range(base, base + len(commands)))
+        _pass(base + len(commands) - 1)
         return values, steps, failure
 
     def _advance_selection_clock(base: int, size: int, failure: BaseException | None) -> None:
@@ -10647,6 +9209,58 @@ def _replay_state(
             indexes = [index for index in indexes if index <= failure_index]
         _observe_replay_outcomes(indexes)
 
+    def _decided_conditions(group: SelectGroup, winner_index: int) -> _WaitsAlone:
+        operation = group.operations[winner_index][1]
+
+        def finish(values: list[bool]) -> SelectionResult:
+            remaining = iter(values)
+
+            def shaped(member: Any) -> Any:
+                return [shaped(leaf) for leaf in member] if isinstance(member, list) else next(remaining)
+
+            return _decided_selection_result(
+                group, winner_index, shaped(operation), _start_after_selection, _parallel_leaf_kind,
+            )
+
+        return _WaitsAlone(_parallel_leaves(operation) if isinstance(operation, list) else [operation], finish)
+
+    def _lost_conditions(handle: DurableOperationHandle) -> _WaitsAlone | None:
+        """The conditions of a race's member that were still open when the race ended.
+
+        That ended their waits. If the workflow awaits the member, it waits for them again.
+        """
+        if (authored_selection_handles.get(id(handle)) is not handle
+                or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members
+                or earlier.cancelled_at_member(handle.base_sequence)):
+            return None
+        shape = None
+        leaves = [handle.operation]
+        if isinstance(handle.operation, list):
+            leaves, shape = _annotate_parallel_commands(handle.operation, handle.base_sequence)
+        next_index = _next_index()
+        waits: dict[int, WaitCondition] = {}
+        for sequence, leaf in enumerate(leaves, start=handle.base_sequence):
+            if isinstance(selection_resolutions.get(sequence), BaseException):
+                return None
+            ended = selection_resolution_indexes.get(sequence)
+            if sequence in selection_resolutions and (ended is None or next_index is None or ended < next_index):
+                continue
+            if not isinstance(leaf, WaitCondition):
+                return None
+            waits[sequence] = replace(leaf)
+        if not waits:
+            return None
+
+        def finish(values: list[bool]) -> Any:
+            for sequence, value in zip(waits, values, strict=True):
+                selection_resolutions[sequence] = value
+                selection_resolution_indexes.pop(sequence, None)
+            return _selection_member_value(handle.base_sequence, handle.size, shape, leaves=leaves)[1]
+
+        return _WaitsAlone(list(waits.values()), finish)
+
+    #: Members the workflow cancelled after their race: conditions that lost, by group and first sequence.
+    cancelled_lost_conditions: set[tuple[str, int]] = set()
     cancelled_scope_steps, cancelled_scope_steps_at = 0, -1
     replay_token = _ACTIVE_WORKFLOW_REPLAY.set(ctx)
     matching_yield = False
@@ -10654,23 +9268,17 @@ def _replay_state(
         while True:
             matching_yield = False
             _consume_duplicate_version_markers()
-            # Cursor-0 receivers are start-boundary events. Enter run() once
-            # before applying them so workflow initialization observes the
-            # same WorkflowStarted-before-Signal/Update ordering the server
-            # records in history.
-            if not first:
-                _apply_due_receivers(before_consuming_result=True)
             if advanced_cmd is not None:
                 cmd = advanced_cmd
                 advanced_cmd = None
             else:
                 try:
-                    _refresh_replay_logging()
                     cmd = _resume_business(gen.send, None if first else next_value)
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
                 first = False
-            _apply_due_receivers()
+            # In a run's first task, the workflow runs up to its first step before any handler.
+            _apply_messages()
             matching_yield = True
             if isinstance(cmd, CancelDurableOperation) and cmd.handle._unstarted is not None:
                 cmd.handle._unstarted.cancel()
@@ -10683,7 +9291,6 @@ def _replay_state(
                 ) if member.cancelled else member.failure
                 if ended_with is not None:
                     try:
-                        _refresh_replay_logging()
                         advanced_cmd = _resume_business(gen.throw, ended_with)
                         continue
                     except StopIteration as stop:
@@ -10693,6 +9300,18 @@ def _replay_state(
                     continue
                 cmd = member.start()
                 awaited_member = member
+            if (isinstance(cmd, DurableOperationHandle)
+                    and (cmd.selection_group_id, cmd.base_sequence) in cancelled_lost_conditions):
+                try:
+                    advanced_cmd = _resume_business(gen.throw, DurableOperationCancelled(
+                        cmd.selection_group_id, cmd.key, cmd.index, cmd.kind, cmd.identity,
+                    ))
+                    continue
+                except StopIteration as stop:
+                    return _terminal_state(stop.value, include_pending=True)
+            if isinstance(cmd, DurableOperationHandle) and (lost := _lost_conditions(cmd)) is not None:
+                waiting_alone = lost
+                cmd = lost.waits[0]
             requested_parallel_policy: ParallelFailurePolicy | None = None
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
@@ -10711,18 +9330,21 @@ def _replay_state(
                     refused_step = CancelledScopeLoop(
                         f"the workflow tried more than {_MAX_CANCELLED_SCOPE_STEPS} steps in the cancelled scope "
                         f"{cancelled_scope.scope_id}: return from the scope's body when a step raises its "
-                        "cancellation, and run cleanup after the scope or in ctx.cancellation_shield()",
+                        "cancellation, and run cleanup in ctx.cancellation_shield()",
                     )
                     raise refused_step
                 try:
-                    _refresh_replay_logging()
-                    advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                        "scope cancellation was requested", request_id=cancelled_scope.request_id,
-                        context=cancelled_scope,
-                    ))
+                    advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(cancelled_scope))
                     continue
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
+            if payload_protection is not None and authored_sequence > last_recorded_sequence:
+                _refuse_unprotected_steps(cmd)
+            if isinstance(cmd, _ReadProtectedMessageStream):
+                if cmd.name not in ctx._recorded_message_streams:
+                    _refuse_unprotected_steps(cmd)
+                next_value = None
+                continue
             scope_refusal = _scope_member_refusal(cmd)
             if scope_refusal is not None:
                 # This worker can't run the step. That isn't a failure of the step, so the
@@ -10732,37 +9354,45 @@ def _replay_state(
                     return _state(pending)
                 refused_step = scope_refusal
                 raise refused_step
-            if payload_protection is not None and (
-                _contains_local_activity(cmd) or isinstance(cmd, NexusServiceCall | SignalExternalWorkflow)
-                or isinstance(cmd, RecordSideEffect) and cmd.workflow_stream is not None
-            ):
-                raise PayloadProtectionError("payload_envelope_unsupported")
             _validate_local_activity_policies(cmd)
-            if recorded_failure_order is None and requested_parallel_policy is None and _ordinary_all_group(cmd):
+            if recorded_failure_order is None and _ordinary_all_group(cmd) and (
+                requested_parallel_policy is None or _failure_order_marker() is not None
+            ):
                 recorded_failure_order = _resolve_failure_order()
             if isinstance(cmd, RecordVersionMarker):
                 next_value = _resolve_version(cmd)
                 continue
-            if prepare_local_activities and isinstance(cmd, list | SelectGroup) and _contains_local_activity(cmd) and (
-                not prepare_local_activity_groups or isinstance(cmd, SelectGroup)
-            ):
-                raise LocalActivityExecutionAborted(
-                    "prepared local groups require an implemented atomic group consumer",
-                )
+            if prepare_local_activities and isinstance(cmd, SelectGroup) and _contains_local_activity(cmd):
+                raise LocalActivityExecutionAborted("ctx.select() doesn't support local activities")
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
-                if boundary is not None and _pending_scope_delivery(cmd, boundary):
+                if (boundary is not None and _unrecorded_member(cmd) is None
+                        and _pending_scope_delivery(cmd, boundary)):
                     return _state(pending)
                 decided = _decided_member(cmd)
                 if decided is not None:
-                    # It records nothing, so the next call takes this sequence.
+                    # Only the decided member's conditions are steps of the workflow.
                     authored_sequence = authored_sequence_before_call
-                    next_value = _decided_selection_result(
-                        cmd, decided, _start_after_selection, _parallel_leaf_kind,
-                    )
+                    waiting_alone = _decided_conditions(cmd, decided)
+                    advanced_cmd = waiting_alone.waits[0]
                     continue
-            already_held = isinstance(cmd, WaitCondition) and boundary is None
+            # These leave no step: a condition that is held, the cancellation of a member, an empty list.
+            already_held = boundary is None and isinstance(cmd, WaitCondition | CancelDurableOperation | list)
+            if isinstance(cmd, DurableOperationHandle) and boundary is not None:
+                # Awaiting a member that has ended leaves no step: the next call has the same
+                # sequence, and a cancellation recorded there can be that call's.
+                scoped_here = committed_scopes.deliveries.get(boundary.sequence)
+                already_held = any(
+                    delivery is not None and delivery.sequence == boundary.sequence
+                    and not _same_call(delivery, boundary)
+                    for delivery in (scoped_here.boundary if scoped_here else None, cancellation.delivery)
+                ) and (
+                    all(member in selection_resolutions
+                        for member in range(cmd.base_sequence, cmd.base_sequence + cmd.size))
+                    or _selection_cancellation_for_handle(cmd) is not None
+                    or _abandoned_activity_cancellation_for_handle(cmd) is not None
+                )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
                 and (isinstance(cmd, _OpenCancellationScope) or ctx._cancellation_scope_id != "root"
@@ -10772,10 +9402,6 @@ def _replay_state(
                     detail="root cancellation cannot replace a scoped operation",
                 )
             if isinstance(cmd, _OpenCancellationScope):
-                if not allow_cancellation_scope_authoring:
-                    raise LocalActivityExecutionAborted(
-                        "cancellation_scope_execution_not_supported: candidate authoring is disabled",
-                    )
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     next_value = resolved_results[result_cursor]
@@ -10838,7 +9464,7 @@ def _replay_state(
                     boundary.operation_sequence_span
                     if boundary.operation_sequence is not None else boundary.sequence_span
                 )
-                if cancellation.eligible(eligible_sequence, eligible_span) and not _passed_local_activity(cmd):
+                if cancellation.eligible(eligible_sequence, eligible_span):
                     _assert_cancellation_call_matches(cmd, boundary)
                     cancellation_intent = boundary
                     return _state(pending)
@@ -10873,53 +9499,37 @@ def _replay_state(
                         has_recorded_member_history = True
                 if marker is None:
                     if has_recorded_member_history:
-                        if read_open_conditions:
-                            held_conditions.extend(_held_conditions(annotated, group_base))
-                        group_id = next(iter(handles.values())).selection_group_id
-                        for sequence, leaf in enumerate(annotated, start=group_base):
-                            if not isinstance(leaf, WaitCondition) or not selection_steps.get(sequence):
+                        # Handlers can have made a condition true. The first
+                        # member in the list that this decides wins.
+                        _apply_messages(everything=True)
+                        for key, handle in handles.items():
+                            offset, before = handle.base_sequence - group_base, len(pending)
+                            for sequence, leaf in enumerate(
+                                annotated[offset:offset + handle.size], start=handle.base_sequence,
+                            ):
+                                if (isinstance(leaf, WaitCondition) and sequence not in selection_resolutions
+                                        and not reconstruction_only and _holds(leaf)):
+                                    pending.append(_ResolveConditionWait(earlier.open_sequence(
+                                        _selection_leaf_identity("condition", sequence), sequence,
+                                    )))
+                                    selection_resolutions[sequence] = True
+                            if len(pending) == before:
                                 continue
-                            wait_id = _selection_leaf_identity("condition", sequence)
-                            wait = ordered_condition_history.waits.get(wait_id or "")
-                            if wait is None or wait.settled is not None:
-                                continue
-                            try:
-                                competing = _condition_input_order.competing_selection(
-                                    events, group_id,
-                                )
-                                decision, receipt, competing_id = _ordered_condition_result(
-                                    wait_id, wait, leaf.predicate, competing,
-                                )
-                            except LocalActivityExecutionAborted:
-                                raise
-                            except Exception as exc:
-                                return _state([
-                                    _fail_workflow_from_exception(exc, prefix="wait_condition predicate raised"),
-                                ])
-                            if decision is not None:
-                                pending.append(
-                                    _ResolveConditionWait(wait_id, decision, receipt, competing_id),
-                                )
-                        # The Server ends a condition that a signal reached,
-                        # unless the task's answer opens it again
-                        # (sdk-python#710). The other members stay open, so
-                        # a timer keeps its time.
-                        for condition, opening in list(_undecided_conditions(annotated, group_base)):
-                            try:
-                                holds = bool(condition.predicate())
-                            except Exception as exc:
-                                return _state([
-                                    _fail_workflow_from_exception(exc, prefix="wait_condition predicate raised"),
-                                ])
-                            if not holds:
-                                pending.append(_reopened(condition, opening["payload"], _history_event_time(opening)))
-                        return _state(pending)
+                            decided_now, value, _ = _selection_member_value(
+                                handle.base_sequence, handle.size, shapes[key],
+                                leaves=annotated[offset:offset + handle.size],
+                            )
+                            if decided_now:
+                                break
+                        else:
+                            return _state(pending)
+                        ctx._clock.advance(task_time)
+                        next_value = SelectionResult(
+                            key=handle.key, index=handle.index, kind=handle.kind, identity=handle.identity,
+                            value=value, failure=None, winner=handle, handles=handles,
+                        )
+                        continue
                     _set_replaying(False)
-                    for leaf in annotated:
-                        if isinstance(leaf, WaitCondition) and leaf.timeout_seconds is not None:
-                            leaf._ordered_inputs = allow_ordered_condition_inputs and author_ordered_condition_inputs
-                            if allow_condition_deadlines:
-                                leaf._deadline_budget = leaf.timeout_seconds
                     pending.extend(annotated)
                     return _state(pending)
 
@@ -10980,27 +9590,11 @@ def _replay_state(
                         ["SelectionResolved"],
                         detail="the committed winner has no terminal member history",
                     )
-                _observe_replay_outcomes([marker_index])
-                _apply_receivers_of_reopened(group_base, len(annotated), marker_index)
-                for sequence, leaf in enumerate(annotated, start=group_base):
-                    if (isinstance(leaf, WaitCondition) and sequence != winner.base_sequence
-                            and (winner.selection_group_id, sequence) not in cancelled_selection_members):
-                        wait_id = _selection_leaf_identity("condition", sequence)
-                        if wait_id not in ordered_condition_history.waits:
-                            open_losers[wait_id] = leaf
-                for sequence in range(
-                    winner.base_sequence,
-                    winner.base_sequence + winner.size,
-                ):
-                    leaf = annotated[sequence - group_base]
-                    if isinstance(leaf, WaitCondition):
-                        wait_id = _selection_leaf_identity("condition", sequence)
-                        ordered_wait = ordered_condition_history.waits.get(wait_id or "")
-                        if ordered_wait is None:
-                            _apply_condition_wait_receivers(wait_id)
-                        else:
-                            _ordered_condition_result(wait_id, ordered_wait, leaf.predicate)
-                            _release_ordered_condition_receivers(wait_id)
+                ended_by = selection_resolution_indexes.get(resolution_sequence)
+                if ended_by is not None and "resolved_at" in (events[ended_by].get("payload") or {}):
+                    _observe_condition(ended_by)
+                else:
+                    _observe_replay_outcomes([marker_index])
                 next_value = SelectionResult(
                     key=winner.key,
                     index=winner.index,
@@ -11018,19 +9612,32 @@ def _replay_state(
                         "ordinary parallel list groups do not support WaitCondition; "
                         "use WorkflowContext.select() for durable condition selection"
                     )
-                prepared_group = prepare_local_activities and _contains_local_activity(cmd)
+                prepared_group = (
+                    prepare_local_activity_groups and _contains_local_activity(cmd)
+                    and not _runs_with_the_task(current_call_sequence)
+                    # A group that ran with its task was recorded without a group path.
+                    and not (current_call_sequence in resolved_sequences and "parallel_group_path"
+                             not in details_by_sequence.get(current_call_sequence, {}))
+                )
                 cmd, result_shape = _annotate_parallel_commands(
                     cmd, current_call_sequence if prepared_group else None, requested=requested_parallel_policy,
                 )
                 needed = len(cmd)
                 local_group = prepared_group or any(isinstance(leaf, RecordLocalActivity) for leaf in cmd)
                 explicit_policy = cmd[0]._parallel_group_path[0].get("parallel_group_policy") if cmd else None
+                if cmd and (explicit_policy == "settle") != (requested_parallel_policy == "settle"):
+                    # The workflow would receive something else. With the other policies, a failure ends the group.
+                    raise NonDeterministicReplayError(
+                        cmd[0]._parallel_group_path[0]["parallel_group_base_sequence"],
+                        f"parallel group using {requested_parallel_policy or 'propagate'}", [],
+                        detail=f"the recorded group uses {explicit_policy or 'propagate'}",
+                    )
                 if explicit_policy is not None and local_group:
                     raise LocalActivityExecutionAborted("parallel_group_policy requires qualified local admission")
                 if explicit_policy == "cancel_remaining" and any(
                     isinstance(leaf, ScheduleActivity | StartChildWorkflow)
                     and leaf.cancellation_policy == CancellationPolicy.WAIT_CANCELLATION_COMPLETED for leaf in cmd
-                ):
+                ) and not _group_is_open(cmd):
                     raise LocalActivityExecutionAborted("parallel_group_wait_cancellation_unqualified")
                 fails_fast, marked, record_decision = (
                     _absent_policy_failure_decision(cmd) if cmd and not local_group and explicit_policy is None
@@ -11074,7 +9681,6 @@ def _replay_state(
                             _skip_update_requests()
                             authored_sequence += 1
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, failed)
                             continue
                         except StopIteration as stop:
@@ -11096,16 +9702,58 @@ def _replay_state(
                 if prepared_group:
                     group = _prepared_group(cmd)
                     if group is not None:
+                        if payload_protection is not None:
+                            raise _unprotected_step("local activities", "run")
                         _set_replaying(False)
                         return _state(pending, prepared_local_activity_group=group)
                     if any(current_call_sequence + offset not in resolved_sequences for offset in range(needed)):
                         # Local results are durable. Remote members own their
                         # remaining work, with no repeat scheduling batch.
                         return _state(pending)
-                elif any(isinstance(command, RecordLocalActivity) for command in cmd) and (
-                    result_cursor + needed > len(resolved_results)
-                ):
-                    raise LocalActivityExecutionAborted("local groups require negotiated atomic prepared admission")
+                elif local_group and result_cursor + needed > len(resolved_results):
+                    ended = len(resolved_results) - result_cursor
+                    if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
+                        current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
+                    ):
+                        if prepare_local_activity_groups:
+                            # No worker can run it, so the run ends here instead of waiting for one.
+                            refused = NonRetryableError(
+                                "The cleanup after a cancelled scope can't run a list of local activities and other "
+                                "steps while the run itself is being cancelled. Put the local activities in a list "
+                                "of their own.",
+                            )
+                            # The Server ends the run as cancelled and doesn't keep this text.
+                            _LOG.error("workflow %s, run %s: %s", ctx.workflow_id, ctx.run_id, refused)
+                            raise refused
+                        raise LocalActivityExecutionAborted(
+                            "a group of local activities and other steps needs a worker with "
+                            "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']",
+                        )
+                    if payload_protection is not None:
+                        raise _unprotected_step("local activities", "run")
+                    for offset, command in enumerate(cmd[:ended]):
+                        _assert_next_step_matches(command, offset)
+                    _set_replaying(False)
+                    if local_activity_executor is None:
+                        pending.extend(cmd[ended:])
+                        return _state(pending)
+                    try:
+                        vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
+                    except LocalActivityCancelled:
+                        if not pending:
+                            raise
+                        return _state(pending)
+                    result_cursor += ended
+                    pending.extend(cmd[ended:])
+                    failed = next((value for value in vals if isinstance(value, ActivityFailed)), None)
+                    if failed is not None:
+                        try:
+                            advanced_cmd = _resume_business(gen.throw, failed)
+                            continue
+                        except StopIteration as stop:
+                            return _terminal_state(stop.value, include_pending=True)
+                    next_value = _parallel_result_shape(result_shape, vals)
+                    continue
                 if result_cursor + needed <= len(resolved_results):
                     for offset, child_command in enumerate(cmd):
                         _assert_next_step_matches(child_command, offset)
@@ -11132,7 +9780,6 @@ def _replay_state(
                         ]
                     if failed is not None:
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, failed)
                             continue
                         except StopIteration as stop:
@@ -11155,7 +9802,6 @@ def _replay_state(
                         cancelled_selection_indexes[(cmd.selection_group_id, cmd.base_sequence)],
                     ])
                     try:
-                        _refresh_replay_logging()
                         advanced_cmd = _resume_business(gen.throw,
                             DurableOperationCancelled(
                                 cmd.selection_group_id,
@@ -11174,10 +9820,7 @@ def _replay_state(
                     # left its abandoned activity without an outcome, at an
                     # earlier call; awaiting it raises that cancellation.
                     try:
-                        _refresh_replay_logging()
-                        advanced_cmd = _resume_business(gen.throw, CancellationScopeCancelled(
-                            "scope cancellation was requested", request_id=fenced.request_id, context=fenced,
-                        ))
+                        advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(fenced))
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=True)
@@ -11203,26 +9846,20 @@ def _replay_state(
                 _advance_selection_clock(cmd.base_sequence, cmd.size, failure)
                 if failure is not None:
                     try:
-                        _refresh_replay_logging()
                         advanced_cmd = _resume_business(gen.throw, failure)
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=True)
-                for offset, leaf in enumerate(selection_leaves):
-                    if isinstance(leaf, WaitCondition):
-                        _apply_condition_wait_receivers(
-                            _selection_leaf_identity(
-                                "condition",
-                                cmd.base_sequence + offset,
-                            )
-                        )
                 next_value = value
                 continue
             if isinstance(cmd, CancelDurableOperation):
                 _assert_authored_selection_handle(cmd.handle)
+                if cmd.handle.kind == "condition" and _lost_conditions(cmd.handle) is not None:
+                    # The end of the race ended this wait. The Server has nothing left to cancel.
+                    cancelled_lost_conditions.add((cmd.handle.selection_group_id, cmd.handle.base_sequence))
+                    next_value = None
+                    continue
                 if _selection_cancellation_for_handle(cmd.handle) is None:
-                    pending.append(cmd)
-                    open_losers.pop(cmd.handle.identity, None)
                     cancellation_shape: list[Any] | None = None
                     if isinstance(cmd.handle.operation, list):
                         _, cancellation_shape = _annotate_parallel_commands(
@@ -11234,56 +9871,31 @@ def _replay_state(
                         cmd.handle.size,
                         cancellation_shape,
                     )
-                    # Query replay may expose only state behind durable history.
-                    # A terminal member is already a committed no-op boundary.
-                    if (
-                        stop_at_uncommitted_cancellation
-                        and not operation_is_terminal
-                        and _next_unconsumed_recorded_step() is None
-                    ):
-                        return _state(pending)
+                    # A member that has ended needs no cancellation, and the Server records none.
+                    if not operation_is_terminal:
+                        pending.append(cmd)
+                        # Query replay may expose only state behind durable history.
+                        if stop_at_uncommitted_cancellation and _next_unconsumed_recorded_step() is None:
+                            return _state(pending)
+                else:
+                    recorded_at = cancelled_selection_indexes[cmd.handle.selection_group_id, cmd.handle.base_sequence]
+                    if recorded_at in member_cancellations_left:
+                        member_cancellations_left.remove(recorded_at)
                 next_value = None
                 continue
             if isinstance(cmd, ContinueAsNew):
                 return _terminal_state(cmd, include_pending=True)
             if isinstance(cmd, NexusServiceCall):
-                if not service_operations_supported and _service_call_unrecorded():
-                    # sdk-python#517: the Server would refuse the command on every
-                    # attempt. Nothing is authored, so the call keeps no sequence.
-                    authored_sequence = authored_sequence_before_call
-                    _set_replaying(False)
-                    try:
-                        _refresh_replay_logging()
-                        advanced_cmd = _resume_business(gen.throw, ServiceOperationsUnavailable(
-                            endpoint_name=cmd.endpoint_name, service_name=cmd.service_name,
-                            operation_name=cmd.operation_name,
-                        ))
-                        continue
-                    except StopIteration as stop:
-                        return _terminal_state(stop.value, include_pending=True)
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     recorded_value = resolved_results[result_cursor]
-                    if (
-                        isinstance(recorded_value, Mapping)
-                        and recorded_value.get("target_namespace") != cmd.target_namespace
-                    ):
-                        raise NonDeterministicReplayError(
-                            current_call_sequence, "NexusServiceCall", ["SideEffectRecorded"],
-                            detail="nexus_target_namespace_changed: recorded target differs from the workflow command",
-                        )
                     result_cursor += 1
                     try:
-                        next_value = (
-                            recorded_value.result(
-                                cmd, external_storage=external_storage,
-                                external_storage_cache=external_storage_cache,
-                            ) if isinstance(recorded_value, _ServiceCallDelivery)
-                            else cmd.recorded_result(recorded_value)
+                        next_value = recorded_value.result(
+                            cmd, external_storage=external_storage, external_storage_cache=external_storage_cache,
                         )
                     except NexusOperationFailed as exc:
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, exc)
                             continue
                         except StopIteration as stop:
@@ -11332,7 +9944,6 @@ def _replay_state(
                         produced = cmd._effect()
                     except Exception as exc:
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, exc)
                             continue
                         except StopIteration as stop:
@@ -11347,10 +9958,6 @@ def _replay_state(
                     next_value = HistoryBudget._from_record(cmd.result)
                 continue
             if isinstance(cmd, RequestScopeCancellation):
-                if not allow_cancellation_scope_authoring:
-                    raise LocalActivityExecutionAborted(
-                        "cancellation_scope_execution_not_supported: scope cancellation needs scope authoring",
-                    )
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
                     next_value = resolved_results[result_cursor]
@@ -11373,274 +9980,55 @@ def _replay_state(
                 next_value = None
                 continue
             if isinstance(cmd, WaitCondition):
-                # A condition that is already true is not persisted. Apply
-                # receivers at the yield boundary before deciding whether the
-                # next durable row belongs to this wait; otherwise a later
-                # activity or condition can be mistaken for the transient
-                # satisfied wait during cold replay.
-                if _already_true_and_unrecorded(cmd):
-                    terminal_condition_reopen_cmd = None
-                    next_value = True
-                    continue
-                next_opened = wait_opened[wait_yield_count] if wait_yield_count < len(wait_opened) else None
-                if next_opened is not None and allow_cancellation_scope_authoring:
-                    scope_wait_step = recorded_wait_steps[wait_yield_count]
-                    if scope_wait_step.workflow_sequence != current_call_sequence:
+                if _left_nothing(cmd):
+                    ended = True
+                elif wait_yield_count < len(recorded_wait_steps):
+                    wait_step, opened = recorded_wait_steps[wait_yield_count], wait_opened[wait_yield_count]
+                    if wait_step.workflow_sequence != current_call_sequence:
                         raise NonDeterministicReplayError(
-                            current_call_sequence, "condition wait", scope_wait_step.event_types,
+                            current_call_sequence, "condition wait", wait_step.event_types,
                             detail="recorded condition belongs to a different authored call",
                         )
-                    _assert_step_matches(cmd, scope_wait_step)
-                next_opened_mismatch = _condition_wait_mismatch(next_opened, cmd) if next_opened is not None else None
-                if next_opened is None or next_opened_mismatch is not None:
-                    try:
-                        already_satisfied = bool(cmd.predicate())
-                    except Exception as exc:
-                        return _state(
-                            [
-                                _fail_workflow_from_exception(
-                                    exc,
-                                    prefix="wait_condition predicate raised",
-                                )
-                            ]
-                        )
-                    if already_satisfied:
-                        terminal_condition_reopen_cmd = None
-                        next_value = True
-                        continue
-                    if next_opened_mismatch is not None:
-                        raise next_opened_mismatch
+                    _assert_step_matches(cmd, wait_step)
+                    mismatch = _condition_wait_mismatch(opened, cmd)
+                    if mismatch is not None:
+                        raise mismatch
+                    wait_id = opened["condition_wait_id"]
+                    resolution = wait_resolutions.get(wait_id)
+                    if resolution is None:
+                        _apply_messages(everything=True)
+                        if reconstruction_only or not _holds(cmd):
+                            _set_replaying(False)
+                            return _state(pending)
+                        pending.append(_ResolveConditionWait(
+                            earlier.open_sequence(wait_id, wait_step.workflow_sequence),
+                        ))
+                        ctx._clock.advance(task_time)
+                    elif resolution == "satisfied":
+                        _observe_condition(condition_wait_terminal_indexes[wait_id])
+                    else:
+                        _observe_replay_outcomes([condition_wait_terminal_indexes[wait_id]])
+                    ended = resolution != "timed_out"
+                    wait_yield_count += 1
+                else:
                     step = _next_unconsumed_recorded_step()
                     if step is not None:
                         _assert_step_matches(cmd, step)
                     _set_replaying(False)
-                    cmd._ordered_inputs = (
-                        allow_ordered_condition_inputs
-                        and author_ordered_condition_inputs
-                        and cmd.timeout_seconds is not None
-                    )
-                    # The first physical opening records the occurrence's
-                    # resolution clock decision; its reopens keep it.
-                    cmd._resolution_clock = (
-                        condition_resolution_offer.authoring and _condition_resolution_clock.authorable(cmd)
-                    )
                     pending.append(cmd)
-                    return _state(pending)
-                # Terminal cleanup may only skip a later open after this
-                # yielded wait has already replayed at least one false reopen.
-                consumed_reopen_for_current_wait = False
-                first_open_index = wait_yield_count
-                while True:
-                    resolution: str | None = None
-                    opened: dict[str, Any] | None = None
-                    if wait_yield_count < len(wait_opened):
-                        previous_sequence = current_call_sequence
-                        if allow_cancellation_scope_authoring:
-                            scope_wait_step = recorded_wait_steps[wait_yield_count]
-                            _assert_step_matches(cmd, scope_wait_step)
-                            current_call_sequence = max(current_call_sequence, scope_wait_step.workflow_sequence)
-                            authored_sequence = max(authored_sequence, current_call_sequence + 1)
-                            if current_call_sequence > previous_sequence:
-                                # The wait opened again here. The first opening
-                                # is closed and can't take the scope's
-                                # cancellation (sdk-python#627).
-                                reopened = CancellationDelivery(
-                                    "candidate-scope-boundary", current_call_sequence, "condition",
-                                )
-                                scoped_delivery = committed_scopes.deliveries.get(current_call_sequence)
-                                if (scoped_delivery is not None
-                                        and current_call_sequence not in consumed_scope_deliveries):
-                                    _assert_scope_delivery_matches(reopened, scoped_delivery)
-                                    terminal = _consume_scope_delivery(cmd, scoped_delivery)
-                                    if terminal is not None:
-                                        return terminal
-                                    break
-                                if _pending_scope_delivery(cmd, reopened):
-                                    return _state(pending)
-                        if cancellation.request is not None and wait_yield_count < len(recorded_wait_steps):
-                            physical_sequence = recorded_wait_steps[wait_yield_count].workflow_sequence
-                            if physical_sequence > previous_sequence:
-                                current_call_sequence = physical_sequence
-                                authored_sequence = max(authored_sequence, physical_sequence + 1)
-                                physical_boundary = CancellationDelivery(
-                                    cancellation.request.request_id, physical_sequence, "condition",
-                                )
-                                if (
-                                    cancellation.delivery is not None and not cancellation_consumed
-                                    and cancellation.delivery.sequence == physical_sequence
-                                ):
-                                    if cancellation.delivery != physical_boundary or ctx._cancellation_shield_depth > 0:
-                                        raise NonDeterministicReplayError(
-                                            physical_sequence, "matching unshielded reopened condition",
-                                            ["CooperativeCancellationDelivered"],
-                                        )
-                                    terminal = _consume_cancellation(cmd, physical_boundary)
-                                    if terminal is not None:
-                                        return terminal
-                                    break
-                                if (
-                                    cancellation.delivery is None and not cancellation_consumed
-                                    and ctx._cancellation_shield_depth == 0
-                                    and ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
-                                    and cancellation.eligible(physical_sequence)
-                                ):
-                                    _assert_cancellation_call_matches(cmd, physical_boundary)
-                                    cancellation_intent = physical_boundary
-                                    return _state(pending)
-                        if wait_yield_count < len(recorded_wait_steps):
-                            _assert_step_matches(cmd, recorded_wait_steps[wait_yield_count])
-                        opened = wait_opened[wait_yield_count]
-                        mismatch = _condition_wait_mismatch(opened, cmd)
-                        if mismatch is not None:
-                            raise mismatch
-                        opened_id = opened.get("condition_wait_id")
-                        if isinstance(opened_id, str):
-                            ordered_wait = ordered_condition_history.waits.get(opened_id)
-                            if ordered_wait is not None:
-                                try:
-                                    resolution_value, receipt, _ = _ordered_condition_result(
-                                        opened_id, ordered_wait, cmd.predicate,
-                                    )
-                                except LocalActivityExecutionAborted:
-                                    raise
-                                except Exception as exc:
-                                    return _state([
-                                        _fail_workflow_from_exception(exc, prefix="wait_condition predicate raised"),
-                                    ])
-                                if (ordered_wait.settled is None and tracked_turns is not None
-                                        and wait_yield_count + 1 == len(wait_opened)):
-                                    tracked_turns.enter_condition_evaluation_turn(opened_id)
-                                if resolution_value is None:
-                                    return _state(pending)
-                                if ordered_wait.settled is None:
-                                    pending.append(_ResolveConditionWait(opened_id, resolution_value, receipt))
-                                else:
-                                    _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
-                                _release_ordered_condition_receivers(opened_id)
-                                terminal_condition_reopen_cmd = None
-                                # The worker writes an ordered resolution at
-                                # completion. Only a marked wait's positive
-                                # resolution carries the instant its task
-                                # offered; otherwise the value is kept.
-                                if resolution_value is True:
-                                    ctx._clock.advance(
-                                        _condition_resolution_clock.recorded(events, opened_id)
-                                        if ordered_wait.settled is not None
-                                        else condition_resolution_offer.candidate(opened_id)
-                                        if _condition_resolution_clock.marked(opened) else None,
-                                    )
-                                next_value = resolution_value
-                                wait_yield_count += 1
-                                break
-                            resolution = wait_resolutions.get(opened_id)
-                            _apply_condition_wait_receivers(opened_id)
-                            if resolution is not None:
-                                _observe_replay_outcomes([condition_wait_terminal_indexes.get(opened_id)])
-                            elif tracked_turns is not None and wait_yield_count + 1 == len(wait_opened):
-                                tracked_turns.enter_condition_evaluation_turn(opened_id)
-                    next_wait_index = wait_yield_count + 1
-                    has_reopened_same_wait = (
-                        opened is not None
-                        and next_wait_index < len(wait_opened)
-                        and _same_logical_condition_wait(
-                            wait_opened[next_wait_index], cmd, chain_first=wait_opened[first_open_index],
-                            chain_current=opened, next_index=next_wait_index,
-                        )
-                    )
-                    if resolution == "timed_out":
-                        if has_reopened_same_wait and _opened_before_terminal(next_wait_index, opened):
-                            # The same wait was opened again while this one was
-                            # still open (a duplicate open, server#1015), so this
-                            # physical wait's later timeout does not end the
-                            # logical wait (#253, sdk-php#283). It is consumed
-                            # as a reopen, so the reopen bound applies (#248).
-                            _assert_reopen_within_first_timeout(first_open_index, next_wait_index)
-                            consumed_reopen_for_current_wait = True
-                            wait_yield_count = next_wait_index
-                            continue
-                        terminal_condition_reopen_cmd = None
-                        next_value = False
-                        wait_yield_count += 1
-                        break
-                    try:
-                        satisfied = bool(cmd.predicate())
-                    except Exception as exc:
-                        return _state([_fail_workflow_from_exception(
-                            exc,
-                            prefix="wait_condition predicate raised",
-                        )])
-                    if resolution == "satisfied":
-                        if has_reopened_same_wait and (
-                            not satisfied or _opened_before_terminal(next_wait_index, opened)
-                        ):
-                            # An already-open duplicate belongs to this wait
-                            # even when the older open satisfied it (#256).
-                            # An open after satisfaction can be a separate
-                            # authored call, with its own timeout (#248).
-                            _assert_reopen_within_first_timeout(first_open_index, next_wait_index)
-                            consumed_reopen_for_current_wait = True
-                            wait_yield_count = next_wait_index
-                            continue
-
-                        terminal_condition_reopen_cmd = (
-                            cmd
-                            if has_reopened_same_wait and consumed_reopen_for_current_wait
-                            else None
-                        )
-                        terminal_condition_chain_first = wait_opened[first_open_index]
-                        terminal_condition_chain_current = opened
-                        ctx._clock.advance(_condition_resolution_clock.recorded(events, opened_id))
-                        next_value = True
-                        wait_yield_count += 1
-                        break
-                    if satisfied:
-                        terminal_condition_reopen_cmd = (
-                            cmd
-                            if has_reopened_same_wait and consumed_reopen_for_current_wait
-                            else None
-                        )
-                        terminal_condition_chain_first = wait_opened[first_open_index]
-                        terminal_condition_chain_current = opened
-                        # The first task that runs past a satisfied marked
-                        # wait confirms it, whatever resumed it, and reads
-                        # the instant its lease bound to exactly this wait.
-                        # It never confirms late: code a previous task ran
-                        # after this wait kept the value it read then.
-                        live_opening = wait_opened_event_indexes[wait_yield_count] if opened is not None else None
-                        live_id = opened.get("condition_wait_id") if opened is not None else None
-                        if (
-                            live_opening is not None and opened is not None and isinstance(live_id, str)
-                            and not has_reopened_same_wait and _condition_resolution_clock.marked(opened)
-                            and condition_resolution_offer.confirms(live_id)
-                            # Work this claim committed after confirming in an
-                            # earlier pass (a prepared local activity) is this
-                            # task's own continuation, not an earlier task's.
-                            and (condition_resolution_offer.confirmed_on_claim == live_id
-                                 or not _condition_continuation_committed(opened))
-                        ):
-                            condition_resolution_confirmation = live_id
-                            ctx._clock.advance(condition_resolution_offer.candidate(live_id))
-                        next_value = True
-                        wait_yield_count += 1
-                        break
-
-                    # A single logical wait can be re-opened in history after
-                    # non-satisfying signals. Consume repeated physical opens
-                    # with the same key/fingerprint before declaring the
-                    # logical wait still pending.
-                    if has_reopened_same_wait:
-                        _assert_reopen_within_first_timeout(first_open_index, next_wait_index)
-                        consumed_reopen_for_current_wait = True
-                        wait_yield_count = next_wait_index
+                    if reconstruction_only or not _holds(cmd):
+                        return _state(pending)
+                    pending.append(_ResolveConditionWait(current_call_sequence))
+                    ctx._clock.advance(task_time)
+                    ended = True
+                next_value = ended
+                if waiting_alone is not None:
+                    waiting_alone.values.append(ended)
+                    if len(waiting_alone.values) < len(waiting_alone.waits):
+                        advanced_cmd = waiting_alone.waits[len(waiting_alone.values)]
                         continue
-
-                    _set_replaying(False)
-                    pending.append(
-                        _reopened_with_remaining_timeout(cmd, first_open_index)
-                        if opened is not None else cmd
-                    )
-                    wait_yield_count = next_wait_index
-                    return _state(pending)
+                    next_value = waiting_alone.finish(waiting_alone.values)
+                    waiting_alone = None
                 continue
             if isinstance(cmd, ScheduleActivity | RecordLocalActivity | StartTimer | StartChildWorkflow):
                 if result_cursor < len(resolved_results):
@@ -11649,7 +10037,7 @@ def _replay_state(
                     step = recorded_steps[result_cursor]
                     if not isinstance(cmd, RecordLocalActivity) or prepare_local_activities:
                         _observe_replay_outcomes(
-                            [step.history_index], tracked_input_required=isinstance(cmd, ScheduleActivity | StartTimer),
+                            [step.history_index]
                         )
                     result_cursor += 1
                     if not isinstance(val, ActivityFailed | ChildWorkflowFailed):
@@ -11657,7 +10045,6 @@ def _replay_state(
                         val = _bind_result(cmd, val, step.workflow_sequence)
                     if isinstance(val, ActivityFailed | ChildWorkflowFailed):
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, val)
                             continue
                         except StopIteration as stop:
@@ -11671,16 +10058,22 @@ def _replay_state(
                     # still pending. Reissuing it allocates a new durable sequence
                     # and can move a timer's deadline or duplicate external work.
                     return _state(pending)
-                if isinstance(cmd, RecordLocalActivity) and prepare_local_activities:
+                if isinstance(cmd, RecordLocalActivity) and payload_protection is not None:
+                    # It has begun, and its next attempt would send its result as plain text.
+                    raise _unprotected_step("local activities", "run")
+                if isinstance(cmd, RecordLocalActivity) and not _runs_with_the_task(current_call_sequence):
                     return _state(pending, _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:
-                    local_result = local_activity_executor(cmd)
-                    if cmd.outcome is None or cmd.arguments_envelope is None:
-                        raise ValueError("local activity executor did not produce a durable outcome")
+                    try:
+                        local_result, = _run_local_activities([cmd])
+                    except LocalActivityCancelled:
+                        if not pending:
+                            raise
+                        # What ended before is recorded first, and the next task delivers the cancellation.
+                        return _state(pending)
                     pending.append(cmd)
                     if isinstance(local_result, ActivityFailed):
                         try:
-                            _refresh_replay_logging()
                             advanced_cmd = _resume_business(gen.throw, local_result)
                             continue
                         except StopIteration as stop:
@@ -11689,17 +10082,23 @@ def _replay_state(
                     continue
                 pending.append(cmd)
                 return _state(pending)
-            raise TypeError(f"workflow yielded unsupported command: {cmd!r}")
+            raise TypeError(f"workflow yielded unsupported command: {_step_name(cmd)}")
     except StopIteration as stop:
         try:
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
             if exc is refused_step or isinstance(exc, (
-                NonDeterministicReplayError, InvalidWorkflowDefinition, ContinueAsNewTargetUnsupported,
+                NonDeterministicReplayError, InvalidWorkflowDefinition,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
             return _state(pending + [_fail_workflow_from_exception(exc)])
+    except _GoOnInTheNextTask:
+        return _state([])
+    except _ConditionRaised as raised:
+        return _state([_fail_workflow_from_exception(
+            cast(Exception, raised.__cause__), prefix="wait_condition predicate raised",
+        )])
     except _WORKFLOW_TASK_FAULTS:
         # A recorded value that cannot bind, a recorded update or signal
         # application without its handler, or a signal handler that raised
@@ -11711,10 +10110,12 @@ def _replay_state(
         raise
     except InvalidWorkflowDefinition:
         raise
-    except (LocalActivityExecutionAborted, ContinueAsNewTargetUnsupported):
+    except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
-        return _state(pending + [ctx._workflow_failure(exc)])
+        request = cancellation.request
+        cancelled = request is not None and (request.context is None or not request.context.is_timeout)
+        return _state(pending + [ctx._workflow_failure(exc, cancelled=cancelled)])
     except Exception as exc:
         if exc is refused_step:
             raise

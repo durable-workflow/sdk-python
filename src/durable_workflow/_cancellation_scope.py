@@ -56,7 +56,6 @@ class CancellationScopeHistory:
         scopes: dict[str, int] = {}
         event_ids: set[str] = set()
         last_history_sequence = last_opening = 0
-        namespace: str | None = None
         has_scopes = any(event.get("event_type", event.get("type")) == "CancellationScopeOpened" for event in history)
         if has_scopes:
             kinds = [event.get("event_type", event.get("type")) for event in history[:2]]
@@ -67,20 +66,14 @@ class CancellationScopeHistory:
             payload = event.get("payload")
             if has_scopes:
                 event_id, event_sequence = event.get("id"), event.get("sequence")
-                incoming_namespace = event.get("namespace")
                 if (
                     not scope_identity(event_id) or event_id in event_ids
                     or type(event_sequence) is not int or event_sequence <= last_history_sequence
-                    or not scope_identity(incoming_namespace)
-                    or (namespace is not None and namespace != incoming_namespace)
                     or not isinstance(payload, dict) or not isinstance(kind, str) or not kind
                 ):
-                    raise ValueError(
-                        "invalid_cancellation_scope_history: changed canonical identity, order or namespace",
-                    )
+                    raise ValueError("invalid_cancellation_scope_history: changed canonical identity or order")
                 event_ids.add(event_id)
                 last_history_sequence = event_sequence
-                namespace = incoming_namespace
             if not isinstance(payload, dict):
                 payload = {}
             sequence = payload.get("sequence")
@@ -226,130 +219,6 @@ REQUEST_COMMAND = "request_scope_cancellation"
 _ROUTES = frozenset({"open", "checkpoint", "prepare", "deliver"})
 
 
-@dataclass(frozen=True)
-class CancellationScopeCapability:
-    """The Server's advertised ``cancellation_scopes`` version 1 contract."""
-
-    member_kinds: frozenset[str]
-    activity_cancellation_policies: frozenset[str]
-    child_cancellation_policies: frozenset[str]
-    #: The boundary kinds scope delivery accepts. A Server that lists none
-    #: accepts every kind but ``selection_handle`` (Native 3.63.0).
-    delivery_call_kinds: frozenset[str] = frozenset()
-
-    def __post_init__(self) -> None:
-        if not self.delivery_call_kinds:
-            object.__setattr__(self, "delivery_call_kinds", DEFAULT_DELIVERY_CALL_KINDS)
-
-
-#: The boundary kinds a Server without ``delivery_call_kinds`` delivers at.
-DEFAULT_DELIVERY_CALL_KINDS = frozenset({
-    "activity", "local_activity", "timer", "condition", "signal", "child", "parallel",
-})
-
-#: What version 1 lists. Unit tests that enable scopes without discovery use it.
-CAPABILITY_V1 = CancellationScopeCapability(
-    frozenset({"activity", "timer", "child_workflow"}),
-    frozenset({"try_cancel", "wait_cancellation_completed"}),
-    frozenset({"try_cancel", "wait_cancellation_completed", "abandon"}),
-)
-
-#: What Native 3.63.0 and later list: waits join a scope, and a selection
-#: handle is a delivery boundary (Server #1808).
-CAPABILITY_V1_WAITS = CancellationScopeCapability(
-    CAPABILITY_V1.member_kinds | {"local_activity", "signal_wait", "condition_wait"},
-    CAPABILITY_V1.activity_cancellation_policies,
-    CAPABILITY_V1.child_cancellation_policies,
-    DEFAULT_DELIVERY_CALL_KINDS | {"selection_handle"},
-)
-
-#: What Native 3.67.0 and later list: a scoped activity may also use
-#: ``abandon`` (Server #1808).
-CAPABILITY_V1_ABANDON = CancellationScopeCapability(
-    CAPABILITY_V1_WAITS.member_kinds,
-    CAPABILITY_V1_WAITS.activity_cancellation_policies | {"abandon"},
-    CAPABILITY_V1_WAITS.child_cancellation_policies,
-    CAPABILITY_V1_WAITS.delivery_call_kinds,
-)
-
-
-def _strings(value: Any) -> frozenset[str] | None:
-    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
-        return None
-    return frozenset(value)
-
-
-def read_capability(server_capabilities: Any) -> CancellationScopeCapability | None:
-    """Read ``server_capabilities.cancellation_scopes``; ``None`` unless it is a usable version 1."""
-    if not isinstance(server_capabilities, Mapping):
-        return None
-    block = server_capabilities.get(CAPABILITY)
-    if not isinstance(block, Mapping) or block.get("supported") is not True:
-        return None
-    version = block.get("version")
-    if type(version) is not int or version != 1:
-        return None
-    commands = server_capabilities.get("supported_workflow_task_commands")
-    if isinstance(commands, list) and REQUEST_COMMAND not in commands:
-        return None
-    routes = _strings(block.get("routes"))
-    kinds = _strings(block.get("member_kinds"))
-    activity_policies = _strings(block.get("activity_cancellation_policies"))
-    child_policies = _strings(block.get("child_cancellation_policies"))
-    delivery_kinds = (
-        _strings(block.get("delivery_call_kinds")) if "delivery_call_kinds" in block
-        else DEFAULT_DELIVERY_CALL_KINDS
-    )
-    if (
-        block.get("minimum_protocol_version") != "1.20"
-        or block.get("worker_capability") != "cooperative_cancellation"
-        or block.get("request_command") != REQUEST_COMMAND
-        or routes is None or not routes >= _ROUTES
-        or kinds is None or activity_policies is None or child_policies is None
-        or delivery_kinds is None or not delivery_kinds
-    ):
-        return None
-    return CancellationScopeCapability(kinds, activity_policies, child_policies, delivery_kinds)
-
-
-def offline_capability(history: Sequence[Mapping[str, Any]]) -> CancellationScopeCapability:
-    """The capability offline replay checks new scoped calls against.
-
-    A history that records a scoped condition or signal wait, or a scope
-    delivery at a wait or a selection handle, came from a Server that lists
-    waits as members (Native 3.63.0 and later). One that records a scoped
-    activity under ``abandon`` came from a Server that also lists that policy
-    (Native 3.67.0 and later). Any other history replays under version 1's
-    first lists.
-    """
-    capability = CAPABILITY_V1
-    for event in history:
-        kind = event.get("event_type", event.get("type"))
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        if kind == "ActivityScheduled" and scoped_abandon_activity(payload):
-            return CAPABILITY_V1_ABANDON
-        if kind in {"SignalWaitOpened", "ConditionWaitOpened"} and payload.get(
-            "cancellation_scope_id", "root",
-        ) != "root":
-            capability = CAPABILITY_V1_WAITS
-        if kind in {"CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"} and payload.get(
-            "call_kind",
-        ) in {"signal", "condition", "selection_handle"}:
-            capability = CAPABILITY_V1_WAITS
-    return capability
-
-
-def scoped_abandon_activity(payload: Mapping[str, Any]) -> bool:
-    """Whether an ``ActivityScheduled`` payload records a scoped activity under ``abandon``."""
-    activity = payload.get("activity")
-    if not isinstance(activity, Mapping):
-        return False
-    scope_id = payload.get("cancellation_scope_id", activity.get("cancellation_scope_id", "root"))
-    return scope_id != "root" and activity.get("cancellation_policy") == "abandon"
-
-
 _MEMBER_CLOSES = {
     "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "ActivityCancelled",
     "TimerFired", "TimerCancelled",
@@ -392,30 +261,23 @@ def opened_scopes(history: Sequence[dict[str, Any]], run_id: str) -> frozenset[s
 def update_scope_requests(history: Sequence[dict[str, Any]]) -> dict[int, tuple[str, str]]:
     """Scope requests that update handlers made, as ``{sequence: (update_id, scope_id)}``.
 
-    Native records an update handler's ``request_scope_cancellation`` in the
-    completion that carries the update's outcome (sdk-python#548), so its
-    ``ScopeCancellationRequested`` shares a ``workflow_task_id`` with that
-    update's ``UpdateApplied`` or ``UpdateCompleted``. Workflow code never
-    authors these requests: replay leaves them out of its recorded steps, and
-    its authored sequence skips them.
+    A worker sends a handler's requests directly before that update's answer
+    (sdk-python#548), and all answers before what the workflow does next in
+    the same task. So a request belongs to the next ``UpdateCompleted`` of its
+    task. Without one it is the workflow's own. Replay leaves a handler's
+    requests out of its recorded steps, and its authored sequence skips them.
     """
-    updates: dict[str, str] = {}
-    for event in history:
-        kind = event.get("event_type", event.get("type"))
-        task_id = event.get("workflow_task_id")
-        payload = event.get("payload")
-        update_id = payload.get("update_id") if isinstance(payload, dict) else None
-        if (kind in {"UpdateApplied", "UpdateCompleted"} and isinstance(task_id, str) and task_id
-                and isinstance(update_id, str) and update_id):
-            updates.setdefault(task_id, update_id)
     requests: dict[int, tuple[str, str]] = {}
-    for event in history:
-        task_id = event.get("workflow_task_id")
+    answered_next: dict[str, str] = {}
+    for event in reversed(history):
+        kind, task_id = event.get("event_type", event.get("type")), event.get("workflow_task_id")
         payload = event.get("payload")
-        if (event.get("event_type", event.get("type")) != "ScopeCancellationRequested"
-                or not isinstance(task_id, str) or task_id not in updates or not isinstance(payload, dict)):
+        if not isinstance(task_id, str) or not task_id or not isinstance(payload, dict):
             continue
-        sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
-        if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
-            requests[sequence] = (updates[task_id], scope_id)
-    return requests
+        if kind == "UpdateCompleted" and isinstance(payload.get("update_id"), str):
+            answered_next[task_id] = payload["update_id"]
+        elif kind == "ScopeCancellationRequested" and task_id in answered_next:
+            sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
+            if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
+                requests[sequence] = (answered_next[task_id], scope_id)
+    return dict(sorted(requests.items()))

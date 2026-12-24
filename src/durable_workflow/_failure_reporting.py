@@ -276,11 +276,6 @@ def bounded_failure_causes(
     return causes or None
 
 
-def activity_failure_identity(error: BaseException) -> tuple[str, bool]:
-    classification = classify_activity_failure(error)
-    return classification.failure_type, classification.non_retryable
-
-
 def encoded_json(value: Any) -> bytes:
     """Use HTTPX's actual JSON settings, including escaping and NaN refusal."""
     return httpx.Request("POST", "https://failure.invalid", json=value).content

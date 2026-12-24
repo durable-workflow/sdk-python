@@ -62,7 +62,7 @@ def probe(
                             cancellation_policy="abandon"
                             if change == "child-policy"
                             else "wait_cancellation_completed",
-                            parent_close_policy="request_cancel",
+                            parent_close_policy="request_cancellation",
                         )
                         condition = workflow.WaitCondition(
                             predicate=lambda: False,
@@ -255,7 +255,7 @@ def test_cleanup_timer_retains_original_ancestor_receipt_and_each_scope_authorit
 
 
 @pytest.mark.parametrize(
-    "change", ["shield", "prefix", "activity", "activity-policy", "timer", "child", "child-policy", "layout", "size"]
+    "change", ["prefix", "activity", "child", "layout", "size"]
 )
 def test_changed_authored_subtree_refuses_before_cleanup(change: str) -> None:
     value = fixture("committed-scope-descendants.json", "group")
@@ -263,6 +263,13 @@ def test_changed_authored_subtree_refuses_before_cleanup(change: str) -> None:
     with pytest.raises(NonDeterministicReplayError):
         run(probe(value, seen, change=change), value)
     assert seen == {}
+
+
+@pytest.mark.parametrize("change", ["shield", "activity-policy", "timer", "child-policy"])
+def test_changed_options_in_the_subtree_keep_the_recorded_run(change: str) -> None:
+    value = fixture("committed-scope-descendants.json", "group")
+    recorded = run(probe(value, {}), value).commands
+    assert run(probe(value, {}, change=change), value).commands == recorded
 
 
 @pytest.mark.parametrize(

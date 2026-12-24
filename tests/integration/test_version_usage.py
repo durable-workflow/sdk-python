@@ -52,9 +52,6 @@ async def test_version_usage_counts_and_pages_open_runs(server_url: str, server_
     suffix = uuid.uuid4().hex[:10]
     queues = {"legacy": f"vu-legacy-{suffix}", "current": f"vu-current-{suffix}", "unknown": f"vu-idle-{suffix}"}
     async with Client(server_url, token=server_token, namespace="default") as client:
-        info = await client.get_cluster_info()
-        if (info.get("capabilities") or {}).get("workflow_version_usage") is not True:
-            pytest.skip("Server does not advertise workflow_version_usage")
         workflow_type = TYPE
         # Close runs an interrupted earlier attempt left open, so the cohort is this test's.
         leftover = await client.workflow_version_usage(workflow_type, CHANGE, 2, limit=200)

@@ -16,9 +16,9 @@ from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadP
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     _prepare_query_state,
-    apply_update,
     commands_to_server_commands,
 )
+from tests.applied_messages import answer_update, applied
 
 pytest.importorskip("nacl.bindings")
 
@@ -115,9 +115,9 @@ def test_update_and_query_rebuild_replay_protected_receiver_arguments():
             "update_id": "accepted", "update_name": "update", "arguments": recorded(["café"], "update_input"),
         }},
     ]
-    result = apply_update(ProtectedReceivers, events, [True], "accepted", payload_protection=READING)
+    result = answer_update(ProtectedReceivers, events, [True], "accepted", payload_protection=READING)
     assert result == workflow.CompleteUpdate("accepted", [True, None, "café"])
-    invoke = _prepare_query_state(ProtectedReceivers, events, [True], "query", payload_protection=READING)
+    invoke = _prepare_query_state(ProtectedReceivers, applied(events), [True], "query", payload_protection=READING)
     assert invoke() == [True, None]
 
 

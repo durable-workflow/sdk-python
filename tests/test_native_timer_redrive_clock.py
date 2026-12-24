@@ -12,7 +12,7 @@ from durable_workflow import serializer
 from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, replay
 from tests.integration.redrive_timer_clock_workflow import RedriveTimerClockWorkflow
 
-FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/business-clock-core-redrive-acceptance-timer.json"
+FIXTURE = Path(__file__).parent / "fixtures/redriven_timer_run.json"
 ORIGINAL_CLOCK = "2026-11-03T00:00:06.000000+00:00"
 
 

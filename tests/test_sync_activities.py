@@ -11,6 +11,8 @@ import pytest
 from durable_workflow import activity, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.worker import Worker
+from tests.fake_server import accepts_registration, deregistration
+from tests.test_worker import compatible_cluster_info
 
 
 def activity_task(number: int = 1) -> dict[str, Any]:
@@ -177,7 +179,10 @@ async def test_shutdown_retains_registration_if_activity_thread_has_not_stopped(
 
     client = AsyncMock(spec=Client)
     worker = Worker(client, task_queue="sync-queue", activities=[blocking], shutdown_timeout=0.01)
-    worker._registered = True
+    accepts_registration(client)
+    client.get_cluster_info.return_value = compatible_cluster_info()
+    client.deregister_worker_registration.return_value = deregistration(worker.worker_id)
+    await worker._register()
     running = worker._track(worker._run_activity_task(activity_task()))
     try:
         await wait_for_thread(started)
@@ -194,4 +199,4 @@ async def test_shutdown_retains_registration_if_activity_thread_has_not_stopped(
             await running
         await asyncio.sleep(0)
         await worker._shutdown()
-    client.deregister_worker_registration.assert_awaited_once_with(worker.worker_id)
+    client.deregister_worker_registration.assert_awaited_once()

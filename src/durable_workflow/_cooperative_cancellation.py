@@ -136,6 +136,40 @@ class CancellationDelivery:
 
 
 @dataclass(frozen=True)
+class PassedSteps:
+    """What ended inside a workflow task: conditions, the races they won, and local activities.
+
+    The workflow goes on in the same task. A cancellation that is requested
+    while it does so stands before the end of the step in history, and still
+    belongs to a later call.
+    """
+
+    sequences: frozenset[int]
+    failed: frozenset[int]
+    races: frozenset[tuple[int, int]]
+
+    @classmethod
+    def read(cls, events: Sequence[Mapping[str, Any]]) -> PassedSteps:
+        sequences: set[int] = set()
+        failed: set[int] = set()
+        races: set[tuple[int, int]] = set()
+        for event in events:
+            kind = event.get("event_type") or event.get("type")
+            payload = event.get("payload") or {}
+            if type(payload.get("sequence")) is int and (
+                kind == "ConditionWaitSatisfied"
+                or payload.get("execution_mode") == "local"
+                and kind in ("ActivityCompleted", "ActivityFailed", "ActivityTimedOut")
+            ):
+                sequences.add(payload["sequence"])
+                if kind in ("ActivityFailed", "ActivityTimedOut"):
+                    failed.add(payload["sequence"])
+            elif kind == "SelectionResolved" and payload.get("resolution_event_type") == "ConditionWaitSatisfied":
+                races.add((payload["selection_group_base_sequence"], payload["selection_group_size"]))
+        return cls(frozenset(sequences), frozenset(failed), frozenset(races))
+
+
+@dataclass(frozen=True)
 class CancellationHistory:
     request: CancellationRequest | None
     delivery: CancellationDelivery | None
@@ -144,43 +178,17 @@ class CancellationHistory:
     resolved_before_request: frozenset[int]
     failed_before_request: frozenset[int]
     selected_before_request: frozenset[tuple[int, int]]
+    passed: PassedSteps
 
     def eligible(self, sequence: int, span: int = 1) -> bool:
         if self.request is None or self.delivery is not None:
             return False
         sequences = set(range(sequence, sequence + span))
         return (
-            not sequences <= self.resolved_before_request
-            and not sequences & self.failed_before_request
-            and (sequence, span) not in self.selected_before_request
+            not sequences <= self.resolved_before_request | self.passed.sequences
+            and not sequences & (self.failed_before_request | self.passed.failed)
+            and (sequence, span) not in self.selected_before_request | self.passed.races
         )
-
-
-def after_local_activity(
-    events: Sequence[Mapping[str, Any]], delivery: CancellationDelivery, delivery_index: int,
-) -> CancellationDelivery | None:
-    """The open wait that a delivery at a finished local activity belongs to (sdk-python#651).
-
-    Before 2.56.6 a worker could ask for the delivery at an inline local
-    activity that the workflow had already left. A step recorded before the
-    delivery with a later sequence proves that, and the last one is the wait
-    the workflow was at.
-    """
-    if delivery.call_kind != "local_activity":
-        return None
-    last: CancellationDelivery | None = None
-    for event in events[:delivery_index]:
-        payload = event.get("payload")
-        kind = event.get("event_type") or event.get("type")
-        sequence = payload.get("sequence") if isinstance(payload, Mapping) else None
-        if type(sequence) is not int or sequence <= (last.sequence if last is not None else delivery.sequence):
-            continue
-        assert isinstance(payload, Mapping)
-        call_kind = {"ActivityScheduled": "activity", "TimerScheduled": "timer"}.get(str(kind), "")
-        if payload.get("local_activity") is True or payload.get("parallel_group_path"):
-            call_kind = ""
-        last = CancellationDelivery(delivery.request_id, sequence, call_kind)
-    return last if last is not None and last.call_kind else None
 
 
 def read_cancellation_history(
@@ -188,7 +196,6 @@ def read_cancellation_history(
     *,
     run_id: str = "",
     observation: Mapping[str, Any] | None = None,
-    passed_local_activity: bool = False,
 ) -> CancellationHistory:
     request = CancellationRequest.from_observation(observation) if observation is not None else None
     request_index = len(events)
@@ -273,8 +280,6 @@ def read_cancellation_history(
                 if delivered_context != request.context:
                     raise _invalid("delivery changes the canonical cancellation context", delivery.sequence)
             delivery_index = index
-    if passed_local_activity and delivery is not None and delivery_index is not None:
-        delivery = after_local_activity(events, delivery, delivery_index) or delivery
     resolved: set[int] = set()
     failed: set[int] = set()
     selected: set[tuple[int, int]] = set()
@@ -309,6 +314,7 @@ def read_cancellation_history(
                 failed.add(sequence)
     state = CancellationHistory(
         request, delivery, request_index, delivery_index, frozenset(resolved), frozenset(failed), frozenset(selected),
+        PassedSteps.read(events),
     )
     if delivery is not None:
         base = delivery.operation_sequence or delivery.sequence

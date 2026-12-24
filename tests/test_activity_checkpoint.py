@@ -24,6 +24,7 @@ from durable_workflow import (
 )
 from durable_workflow._activity_checkpoint import capture_poll
 from durable_workflow._activity_process import CallbackInvocation, SupervisedCallback
+from tests.fake_server import lease_renewal
 
 AT = "2026-11-14T09:00:00.123456789Z"
 
@@ -50,13 +51,9 @@ def context(wire: dict[str, Any]) -> ActivityContext:
     ), client=AsyncMock(spec=Client))
 
 
-@pytest.mark.parametrize("capability", [
-    None, False, {"supported": False, "version": 1}, {"supported": True, "version": 2},
-    {"supported": True, "version": "1"}, {"supported": True, "version": True}, {"supported": 1, "version": 1},
-])
-def test_unavailable_is_distinct_from_supported_empty(capability: Any) -> None:
+def test_a_task_without_the_checkpoint_fields_is_distinct_from_an_empty_checkpoint() -> None:
     wire = poll()
-    wire["server_capabilities"]["activity_heartbeat_resume"] = capability
+    del wire["task"]["last_heartbeat_details"], wire["task"]["last_heartbeat_at"]
     ctx = context(wire)
     assert ctx.heartbeat_resume_version() is None
     for accessor in (ctx.last_heartbeat_checkpoint, ctx.last_heartbeat_details, ctx.last_heartbeat_at):
@@ -182,6 +179,8 @@ async def test_heartbeat_outcomes_never_advance_the_received_checkpoint(outcome:
 
 async def test_real_client_poll_delivers_snapshot_to_handler_without_changing_task_wire() -> None:
     wire = poll(details={"cursor": 7}, at=AT)
+    wire["server_time"] = "2026-11-14T09:00:00.500000Z"
+    wire["task"]["lease_expires_at"] = "2026-11-14T09:05:00.000000Z"
     seen: list[Any] = []
     requests: list[str] = []
 
@@ -189,6 +188,10 @@ async def test_real_client_poll_delivers_snapshot_to_handler_without_changing_ta
         requests.append(request.url.path)
         if request.url.path.endswith("/poll"):
             return httpx.Response(200, json=wire)
+        if request.url.path.endswith("/renew-lease"):
+            return httpx.Response(200, json=lease_renewal(
+                wire["task"], server_time="2026-11-14T09:00:01.000000Z",
+            ))
         assert request.url.path.endswith("/complete")
         return httpx.Response(200, json={"recorded": True})
 
@@ -212,7 +215,7 @@ async def test_real_client_poll_delivers_snapshot_to_handler_without_changing_ta
         finally:
             await worker.stop()
     assert seen == [({"cursor": 7}, AT, {"max_attempts": 3, "backoff_seconds": [1, 2]})]
-    assert len(requests) == 2
+    assert len(requests) == 3
 
 
 def checkpoint_in_cold_callback() -> dict[str, Any]:

@@ -52,13 +52,6 @@ class RenamingParentWorkflow:
 WORKFLOWS = [ShipmentWorkflow, NamingParentWorkflow]
 
 
-async def _advertised(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    protocol = info.get("worker_protocol") if isinstance(info, dict) else None
-    capabilities = protocol.get("server_capabilities") if isinstance(protocol, dict) else None
-    return isinstance(capabilities, dict) and capabilities.get("child_workflow_explicit_id") is True
-
-
 async def _events(client: Client, workflow_id: str, run_id: str) -> list[dict[str, Any]]:
     return [event async for event in client.iter_history(workflow_id, run_id)]
 
@@ -72,8 +65,6 @@ async def test_a_parent_names_its_children_and_replay_checks_the_recorded_id(
 ) -> None:
     queue = f"child-id-{uuid.uuid4().hex[:10]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await _advertised(client):
-            pytest.skip("Server does not advertise child_workflow_explicit_id")
         worker = Worker(client, task_queue=queue, workflows=WORKFLOWS, worker_id=f"{queue}-worker",
                         poll_timeout=1.0, shutdown_timeout=5.0)
         runner = asyncio.create_task(worker.run())

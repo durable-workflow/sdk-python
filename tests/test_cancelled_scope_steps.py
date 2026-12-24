@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from durable_workflow import CancellationScopeCancelled, workflow
-from durable_workflow._cancellation_scope import CAPABILITY_V1_WAITS
 
 FIXTURE = Path(__file__).parent / "fixtures" / "replay_regressions" / "step-after-scope-delivery.json"
 
@@ -39,8 +38,7 @@ def go_on(after: Callable[[workflow.WorkflowContext], Generator[Any, Any, Any]])
     scopes: list[str] = []
     outcome = workflow.replay(
         Late, deepcopy(value["history"]), [], workflow_id=run["workflow_id"], run_id=run["run_id"],
-        payload_codec="avro", allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
-        cancellation_scope_capability=CAPABILITY_V1_WAITS,
+        payload_codec="avro",
     )
     opened = next(event["payload"]["scope_id"] for event in value["history"]
                   if event["event_type"] == "CancellationScopeOpened")

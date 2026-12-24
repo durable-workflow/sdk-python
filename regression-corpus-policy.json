@@ -20,7 +20,10 @@
           "glob": "src/durable_workflow/_avro.py"
         },
         {
-          "glob": "src/durable_workflow/serializer.py"
+          "glob": "src/durable_workflow/serializer.py",
+          "ignored_python_symbols": [
+            "_unsupported_payload_codec"
+          ]
         },
         {
           "glob": "src/durable_workflow/worker.py",

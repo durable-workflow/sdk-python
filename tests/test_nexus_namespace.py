@@ -4,10 +4,8 @@ import json
 import httpx
 import pytest
 
-from durable_workflow import Client, serializer, workflow
-from durable_workflow.errors import NonDeterministicReplayError
-from durable_workflow.nexus import NexusOperationResult, stable_nexus_idempotency_key
-from durable_workflow.workflow import CompleteWorkflow, NexusServiceCall, WorkflowContext, replay
+from durable_workflow import Client, serializer
+from durable_workflow.nexus import stable_nexus_idempotency_key
 from tests.test_runtime_external_payload_transport import FakeRuntimePayloadServer
 
 
@@ -47,7 +45,6 @@ async def test_target_requests_and_concurrent_worker_heartbeat_keep_separate_sco
     assert body["caller_workflow_instance_id"] == "caller"
     assert body["caller_workflow_run_id"] == "original-run"
     assert result.target_namespace == "shared"
-    assert result.to_recorded_payload()["target_namespace"] == "shared"
 
 
 @pytest.mark.asyncio
@@ -111,46 +108,6 @@ async def test_target_scope_discards_caller_discovery_payload_cache_and_provider
     assert target.external_storage is None
     assert target.external_storage_cache is not client.external_storage_cache
     await client.aclose()
-
-
-@workflow.defn(name="nexus-target-caller")
-class NexusTargetCaller:
-    def run(self, ctx: WorkflowContext, target: str | None):
-        result = yield ctx.call_nexus_service("greeter", "shared", "greet", ["Ada"],
-                                             target_namespace=target, idempotency_key="original-call")
-        return result.service_call_id
-
-
-@pytest.mark.parametrize("target", [None, "shared"])
-def test_original_target_replays_and_changed_target_is_refused(target):
-    command = replay(NexusTargetCaller, [], [target], workflow_id="caller", run_id="original-run").commands[0]
-    assert isinstance(command, NexusServiceCall)
-    result = NexusOperationResult(accepted=True, service_call_id="call-1", endpoint_name="greeter",
-                                  service_name="shared", operation_name="greet", target_namespace=target,
-                                  request_payload={"idempotency_key": command.idempotency_key}, status="completed")
-    history = [{"event_type": "SideEffectRecorded", "payload": {
-        "sequence": 1, "payload_codec": "avro", "result": serializer.encode(result.to_recorded_payload(), codec="avro"),
-    }}]
-    outcome = replay(
-        NexusTargetCaller, history, [target], workflow_id="caller", run_id="original-run", payload_codec="avro",
-    )
-    assert isinstance(outcome.commands[0], CompleteWorkflow)
-    assert outcome.commands[0].result == "call-1"
-    requested = {
-        "event_type": "CooperativeCancellationRequested", "recorded_at": "2026-10-12T07:00:00Z",
-        "payload": {"workflow_command_id": "original-request", "workflow_run_id": "original-run",
-                    "cleanup_deadline_at": "2026-10-12T07:00:30Z"},
-    }
-    cancelled_replay = replay(
-        NexusTargetCaller, [*history, requested], [target], workflow_id="caller", run_id="original-run",
-        payload_codec="avro",
-    )
-    assert cancelled_replay.cancellation_delivery is None
-    assert isinstance(cancelled_replay.commands[0], CompleteWorkflow)
-    assert cancelled_replay.commands[0].result == "call-1"
-    changed = "other" if target else "shared"
-    with pytest.raises(NonDeterministicReplayError, match="nexus_target_namespace_changed"):
-        replay(NexusTargetCaller, history, [changed], workflow_id="caller", run_id="original-run", payload_codec="avro")
 
 
 def test_explicit_target_participates_in_call_identity_and_default_stays_compatible():

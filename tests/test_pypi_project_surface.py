@@ -28,7 +28,6 @@ def source_metadata(*, stable: bool = False) -> SourceMetadata:
         name="durable-workflow",
         version=version,
         registry_version=registry_version,
-        server_version="2.0.0" if stable else "2.0.0-rc.68",
         worker_protocol_version="1.19",
         summary="Python SDK for the Durable Workflow 2.0 train",
         classifiers=("Programming Language :: Python :: 3",),

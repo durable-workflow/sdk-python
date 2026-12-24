@@ -90,11 +90,7 @@ def _identity(task: Mapping[str, Any]) -> tuple[Any, ...]:
 
 def capture_poll(data: Mapping[str, Any], namespace: str, worker_id: str, task_queue: str | None = None) -> Any:
     task = data.get("task")
-    capabilities = data.get("server_capabilities")
-    capability = capabilities.get("activity_heartbeat_resume") if isinstance(capabilities, Mapping) else None
-    if (not isinstance(task, dict) or not isinstance(capability, Mapping)
-            or capability.get("supported") is not True or type(capability.get("version")) is not int
-            or capability["version"] != 1):
+    if not isinstance(task, dict):
         return task
     if "last_heartbeat_details" not in task and "last_heartbeat_at" not in task:
         return task

@@ -191,6 +191,17 @@ class Fulfil:
 
 New runs take the new way. A run that has already passed this point keeps the old one.
 
+You can change these at any time. A step that has already begun keeps what it began with, and
+the new value counts from the next step on:
+
+- timeouts, retry policy, cancellation policy and task queue of an activity or a child workflow,
+  and a child's parent close policy
+- how long a timer runs, and the time limit of a condition
+- whether a cancellation scope is shielded
+- `on_failure` of `ctx.parallel`, except from or to `"settle"`
+
+The type and the order of the steps, their names and a child's own workflow ID have to stay.
+
 - **Before you deploy,** [test the new code with a recorded run](testing.md#replay-a-recorded-run).
 - **Before you remove the old way,** ask which open runs still need it:
   `await client.workflow_version_usage("fulfil", "review-first", 1)`. Keep it as long as

@@ -46,7 +46,7 @@ def _failure(_value: str) -> None:
 def test_mock_exception_is_delivered_at_the_authored_yield(kind: str) -> None:
     env = WorkflowEnvironment()
     _register(env, kind, _failure)
-    result = env.execute_workflow(FailureBoundary, kind, None)
+    result = env.execute_workflow(FailureBoundary, kind, {"max_attempts": 1})
     assert result["caught"] == ("activity" if kind == "activity" else "child")
     assert result["message"] == "declined"
     assert result["class"] == "builtins.ValueError"
@@ -152,12 +152,65 @@ def test_attempt_cap_does_not_misreport_policy_exhaustion(kind: str, monkeypatch
     env = WorkflowEnvironment(mock_attempt_limit=3)
     _register(env, kind, _failure)
     policy = ActivityRetryPolicy(max_attempts=10**12)
-    with pytest.raises(RuntimeError, match="mock attempt limit.*3") as exc:
+    with pytest.raises(RuntimeError, match="failed 3 times in a row, and its retry policy allows 1000000000000") as exc:
         env.execute_workflow(FailureBoundary, kind, policy)
     assert isinstance(exc.value.__cause__, ValueError)
     assert env.mock_calls[0].attempt_count == 3
     assert env.mock_calls[0].status == "attempt_limit_exceeded"
     assert env.runs[0].history == []
+
+
+@pytest.mark.parametrize("policy", [
+    None, {"non_retryable_error_types": ["Other"]}, {"max_attempts": None}, ActivityRetryPolicy(max_attempts=None),
+])
+def test_an_activity_without_a_number_of_attempts_is_tried_again_until_it_succeeds(policy: Any) -> None:
+    left = [ValueError("temporary")] * 20
+
+    def flaky(_value: str) -> str:
+        if left:
+            raise left.pop()
+        return "recovered"
+
+    env = WorkflowEnvironment()
+    env.register_activity("operation", flaky)
+    assert env.execute_workflow(FailureBoundary, "activity", policy) == "recovered"
+    assert env.mock_calls[0].attempt_count == 21
+
+
+def test_an_activity_that_never_succeeds_fails_the_test_with_what_to_do() -> None:
+    env = WorkflowEnvironment()
+    env.register_activity("operation", _failure)
+    with pytest.raises(RuntimeError, match="failed 100 times in a row.*no limit on attempts.*max_attempts") as failed:
+        env.execute_workflow(FailureBoundary, "activity", None)
+    assert str(failed.value.__cause__) == "declined"
+
+
+def test_a_timer_wins_against_an_activity_that_keeps_failing() -> None:
+    @workflow.defn(name="testing.keeps-failing-in-a-race")
+    class Race:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            won = yield ctx.select({"work": ctx.schedule_activity("operation", ["input"]), "late": ctx.start_timer(60)})
+            return won.key
+
+    env = WorkflowEnvironment()
+    env.register_activity("operation", _failure)
+    assert env.execute_workflow(Race) == "late"
+
+
+def test_a_child_workflow_and_a_local_activity_run_once_without_a_policy() -> None:
+    @workflow.defn(name="testing.local-runs-once")
+    class Local:
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            return (yield ctx.local_activity("operation", ["input"]))
+
+    env = WorkflowEnvironment()
+    env.register_activity("operation", _failure)
+    env.register_child_workflow("operation", _failure)
+    assert env.execute_workflow(FailureBoundary, "child_workflow", None)["message"] == "declined"
+    assert env.mock_calls[0].attempt_count == 1
+    with pytest.raises(WorkflowFailed, match="declined"):
+        env.execute_workflow(Local)
+    assert env.mock_calls[0].attempt_count == 1
 
 
 @pytest.mark.parametrize("limit", [True, False, 0, -1, 1.5, "3", None])
@@ -244,7 +297,7 @@ def test_uncaught_mock_failure_becomes_workflow_failed() -> None:
     @workflow.defn(name="testing.uncaught-mock-failure")
     class Uncaught:
         def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-            return (yield ctx.schedule_activity("operation", ["input"]))
+            return (yield ctx.schedule_activity("operation", ["input"], retry_policy={"max_attempts": 1}))
 
     env = WorkflowEnvironment()
     env.register_activity("operation", _failure)
@@ -270,7 +323,7 @@ def test_later_child_registration_replaces_result_or_callable() -> None:
     assert env.execute_workflow(FailureBoundary, "child_workflow", None) == "callable: input"
 
 
-@pytest.mark.parametrize("maximum", [True, 0, -1, 1.5, "3", None])
+@pytest.mark.parametrize("maximum", [True, 0, -1, 1.5, "3"])
 def test_invalid_retry_budget_refuses_before_invoking_the_mock(maximum: Any) -> None:
     calls: list[str] = []
     env = WorkflowEnvironment()

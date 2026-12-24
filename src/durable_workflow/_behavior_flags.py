@@ -51,15 +51,6 @@ def known_flags_for_tests(*flag_ids: str) -> Iterator[None]:
         _test_flags = previous
 
 
-def supports_reader(capabilities: Any) -> bool:
-    """Whether a capability map offers or acknowledges the 1.24 reader."""
-    entry = capabilities.get(CAPABILITY) if isinstance(capabilities, Mapping) else None
-    return (
-        isinstance(entry, Mapping) and entry.get("supported") is True
-        and entry.get("minimum_protocol_version") == PROTOCOL
-    )
-
-
 @dataclass(frozen=True)
 class Activation:
     flag_id: str

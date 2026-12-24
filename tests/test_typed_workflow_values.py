@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -20,13 +19,11 @@ from durable_workflow.workflow import (
     FailWorkflow,
     StartChildWorkflow,
     WorkflowContext,
-    apply_update,
     commands_to_server_commands,
     query_state,
     replay,
 )
-
-CORPUS = Path(__file__).parent / "fixtures" / "replay_regressions" / "typed-workflow-values-opt-in.json"
+from tests.applied_messages import answer_update, applied
 
 
 class Tier(Enum):
@@ -109,26 +106,44 @@ class UntypedOnboarding:
                 "note": self.approval.get("note")}
 
 
-def corpus() -> dict[str, Any]:
-    return json.loads(CORPUS.read_text(encoding="utf-8"))
+RESULT = {"name": "Ada", "tier": "gold", "approver": "Grace", "note": None}
+
+
+def onboarding_history() -> list[dict[str, Any]]:
+    """What an untyped deploy records: plain maps, and an approval with a field that a later release added."""
+    child = {"sequence": 1, "child_workflow_type": "tests.accounts.open"}
+    wait = {"sequence": 2, "condition_wait_id": "approval-1", "condition_key": "approval"}
+    rows: list[tuple[str, dict[str, Any]]] = [
+        ("WorkflowStarted", {"workflow_type": "tests.replay.typed-workflow-values"}),
+        ("ChildWorkflowScheduled", child),
+        ("ChildRunStarted", child),
+        ("ChildRunCompleted", {**child, "payload_codec": "avro", "output": serializer.envelope(
+            {**ADA_NEUTRAL, "account_id": "acct-1"})}),
+        ("ConditionWaitOpened", wait),
+        ("SignalReceived", {"signal_name": "approve", "payload_codec": "avro", "arguments": serializer.envelope(
+            [{"approver": "Grace", "added_in_v2": True}])}),
+        ("ConditionWaitSatisfied", wait),
+    ]
+    return applied([
+        {"sequence": number, "event_type": kind, "recorded_at": f"2026-11-04T00:00:0{number}+00:00", "payload": payload}
+        for number, (kind, payload) in enumerate(rows, start=1)
+    ])
 
 
 def test_an_untyped_history_replays_unchanged_with_typed_true() -> None:
-    fixture = corpus()
-    typed = replay(TypedOnboarding, fixture["history"], fixture["workflow"]["input"], payload_codec="avro")
-    untyped = replay(UntypedOnboarding, fixture["history"], fixture["workflow"]["input"], payload_codec="avro")
-    expected = [CompleteWorkflow(fixture["expected"]["result"])]
+    typed = replay(TypedOnboarding, onboarding_history(), [ADA_NEUTRAL], payload_codec="avro")
+    untyped = replay(UntypedOnboarding, onboarding_history(), [ADA_NEUTRAL], payload_codec="avro")
+    expected = [CompleteWorkflow(RESULT)]
     assert list(typed.commands) == list(untyped.commands) == expected
 
 
 def test_typed_query_and_update_arguments_are_decoded() -> None:
-    fixture = corpus()
-    history, start = fixture["history"], fixture["workflow"]["input"]
+    history, start = onboarding_history(), [ADA_NEUTRAL]
     assert query_state(TypedOnboarding, history, start, "describe", ["tier"], payload_codec="avro") == Tier.GOLD
     accepted = {"event_type": "UpdateAccepted", "payload": {
         "update_id": "update-1", "update_name": "retier",
         "arguments": serializer.encode(["basic"], codec="avro"), "payload_codec": "avro"}}
-    result = apply_update(TypedOnboarding, [*history[:-2], accepted], start, "update-1", payload_codec="avro")
+    result = answer_update(TypedOnboarding, [*history[:5], accepted], start, "update-1", payload_codec="avro")
     assert result == CompleteUpdate("update-1", "basic")
 
 
@@ -219,7 +234,7 @@ def test_a_child_result_type_mismatch_faults_the_task() -> None:
                 return {"path": error.path, "detail": error.detail}
             return "decoded"
 
-    history = [event for event in corpus()["history"] if event["event_type"] in {
+    history = [event for event in onboarding_history() if event["event_type"] in {
         "WorkflowStarted", "ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted"}]
     # sdk-python#421: child results follow the same rule as activity results.
     with pytest.raises(PayloadTypeMismatch) as fault:
@@ -328,7 +343,7 @@ def test_typed_true_keeps_recorded_predicate_fingerprints() -> None:
 
 
 def test_an_untyped_history_with_predicate_fingerprints_replays_under_typed_true() -> None:
-    (command,) = replay(TypedPredicate, _untyped_predicate_history(), [], payload_codec="avro").commands
+    (command,) = replay(TypedPredicate, applied(_untyped_predicate_history()), [], payload_codec="avro").commands
     assert command == CompleteWorkflow(["Grace", "Ada"])
 
 

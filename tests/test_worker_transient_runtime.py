@@ -11,8 +11,9 @@ import pytest
 from durable_workflow import Client, Worker, activity
 from durable_workflow.errors import ServerError, Unauthorized
 from durable_workflow.retry_policy import TransportRetryPolicy
-from durable_workflow.worker import _transient_retry_delay, _transient_runtime_error
+from durable_workflow.worker import _outlasted_by_the_lease, _transient_retry_delay, _transient_runtime_error
 
+from .fake_server import lifecycle_answer
 from .test_worker import compatible_cluster_info
 
 STORAGE_UNAVAILABLE = {"reason": "storage_unavailable", "message": "storage_unavailable"}
@@ -51,6 +52,17 @@ def test_transient_classification(error: Exception, transient: bool) -> None:
     assert _transient_runtime_error(error) is transient
 
 
+@pytest.mark.parametrize(("error", "repeated"), [
+    (ServerError(503, {"reason": "failure_codec_unavailable"}), True),
+    (ServerError(503, {"reason": "invented", "retryable": True}), True),
+    (ServerError(503, {"reason": "invented", "retryable": False}), False),
+    (ServerError(503, {"reason": "storage_pressure"}), False),
+    (ServerError(500, {"reason": "invented"}), False),
+])
+def test_the_requests_of_a_claimed_task_outlast_a_503_with_any_reason(error: Exception, repeated: bool) -> None:
+    assert _outlasted_by_the_lease(error) is repeated
+
+
 @pytest.mark.parametrize(("failures", "ceiling"), [(1, 0.25), (2, 0.5), (3, 1.0), (4, 2.0), (5, 4.0), (12, 4.0)])
 def test_transient_retry_uses_the_shared_full_jitter_schedule(
     monkeypatch: pytest.MonkeyPatch, failures: int, ceiling: float,
@@ -73,9 +85,7 @@ class FlakyRuntime:
         self.served = 0
         self.polls = 0
         self.discovery = 0
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"].pop("worker_deregistration_fencing", None)  # type: ignore[index]
-        self.info = info
+        self.info = compatible_cluster_info()
 
     async def respond(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -90,14 +100,15 @@ class FlakyRuntime:
         if path.endswith("/cluster/info"):
             return httpx.Response(200, json=self.info)
         if path.endswith("/register"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True})
+            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True,
+                                             "registration_token": "a" * 32})
         if path.endswith("/poll"):
             self.polls += 1
             await asyncio.sleep(0.01)
             return httpx.Response(200, json={"task": None})
-        if path.endswith("/registrations/worker-1"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "outcome": "deregistered",
-                                             "recovered_workflow_task_count": 0})
+        answer = lifecycle_answer(request, activity_task())
+        if answer is not None:
+            return answer
         return httpx.Response(200, json={"worker_id": "worker-1", "acknowledged": True})
 
 
@@ -199,7 +210,8 @@ def activity_task(lease_seconds: float = 300.0) -> dict[str, Any]:
     expires = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
     return {
         "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-        "activity_type": "transient.echo", "workflow_id": "wf-1", "run_id": "run-1",
+        "activity_execution_id": "execution-1", "activity_type": "transient.echo",
+        "workflow_id": "wf-1", "run_id": "run-1",
         "lease_owner": "worker-1", "task_queue": "q",
         "lease_expires_at": expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
         "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",
@@ -398,3 +410,18 @@ async def test_a_long_startup_outage_escalates_to_errors(
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
               and "hasn't answered the worker for" in record.getMessage()]
     assert [message.split("the worker for ")[1].split(" s")[0] for message in errors] == ["62", "372"]
+
+
+async def test_the_log_shows_why_the_server_refused_the_registration(caplog: pytest.LogCaptureFixture) -> None:
+    sentence = "Python SDK 2.40.0 can't complete tasks on this Server. Upgrade to 2.64.0 or later."
+    async with Client("http://test", token="t") as client:
+        worker = Worker(client, task_queue="q", worker_id="w", workflows=[])
+
+        async def refused() -> None:
+            raise ServerError(409, {"reason": "worker_sdk_too_old", "message": sentence})
+
+        worker._register = refused  # type: ignore[method-assign]
+        with caplog.at_level(logging.ERROR, logger="durable_workflow.worker"), pytest.raises(ServerError):
+            await worker._register_for_run()
+    (line,) = [record.getMessage() for record in caplog.records]
+    assert line.endswith(f"reason='worker_sdk_too_old': {sentence}")

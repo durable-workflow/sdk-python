@@ -87,7 +87,6 @@ async def test_tracked_history_assembles_events_and_turns_across_independent_pag
     assert [turn.turn_sequence for turn in history.turns] == [1, 2, 3]
     assert history.turns[1].history_end_sequence == history.turns[0].history_end_sequence
     assert history.applications[0].history_sequence == 3 < history.current_turn.history_start_sequence
-    assert history.pending_input is not None and history.pending_input.history_sequence == 4
 
 
 @pytest.mark.asyncio
@@ -106,7 +105,7 @@ async def test_tracked_history_matches_applications_against_the_restored_sticky_
 
 
 @pytest.mark.asyncio
-async def test_tracked_history_refresh_rebinds_pending_input_to_a_committed_application() -> None:
+async def test_tracked_history_refresh_reads_a_newly_committed_application() -> None:
     page = {
         **IDENTITY,
         "last_history_sequence": 6,
@@ -124,7 +123,6 @@ async def test_tracked_history_refresh_rebinds_pending_input_to_a_committed_appl
             task_id="synthetic-task", next_history_page_token="refresh-page",
             lease_owner="synthetic-worker", workflow_task_attempt=2, worker_protocol_version="1.24",
         )
-    assert history.pending_input is None
     assert history.last_history_sequence == 6
     assert [record.history_sequence for record in history.applications] == [3, 6]
 
@@ -139,7 +137,6 @@ async def test_tracked_history_refresh_rebinds_pending_input_to_a_committed_appl
     ("missing_event", "complete ordered event stream"),
     ("wrong_open_turn", "does not end at the claim's open turn"),
     ("invalid_application", "absent turn"),
-    ("duplicate_pending", "conflicting recorded application"),
 ])
 async def test_tracked_history_refuses_inconsistent_pages(mutation: str, expected: str) -> None:
     pages = _pages()
@@ -157,10 +154,8 @@ async def test_tracked_history_refuses_inconsistent_pages(mutation: str, expecte
         pages[1]["history_events"].pop(1)
     elif mutation == "wrong_open_turn":
         pages[0]["workflow_task_turns"][-1]["history_start_sequence"] = 5
-    elif mutation == "invalid_application":
-        pages[0]["workflow_task_turn_inputs"][0]["turn_sequence"] = 4
     else:
-        pages[1]["workflow_task_turn_inputs"] = [PENDING]
+        pages[0]["workflow_task_turn_inputs"][0]["turn_sequence"] = 4
     async with Client("http://test.invalid") as client:
         client.workflow_task_history = AsyncMock(side_effect=pages)  # type: ignore[method-assign]
         with pytest.raises(ValueError, match=expected):

@@ -28,8 +28,6 @@ from durable_workflow.errors import (
     InvalidArgument,
     NexusOperationFailed,
     QueryFailed,
-    RuntimeCapabilityUnsupported,
-    RuntimeDiscoveryUnavailable,
     ServerError,
     SignalFailed,
     Unauthorized,
@@ -172,21 +170,6 @@ class TestHeaders:
         assert h["X-Durable-Workflow-Protocol-Version"] == PROTOCOL_VERSION
         assert "X-Durable-Workflow-Control-Plane-Version" not in h
 
-    def test_explicit_previous_worker_protocol(self, client: Client, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-        assert client._headers(worker=True)["X-Durable-Workflow-Protocol-Version"] == "1.19"
-        assert client._headers(worker=False)["X-Durable-Workflow-Control-Plane-Version"] == "2"
-
-    def test_conformance_protocol_header_overrides(self, client: Client, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DURABLE_WORKFLOW_CONTROL_PLANE_VERSION", "3")
-        monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "2.0")
-
-        h = client._headers(worker=False)
-        assert h["X-Durable-Workflow-Control-Plane-Version"] == "3"
-
-        worker_headers = client._headers(worker=True)
-        assert worker_headers["X-Durable-Workflow-Protocol-Version"] == "2.0"
-
     def test_no_token(self) -> None:
         c = Client("http://localhost:8080")
         h = c._headers()
@@ -307,17 +290,16 @@ class TestNexusOperations:
         assert body["caller_workflow_instance_id"] == "wf-caller"
         assert body["caller_workflow_run_id"] == "run-caller"
 
-        recorded = result.to_recorded_payload()
-        assert recorded["caller_workflow_instance_id"] == "wf-caller"
-        assert recorded["caller_workflow_run_id"] == "run-caller"
-        assert recorded["caller_sdk_language"] == "sdk-python"
-        assert recorded["service_sdk_language"] == "workflow-php"
-        assert recorded["operation_name"] == "greet"
-        assert serializer.decode(recorded["request_payload"]["arguments"], codec="avro") == ["Ada"]
-        assert recorded["response_or_failure_surface"]["result"] == {"greeting": "hello Ada"}
-        assert recorded["service_call_id"] == "svc-call-1"
-        assert recorded["artifact_tuple"]["sdk-python"] == "0.4.95"
-        assert recorded["published_artifact_worker_execution"] is True
+        assert result.caller_workflow_instance_id == "wf-caller"
+        assert result.caller_workflow_run_id == "run-caller"
+        assert result.caller_sdk_language == "sdk-python"
+        assert result.service_sdk_language == "workflow-php"
+        assert result.operation_name == "greet"
+        assert serializer.decode(result.request_payload["arguments"], codec="avro") == ["Ada"]
+        assert result.response_or_failure_surface["result"] == {"greeting": "hello Ada"}
+        assert result.service_call_id == "svc-call-1"
+        assert result.artifact_tuple["sdk-python"] == "0.4.95"
+        assert result.published_artifact_worker_execution is True
 
     @pytest.mark.asyncio
     async def test_execute_nexus_operation_preserves_typed_failure(self, client: Client) -> None:
@@ -372,7 +354,7 @@ class TestNexusOperations:
 
         assert result.is_failure is True
         assert result.service_error_type == "DomainFailure"
-        assert result.to_recorded_payload()["typed_error_message"] == "domain failure"
+        assert result.typed_error_message == "domain failure"
 
 
 class TestStartWorkflow:
@@ -1088,7 +1070,10 @@ class TestWebhookBridgeAdapters:
 class TestCancelWorkflow:
     @pytest.mark.asyncio
     async def test_cancel(self, client: Client) -> None:
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled", "workflow_id": "wf-1", "run_id": "run-1",
+            "cancellation_request": None,
+        })
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
             await client.cancel_workflow("wf-1", reason="test")
             call_args = mock.call_args
@@ -1102,7 +1087,11 @@ class TestCancelWorkflow:
         fixture = json.loads(fixture_path.read_text())
         sdk = fixture["sdk_python"]
 
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled",
+            "workflow_id": "wf-polyglot-231", "run_id": "run-1",
+            "cancellation_request": None,
+        })
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
             await client.cancel_workflow(**sdk["args"])
 
@@ -1224,75 +1213,6 @@ class TestWorkflowMaintenanceCommands:
 
 
 class TestQueryWorkflow:
-    @pytest.mark.asyncio
-    async def test_discovers_query_task_support_before_first_query(self) -> None:
-        client = Client("http://localhost:8080", token="test-token")
-        responses = [
-            _mock_response(200, _supported_runtime_info()),
-            _mock_response(200, {"result": "active"}),
-        ]
-        with patch.object(
-            client._http,
-            "request",
-            new_callable=AsyncMock,
-            side_effect=responses,
-        ) as request:
-            result = await client.query_workflow("wf-1", "status")
-
-        assert result == {"result": "active"}
-        assert request.await_args_list[0].args[:2] == ("GET", "/api/cluster/info")
-        assert request.await_args_list[1].args[:2] == (
-            "POST",
-            "/api/workflows/wf-1/query/status",
-        )
-        await client.aclose()
-
-    @pytest.mark.asyncio
-    async def test_explicitly_unsupported_query_tasks_raise_typed_error(self) -> None:
-        client = Client("http://localhost:8080", token="test-token")
-        info = {
-            "worker_protocol": {
-                "server_capabilities": {"query_tasks": False},
-            },
-        }
-
-        with (
-            patch.object(
-                client._http,
-                "request",
-                new_callable=AsyncMock,
-                return_value=_mock_response(200, info),
-            ),
-            pytest.raises(RuntimeCapabilityUnsupported) as exc_info,
-        ):
-            await client.query_workflow("wf-1", "status")
-
-        assert exc_info.value.operation == "Client.query_workflow"
-        assert (
-            exc_info.value.capability
-            == "worker_protocol.server_capabilities.query_tasks"
-        )
-        assert "Upgrade Server" in str(exc_info.value)
-        await client.aclose()
-
-    @pytest.mark.asyncio
-    async def test_undiscoverable_query_support_raises_typed_error(self) -> None:
-        client = Client("http://localhost:8080", token="test-token")
-        with (
-            patch.object(
-                client._http,
-                "request",
-                new_callable=AsyncMock,
-                return_value=_mock_response(200, {"version": "2.0.0"}),
-            ),
-            pytest.raises(RuntimeDiscoveryUnavailable) as exc_info,
-        ):
-            await client.query_workflow("wf-1", "status")
-
-        assert exc_info.value.operation == "Client.query_workflow"
-        assert "discovery authorization" in str(exc_info.value)
-        await client.aclose()
-
     @pytest.mark.asyncio
     async def test_query(self, client: Client) -> None:
         resp = _mock_response(200, {"result": "active"})
@@ -3530,51 +3450,6 @@ class TestUpdateWorkflow:
             )
 
     @pytest.mark.asyncio
-    async def test_unsupported_wait_stage_raises_typed_error_before_update(self) -> None:
-        client = Client("http://localhost:8080", token="test-token")
-        with (
-            patch.object(
-                client._http,
-                "request",
-                new_callable=AsyncMock,
-                return_value=_mock_response(200, _supported_runtime_info()),
-            ) as request,
-            pytest.raises(RuntimeCapabilityUnsupported) as exc_info,
-        ):
-            await client.update_workflow(
-                "wf-1",
-                "my-update",
-                wait_for="validated",
-            )
-
-        assert exc_info.value.operation == "Client.update_workflow"
-        assert exc_info.value.supported_values == ("accepted", "completed")
-        assert request.await_count == 1
-        await client.aclose()
-
-    @pytest.mark.asyncio
-    async def test_missing_update_wait_discovery_raises_typed_error(self) -> None:
-        client = Client("http://localhost:8080", token="test-token")
-        with (
-            patch.object(
-                client._http,
-                "request",
-                new_callable=AsyncMock,
-                return_value=_mock_response(200, {"control_plane": {}}),
-            ),
-            pytest.raises(RuntimeDiscoveryUnavailable) as exc_info,
-        ):
-            await client.update_workflow(
-                "wf-1",
-                "my-update",
-                wait_for="completed",
-            )
-
-        assert exc_info.value.operation == "Client.update_workflow"
-        assert "supported update wait stages" in str(exc_info.value)
-        await client.aclose()
-
-    @pytest.mark.asyncio
     async def test_update(self, client: Client) -> None:
         resp = _mock_response(200, {"outcome": "completed", "result": "updated"})
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
@@ -4218,20 +4093,25 @@ class TestQueryTasks:
 
     @pytest.mark.asyncio
     async def test_poll_query_task_returns_task_payload(self, client: Client) -> None:
+        from tests.fake_server import query_status
         from tests.query_task_helpers import query_task_delivery
 
         response_task = query_task_delivery({"query_task_id": "qt1"}, worker_id="w1", task_queue="q1")
-        resp = _mock_response(200, {"task": response_task})
-        with patch.object(client._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
+        answers = [_mock_response(200, {"task": response_task}), _mock_response(200, query_status(response_task))]
+        with patch.object(client._http, "request", new_callable=AsyncMock, side_effect=answers) as mock:
             task = await client.poll_query_task(worker_id="w1", task_queue="q1", timeout=5.0)
 
             assert task == response_task
-            assert mock.call_args.args[:2] == ("POST", "/api/worker/query-tasks/poll")
-            body = mock.call_args.kwargs["json"]
+            poll, status = mock.call_args_list
+            assert poll.args[:2] == ("POST", "/api/worker/query-tasks/poll")
+            assert status.args[:2] == (
+                "GET", "/api/worker/query-tasks/qt1/status?lease_owner=w1&query_task_attempt=1",
+            )
+            body = poll.kwargs["json"]
             assert body["worker_id"] == "w1"
             assert body["task_queue"] == "q1"
             assert body["timeout_seconds"] == 5
-            assert mock.call_args.kwargs["timeout"] == 10.0
+            assert poll.kwargs["timeout"] == 10.0
             assert isinstance(body["poll_request_id"], str)
             assert body["poll_request_id"] != ""
 
@@ -4239,6 +4119,7 @@ class TestQueryTasks:
     async def test_poll_query_task_retries_once_with_same_poll_request_id_after_timeout(
         self, client: Client
     ) -> None:
+        from tests.fake_server import query_status
         from tests.query_task_helpers import query_task_delivery
 
         response_task = {"task": query_task_delivery({"query_task_id": "qt1"}, worker_id="w1", task_queue="q1")}
@@ -4247,12 +4128,13 @@ class TestQueryTasks:
             client._http,
             "request",
             new_callable=AsyncMock,
-            side_effect=[httpx.TimeoutException("timeout"), _mock_response(200, response_task)],
+            side_effect=[httpx.TimeoutException("timeout"), _mock_response(200, response_task),
+                         _mock_response(200, query_status(response_task["task"]))],
         ) as mock:
             task = await client.poll_query_task(worker_id="w1", task_queue="q1", timeout=5.0)
 
         assert task == response_task["task"]
-        assert mock.await_count == 2
+        assert mock.await_count == 3
 
         first_body = mock.await_args_list[0].kwargs["json"]
         second_body = mock.await_args_list[1].kwargs["json"]
@@ -4314,7 +4196,7 @@ class TestQueryTasks:
 
     @pytest.mark.asyncio
     async def test_complete_query_task_rejects_json_payload_codec(self, client: Client) -> None:
-        with pytest.raises(ValueError, match="unsupported_payload_codec.*HTTP document transport"):
+        with pytest.raises(ValueError, match="unsupported_payload_codec.*only 'avro' works"):
             await client.complete_query_task(
                 query_task_id="qt-json",
                 lease_owner="w1",

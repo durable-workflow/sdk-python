@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
-from durable_workflow._cancellation_scope import CAPABILITY_V1_WAITS
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -33,8 +32,7 @@ def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.Repl
     run = value["workflow"]
     return workflow.replay(
         CancelledGroupWorkflow, deepcopy(events), run["input"], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", allow_cancellation_scope_authoring=True,
-        allow_cancellation_scope_delivery=True, cancellation_scope_capability=CAPABILITY_V1_WAITS,
+        run_id=run["run_id"], payload_codec="avro",
         record_parallel_failure_order=True,
     )
 

@@ -406,20 +406,3 @@ def reopened_condition_history() -> list[dict[str, Any]]:
         }},
         request(),
     ]
-
-
-def test_request_during_a_false_condition_reopen_uses_the_actual_wait_occurrence() -> None:
-    outcome = replay(ReopenedConditionCleanup, reopened_condition_history(), [], run_id="run-1")
-    assert outcome.commands == []
-    assert outcome.cancellation_delivery == CancellationDelivery("request-1", 2, "condition")
-
-
-def test_cold_delivery_during_a_false_reopen_consumes_the_interrupted_wait_once() -> None:
-    history = reopened_condition_history() + [marker(2, "condition")]
-    for _restart in range(2):
-        outcome = replay(ReopenedConditionCleanup, history, [], run_id="run-1")
-        assert len(outcome.commands) == 1
-        assert isinstance(outcome.commands[0], ScheduleActivity)
-        assert outcome.commands[0].activity_type == "cleanup"
-    history.append(completed_activity(3, "cleanup", "done"))
-    assert replay(ReopenedConditionCleanup, history, [], run_id="run-1").commands == [CompleteWorkflow("request-1")]

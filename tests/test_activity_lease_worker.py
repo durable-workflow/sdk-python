@@ -6,33 +6,13 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from durable_workflow import Client, Worker, activity, serializer
 from durable_workflow._activity_lease import ActivityLeaseAuthority, current_activity_authority
-
-
-@pytest.mark.parametrize("capability", [True, False, None, "true"])
-async def test_worker_uses_client_discovery_for_original_authority(capability: Any) -> None:
-    client = Client("http://runtime.invalid")
-    client._cluster_info = {"worker_protocol": {"server_capabilities": {"activity_lease_renewal": capability}}}
-    worker = Worker(client, task_queue="queue-1", worker_id="worker-1")
-    worker._run_activity_task_body = AsyncMock(return_value="completed")
-    context = current_activity_authority.set(None)
-    try:
-        outcome = await worker._run_activity_task({"task_id": "original-task"})
-        if capability is True:
-            assert outcome == "claim_aborted"
-            worker._run_activity_task_body.assert_not_awaited()
-        else:
-            assert outcome == "completed"
-            worker._run_activity_task_body.assert_awaited_once()
-    finally:
-        current_activity_authority.reset(context)
-        await client.aclose()
+from durable_workflow.errors import ActivityCancelled
 
 
 def timestamp(value: datetime) -> str:
@@ -57,6 +37,7 @@ class LeaseServer:
         self.paths: list[str] = []
         self.renewals = 0
         self.deny = False
+        self.cancelled = False
         self.delay_poll = 0.0
         self.delay_before_claim = 0.0
         self.delay_renewal = 0.0
@@ -104,7 +85,7 @@ class LeaseServer:
                 return httpx.Response(503, json={"reason": "temporary_failure"})
             await asyncio.sleep(self.delay_renewal if self.renewals > 1 else 0)
             now = datetime.now(timezone.utc)
-            denied = (self.deny and self.renewals > 1
+            denied = (self.deny and self.renewals > 1 or self.cancelled
                       or now >= datetime.fromisoformat(self.task["lease_expires_at"].replace("Z", "+00:00")))
             if not denied:
                 self.task["lease_expires_at"] = timestamp(now + timedelta(seconds=self.lease))
@@ -114,9 +95,9 @@ class LeaseServer:
                 "activity_execution_id": self.task["activity_execution_id"],
                 "activity_attempt_id": self.task["activity_attempt_id"], "attempt_number": 1,
                 "lease_owner": self.task["lease_owner"], "lease_renewed": not denied,
-                "can_continue": not denied, "cancel_requested": False, "heartbeat_recorded": False,
+                "can_continue": not denied, "cancel_requested": self.cancelled, "heartbeat_recorded": False,
                 "server_time": timestamp(now), "lease_expires_at": self.task["lease_expires_at"],
-                "reason": "lease_expired" if denied else None,
+                "reason": "attempt_closed" if self.cancelled else "lease_expired" if denied else None,
             })
         if request.url.path.endswith("/complete"):
             self.publication_times.append(time.monotonic() - self.monotonic_started)
@@ -164,6 +145,47 @@ async def test_healthy_callback_runs_beyond_original_lease_without_application_h
     assert await execute(server, handler) == "completed"
     assert server.renewals >= 2
     assert len(server.publications()) == 1
+    assert not any(path.endswith("/heartbeat") for path in server.paths)
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+@pytest.mark.parametrize("looks", [False, True])
+async def test_a_cancelled_activity_ends_by_itself_or_at_its_heartbeat(synchronous: bool, looks: bool) -> None:
+    # The worker's renewal learns of the cancellation first, and the lease ends long before the activity.
+    server = LeaseServer()
+    ended: list[str] = []
+
+    @activity.defn(name="maintained")
+    async def asynchronous() -> str:
+        server.cancelled = True
+        await asyncio.sleep(0.5)
+        try:
+            if looks:
+                await activity.context().heartbeat()
+        except ActivityCancelled:
+            await asyncio.sleep(0.05)
+            ended.append("told")
+            raise
+        ended.append("by itself")
+        return "late"
+
+    @activity.defn(name="maintained")
+    def blocking() -> str:
+        server.cancelled = True
+        time.sleep(0.5)
+        try:
+            if looks:
+                activity.context().heartbeat_sync()
+        except ActivityCancelled:
+            ended.append("told")
+            raise
+        ended.append("by itself")
+        return "late"
+
+    outcome = await execute(server, blocking if synchronous else asynchronous)
+    assert (outcome, ended) == (("cancelled", ["told"]) if looks else ("completed", ["by itself"]))
+    # The outcome still goes to the Server, which takes it as the end of the activity.
+    assert [path.rsplit("/", 1)[1] for path in server.publications()] == ["fail" if looks else "complete"]
     assert not any(path.endswith("/heartbeat") for path in server.paths)
 
 

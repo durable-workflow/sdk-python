@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import signal
@@ -37,6 +38,9 @@ MODES = ("drain", "complete", "release", "stale", "hold", "failure", "cancel")
 # The shared failure fixture's wrapped_non_retryable_failure case.
 FAILURE_TYPE = "ledger.period_closed"
 FAILURE_MESSAGE = "The ledger period is closed"
+# The published SDK that the matrix compares with has a capability where 2.64.0 has an option.
+PROCESSES_OPTION = "activity_processes" in inspect.signature(Worker).parameters
+EARLIER_CANCELLATION: dict[str, Any] = {"capabilities": ["cooperative_cancellation"]}
 FAILURE_WRAPPERS = ("Failed to commit posting", "Failed to post invoice")
 
 
@@ -120,12 +124,13 @@ async def run_worker(args: argparse.Namespace, client: Client) -> int:
     if args.role == "driver":
         worker = Worker(client, task_queue=args.queue, worker_id=args.worker_id,
                         workflows=[LifecycleWorkflow, CancelWorkflow, SingleAttemptWorkflow],
-                        capabilities=["cooperative_cancellation"])
+                        **({} if PROCESSES_OPTION else EARLIER_CANCELLATION))
     else:
         os.environ["LIFECYCLE_MODE"] = args.mode
         worker = Worker(client, task_queue=args.queue, worker_id=args.worker_id,
                         activities=[lifecycle_activity],
-                        capabilities=["cooperative_cancellation"] if args.mode == "cancel" else [],
+                        **({} if args.mode != "cancel" else
+                           {"activity_processes": True} if PROCESSES_OPTION else EARLIER_CANCELLATION),
                         max_concurrent_activity_tasks=1 if args.mode in ("release", "stale", "hold") else 10)
 
     def drain() -> None:

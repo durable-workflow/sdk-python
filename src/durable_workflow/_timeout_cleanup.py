@@ -1,4 +1,4 @@
-"""Worker side of deadline-triggered timeout cleanup (server#1201, workflow#863).
+"""How a run says that its cleanup went well, and the cleanup before a timeout (server#1201, workflow#863).
 
 A worker that delivers cooperative cancellation advertises ``timeout_cleanup``
 version 1, so the Server admits starts that reserve cleanup time on its queue.
@@ -11,6 +11,9 @@ timed out. Any other failure, including one that wraps the interruption, is an
 ordinary failure, which the Server records as failed cleanup. The marker never
 starts cleanup; the Server accepts it only while the run's own engine timeout
 request is active.
+
+A run that was cancelled does the same with ``"cancellation"`` (server#2195).
+The Server takes every other failure in its cleanup for a failed cleanup.
 """
 
 from __future__ import annotations
@@ -19,10 +22,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from .cancellation import CancellationContext
-from .errors import WorkflowTimeoutCleanupRequested
+from .errors import WorkflowCancelled, WorkflowTimeoutCleanupRequested
 
 CAPABILITY = "timeout_cleanup"
 INTERRUPTION = "timeout_cleanup"
+CANCELLATION = "cancellation"
 MINIMUM_PROTOCOL_VERSION = "1.20"
 VERSION = 1
 
@@ -70,16 +74,22 @@ def manifest_entry() -> dict[str, Any]:
 
 
 def failure_interruption(
-    failure: BaseException, *, delivered: Sequence[BaseException], run_id: str,
+    failure: BaseException, *, delivered: Sequence[BaseException], run_id: str, cancelled: bool = False,
 ) -> str | None:
-    """The portable marker for an escaped timeout interruption, else ``None``.
+    """The marker for an escaped interruption, else ``None``.
 
-    Only the exception object the runtime raised for this run's root request
+    ``cancelled`` says that the run itself was asked to cancel. Then its marker
+    is ``"cancellation"`` if a cancellation that the runtime raised escapes, from
+    the run or a scope, also below another cancellation that was raised from it.
+
+    For a timeout, only the exception object the runtime raised for this run's root request
     with ``cause: "timeout"`` qualifies. An exception the application
     constructs, a different exception raised from or wrapping the delivered
     one, an ordinary or explicit ``cause: "cancellation"`` request and a
     descendant or scoped request are not marked. The type alone never decides.
     """
+    if cancelled:
+        return CANCELLATION if _is_a_delivered_cancellation(failure, delivered) else None
     if not isinstance(failure, WorkflowTimeoutCleanupRequested):
         return None
     if not any(failure is candidate for candidate in delivered):
@@ -98,3 +108,13 @@ def failure_interruption(
     ):
         return None
     return INTERRUPTION
+
+
+def _is_a_delivered_cancellation(failure: BaseException | None, delivered: Sequence[BaseException]) -> bool:
+    for _ in range(10):  # ``raise error from error`` makes a circle.
+        if not isinstance(failure, WorkflowCancelled):
+            return False
+        if any(failure is candidate for candidate in delivered):
+            return True
+        failure = failure.__cause__
+    return False

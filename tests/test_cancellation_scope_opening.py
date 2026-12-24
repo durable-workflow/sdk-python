@@ -18,11 +18,6 @@ CLAIM = dict(task_id="task/one", run_id="run-one", lease_owner="original", workf
              sequence=2, parent_scope_id="scope-one", shield_parent=True)
 
 
-@pytest.fixture(autouse=True)
-def candidate_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 def opening(sequence: int, scope_id: str, parent: str = "root", shield: bool = False) -> dict[str, Any]:
     return dict(id="event-" + scope_id, sequence=sequence + 1, namespace="tenant",
                 event_type="CancellationScopeOpened", payload=dict(
@@ -149,15 +144,6 @@ async def test_invalid_authority_fails_before_io(change: dict[str, Any]) -> None
         with patch.object(client, "_request", new_callable=AsyncMock) as send:
             with pytest.raises(ValueError):
                 await client.open_cancellation_scope_on_claim(**{**CLAIM, **change})
-            send.assert_not_awaited()
-
-
-async def test_previous_protocol_refuses_opening_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.19")
-    async with Client("http://server", namespace="tenant") as client:
-        with patch.object(client, "_request", new_callable=AsyncMock) as send:
-            with pytest.raises(ValueError, match="1.20"):
-                await client.open_cancellation_scope_on_claim(**CLAIM)
             send.assert_not_awaited()
 
 

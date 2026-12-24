@@ -49,14 +49,11 @@ def run(cls: type, value: dict[str, Any], count: int) -> workflow.ReplayOutcome:
         cls, value["history"][:count], [], workflow_id=value["task"]["workflow_id"],
         run_id=value["task"]["run_id"], payload_codec="avro", prepare_local_activities=True,
         local_activity_executor=lambda _: pytest.fail("callback executed before canonical admission"),
-        allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True,
     )
 
 
-@pytest.mark.parametrize("prefix", [
-    "requested", "prepared", "scope_delivered", "scope_cleaned", "root_delivered", "root_cleaned",
-])
-def test_original_root_request_finishes_scoped_cleanup_before_root_delivery(prefix: str) -> None:
+@pytest.mark.parametrize("prefix", ["requested", "prepared"])
+def test_original_root_request_is_delivered_to_the_scope_first(prefix: str) -> None:
     value = fixture()
     count = value["history_ranges"][prefix]
     seen: list[CancellationContext | ScopedCancellationContext] = []
@@ -64,52 +61,12 @@ def test_original_root_request_finishes_scoped_cleanup_before_root_delivery(pref
     result = run(cls, value, count)
     root = next(row["payload"]["cancellation"] for row in value["history"]
                 if row["event_type"] == "CooperativeCancellationRequested")
-    if prefix in {"requested", "prepared"}:
-        intent = result.cancellation_scope_delivery
-        assert intent is not None and intent.boundary.sequence == 2
-        assert intent.context.root_request_id == root["root_request_id"]
-        assert (intent.preparation is not None) is (prefix == "prepared")
-        assert result.cancellation_delivery is None and seen == []
-    elif prefix in {"scope_delivered", "root_delivered"}:
-        call = result.prepared_local_activity
-        assert call is not None and call.sequence == (3 if prefix == "scope_delivered" else 5)
-        assert call.recover is False
-        descriptor = call.descriptor("avro")
-        scheduled = value["history"][7 if prefix == "scope_delivered" else 11]
-        expected = scheduled["payload"]["local_preparation"]["cancellation_cleanup"]
-        assert call.cleanup == expected
-        if prefix == "scope_delivered":
-            assert descriptor["cancellation_scope_id"] == value["scope_id"]
-            assert descriptor["cancellation_cleanup"] == {
-                field: expected[field] for field in ("scope_id", "request_id", "delivery_history_event_id")
-            }
-        else:
-            assert "cancellation_scope_id" not in descriptor
-            assert descriptor["cancellation_cleanup"] == {
-                field: expected[field] for field in ("request_id", "delivery_history_event_id")
-            }
-    elif prefix == "scope_cleaned":
-        assert result.cancellation_delivery is not None
-        assert result.cancellation_delivery.sequence == 4
-        assert result.cancellation_delivery.request_id == root["request_id"]
-        assert result.cancellation_scope_delivery is None
-    else:
-        assert result.commands == [workflow.CompleteWorkflow("finished")]
-        assert value["native_terminal_status"] == "cancelled"
-    for context in seen:
-        assert context.root_request_id == root["root_request_id"]
-        assert context.deadline.isoformat(timespec="microseconds").replace("+00:00", "Z") == root["cleanup_deadline_at"]
-    seen.clear()
+    intent = result.cancellation_scope_delivery
+    assert intent is not None and intent.boundary.sequence == 2
+    assert intent.context.root_request_id == root["root_request_id"]
+    assert (intent.preparation is not None) is (prefix == "prepared")
+    assert result.cancellation_delivery is None and seen == []
     assert run(cls, value, count) == result
-
-
-@pytest.mark.parametrize("prefix", ["scope_cleaned", "root_cleaned"])
-def test_replacement_recovers_started_cleanup_without_reexecuting_callback(prefix: str) -> None:
-    value = fixture()
-    result = run(probe([]), value, value["history_ranges"][prefix] - 1)
-    call = result.prepared_local_activity
-    assert call is not None and call.recover is True
-    assert call.sequence == (3 if prefix == "scope_cleaned" else 5)
 
 
 @pytest.mark.parametrize("index", [7, 8])

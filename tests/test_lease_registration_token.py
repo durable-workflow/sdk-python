@@ -1,12 +1,11 @@
 """A lease owner and attempt are visible to other workers, so lease requests carry
-the owner's registration token once its registration acknowledged server support."""
+the owner's registration token."""
 
 from __future__ import annotations
 
 import pytest
 
 from durable_workflow.client import Client
-from durable_workflow.worker import _server_supports_lease_registration_token
 
 TOKEN = "0123456789abcdef0123456789abcdef"
 
@@ -68,16 +67,6 @@ def test_fleet_heartbeat_and_worker_sessions_carry_the_workers_token() -> None:
         "DELETE", "/worker/sessions/s-1/heartbeat", {"worker_id": "worker-a"})
     assert "registration_token" not in client._with_lease_credential(
         "POST", "/worker/sessions", {"worker_id": "worker-b"})
-
-
-def test_the_worker_sends_tokens_only_to_a_server_that_advertises_them() -> None:
-    descriptor = {"supported": True, "field": "registration_token"}
-    advertised = {"server_capabilities": {"lease_registration_token": descriptor}}
-    assert _server_supports_lease_registration_token(advertised)
-    assert not _server_supports_lease_registration_token({"server_capabilities": {}})
-    assert not _server_supports_lease_registration_token(
-        {"server_capabilities": {"lease_registration_token": {"supported": True, "field": "other"}}})
-    assert not _server_supports_lease_registration_token(None)
 
 
 async def test_the_query_thread_client_proves_query_completions_with_the_workers_token() -> None:

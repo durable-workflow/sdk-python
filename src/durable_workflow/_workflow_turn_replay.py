@@ -8,19 +8,16 @@ from copy import deepcopy
 from typing import Any, TypeGuard
 
 from . import _behavior_flags
-from ._workflow_task_history import TrackedWorkflowTaskHistory, WorkflowTaskTurn, _page_identity, _signal_id, _turn
+from ._workflow_task_history import TrackedWorkflowTaskHistory, WorkflowTaskTurn, _page_identity, _turn
 from .errors import DurableWorkflowError, NonDeterministicReplayError
 
-_APPLICATION_EVENTS = frozenset({
-    "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut",
-    "SignalApplied", "ConditionWaitSatisfied", "ConditionWaitTimedOut", "UpdateApplied", "UpdateCompleted",
-})
-_EXPLICIT_APPLICATIONS = frozenset({"SignalApplied", "UpdateApplied"})
-_DEFERRED_OBSERVATIONS = frozenset({
-    "TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut", "SignalReceived",
-})
-_CONDITION_EVALUATION_SOURCES = frozenset({
-    "SignalApplied", "UpdateApplied", "UpdateCompleted", "MessageCursorAdvanced",
+#: The Server records these before the turn that goes on with them.
+_OUTCOMES = frozenset({"TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut"})
+#: A turn records these itself and goes on.
+_OWN_EVENTS = frozenset({
+    "ConditionWaitSatisfied", "CooperativeCancellationDelivered", "CancellationScopeDelivered",
+    "CancellationScopeOpened", "ScopeCancellationRequested", "SelectionOperationCancelled", "SideEffectRecorded",
+    "VersionMarkerRecorded", "MemoUpserted", "SearchAttributesUpserted",
 })
 
 
@@ -71,24 +68,9 @@ class WorkflowTurnReplay:
         self._declared = frozenset(ids)
         self._states = self._claim_states(claim) if claim is not None else {}
         self._events = deepcopy(history.events)
-        self._condition_evaluation = self._condition_evaluation_boundary(claim)
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
-        self._used: set[int] = set()
-        self._signals: dict[str, int] = {}
         self._inputs = {item.history_sequence: item.turn_sequence for item in history.applications}
-        for sequence in self._inputs:
-            event = self._events[sequence - 1]
-            if event.get("event_type") not in _APPLICATION_EVENTS:
-                raise _fault("A recorded input does not reference a replay-visible application.")
-            signal = _signal_id(event)
-            if signal is not None:
-                if signal in self._signals:
-                    raise _fault("A signal has more than one recorded workflow application.")
-                self._signals[signal] = sequence
-        if history.pending_input is not None:
-            item = history.pending_input
-            self._inputs[item.history_sequence] = item.turn_sequence
         self._markers: dict[int, int] = {}
         self._validate_history()
         self._flags = self._validate_behavior_flags(claim)
@@ -154,17 +136,13 @@ class WorkflowTurnReplay:
         if tuple(events) != self._events:
             raise _fault("Replay events differ from the validated workflow claim snapshot.")
         self._ordinal = 1
-        self._used.clear()
 
     def _validate_history(self) -> None:
         marked_ids: set[str] = set()
         for sequence, event in enumerate(self._events, start=1):
-            kind = event.get("event_type")
-            if kind in _EXPLICIT_APPLICATIONS and sequence not in self._inputs:
-                raise _fault("A recorded workflow application has no logical turn.")
             payload = event.get("payload")
             if (
-                kind != "VersionMarkerRecorded" or not isinstance(payload, Mapping)
+                event.get("event_type") != "VersionMarkerRecorded" or not isinstance(payload, Mapping)
                 or payload.get("staged_workflow_patch") is not True
             ):
                 continue
@@ -205,69 +183,22 @@ class WorkflowTurnReplay:
             return -1, False
         return (1 if state == "active" else -1), True
 
-    def _input_sequence(self, event: Mapping[str, Any]) -> int:
-        sequence = event["sequence"]
-        if event.get("event_type") == "SignalReceived" and sequence not in self._inputs:
-            signal = _signal_id(event)
-            if signal is not None:
-                sequence = self._signals.get(signal, sequence)
-        return int(sequence)
-
     def defers_observation(self, event: Mapping[str, Any]) -> bool:
+        """Whether no turn has gone on with this outcome yet, so a query doesn't show it."""
         return (
-            self._read_only and event.get("event_type") in _DEFERRED_OBSERVATIONS
-            and self._input_sequence(event) not in self._inputs
+            self._read_only and event.get("event_type") in _OUTCOMES and event["sequence"] not in self._inputs
         )
 
-    def _condition_evaluation_boundary(self, claim: Mapping[str, Any] | None) -> str | None:
-        if claim is None or claim.get("resume_source_kind") != "condition_input" or len(self._history.turns) < 2:
-            return None
-        wait_id = claim.get("open_wait_id")
-        source_id = claim.get("resume_source_id")
-        if not isinstance(wait_id, str) or not wait_id or not isinstance(source_id, str) or not source_id:
-            return None
-        previous = self._history.turns[-2]
-        source = next((event for event in self._events[
-            previous.history_start_sequence - 1:previous.history_end_sequence
-        ] if event.get("id") == source_id), None)
-        if source is None or source.get("event_type") not in _CONDITION_EVALUATION_SOURCES:
-            return None
-        applications = [
-            item.history_sequence for item in self._history.applications
-            if item.turn_sequence == previous.turn_sequence and item.history_sequence <= source["sequence"]
-            and self._events[item.history_sequence - 1]["event_type"] in _EXPLICIT_APPLICATIONS
-        ]
-        if source["event_type"] in _EXPLICIT_APPLICATIONS and source["sequence"] not in applications:
-            return None
-        return wait_id if applications else None
-
-    def enter_condition_evaluation_turn(self, wait_id: str) -> None:
-        # A separate evaluation replays the previous turn's committed input
-        # before entering the new turn at the condition named by the claim.
-        if wait_id == self._condition_evaluation and self._used == self._inputs.keys():
-            self._ordinal = self._history.current_turn.turn_sequence
-
-    def apply(self, event: Mapping[str, Any], *, required: bool = False) -> None:
-        sequence = self._input_sequence(event)
-        ordinal = self._inputs.get(sequence)
-        if ordinal is None:
-            if required:
-                raise _fault("Replay consumed an outcome without a recorded or pending turn application.")
-            return
-        if sequence in self._used:
-            return
-        if ordinal < self._ordinal:
-            raise _fault("Replay applied a durable input after passing its recorded turn.")
-        self._used.add(sequence)
-        self._ordinal = ordinal
-
-    def at_live_turn(self) -> bool:
-        return self.current == self._history.current_turn and self._used == self._inputs.keys()
-
-    def require_live_turn(self) -> None:
-        if not self.at_live_turn():
-            raise _fault("Replay did not reach the open workflow turn through its recorded input applications.")
-
-    def require_committed_inputs(self) -> None:
-        if self._used != self._inputs.keys():
-            raise _fault("Replay did not consume the committed input applications in its observation.")
+    def enter(self, event: Mapping[str, Any] | None, *, recorded_by_turn: bool = False) -> None:
+        """The workflow goes on with this recorded event, or with something that the open turn found."""
+        ordinal = len(self._starts)
+        if event is not None:
+            sequence = event["sequence"]
+            payload = event.get("payload")
+            if (recorded_by_turn or event.get("event_type") in _OWN_EVENTS
+                    or isinstance(payload, Mapping) and payload.get("execution_mode") == "local"):
+                ordinal = bisect_left(self._starts, sequence)
+            else:
+                # The Server names the turn, or it's the first one that starts after the outcome.
+                ordinal = self._inputs.get(sequence, bisect_left(self._starts, sequence) + 1)
+        self._ordinal = max(self._ordinal, min(ordinal, len(self._starts)))

@@ -11,6 +11,7 @@ import pytest
 from durable_workflow import Client, Worker, activity
 from durable_workflow.retry_policy import TransportRetryPolicy
 
+from .fake_server import server_time
 from .test_worker_transient_runtime import FlakyRuntime, activity_task
 
 UNAVAILABLE = {"reason": "backend_unavailable"}
@@ -43,7 +44,7 @@ class StoppingRuntime(FlakyRuntime):
         path = request.url.path
         if path.endswith("/activity-tasks/poll") and not self.claimed.is_set():
             self.claimed.set()
-            return httpx.Response(200, json={"task": activity_task()})
+            return httpx.Response(200, json={"task": activity_task(), "server_time": server_time()})
         if path.endswith("/activity-tasks/task-1/complete"):
             self.order.append("complete")
             answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]

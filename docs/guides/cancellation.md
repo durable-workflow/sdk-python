@@ -2,11 +2,10 @@
 
 There are two ways to stop a run:
 
-- `handle.cancel()` and `handle.terminate()` end it at once. The workflow can't clean up.
-- `handle.request_cancellation()` asks the workflow to stop and lets it clean up.
+- `handle.cancel()` asks the workflow to stop and lets it clean up.
+- `handle.terminate()` ends it at once. The workflow can't clean up.
 
-For the second one, start the worker with `capabilities=["cooperative_cancellation"]`. The
-step that the workflow waits for then raises `WorkflowCancelled`:
+After `cancel()`, the step that the workflow waits for raises `WorkflowCancelled`:
 
 ```python
 from durable_workflow import workflow
@@ -29,40 +28,20 @@ Run the cleanup in `ctx.cancellation_shield()`, and raise the error again. Witho
 shield, a step in the cleanup is cancelled too. `WorkflowCancelled` isn't an `Exception`,
 so `except Exception` doesn't swallow it by accident.
 
-## Wait in a race
+A local activity runs to its end first, and the next step raises the error.
 
-If the workflow waits in `ctx.select()` for a condition or a child workflow, put the race
-into a cancellation scope. Otherwise the cancellation never reaches the workflow, and the
-run is closed without its cleanup when the time for it is over.
+The cleanup may take ten minutes. `handle.cancel(cleanup_timeout_seconds=60)` sets another
+time, up to an hour. When it is over, the Server closes the run: its status is `cancelled` and
+its `closed_reason` is `cleanup_timed_out`.
 
-```python
-@workflow.defn(name="order-with-approval")
-class OrderWithApproval:
-    def __init__(self):
-        self.approved = False
+A run closes at once, without a cleanup, if no worker has picked it up or if its history has more
+than 10,000 events. Let long workflows continue as new before that. You see it in the answer of
+`cancel()`: its `cancellation_request` is `None`.
 
-    @workflow.signal("approve")
-    def approve(self, approved):
-        self.approved = approved
-
-    def run(self, ctx, order_id):
-        def approval(scope):
-            return (yield ctx.select({
-                "approved": ctx.wait_condition(lambda: self.approved, key="approved"),
-                "too late": ctx.start_timer(48 * 3600),
-            }))
-
-        try:
-            first = yield from ctx.cancellation_scope(approval)
-        except WorkflowCancelled:
-            with ctx.cancellation_shield():
-                yield ctx.schedule_activity("release", [order_id])
-            raise
-        return first.key
-```
-
-Without another step in the race, you don't need `select()` or a scope. Give the condition a
-time limit: `ctx.wait_condition(lambda: self.approved, key="approved", timeout=48 * 3600)`.
+If the cleanup ends with another error, for example because `release` failed for good, the
+status is `cancelled` too, and the `closed_reason` is `cleanup_failed`. `handle.result()` then
+raises a `WorkflowCancelled` that names the error. Its `cleanup_failure` has the `type` and the
+`message`, and is `None` if the cleanup went well.
 
 ## Clean up before a deadline
 
@@ -109,10 +88,30 @@ class Ship:
         return outcome
 ```
 
+**Clean up after a scope in a shield too:**
+
+```python
+def ship_or_release(ctx, body, order_id):
+    try:
+        return (yield from ctx.cancellation_scope(body))
+    except CancellationScopeCancelled:
+        with ctx.cancellation_shield():
+            yield ctx.schedule_activity("release", [order_id])
+        raise
+```
+
+If the whole run is cancelled, the scope gets that first, and then the next step outside it
+does. Without the shield, that step is the first one of the cleanup, and it never starts.
+
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
-  `CancellationScopeCancelled`.
-- After that, no new step starts in the scope. Clean up after the scope, or in
-  `ctx.cancellation_shield()`.
+  `CancellationScopeCancelled`, also in a shield that is open then.
+- If the whole run is cancelled while a shield in the scope is open, the steps in the shield
+  finish first. The next step after the shield raises the error.
+- After the error, no new step starts in the scope, except in a shield. A condition that is
+  already true still returns `True`.
+- `ctx.saga()` has a shield of its own. If the run is cancelled while the saga undoes steps, it
+  undoes the rest too. If the workflow cancels the scope around it, the saga stops there with
+  `SagaCompensationFailed`.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
   with `shield_parent=True`.
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.
@@ -132,7 +131,14 @@ Set `cancellation_policy` when you schedule it:
 | `wait_cancellation_completed` | The workflow waits until the activity has stopped |
 | `abandon` | The activity keeps running. It needs a `schedule_to_close_timeout`. |
 
-An activity learns about it at its next [heartbeat](activities.md#long-activities).
+An activity learns about it at its next [heartbeat](activities.md#long-activities), which
+raises `ActivityCancelled`. An activity that sends no heartbeats runs to its end.
+
+**Stop activities that send no heartbeats.** `Worker(..., activity_processes=True)` runs each
+activity in a process of its own, and ends the process when the activity is cancelled. This
+costs time and memory for every activity. The activities and interceptors must be importable
+from a module, and the script that starts the worker needs `if __name__ == "__main__":`.
+Local activities still run in the worker's process.
 
 ## A step that this worker can't run
 

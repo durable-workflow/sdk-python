@@ -66,7 +66,7 @@ def test_the_longest_id_is_accepted() -> None:
 
 
 def test_the_positional_constructor_is_preserved() -> None:
-    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancel", None, 60, 30)
+    child = StartChildWorkflow("child", ["argument"], "queue", "request_cancellation", None, 60, 30)
     assert child.workflow_id is None
 
 
@@ -118,19 +118,7 @@ class ParentWorkflow:
         return (yield ctx.start_child_workflow("child", [], workflow_id=child_id))
 
 
-def _capabilities(**overrides: Any) -> dict[str, object]:
-    info = compatible_cluster_info()
-    worker_protocol = dict(info["worker_protocol"])  # type: ignore[call-overload]
-    capabilities = dict(worker_protocol["server_capabilities"])
-    capabilities.pop("child_workflow_explicit_id", None)
-    capabilities.update(overrides)
-    worker_protocol["server_capabilities"] = capabilities
-    info["worker_protocol"] = worker_protocol
-    return info
-
-
-async def _run_first_task(client: AsyncMock, info: dict[str, object], child_id: str | None) -> None:
-    client.get_cluster_info = AsyncMock(return_value=info)
+async def _run_first_task(client: AsyncMock, child_id: str | None) -> None:
     worker = Worker(client, task_queue="q1", workflows=[ParentWorkflow], activities=[])
     await worker._register()
     client.complete_workflow_task.reset_mock()
@@ -146,35 +134,20 @@ async def _run_first_task(client: AsyncMock, info: dict[str, object], child_id: 
     })
 
 
-class TestCapabilityGate:
-    @pytest.mark.parametrize("advertised", [True, {"supported": True}])
+class TestWorkerCommand:
     @pytest.mark.asyncio
-    async def test_submits_the_id_when_the_server_advertises_it(
-        self, mock_client: AsyncMock, advertised: object,  # noqa: F811
-    ) -> None:
-        await _run_first_task(mock_client, _capabilities(child_workflow_explicit_id=advertised), "order-42")
+    async def test_submits_the_id(self, mock_client: AsyncMock) -> None:  # noqa: F811
+        await _run_first_task(mock_client, "order-42")
         mock_client.fail_workflow_task.assert_not_called()
         [command] = mock_client.complete_workflow_task.await_args.kwargs["commands"]
         assert command["type"] == "start_child_workflow"
         assert command["workflow_id"] == "order-42"
 
-    @pytest.mark.parametrize("overrides", [{}, {"child_workflow_explicit_id": False},
-                                           {"child_workflow_explicit_id": {"supported": False}}])
     @pytest.mark.asyncio
-    async def test_refuses_before_submitting_without_the_capability(
-        self, mock_client: AsyncMock, overrides: dict[str, Any],  # noqa: F811
-    ) -> None:
-        await _run_first_task(mock_client, _capabilities(**overrides), "order-42")
-        mock_client.complete_workflow_task.assert_not_called()
-        kwargs = mock_client.fail_workflow_task.await_args.kwargs
-        assert kwargs["message"].startswith("child_workflow_explicit_id_unavailable:")
-        assert kwargs["failure_type"] == "RuntimeCapabilityUnsupported"
-
-    @pytest.mark.asyncio
-    async def test_a_server_assigned_child_needs_no_capability(
+    async def test_a_server_assigned_child_carries_no_id(
         self, mock_client: AsyncMock,  # noqa: F811
     ) -> None:
-        await _run_first_task(mock_client, _capabilities(), None)
+        await _run_first_task(mock_client, None)
         mock_client.fail_workflow_task.assert_not_called()
         [command] = mock_client.complete_workflow_task.await_args.kwargs["commands"]
         assert "workflow_id" not in command

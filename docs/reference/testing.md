@@ -78,7 +78,8 @@ class ApproveOrder:
         try:
             in_time = yield ctx.wait_condition(lambda: self.approved, key="approved", timeout=3600)
         except WorkflowCancelled:
-            yield ctx.schedule_activity("release-stock", [order_id])
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("release-stock", [order_id])
             raise
         return "approved" if in_time else "too late"
 
@@ -160,10 +161,10 @@ assert env.mock_calls[1].status == "failed"
 Each logical call invokes its mock once per attempt. Later workflow replays
 reuse its final history event and do not invoke the old mock again. The last
 attempt's error reaches the workflow when its retry budget is exhausted.
-No configured policy means one attempt, matching the external-worker default.
-Explicit `ActivityRetryPolicy`, `ChildWorkflowRetryPolicy` and mapping policies
-use their positive integer `max_attempts`. Non-retryable type lists match
-either a short error name or its qualified Python class name.
+As on the Server, an activity without a policy, or with one that names no
+`max_attempts`, is tried again until it succeeds. A local activity and a child
+workflow run once. Non-retryable type lists match either a short error name or
+its qualified Python class name.
 
 An activity mock raising `NonRetryableError` stops immediately with
 `ActivityFailed.non_retryable=True`. Its reported type is the outer
@@ -187,11 +188,12 @@ on the next `execute_workflow()` call. They are test records, separate from
 durable history. A later successful attempt keeps the last observed failure
 available while setting the call's status to `completed`.
 
-`WorkflowEnvironment(mock_attempt_limit=100)` caps each logical call at 100
-actual attempts by default. If more retries remain, the harness raises
-`RuntimeError` with the last callback error as its cause and records
-`attempt_limit_exceeded`. It does not deliver a fabricated exhausted failure
-to the workflow. Raise the cap deliberately for a larger bounded test.
+A mock that fails 100 times in a row isn't called again. If nothing else ends
+the wait, such as a timer in a race, the test fails with a `RuntimeError` that
+has the last error as its cause, and the record says `attempt_limit_exceeded`.
+To test what the workflow does with an activity that failed for good, schedule
+it with `max_attempts`, or raise `NonRetryableError` in the mock.
+`WorkflowEnvironment(mock_attempt_limit=...)` changes the 100.
 
 The waiting time between retries does not move the clock. Mocks must be
 synchronous callables. Test retry delays, the timeouts of activities and the

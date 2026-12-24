@@ -18,6 +18,7 @@ import durable_workflow.worker as worker_module
 from durable_workflow import Worker, WorkerState, WorkerStatus, activity, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.errors import ServerError
+from tests.fake_server import accepts_registration
 from tests.test_worker import TestWorkflow, compatible_cluster_info, echo_activity
 
 pytestmark = pytest.mark.asyncio
@@ -44,7 +45,7 @@ async def empty_poll(**_: object) -> None:
 def client() -> AsyncMock:
     client = AsyncMock(spec=Client)
     client.get_cluster_info = AsyncMock(return_value=compatible_cluster_info())
-    client.register_worker = AsyncMock(return_value={"worker_id": "w1", "registered": True})
+    accepts_registration(client)
     client.deregister_worker_registration = AsyncMock(
         return_value={"worker_id": "w1", "outcome": "deregistered", "recovered_workflow_task_count": 0}
     )
@@ -100,9 +101,9 @@ async def test_unstarted_worker_is_neither_ready_nor_live(client: AsyncMock) -> 
 async def test_registering_worker_is_live_but_not_ready(client: AsyncMock) -> None:
     release = asyncio.Event()
 
-    async def slow_registration(**_: object) -> dict[str, object]:
+    async def slow_registration(**registration: object) -> dict[str, object]:
         await release.wait()
-        return {"worker_id": "w1", "registered": True}
+        return {"worker_id": registration["worker_id"], "registered": True, "registration_token": "a" * 32}
 
     client.register_worker = AsyncMock(side_effect=slow_registration)
     worker = make_worker(client)
@@ -574,37 +575,11 @@ async def test_outage_recovery_replays_cold_history_and_restores_readiness(clien
     assert client.register_worker.await_count == 1
 
 
-async def test_worker_registers_only_the_parallel_policies_both_sides_support(client: AsyncMock) -> None:
-    info = compatible_cluster_info()
-    descriptor = {"supported": True, "version": 1, "policies": ["settle", "propagate"]}
-    info["worker_protocol"]["server_capabilities"]["parallel_group_policies"] = descriptor
-    client.get_cluster_info.return_value = info
-    client.namespace = "default"
-    accepted = {"supported": True, "version": 1, "policies": ["settle"]}
-    client.register_worker.return_value = {
-        "worker_id": "w1", "registered": True, "task_queue": "q1", "namespace": "default",
-        "capabilities": ["parallel_group_policies"], "capability_manifest": {"parallel_group_policies": accepted},
-    }
+async def test_worker_registers_the_parallel_policies_it_was_given(client: AsyncMock) -> None:
     worker = make_worker(client, worker_id="w1", parallel_group_policies=("settle", "cancel_remaining"))
     await worker._register()
     payload = client.register_worker.call_args.kwargs
     assert "parallel_group_policies" in payload["capabilities"]
-    assert payload["capability_manifest"]["parallel_group_policies"] == accepted
-    assert worker._parallel_group_policies == ("settle",)
-
-    client.register_worker.return_value["capabilities"] = []
-    with pytest.raises(RuntimeError, match="did not acknowledge negotiated parallel group policies"):
-        await worker._register()
-    assert worker._parallel_group_policies == ()
-
-
-async def test_worker_refuses_malformed_parallel_policy_discovery_before_registration(client: AsyncMock) -> None:
-    info = compatible_cluster_info()
-    info["worker_protocol"]["server_capabilities"]["parallel_group_policies"] = {
-        "supported": True, "version": True, "policies": ["settle"],
+    assert payload["capability_manifest"]["parallel_group_policies"] == {
+        "supported": True, "version": 1, "policies": ["cancel_remaining", "settle"],
     }
-    client.get_cluster_info.return_value = info
-    worker = make_worker(client, worker_id="w1", parallel_group_policies=("settle",))
-    with pytest.raises(ValueError, match="invalid version 1 descriptor"):
-        await worker._register()
-    client.register_worker.assert_not_called()

@@ -21,11 +21,11 @@ from durable_workflow.workflow import (
     _prepare_query_state,
     _prepare_update_validation,
     _UpdateValidationReplayOptions,
-    apply_update,
     query_state,
     replay,
     validate_update,
 )
+from tests.applied_messages import answer_update
 from tests.test_cancellation_context import delivery, request
 from tests.test_cooperative_cancellation import completed_activity
 
@@ -155,7 +155,7 @@ def test_update_uses_suspended_state_and_detaches_its_result(kind: str) -> None:
         "update_id": "update-1", "update_name": "touch",
         "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
     }}]
-    result = apply_update(PendingReceivers, history, [kind], "update-1")
+    result = answer_update(PendingReceivers, history, [kind], "update-1")
     gc.collect()
     assert isinstance(result, CompleteUpdate)
     assert result.result == {"phase": "waiting", "items": ["waiting", "updated"]}
@@ -304,20 +304,14 @@ def cleanup_side_effect_history() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("operation", ["query", "validation", "update"])
+@pytest.mark.parametrize("operation", ["query", "validation"])
 def test_read_only_reconstruction_does_not_execute_cleanup_side_effect(operation: str, monkeypatch: Any) -> None:
     monkeypatch.setattr(CleanupSideEffect, "calls", 0)
     history = cleanup_side_effect_history()
     if operation == "query":
         assert query_state(CleanupSideEffect, history, [], "phase") == "cleanup"
-    elif operation == "validation":
-        assert validate_update(CleanupSideEffect, history, [], "observe", []) is None
     else:
-        history.append({"event_type": "UpdateAccepted", "payload": {
-            "update_id": "update-1", "update_name": "observe",
-            "arguments": serializer.envelope([], codec="avro"), "payload_codec": "avro",
-        }})
-        assert apply_update(CleanupSideEffect, history, [], "update-1") == CompleteUpdate("update-1", "cleanup")
+        assert validate_update(CleanupSideEffect, history, [], "observe", []) is None
     assert CleanupSideEffect.calls == 0
 
 

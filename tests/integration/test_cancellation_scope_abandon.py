@@ -24,7 +24,7 @@ ABANDON = "tests.python-scope-abandon"
 WORK = "tests.python-scope-abandon-work"
 
 def released(key: str) -> Path:
-    """The file that lets the activity finish. The cooperative worker runs activities in their own process."""
+    """The file that lets the activity finish."""
     return Path(tempfile.gettempdir(), f"{key}.released")
 
 
@@ -130,17 +130,11 @@ class HoldingWorker(Worker):
 def abandon_worker(client: Client, queue: str) -> HoldingWorker:
     worker = HoldingWorker(
         client, task_queue=queue, worker_id=queue + "-worker", workflows=[ScopeAbandonWorkflow],
-        activities=[abandoned_work], capabilities=["cooperative_cancellation"],
+        activities=[abandoned_work],
     )
     worker.histories = {}
     worker.holds = {}
     return worker
-
-
-async def lists_abandon(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    block = info["worker_protocol"]["server_capabilities"].get("cancellation_scopes")
-    return isinstance(block, dict) and "abandon" in (block.get("activity_cancellation_policies") or [])
 
 
 async def until(handle: Any, kind: str, timeout: float = 60) -> list[dict[str, Any]]:
@@ -160,18 +154,11 @@ def payloads(history: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [event["payload"] for event in history if event["event_type"] == kind]
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 async def run_case(server_url: str, server_token: str, case: str) -> tuple[Any, list[dict[str, Any]],
                                                                            HoldingWorker, Any, str]:
     queue = f"py-scope-abandon-{case}-{uuid.uuid4().hex[:8]}"
     key = queue
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await lists_abandon(client):
-            pytest.skip("Server does not list abandon for scoped activities")
         worker = abandon_worker(client, queue)
         held, release = asyncio.Event(), asyncio.Event()
         if case == "finished":
@@ -232,22 +219,22 @@ def replay_claim(worker: HoldingWorker, handle: Any, case: str, key: str) -> Any
     claimed = worker.histories[handle.workflow_id]
     return Replayer(workflows=[ScopeAbandonWorkflow]).replay(
         deepcopy(claimed), [case, key], workflow_id=handle.workflow_id, run_id=handle.run_id,
-        payload_codec="avro", cancellation_scopes=True,
+        payload_codec="avro",
     )
 
 
 def finish(worker: HoldingWorker, handle: Any, case: str, key: str, history: list[dict[str, Any]],
            result: Any) -> None:
     replayed = replay_claim(worker, handle, case, key)
-    assert [type(command).__name__ for command in replayed.commands] == ["CompleteWorkflow"]
-    assert replayed.commands[0].result == result
+    assert [type(command).__name__ for command in replayed.commands] == ["_ResolveConditionWait", "CompleteWorkflow"]
+    assert replayed.commands[-1].result == result
     keep(f"scope-abandon-{case}", worker.histories[handle.workflow_id], workflow_id=handle.workflow_id,
          run_id=handle.run_id, input=[case, key], public_history=history, result=result)
 
 
 @pytest.mark.parametrize("case", ["handle", "direct"])
 async def test_an_abandoned_scoped_activity_that_finishes_after_the_delivery_raises_the_cancellation(
-    server_url: str, server_token: str, protocol: None, case: str,
+    server_url: str, server_token: str, case: str,
 ) -> None:
     handle, history, worker, result, key = await run_case(server_url, server_token, case)
     scope_id = result["scope_id"]
@@ -268,7 +255,7 @@ async def test_an_abandoned_scoped_activity_that_finishes_after_the_delivery_rai
 
 
 async def test_an_abandoned_scoped_activity_that_finishes_before_the_delivery_keeps_its_result(
-    server_url: str, server_token: str, protocol: None,
+    server_url: str, server_token: str,
 ) -> None:
     handle, history, worker, result, key = await run_case(server_url, server_token, "finished")
     scope_id = result["scope_id"]

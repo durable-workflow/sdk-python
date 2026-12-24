@@ -30,8 +30,7 @@ def place_order(order_id):
         return handle.result()
 ```
 
-It has no `iter_…` methods, no `request_workflow_cancellation`, no maintenance and no
-workers. For these, use `Client`. The [reference](../reference/sync.md) lists all methods.
+It has no `iter_…` methods, no maintenance and no workers. For these, use `Client`. The [reference](../reference/sync.md) lists all methods.
 
 ## Settings from the environment
 

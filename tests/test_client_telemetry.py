@@ -39,6 +39,7 @@ async def test_real_client_discovery_captures_before_http_preserving_commands_an
                 })
             return httpx.Response(200, json={
                 "workflow_id": "order", "run_id": "run", "workflow_type": "orders", "status": "pending",
+                "accepted": True, "duplicate": False, "outcome": "cancelled", "cancellation_request": None,
             })
 
     client = Client("https://server.example", token="test-token", telemetry=telemetry)

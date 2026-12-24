@@ -5,9 +5,7 @@ values before sending them to Server. A `Worker` uses its client's key ring to
 open task inputs and seal results. Both clients must use the same namespace.
 Keep a separate client for workloads that use ordinary Avro payloads.
 
-Use Python SDK 2.27.0 or later and Native Server 3.33.0 or later. The example
-uses `protected_signal_validation_v1`, advertised in Native Server's cluster
-info. Start a Server on your machine, unless one is already running, and install
+Start a Server on your machine, unless one is already running, and install
 the SDK with its `protection` extra.
 
 ```bash
@@ -154,6 +152,24 @@ written with. Retain old keys through the lifetime of dependent history,
 external objects, and backups needed for restore. A missing key produces
 `payload_key_unavailable`.
 
+## Turn protection on while workflows are open
+
+Workflows that began without protection have readable values in their history. Give the workers
+and clients `allow_plaintext=True` until these workflows have ended:
+
+```python
+PayloadProtection(keys, active_key_id="v1", allow_plaintext=True)
+```
+
+They then read old values as they are, and encrypt everything that they write. Without it, they
+refuse the old values with `payload_protection_required`. Steps that an open workflow has already
+taken stay valid, also those that protection doesn't cover. Only a new one ends the workflow, or a
+local activity that still has attempts left.
+
+An open workflow that already waits for a message goes on waiting for it. A client with protection
+on refuses to send that message, because nothing would encrypt it. If the workflow needs one more
+message, send it with a client that has no protection, or end the workflow first.
+
 ## What receives protection
 
 The supported values include workflow and ordinary activity arguments and
@@ -163,6 +179,20 @@ protection. An external payload storage driver receives already-encrypted
 bytes. Server, its database, and operator tools can hold or display the
 protected envelope and its public key ID without access to the key.
 
+**Five steps aren't covered: local activities, signals to other workflows, Nexus operations,
+writing to a workflow stream and reading from a message stream.** With protection on, such a step ends the workflow, and compensation for earlier
+steps doesn't run. No `except` block in the workflow catches it. The run fails, for example with
+`Payload protection doesn't cover local activities, so this workflow can't run one while
+protection is on.` Use an ordinary activity instead: its arguments and result are encrypted.
+
+The reason that you give a cancelled workflow or scope is text that isn't encrypted:
+
+- **`handle.cancel(reason=...)` and `client.cancel_workflow(...)`** send the reason as you write
+  it. Operators see it in Waterline and in the `dw` command, so keep private data out of it.
+- **`scope.cancel(reason)` and `ctx.request_scope_cancellation(...)`** cancel the scope without
+  the reason. The worker leaves it out, and its log says so once. The workflow
+  finds `None` as the reason of the cancellation.
+
 Workflow IDs, type and command names, namespace, task queue, searchable fields,
 memo and application error text remain visible. Keep sensitive values out of
 these fields and logs. When the SDK itself cannot decode a protected value into its
@@ -171,7 +201,13 @@ type and the sequence numbers, for example
 `card: expected Card; the protected value is not shown`. Decoder detail,
 messages from dataclass constructors and `__post_init__`, and tracebacks are
 left out, because they can quote the decrypted value. A message your own code
-raises is still sent as written. Heartbeat details, checkpoints, managed ingress and
+raises is still sent as written.
+
+The details of a heartbeat and of a failed activity aren't covered. The worker sends the
+heartbeat or the failure without them, and its log says so once. An activity that reads
+`last_heartbeat_details()` when it's tried again gets `None`, so it starts from the beginning.
+
+Checkpoints, managed ingress and
 server-side projections have separate contracts and lie outside this scope.
 For ambiguous responses to protected commands, retry the retained prepared
 command with its original request ID and envelope.

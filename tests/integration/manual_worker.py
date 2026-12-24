@@ -88,7 +88,7 @@ async def run_workflow_task(
     """
     deadline = time.monotonic() + deadline_seconds
     while True:
-        report = _WorkflowTaskReport()
+        report = _WorkflowTaskReport(task)
         token = _WORKFLOW_TASK_REPORT.set(report)
         try:
             commands = await worker._run_workflow_task(task)

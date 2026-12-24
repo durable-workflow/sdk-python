@@ -261,7 +261,10 @@ class TestSyncClientSignal:
 class TestSyncClientCancel:
     def test_cancel(self) -> None:
         client = Client("http://localhost:8080")
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled", "workflow_id": "wf-1", "run_id": "run-1",
+            "cancellation_request": None,
+        })
         with patch.object(client._async._http, "request", new_callable=AsyncMock, return_value=resp):
             client.cancel_workflow("wf-1", reason="test")
 
@@ -814,7 +817,10 @@ class TestSyncStandaloneActivities:
 
     def test_cancel_forwards_to_standalone_activity_host_run(self) -> None:
         client = Client("http://localhost:8080")
-        resp = _mock_response(200, {"ok": True})
+        resp = _mock_response(200, {
+            "accepted": True, "duplicate": False, "outcome": "cancelled", "workflow_id": "job-7", "run_id": "run-1",
+            "cancellation_request": None,
+        })
 
         with patch.object(client._async._http, "request", new_callable=AsyncMock, return_value=resp) as mock:
             handle = client.get_activity_handle("job-7")

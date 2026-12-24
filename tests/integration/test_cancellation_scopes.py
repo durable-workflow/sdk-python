@@ -117,17 +117,10 @@ def scope_worker(client: Client, queue: str) -> RecordingWorker:
     worker = RecordingWorker(
         client, task_queue=queue, worker_id=queue + "-worker",
         workflows=[ScopeParentWorkflow, ScopeChildWorkflow],
-        activities=[slow_activity, after_activity], capabilities=["cooperative_cancellation"],
+        activities=[slow_activity, after_activity],
     )
     worker.histories = {}
     return worker
-
-
-async def advertised(client: Client) -> bool:
-    info = await client.get_cluster_info()
-    capabilities = info["worker_protocol"]["server_capabilities"]
-    block = capabilities.get("cancellation_scopes")
-    return isinstance(block, dict) and block.get("supported") is True and block.get("version") == 1
 
 
 async def history_of(handle: Any) -> list[dict[str, Any]]:
@@ -143,19 +136,12 @@ def keep(name: str, history: list[dict[str, Any]], **identity: Any) -> None:
         )
 
 
-@pytest.fixture
-def protocol(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
-
-
 @pytest.mark.parametrize("child_policy", ["try_cancel", "wait_cancellation_completed", "abandon"])
 async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_continues(
-    server_url: str, server_token: str, protocol: None, child_policy: str,
+    server_url: str, server_token: str, child_policy: str,
 ) -> None:
     queue = f"py-scope-{child_policy.replace('_', '-')}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
-        if not await advertised(client):
-            pytest.skip("Server does not advertise cancellation_scopes version 1")
         worker = scope_worker(client, queue)
         running = asyncio.create_task(worker.run())
         try:
@@ -199,7 +185,6 @@ async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_conti
     claimed = worker.histories[queue]
     replayed = Replayer(workflows=[ScopeParentWorkflow]).replay(
         deepcopy(claimed), [child_policy], workflow_id=queue, run_id=handle.run_id, payload_codec="avro",
-        cancellation_scopes=True,
     )
     assert [type(command).__name__ for command in replayed.commands] == ["CompleteWorkflow"]
     assert replayed.commands[0].result == result

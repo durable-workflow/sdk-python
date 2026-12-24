@@ -27,15 +27,14 @@ PUBLIC_PAYLOAD_CODEC = "avro"
 _RUNTIME_REFERENCE_ID = re.compile(r"\Aep_[0-9A-HJKMNP-TV-Z]{26}\Z")
 
 
+def _unsupported_payload_codec(codec: object) -> ValueError:
+    found = "no codec" if codec is None or codec == "" else f"the codec {codec!r}"
+    return ValueError(f"unsupported_payload_codec: the payload has {found}; only 'avro' works")
+
+
 def _require_public_payload_codec(codec: object) -> str:
     if codec != PUBLIC_PAYLOAD_CODEC:
-        rendered = codec if isinstance(codec, str) and codec else "<missing>"
-        raise ValueError(
-            f'unsupported_payload_codec: workflow payload codec "{rendered}" is not supported by '
-            'Durable Workflow 2.0; use codec="avro" with the fixed Avro Value schema and '
-            "single-object framing. JSON remains the HTTP document transport, not a workflow "
-            "payload codec."
-        )
+        raise _unsupported_payload_codec(codec)
     return PUBLIC_PAYLOAD_CODEC
 
 

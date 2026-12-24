@@ -19,7 +19,6 @@ from durable_workflow.errors import (
     PayloadTypeMismatch,
 )
 from durable_workflow.history_bundle_verify import _canonicalize
-from durable_workflow.nexus import NexusOperationResult
 from durable_workflow.workflow import (
     ActivityRetryPolicy,
     ChildWorkflowRetryPolicy,
@@ -39,6 +38,7 @@ from durable_workflow.workflow import (
     commands_to_server_commands,
     replay,
 )
+from tests.applied_messages import applied
 from tests.integration.polyglot_fixtures import (
     PHP_HISTORY_EVENT_EXPECTED_KEYS,
     PHP_HISTORY_EVENT_FIXTURES,
@@ -329,17 +329,6 @@ class NexusFailureCatcherWorkflow:
         return {"ok": True}
 
 
-def _nexus_side_effect_event(payload: dict, *, sequence: int = 1) -> dict:
-    return {
-        "event_type": "SideEffectRecorded",
-        "payload": {
-            "sequence": sequence,
-            "payload_codec": "avro",
-            "result": serializer.encode(payload, codec="avro"),
-        },
-    }
-
-
 def _activity_completed_event(sequence: int, activity_type: str) -> dict:
     return {
         "event_type": "ActivityCompleted",
@@ -395,96 +384,6 @@ class TestNexusServiceCalls:
         assert cmd.idempotency_key.startswith("dw-py-nexus-")
         assert cmd.service_sdk_language == "workflow-php"
         assert cmd.published_artifact_worker_execution is True
-
-    def test_recorded_nexus_success_resumes_workflow_with_result(self) -> None:
-        initial = replay(NexusCallerWorkflow, [], [], workflow_id="wf-caller", run_id="run-caller")
-        cmd = initial.commands[0]
-        assert isinstance(cmd, NexusServiceCall)
-        result = NexusOperationResult(
-            accepted=True,
-            service_call_id="svc-call-1",
-            endpoint_name="greeter",
-            service_name="shared",
-            operation_name="greet",
-            caller_workflow_instance_id="wf-caller",
-            caller_workflow_run_id="run-caller",
-            service_sdk_language="workflow-php",
-            request_payload={
-                "arguments": ["Ada"],
-                "idempotency_key": cmd.idempotency_key,
-                "caller_workflow_instance_id": "wf-caller",
-                "caller_workflow_run_id": "run-caller",
-            },
-            response_or_failure_surface={"status": "completed", "result": {"greeting": "hello Ada"}},
-            artifact_tuple={"sdk-python": "0.4.95"},
-            published_artifact_worker_execution=True,
-            status="completed",
-            result={"greeting": "hello Ada"},
-        )
-        outcome = replay(
-            NexusCallerWorkflow,
-            [_nexus_side_effect_event(result.to_recorded_payload())],
-            [],
-            workflow_id="wf-caller",
-            run_id="run-caller",
-            payload_codec="avro",
-        )
-
-        assert len(outcome.commands) == 1
-        complete = outcome.commands[0]
-        assert isinstance(complete, CompleteWorkflow)
-        assert complete.result == {
-            "service_call_id": "svc-call-1",
-            "greeting": "hello Ada",
-            "caller_sdk_language": "sdk-python",
-            "service_sdk_language": "workflow-php",
-        }
-
-    def test_recorded_nexus_failure_raises_typed_exception_into_workflow(self) -> None:
-        initial = replay(NexusFailureCatcherWorkflow, [], [], workflow_id="wf-caller", run_id="run-caller")
-        cmd = initial.commands[0]
-        assert isinstance(cmd, NexusServiceCall)
-        result = NexusOperationResult(
-            accepted=False,
-            service_call_id="svc-call-failed",
-            endpoint_name="greeter",
-            service_name="shared",
-            operation_name="fail",
-            caller_workflow_instance_id="wf-caller",
-            caller_workflow_run_id="run-caller",
-            service_sdk_language="workflow-php",
-            request_payload={
-                "arguments": ["Ada"],
-                "idempotency_key": cmd.idempotency_key,
-                "caller_workflow_instance_id": "wf-caller",
-                "caller_workflow_run_id": "run-caller",
-            },
-            response_or_failure_surface={"status": "failed"},
-            status="failed",
-            outcome="handler_failed",
-            service_error_type="SharedGreeterUnavailable",
-            caller_observed_error_type="SharedGreeterUnavailable",
-            typed_error_message="shared greeter is unavailable",
-        )
-        outcome = replay(
-            NexusFailureCatcherWorkflow,
-            [_nexus_side_effect_event(result.to_recorded_payload())],
-            [],
-            workflow_id="wf-caller",
-            run_id="run-caller",
-            payload_codec="avro",
-        )
-
-        assert len(outcome.commands) == 1
-        complete = outcome.commands[0]
-        assert isinstance(complete, CompleteWorkflow)
-        assert complete.result == {
-            "service_call_id": "svc-call-failed",
-            "service_error_type": "SharedGreeterUnavailable",
-            "caller_observed_error_type": "SharedGreeterUnavailable",
-            "typed_error_message": "shared greeter is unavailable",
-        }
-
 
 class TestPublicReplayer:
     def test_replays_registered_workflow_with_explicit_input(self) -> None:
@@ -2074,19 +1973,17 @@ class TestVersionMarker:
 
             assert sorted(payload) == sorted(expected_keys)
 
+        # Each payload comes from a run of its own, so the steps get the numbers of this workflow.
         replay_events = [
-            events_by_type["ActivityCompleted"],
-            events_by_type["TimerFired"],
-            events_by_type["SignalReceived"],
-            events_by_type["UpdateApplied"],
-            events_by_type["ConditionWaitOpened"],
-            events_by_type["ConditionWaitSatisfied"],
-            events_by_type["SideEffectRecorded"],
-            events_by_type["ChildRunCompleted"],
-            events_by_type["SearchAttributesUpserted"],
+            {**events_by_type[event_type], "payload": {**events_by_type[event_type]["payload"], "sequence": step}}
+            for event_type, step in (
+                ("ActivityCompleted", 1), ("TimerFired", 2), ("SignalReceived", 3), ("UpdateApplied", 3),
+                ("ConditionWaitOpened", 3), ("ConditionWaitSatisfied", 3), ("SideEffectRecorded", 4),
+                ("ChildRunCompleted", 5), ("SearchAttributesUpserted", 6),
+            )
         ]
 
-        outcome = replay(PolyglotHistoryContractWorkflow, replay_events, [])
+        outcome = replay(PolyglotHistoryContractWorkflow, applied(replay_events), [])
 
         assert len(outcome.commands) == 1
         cmd = outcome.commands[0]

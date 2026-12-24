@@ -46,7 +46,6 @@ from pathlib import Path
 from typing import Any
 
 from . import _clock_warning, serializer
-from ._cancellation_scope import CAPABILITY_V1_ABANDON
 from ._failure_reporting import classify_activity_failure, require_matching_arguments
 from ._parallel_group_policy import POLICIES
 from ._test_run import Input, RunHistory
@@ -60,6 +59,7 @@ from .errors import (
 )
 from .workflow import (
     EXTERNAL_SIGNAL_OUTCOMES,
+    MESSAGE_STREAM_SIGNAL,
     ActivityRetryPolicy,
     CompleteWorkflow,
     ContinueAsNew,
@@ -74,6 +74,7 @@ from .workflow import (
     WaitCondition,
     _fail_workflow_from_exception,
     _replay_state,
+    _step_name,
     _validate_workflow_entrypoint,
     _workflow_handler_registries,
     registry,
@@ -137,12 +138,13 @@ class WorkflowEnvironment:
         first run counts as link 1; a workflow that continues five
         times runs six links. Exceeding the limit raises
         :exc:`RuntimeError`.
-    :param mock_attempt_limit: positive per-call cap on activity and child
-        mock attempts. A larger scheduled budget fails loudly at this cap;
-        it is not reported to workflow code as exhausted durable retries.
+    :param mock_attempt_limit: how often the mock of one call may fail in a
+        row. An activity without a retry policy is tried again without a
+        limit, as on the Server. If it still fails at this cap and nothing
+        else ends the wait, the test fails with :exc:`RuntimeError`.
     :param start_time: when the run starts, with a time zone. The default is
-        now. ``ctx.now()`` moves on from it when a timer fires. It does not move
-        on when a signal ends a ``ctx.wait_condition()``.
+        now. ``ctx.now()`` moves on from it when a timer fires, and when a
+        signal with ``after`` ends a ``ctx.wait_condition()``.
     """
 
     def __init__(
@@ -165,11 +167,15 @@ class WorkflowEnvironment:
         self._nexus_fns: dict[tuple[str, str, str], Callable[..., Any]] = {}
         self._pending_inputs: list[tuple[Input, float]] = []
         self._inputs_by_run: dict[int, list[tuple[Input, float]]] = {}
+        #: The workflow class of the current run.
+        self._running: type | None = None
         self._iteration_limit = iteration_limit
         self._continue_as_new_limit = continue_as_new_limit
         self._mock_attempt_limit = mock_attempt_limit
         self._start_time = start_time and start_time.astimezone(timezone.utc)
         self._mock_calls: list[MockCallRecord] = []
+        #: The errors of mocks that failed too often, for a test in which nothing else ends the wait.
+        self._keeps_failing: dict[str, RuntimeError] = {}
         self._external_signal_outcomes: dict[str, str] = {}
         self._sent_signals: list[SignalExternalWorkflow] = []
         self._registered_workflows: dict[str, type] = {}
@@ -283,10 +289,9 @@ class WorkflowEnvironment:
     ) -> None:
         """Queue a signal to be delivered before the next iteration.
 
-        Signals are drained in the order they were queued and injected
-        into the workflow history as ``SignalReceived`` events; the
-        replayer dispatches each to its registered ``@workflow.signal``
-        handler.
+        Signals are drained in the order they were queued. Each is recorded
+        as ``SignalReceived`` and, if the workflow has a ``@workflow.signal``
+        handler for it, as ``SignalApplied``, where the handler runs.
 
         Pass ``run`` to target a specific link in a continue-as-new
         chain (``run=1`` is the first run, ``run=2`` the run that
@@ -301,13 +306,18 @@ class WorkflowEnvironment:
         signal with ``after=7200``. A signal that has not arrived when the
         workflow continues as new reaches the next run.
         """
-        payload = _signal_payload(name, list(args) if args is not None else [])
-        self._queue(lambda current: current.append("SignalReceived", payload), run, after)
+        arguments = serializer.envelope(list(args) if args is not None else [])
+
+        def deliver(current: RunHistory) -> None:
+            applied = name == MESSAGE_STREAM_SIGNAL or name in getattr(self._running, "__workflow_signals__", {})
+            current.signal(name, arguments, applied=applied)
+
+        self._queue(deliver, run, after)
 
     def cancel(
         self, reason: str | None = None, *, run: int | None = None, after: float = 0, cleanup_timeout: float = 600,
     ) -> None:
-        """Request the run's cancellation, as ``Client.request_workflow_cancellation`` does.
+        """Request the run's cancellation, as ``Client.cancel_workflow`` does.
 
         The step that the workflow waits for raises
         :class:`~durable_workflow.errors.WorkflowCancelled`, the workflow can
@@ -372,6 +382,7 @@ class WorkflowEnvironment:
         """
         self._runs = []
         self._mock_calls = []
+        self._keeps_failing = {}
         self._sent_signals = []
         self.register_workflow(workflow_cls)
         current_cls = workflow_cls
@@ -389,6 +400,7 @@ class WorkflowEnvironment:
             )
             self._runs.append(record)
 
+            self._running = current_cls
             run = RunHistory(history, workflow_id, current_run_id, time, self._sent_signals)
             if link_index == 0:
                 self._drain_inputs_into(run)
@@ -402,14 +414,8 @@ class WorkflowEnvironment:
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
                     parallel_group_policies=POLICIES,
-                    allow_cancellation_scope_authoring=True,
-                    allow_cancellation_scope_delivery=True,
-                    cancellation_scope_capability=CAPABILITY_V1_ABANDON,
-                    read_open_conditions=True,
+                    task_started_at=run.timestamp,
                 )
-                if state.held_conditions:
-                    run.satisfy(state.held_conditions[0])
-                    continue
                 terminal_outcome, continuation = self._apply_commands(state.outcome, run)
                 if continuation is not None or terminal_outcome is not _SENTINEL:
                     break
@@ -480,8 +486,10 @@ class WorkflowEnvironment:
         waits = True
         for cmd in outcome.commands:
             if isinstance(cmd, CompleteWorkflow | FailWorkflow | ContinueAsNew):
-                if run.cancelled and isinstance(cmd, FailWorkflow) and cmd.exception_type == "WorkflowCancelled":
-                    return WorkflowCancelled(cmd.message), None
+                if run.cancelled and isinstance(cmd, FailWorkflow):
+                    if cmd.interruption is not None:
+                        return WorkflowCancelled(cmd.message), None
+                    return WorkflowCancelled(cleanup_failure={"type": cmd.exception_type, "message": cmd.message}), None
                 return _terminal_outcome(cmd)
             waits = isinstance(cmd, _MOCKED | StartTimer | WaitCondition)
             if waits:
@@ -492,9 +500,12 @@ class WorkflowEnvironment:
                 called = self._resolve_nexus_operation(cmd, f"test-nexus-{len(run.events) + 1}")
                 run.append(called["event_type"], {"sequence": run.next_sequence(), **called["payload"]})
             elif not run.record(cmd):
-                raise TypeError(f"unsupported command in test harness: {cmd!r}")
+                raise TypeError(f"unsupported command in test harness: {_step_name(cmd)}")
         # A mock that never finishes can still queue the signal that ends the wait.
         if waits and not run.go_on(self._run_mocked_step) and not self._pending_inputs:
+            for step, error in self._keeps_failing.items():
+                if step in run.waiting_for():
+                    raise error
             raise RuntimeError(
                 f"the workflow waits for {run.waiting_for() or 'something'}, and nothing in this test ends the wait. "
                 "Queue a signal with env.signal() before execute_workflow(), or in the mock of an earlier activity."
@@ -532,7 +543,11 @@ class WorkflowEnvironment:
                 f"no mock registered for activity {cmd.activity_type!r}; "
                 "call env.register_activity_result() or env.register_activity()."
             )
-        result, failure = self._run_mock("activity", cmd.activity_type, fn, cmd.arguments, cmd.retry_policy)
+        # As on the Server. A local activity runs inside the workflow's task, and a child workflow is a run of its own.
+        result, failure = self._run_mock(
+            "activity", cmd.activity_type, fn, cmd.arguments, cmd.retry_policy,
+            without_limit=isinstance(cmd, ScheduleActivity),
+        )
         if result is NEVER_FINISHES:
             return None
         return _mock_terminal_event("activity", cmd.activity_type, result, failure)
@@ -554,13 +569,13 @@ class WorkflowEnvironment:
 
     def _run_mock(
         self, kind: str, name: str, fn: Callable[..., Any], arguments: list[Any],
-        retry_policy: ActivityRetryPolicy | Mapping[str, Any] | None,
+        retry_policy: ActivityRetryPolicy | Mapping[str, Any] | None, *, without_limit: bool = False,
     ) -> tuple[Any, dict[str, Any] | None]:
-        max_attempts, excluded_types = _mock_retry_policy(retry_policy)
+        max_attempts, excluded_types = _mock_retry_policy(retry_policy, without_limit)
         record = MockCallRecord(kind=kind, name=name, run_number=self.run_count)
         self._mock_calls.append(record)
         last_error: Exception | None = None
-        for attempt in range(1, min(max_attempts, self._mock_attempt_limit) + 1):
+        for attempt in range(1, int(min(max_attempts, self._mock_attempt_limit)) + 1):
             record.attempt_count = attempt
             try:
                 result, error = _invoke_mock(kind, name, fn, arguments)
@@ -576,11 +591,16 @@ class WorkflowEnvironment:
                 record.status = "failed"
                 return None, failure
             last_error = error
+        # The step stays open: a timer or a signal that it races with can still end the wait.
         record.status = "attempt_limit_exceeded"
-        raise RuntimeError(
-            f"{kind} {name!r} reached mock attempt limit {self._mock_attempt_limit} "
-            f"before its scheduled {max_attempts}-attempt retry budget was exhausted"
-        ) from last_error
+        budget = "has no limit on attempts" if max_attempts == math.inf else f"allows {max_attempts}"
+        error = self._keeps_failing[repr(name)] = RuntimeError(
+            f"{kind} {name!r} failed {self._mock_attempt_limit} times in a row, and its retry policy {budget}. Let the "
+            "mock succeed, raise NonRetryableError in it, or schedule the step with max_attempts. "
+            "WorkflowEnvironment(mock_attempt_limit=...) sets how many failures end the test."
+        )
+        error.__cause__ = last_error
+        return NEVER_FINISHES, None
 
 
 def _canned_mock(result: Any) -> Callable[..., Any]:
@@ -601,25 +621,29 @@ def _invoke_mock(kind: str, name: str, fn: Callable[..., Any], arguments: list[A
     return result, None
 
 
-def _mock_retry_policy(policy: ActivityRetryPolicy | Mapping[str, Any] | None) -> tuple[int, set[str]]:
+def _mock_retry_policy(
+    policy: ActivityRetryPolicy | Mapping[str, Any] | None, without_limit: bool,
+) -> tuple[float, set[str]]:
+    """The attempts and the final error types. ``without_limit`` holds for a policy that names no number."""
     if policy is None:
-        return 1, set()
+        policy = {}
     if isinstance(policy, ActivityRetryPolicy):
         max_attempts = policy.max_attempts
         # Validate without materializing backoff for an arbitrarily large
         # declared budget. Mock retries never wait on these clock intervals.
         normalized = replace(policy, max_attempts=1).to_dict()
     elif isinstance(policy, Mapping):
-        max_attempts = policy.get("max_attempts", 1)
+        max_attempts = policy.get("max_attempts")
         normalized = dict(policy)
     else:
         raise TypeError("mock retry_policy must be a retry policy object or mapping")
-    if type(max_attempts) is not int or max_attempts < 1:
+    if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
         raise ValueError("mock retry_policy max_attempts must be a positive integer")
     error_types = normalized.get("non_retryable_error_types", [])
     if not isinstance(error_types, list | tuple):
         raise TypeError("mock retry_policy non_retryable_error_types must be a list")
-    return max_attempts, {value.strip() for value in error_types if isinstance(value, str) and value.strip()}
+    attempts = max_attempts or (math.inf if without_limit else 1)
+    return attempts, {value.strip() for value in error_types if isinstance(value, str) and value.strip()}
 
 
 def _mock_failure(kind: str, error: Exception) -> dict[str, Any]:
@@ -644,7 +668,7 @@ def _mock_failure(kind: str, error: Exception) -> dict[str, Any]:
     return failure
 
 
-def _mock_retry_stopped(failure: dict[str, Any], excluded: set[str], attempt: int, maximum: int) -> bool:
+def _mock_retry_stopped(failure: dict[str, Any], excluded: set[str], attempt: int, maximum: float) -> bool:
     return (failure["non_retryable"] is True or attempt >= maximum
             or failure["exception_type"] in excluded or failure["exception_class"] in excluded)
 
@@ -730,14 +754,6 @@ def _workflow_name(cls: type) -> str:
     return name if isinstance(name, str) and name else cls.__name__
 
 
-def _signal_payload(name: str, sig_args: list[Any]) -> dict[str, Any]:
-    return {
-        "signal_name": name,
-        "value": serializer.envelope(sig_args),
-        "payload_codec": serializer.AVRO_CODEC,
-    }
-
-
 def _continued_as_new_event(cmd: ContinueAsNew) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "arguments": serializer.envelope(cmd.arguments),
@@ -763,7 +779,6 @@ def replay_history(
     *,
     run_id: str = "",
     payload_codec: str | None = None,
-    replay_clock_entry: Mapping[str, Any] | None = None,
 ) -> ReplayOutcome:
     """Replay a production history against current workflow code.
 
@@ -775,9 +790,6 @@ def replay_history(
     This is the supported way to regression-test a workflow change against
     real production traffic: dump the history from ``Client.get_history``,
     save the JSON, and replay it on every PR.
-
-    ``replay_clock_entry`` is the workflow task's ``replay_clock`` object. Only
-    the history of a run that 2.62 or an earlier release began can need it.
     """
     return replay(
         workflow_cls,
@@ -785,7 +797,6 @@ def replay_history(
         list(start_input or []),
         run_id=run_id,
         payload_codec=payload_codec,
-        replay_clock_entry=replay_clock_entry,
     )
 
 
@@ -796,7 +807,6 @@ def replay_history_file(
     *,
     run_id: str = "",
     payload_codec: str | None = None,
-    replay_clock_entry: Mapping[str, Any] | None = None,
 ) -> ReplayOutcome:
     """Convenience wrapper: load a JSON history file and replay it.
 
@@ -811,7 +821,6 @@ def replay_history_file(
         start_input,
         run_id=run_id,
         payload_codec=payload_codec,
-        replay_clock_entry=replay_clock_entry,
     )
 
 

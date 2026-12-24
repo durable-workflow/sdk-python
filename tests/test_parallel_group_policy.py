@@ -18,22 +18,21 @@ from durable_workflow.errors import (
 )
 from durable_workflow.workflow import (
     CompleteWorkflow,
-    FailUpdate,
     LocalActivityExecutionAborted,
     RecordSideEffect,
     WorkflowContext,
     _read_parallel_group_policies,
     _replay_state,
-    apply_update,
     commands_to_server_commands,
     query_state,
     replay,
     validate_update,
 )
+from tests.applied_messages import applied
 from tests.business_clock_workflows import clock_text
 from tests.test_parallel_completion_order_replay import ParallelCompletionOrderMixed, _terminal_event
 
-FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/legacy-parallel-failure-remains-pending.json"
+FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/absent-policy-failure-raises-with-open-sibling.json"
 
 
 @workflow.defn(name="tests.replay.parallel-failure-policy")
@@ -227,15 +226,15 @@ def test_late_sibling_cannot_take_a_successor_result_or_advance_the_failure_cloc
     }
 
 
-def test_signals_stay_on_their_side_of_the_first_failure_boundary() -> None:
+def test_the_failure_handler_sees_the_signals_before_the_next_step() -> None:
     history = tail_history()
     def signal(value: str) -> dict:
         return {"event_type": "SignalReceived", "payload": {
             "signal_name": "mark", "arguments": serializer.encode([value], codec="avro"), "payload_codec": "avro",
         }}
     history.insert(3, signal("before"))
-    history.insert(5, signal("after"))
-    result = draft_replay(history, ParallelPolicyTailWorkflow).commands[0].result
+    history.insert(6, signal("after"))
+    result = draft_replay(applied(history), ParallelPolicyTailWorkflow).commands[0].result
     assert result["at_failure"]["signals"] == ["before"]
     assert result["signals"] == ["before", "after"]
     assert result["tail"] == "tail-result"
@@ -268,7 +267,7 @@ def test_invalid_policy_is_refused_before_constructing_application_state() -> No
     assert NoApplication.calls == 0
 
 
-@pytest.mark.parametrize("operation", ["replay", "query", "update", "validation"])
+@pytest.mark.parametrize("operation", ["replay", "query", "validation"])
 @pytest.mark.parametrize("as_iterator", [False, True])
 def test_policy_on_run_close_settlement_refuses_before_application_construction(
     operation: str, as_iterator: bool,
@@ -291,22 +290,16 @@ def test_policy_on_run_close_settlement_refuses_before_application_construction(
 
     history = json.loads(FIXTURE.with_name("run-close-policy-requires-consumer.json").read_text())["history"]
     history = iter(history) if as_iterator else history
-    if operation == "update":
-        result = apply_update(Probe, history, [], "update-id")
-        assert isinstance(result, FailUpdate)
-        assert result.exception_type == "LocalActivityExecutionAborted"
-        assert "parallel_group_policy_not_supported" in result.message
-    else:
-        actions = {
-            "replay": lambda: replay(Probe, history, []),
-            "query": lambda: query_state(Probe, history, [], "caught"),
-            "validation": lambda: validate_update(Probe, history, [], "noop", []),
-        }
-        errors = {"replay": LocalActivityExecutionAborted, "query": QueryFailed,
-                  "validation": UpdateValidationFailed}
-        action = actions[operation]
-        with pytest.raises(errors[operation], match="parallel_group_policy_not_supported"):
-            action()
+    actions = {
+        "replay": lambda: replay(Probe, history, []),
+        "query": lambda: query_state(Probe, history, [], "caught"),
+        "validation": lambda: validate_update(Probe, history, [], "noop", []),
+    }
+    errors = {"replay": LocalActivityExecutionAborted, "query": QueryFailed,
+              "validation": UpdateValidationFailed}
+    action = actions[operation]
+    with pytest.raises(errors[operation], match="parallel_group_policy_not_supported"):
+        action()
     assert Probe.calls == 0
 
 
@@ -511,6 +504,6 @@ def test_replay_rejects_cancellation_without_the_original_failure(field: str, va
 
 
 def test_explicit_authoring_refuses_a_policy_change_on_replay() -> None:
-    with pytest.raises(NonDeterministicReplayError, match="authored failure policy differs"):
+    with pytest.raises(NonDeterministicReplayError, match="the recorded group uses cancel_remaining"):
         replay(SettlesParallelGroup, explicit_history("cancel_remaining"), [],
                parallel_group_policies=("cancel_remaining", "settle"))

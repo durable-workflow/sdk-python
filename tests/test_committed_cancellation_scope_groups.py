@@ -46,7 +46,7 @@ def probe(value: dict[str, Any], contexts: list[ScopedCancellationContext], *, c
                 child = ctx.start_child_workflow(
                     "changed" if change == "child-type" else "original-child", [],
                     cancellation_policy="abandon" if change == "child-policy" else "wait_cancellation_completed",
-                    parent_close_policy="abandon" if change == "parent-policy" else "request_cancel",
+                    parent_close_policy="abandon" if change == "parent-policy" else "request_cancellation",
                 )
                 # The shared Native fixture has the original PHP predicate identity.
                 # Supply that durable identity explicitly while probing portable replay.
@@ -134,8 +134,7 @@ def test_pending_group_preserves_original_range_without_executing_cleanup(layout
 
 
 @pytest.mark.parametrize("change", [
-    "activity-type", "activity-policy", "child-type", "child-policy", "parent-policy", "timer",
-    "condition-key", "condition-timeout", "condition-predicate", "layout", "size", "prefix",
+    "activity-type", "child-type", "condition-key", "condition-predicate", "layout", "size", "prefix",
 ])
 def test_changed_group_refuses_before_cleanup(change: str) -> None:
     value = fixture("populated-scope-groups.json", "nested")
@@ -143,6 +142,13 @@ def test_changed_group_refuses_before_cleanup(change: str) -> None:
     with pytest.raises(NonDeterministicReplayError):
         run(probe(value, contexts, change=change), value)
     assert contexts == []
+
+
+@pytest.mark.parametrize("change", ["activity-policy", "child-policy", "parent-policy", "timer", "condition-timeout"])
+def test_changed_options_in_the_group_keep_the_recorded_run(change: str) -> None:
+    value = fixture("populated-scope-groups.json", "nested")
+    recorded = run(probe(value, []), value).commands
+    assert run(probe(value, [], change=change), value).commands == recorded
 
 
 def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:
@@ -154,10 +160,19 @@ def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:
     assert len(contexts) == 1
 
 
-@pytest.mark.parametrize("layout", [
-    "flat-local", "flat-incomplete", "flat-signal", "flat-other-scope",
-])
-def test_unqualified_or_changed_group_refuses_before_factory(layout: str) -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+def test_a_scope_that_the_workflow_cancels_is_not_held_back_by_a_shield(prepared: bool) -> None:
+    # server#2054: its cleanup time is short. The run's cancellation waits: tests/fixtures/recorded_runs.
+    value = fixture("populated-scope-groups.json", "nested")
+    value["history"] = [row for row in value["history"] if row["event_type"] != "CancellationScopeDelivered"
+                        and (prepared or row["event_type"] != "CancellationScopeDeliveryPrepared")]
+    outcome = run(probe(value, [], change="shield"), value)
+    assert outcome.cancellation_scope_delivery is not None
+    assert "root" not in [entry.scope_id for entry in outcome.cancellation_scope_delivery.context.lineage]
+
+
+@pytest.mark.parametrize("layout", ["flat-incomplete", "flat-other-scope"])
+def test_changed_group_refuses_before_factory(layout: str) -> None:
     value = fixture("populated-scope-groups.json", layout)
     entered: list[bool] = []
 

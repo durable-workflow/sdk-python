@@ -22,14 +22,12 @@ from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError
 from durable_workflow.worker import RECORD_PARALLEL_FAILURE_ORDER_ENV, Worker
 from durable_workflow.workflow import (
     PARALLEL_FAILURE_DECISION,
-    CompleteUpdate,
     CompleteWorkflow,
     FailWorkflow,
     RecordSideEffect,
     ScheduleActivity,
     StartTimer,
     WorkflowContext,
-    apply_update,
     commands_to_server_commands,
     query_state,
     replay,
@@ -289,20 +287,6 @@ def test_an_unmarked_run_whose_task_recorded_nothing_after_the_group_keeps_the_p
     commands = _commands(history, record=record)
     assert not any(isinstance(command, RecordSideEffect) for command in commands)
     assert commands == [ScheduleActivity("compensate", ["member-0"])]
-
-
-def test_an_update_in_an_unmarked_run_reports_the_position_rule() -> None:
-    history, base = _run(marked=False)
-    history += _settled_out_of_order(base)
-    history.append({"event_type": "UpdateAccepted", "payload": {
-        "update_id": "update-1", "update_name": "report", "arguments": None}})
-    update = apply_update(FailureOrder, history, [], "update-1", payload_codec=serializer.AVRO_CODEC)
-    assert update == CompleteUpdate("update-1", {"compensating": "member-0"})
-    marked, base = _run(marked=True)
-    marked += _settled_out_of_order(base)
-    marked.append(history[-1])
-    update = apply_update(FailureOrder, marked, [], "update-1", payload_codec=serializer.AVRO_CODEC)
-    assert update == CompleteUpdate("update-1", {"compensating": "member-2"})
 
 
 @pytest.mark.parametrize("record", [False, True])

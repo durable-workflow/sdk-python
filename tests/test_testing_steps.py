@@ -460,7 +460,7 @@ def test_an_activity_keeps_its_options(options: dict[str, Any]) -> None:
 @pytest.mark.parametrize("options", [
     {"workflow_id": "order-42-shipment"},
     {"parent_close_policy": ParentClosePolicy.TERMINATE, "cancellation_policy": "try_cancel"},
-    {"parent_close_policy": "request_cancel", "workflow_id": "named", "task_queue": "shipping"},
+    {"parent_close_policy": "request_cancellation", "workflow_id": "named", "task_queue": "shipping"},
 ], ids=str)
 def test_a_child_keeps_its_options(options: dict[str, Any]) -> None:
     def body(state: Any, ctx: WorkflowContext) -> Any:

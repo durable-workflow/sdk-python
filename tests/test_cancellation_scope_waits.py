@@ -10,14 +10,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import CancellationScopeCancelled, CancellationScopeNotSupported, Replayer, workflow
-from durable_workflow._cancellation_scope import (
-    CAPABILITY_V1,
-    CAPABILITY_V1_WAITS,
-    DEFAULT_DELIVERY_CALL_KINDS,
-    offline_capability,
-    read_capability,
-)
+from durable_workflow import CancellationScopeCancelled, Replayer, workflow
 from durable_workflow._cancellation_scope_history import (
     CommittedCancellationScopeHistory,
     _group_path,
@@ -30,23 +23,10 @@ from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import LocalActivityExecutionAborted
 from tests.integration.test_cancellation_scope_waits import WAITS, ScopeWaitsWorkflow
-from tests.test_cancellation_scope_native import ADVERTISED, opening, started
+from tests.test_cancellation_scope_native import opening, started
 
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
 CASES = ("direct", "handle", "timer", "resolved", "kept", "nested", "run")
-
-
-def native_3_63(**change: Any) -> dict[str, Any]:
-    block = {
-        **deepcopy(ADVERTISED),
-        "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
-        "refused_member_kinds": [],
-        "delivery_call_kinds": [
-            "activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle",
-        ],
-        **change,
-    }
-    return {"cancellation_scopes": block, "supported_workflow_task_commands": ["request_scope_cancellation"]}
 
 
 def export(case: str) -> dict[str, Any]:
@@ -57,7 +37,7 @@ def replay(value: dict[str, Any], cls: type = ScopeWaitsWorkflow) -> workflow.Re
     run = value["workflow"]
     return Replayer(workflows=[cls]).replay(
         deepcopy(value["history"]), run["input"], workflow_type=WAITS, workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
+        run_id=run["run_id"], payload_codec="avro",
     )
 
 
@@ -69,30 +49,6 @@ def committed(value: dict[str, Any]) -> CommittedCancellationScopeHistory:
     return CommittedCancellationScopeHistory.read(
         value["history"], value["workflow"]["run_id"], value["workflow"]["workflow_id"],
     )
-
-
-# Discovery
-
-
-def test_native_3_63_lists_waits_and_selection_handles() -> None:
-    capability = read_capability(native_3_63())
-    assert capability == CAPABILITY_V1_WAITS
-    assert {"signal_wait", "condition_wait"} <= capability.member_kinds
-    assert "selection_handle" in capability.delivery_call_kinds
-
-
-def test_a_capability_without_delivery_call_kinds_delivers_at_every_kind_but_a_selection_handle() -> None:
-    older = read_capability(native_3_63(delivery_call_kinds=None) | {})
-    assert older is None
-    block = native_3_63()
-    del block["cancellation_scopes"]["delivery_call_kinds"]
-    capability = read_capability(block)
-    assert capability is not None
-    assert capability.delivery_call_kinds == DEFAULT_DELIVERY_CALL_KINDS
-    assert "selection_handle" not in capability.delivery_call_kinds
-    assert CAPABILITY_V1.delivery_call_kinds == DEFAULT_DELIVERY_CALL_KINDS
-    for malformed in ([], "selection_handle", [""], [1]):
-        assert read_capability(native_3_63(delivery_call_kinds=malformed)) is None, malformed
 
 
 # Authoring
@@ -108,15 +64,14 @@ class ScopedWait:
         return (yield from ctx.cancellation_scope(body))
 
 
-def author(cls: type, history: list[dict[str, Any]], capability: Any) -> workflow.ReplayOutcome:
+def author(cls: type, history: list[dict[str, Any]]) -> workflow.ReplayOutcome:
     return workflow.replay(
-        cls, history, [], run_id="run-one", payload_codec="avro", allow_cancellation_scope_authoring=True,
-        allow_cancellation_scope_delivery=True, cancellation_scope_capability=capability,
+        cls, history, [], run_id="run-one", payload_codec="avro",
     )
 
 
-def test_a_scoped_condition_wait_joins_its_scope_when_the_server_lists_condition_wait() -> None:
-    outcome = author(ScopedWait, [started(), opening()], CAPABILITY_V1_WAITS)
+def test_a_scoped_condition_wait_joins_its_scope() -> None:
+    outcome = author(ScopedWait, [started(), opening()])
     wire = workflow.commands_to_server_commands(outcome.commands, "queue", size_warning=None)
     assert [command["type"] for command in wire] == ["open_condition_wait"]
     assert wire[0]["cancellation_scope_id"] == "scope-one"
@@ -124,18 +79,6 @@ def test_a_scoped_condition_wait_joins_its_scope_when_the_server_lists_condition
     # A scoped wait never asks for the task-start resolution clock, which
     # Native refuses for it.
     assert "resolution_clock_policy" not in wire[0]
-
-
-def test_a_scoped_condition_wait_is_still_refused_without_condition_wait() -> None:
-    with pytest.raises(CancellationScopeNotSupported) as refused:
-        author(ScopedWait, [started(), opening()], CAPABILITY_V1)
-    assert refused.value.reason == "cancellation_scope_member_not_supported"
-
-
-def test_offline_replay_lists_waits_only_for_a_history_that_records_them() -> None:
-    assert offline_capability([started(), opening()]) == CAPABILITY_V1
-    for case in CASES:
-        assert offline_capability(export(case)["history"]) == CAPABILITY_V1_WAITS, case
 
 
 # Native 3.63.2 exports
@@ -351,38 +294,28 @@ def boundary_arguments(boundary: CancellationDelivery) -> dict[str, Any]:
     CancellationDelivery("request", 5, "signal"),
 ])
 async def test_scope_boundaries_carry_an_operation_range_only_at_a_selection_handle(
-    boundary: CancellationDelivery, monkeypatch: pytest.MonkeyPatch,
+    boundary: CancellationDelivery,
 ) -> None:
-    monkeypatch.setenv("DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION", "1.20")
     async with Client("http://server", namespace="default") as client:
         with pytest.raises(ValueError, match="original claim, authored call"):
             await client.cancellation_scope_boundary_on_claim(**boundary_arguments(boundary))
 
 
-def test_a_selection_handle_is_not_a_scope_boundary_without_delivery_call_kinds() -> None:
+def test_awaiting_a_condition_that_lost_its_race_is_a_scope_boundary() -> None:
     value = export("handle")
     history = value["history"]
     cut = next(index for index, event in enumerate(history)
                if event["event_type"] == "CancellationScopeDeliveryPrepared")
     run = value["workflow"]
-    older = read_capability({**native_3_63(), "cancellation_scopes": {
-        key: item for key, item in native_3_63()["cancellation_scopes"].items() if key != "delivery_call_kinds"
-    }})
-    with pytest.raises(LocalActivityExecutionAborted, match="this boundary needs its scope consumer"):
-        workflow.replay(
-            ScopeWaitsWorkflow, deepcopy(history[:cut]), run["input"], workflow_id=run["workflow_id"],
-            run_id=run["run_id"], payload_codec="avro", allow_cancellation_scope_authoring=True,
-            allow_cancellation_scope_delivery=True, cancellation_scope_capability=older,
-        )
     current = workflow.replay(
         ScopeWaitsWorkflow, deepcopy(history[:cut]), run["input"], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", allow_cancellation_scope_authoring=True,
-        allow_cancellation_scope_delivery=True, cancellation_scope_capability=CAPABILITY_V1_WAITS,
+        run_id=run["run_id"], payload_codec="avro",
     )
     intent = current.cancellation_scope_delivery
     assert intent is not None
+    # The race ended the wait, so awaiting its handle begins a new one.
     assert (intent.boundary.call_kind, intent.boundary.sequence, intent.boundary.operation_sequence) == (
-        "selection_handle", 5, 3,
+        "condition", 5, None,
     )
 
 
@@ -394,91 +327,6 @@ def test_awaiting_a_wait_its_scope_cancelled_elsewhere_raises_that_cancellation(
     assert result["scope"] == "cancelled at handle"
     assert result["cancelled"] == result["scope_id"]
     assert events(value, "CancellationScopeDelivered")[0]["payload"]["call_kind"] == "timer"
-
-
-# Receipt-ordered waits on Native 3.67.0 (sdk-python#583)
-
-ORDERED_CASES = ("direct", "handle", "timer", "nested", "kept")
-
-
-def ordered_export(case: str) -> dict[str, Any]:
-    path = FIXTURES / f"cancellation-scope-wait-native-ordered-{case}.json"
-    return json.loads(path.read_text())  # type: ignore[no-any-return]
-
-
-def claim(value: dict[str, Any], through: int, pending: int | None) -> workflow.ReplayOutcome:
-    """Replay a live claim of the export's first ``through`` events with its input snapshot."""
-    run = value["workflow"]
-    return workflow.replay(
-        ScopeWaitsWorkflow, deepcopy(value["history"][:through]), run["input"], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", allow_cancellation_scope_authoring=True,
-        allow_cancellation_scope_delivery=True, cancellation_scope_capability=CAPABILITY_V1_WAITS,
-        allow_ordered_condition_inputs=True, author_ordered_condition_inputs=True, pending_condition_input=(pending,),
-    )
-
-
-def sequence_of(value: dict[str, Any], kind: str) -> int:
-    return int(events(value, kind)[0]["sequence"])
-
-
-@pytest.mark.parametrize("case", ORDERED_CASES)
-def test_ordered_exports_replay_offline_to_the_live_decision(case: str) -> None:
-    value = ordered_export(case)
-    opened = [event["payload"] for event in events(value, "ConditionWaitOpened")]
-    assert all(payload["condition_wait_input_order"] == "durable_receipt_order" for payload in opened)
-    assert len(events(value, "ConditionWaitCancelled")) == 1
-    # The claim decides the root wait, which history has not settled.
-    assert not events(value, "ConditionWaitSatisfied")
-    outcome = replay(value)
-    expected = value["expected"]["command_sequence"]
-    assert [type(command).__name__ for command in outcome.commands] == [doc["command_type"] for doc in expected]
-    decision = outcome.commands[0]
-    assert decision.wait_id == opened[-1]["condition_wait_id"] == expected[0]["condition_wait_id"]
-    assert (decision.satisfied, decision.receipt) == (True, expected[0].get("input_receipt_sequence"))
-    assert outcome.commands[-1].result == expected[-1]["result"]
-    # The live claim's snapshot named no pending input, as history shows.
-    assert replay_commands(claim(value, len(value["history"]), None)) == replay_commands(outcome)
-
-
-def replay_commands(outcome: workflow.ReplayOutcome) -> list[dict[str, Any]]:
-    return workflow.commands_to_server_commands(outcome.commands, "queue", size_warning=None)
-
-
-def test_offline_replay_of_an_unapplied_input_still_needs_the_snapshot() -> None:
-    value = ordered_export("kept")
-    # Before the signal's task, its receipt is pending; only the claim knew.
-    through = sequence_of(value, "MessageCursorAdvanced") - 1
-    run = value["workflow"]
-    with pytest.raises(LocalActivityExecutionAborted, match="requires the Server input snapshot"):
-        Replayer(workflows=[ScopeWaitsWorkflow]).replay(
-            deepcopy(value["history"][:through]), run["input"], workflow_type=WAITS, workflow_id=run["workflow_id"],
-            run_id=run["run_id"], payload_codec="avro", cancellation_scopes=True,
-        )
-
-
-def test_a_signal_an_ordered_wait_held_at_its_fence_is_applied_at_the_delivery() -> None:
-    value = ordered_export("kept")
-    received = sequence_of(value, "SignalReceived")
-    assert received < sequence_of(value, "ScopeCancellationRequested")
-    # The delivery task opens the root wait with the signal still pending.
-    delivered = sequence_of(value, "CancellationScopeDelivered")
-    opening = claim(value, delivered, received)
-    assert [command["type"] for command in replay_commands(opening)] == ["open_condition_wait"]
-    # The signal's own task leaves its application to Native.
-    opened_through = sequence_of(value, "MessageCursorAdvanced") - 1
-    assert claim(value, opened_through, received).commands == []
-    # The evaluation after it applies the signal at the fence, so the root
-    # wait is satisfied with no input of its own. Before sdk-python#583 the
-    # signal stayed with the cancelled wait and this claim authored nothing.
-    outcome = claim(value, len(value["history"]), None)
-    decision, complete = replay_commands(outcome)
-    assert decision == {
-        "type": "resolve_condition_wait", "condition_wait_id": events(value, "ConditionWaitOpened")[-1]["payload"][
-            "condition_wait_id"], "satisfied": True,
-    }
-    assert complete["type"] == "complete_workflow"
-    result = outcome.commands[-1].result
-    assert (result["scope"], result["winner"], result["after"]) == ("cancelled at handle", "child", True)
 
 
 __all__ = ["CancellationScopeCancelled"]

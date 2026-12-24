@@ -21,7 +21,10 @@ in the worker's event loop. If it blocks there, for example with `time.sleep` or
 
 ## Retries and deadlines
 
-Without a retry policy an activity gets one attempt. Set both for each call:
+Without a retry policy, a failed activity is tried again without a limit: after 1 second,
+then after twice as long each time, up to 100 seconds. The workflow waits for it. Say
+`max_attempts=1` for a step that must not run twice, and set a deadline for a call that must
+end at some time:
 
 ```python
 from durable_workflow import ActivityRetryPolicy, workflow
@@ -43,14 +46,15 @@ class Pay:
 
 | Setting | What it limits |
 | --- | --- |
-| `max_attempts` | All attempts, the first one included |
+| `max_attempts` | All attempts, the first one included. An `ActivityRetryPolicy` allows 3 unless you say otherwise; `None` means no limit |
 | `start_to_close_timeout` | One attempt |
 | `schedule_to_start_timeout` | The wait for a free worker |
 | `schedule_to_close_timeout` | Everything, with all retries |
 | `heartbeat_timeout` | The time between two heartbeats |
 
 When all attempts are used up, the workflow gets an `ActivityFailed`. It gets one at once if
-the activity was called with the wrong number of arguments. See
+the activity was called with the wrong number of arguments, or raised an error that isn't
+retryable. A local activity and a child workflow run once unless you set a policy. See
 [errors](errors.md), and [timeouts](https://durable-workflow.com/docs/features/timeouts/) for how the limits work together.
 
 ## A key against doing it twice
@@ -93,7 +97,8 @@ In a function without `async`, use `heartbeat_sync`. A heartbeat raises:
 accident.
 
 **Go on where the last attempt stopped.** `last_heartbeat_details()` returns what the
-previous attempt sent last, or `None`.
+previous attempt sent last, or `None`. With [payload protection](payload-protection.md) it's
+always `None`.
 
 ### One long blocking call
 
@@ -118,7 +123,24 @@ class Prepare:
         ))
 ```
 
-Register the activity on the same worker. More about this:
+Register the activity on the same worker.
+
+`yield [ctx.local_activity(...), ctx.local_activity(...)]` runs several at the same time. If
+one fails, the others still run to their end, and then the first failure in the list is
+raised. If the run is cancelled meanwhile, the list still finishes, and the next step raises
+`WorkflowCancelled`.
+
+To put a local activity in a list with other kinds of steps, start the worker with
+`capabilities=["prepared_local_activities", "prepared_local_activity_groups"]`. Each local
+activity then runs in a process of its own, so it must be importable from a module, and the
+script that starts the worker needs `if __name__ == "__main__":`. If the worker dies during such
+an attempt, the attempt has failed. The function runs again only if its `retry_policy` allows it.
+
+Such a list can't run in the cleanup after a cancelled scope while the whole run is being
+cancelled. It ends the cleanup at once, and the worker's log has the error. Put the local
+activities in a list of their own there.
+
+More about this:
 [local activities](https://durable-workflow.com/docs/features/local-activities/).
 
 ## Keep activities on one worker
@@ -138,9 +160,9 @@ class InspectFile:
         return (yield ctx.schedule_activity("inspect", [url], queue="files", worker_session=session))
 ```
 
-Start the worker with `capabilities=["local-disk"]`. If it dies, another worker takes the
-session over, but it doesn't have the file. So the second activity must be able to fetch
-it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
+Start the worker with `capabilities=["local-disk"]`. If it stops or
+dies, another worker takes the session over, but it doesn't have the file. So the second
+activity must be able to fetch it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
 
 ## An activity without a workflow
 

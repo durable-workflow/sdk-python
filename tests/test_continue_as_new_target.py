@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
-from durable_workflow import Client, ContinueAsNewTargetUnsupported, Worker, serializer, workflow
+from durable_workflow import Client, Worker, serializer, workflow
 from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import ContinueAsNew, WorkflowContext, commands_to_server_commands, replay
 from tests.test_worker import compatible_cluster_info
@@ -46,20 +46,17 @@ def test_replay_respects_the_recorded_target_and_legacy_history() -> None:
     assert replay(PromotedContinuation, [successor], ["after"]).commands[0].to_server_command("queue")["type"] == (
         "complete_workflow"
     )
-    with pytest.raises(ContinueAsNewTargetUnsupported, match="unsupported_target_build"):
-        replay(PromotedContinuation, [successor], ["before"])
 
 
 def test_direct_and_batch_serialization_use_the_same_target() -> None:
-    result = replay(PromotedContinuation, [], ["before"], allow_continue_as_new_target_build=True)
+    result = replay(PromotedContinuation, [], ["before"])
     assert result.commands[0].to_server_command("queue")["target_build"] == "promoted"
     assert commands_to_server_commands(result.commands, "queue")[0]["target_build"] == "promoted"
     assert "target_build" not in ContinueAsNew().to_server_command("queue")
     assert "target_build" not in commands_to_server_commands([ContinueAsNew()], "queue")[0]
 
 
-@pytest.mark.parametrize("supported", [True, False])
-async def test_worker_reports_the_refusal_on_the_current_attempt_and_can_retry(supported: bool) -> None:
+async def test_worker_reports_the_refusal_on_the_current_attempt_and_can_retry() -> None:
     writes: list[tuple[str, str, dict[str, Any]]] = []
 
     def request(req: httpx.Request) -> httpx.Response:
@@ -73,8 +70,7 @@ async def test_worker_reports_the_refusal_on_the_current_attempt_and_can_retry(s
             }
             return httpx.Response(201, json={
                 "registered": True, "worker_id": "worker", "namespace": "default", "task_queue": "queue",
-                "protocol_version": "1.21" if supported else "1.20",
-                "server_capabilities": {"continue_as_new_target_build": supported},
+                "registration_token": "a" * 32,
             })
         if path.endswith(("/complete", "/fail")):
             body = json.loads(req.content)
@@ -98,9 +94,6 @@ async def test_worker_reports_the_refusal_on_the_current_attempt_and_can_retry(s
             "history_events": [{"event_type": "WorkflowStarted"}],
         }
         assert await worker._run_workflow_task(task) is None
-        if not supported:
-            assert writes == []
-            return
         result = await worker._run_workflow_task({**task, "task_id": "second", "workflow_task_attempt": 2})
         assert result is not None and result[0]["target_build"] == "promoted"
 
@@ -116,27 +109,10 @@ async def test_worker_reports_the_refusal_on_the_current_attempt_and_can_retry(s
     ]
 
 
-async def test_client_requires_exact_value_and_current_registration() -> None:
-    registrations = iter([
-        ("1.20", True, "default", "queue"),
-        ("1.21", "true", "default", "queue"),
-        ("1.21", True, "different-namespace", "queue"),
-        ("1.21", True, "default", "different-queue"),
-        ("1.21", True, "default", "queue"),
-        ("1.21", False, "default", "queue"),
-    ])
+async def test_client_sends_only_an_exact_target() -> None:
     completions = []
 
     def request(req: httpx.Request) -> httpx.Response:
-        if req.url.path == "/api/worker/register":
-            version, flag, namespace, queue = next(registrations)
-            return httpx.Response(201, json={
-                "registered": True, "worker_id": "worker", "namespace": namespace, "task_queue": queue,
-                "protocol_version": version,
-                "server_capabilities": {"continue_as_new_target_build": flag},
-            })
-        if req.url.path == "/api/cluster/info":
-            return httpx.Response(200, json=compatible_cluster_info())
         completions.append((req.headers["x-durable-workflow-protocol-version"], json.loads(req.content)))
         return httpx.Response(200, json={"recorded": True})
 
@@ -144,30 +120,19 @@ async def test_client_requires_exact_value_and_current_registration() -> None:
         await client._http.aclose()
         client._http = httpx.AsyncClient(base_url="http://fixture.invalid", transport=httpx.MockTransport(request))
 
-        async def complete(command: dict[str, Any], *, owner: str = "worker") -> None:
+        async def complete(command: dict[str, Any]) -> None:
             await client.complete_workflow_task(
-                task_id="task", lease_owner=owner, workflow_task_attempt=1, commands=[command],
+                task_id="task", lease_owner="worker", workflow_task_attempt=1, commands=[command],
             )
 
-        explicit = {"type": "continue_as_new", "target_build": "inherited"}
-        for _ in range(4):
-            await client.register_worker(worker_id="worker", task_queue="queue", capability_manifest={})
-            with pytest.raises(ContinueAsNewTargetUnsupported):
-                await complete(explicit)
-        await client.register_worker(worker_id="worker", task_queue="queue", capability_manifest={})
-        with pytest.raises(ContinueAsNewTargetUnsupported):
-            await complete(explicit, owner="unregistered")
         for invalid in (None, False, [], 1, "Promoted", "promoted "):
             with pytest.raises(ValueError, match="invalid_target_build"):
                 await complete({"type": "continue_as_new", "target_build": invalid})
         assert completions == []
 
-        await complete(explicit)
+        await complete({"type": "continue_as_new", "target_build": "inherited"})
         await complete({"type": "continue_as_new"})
         await complete({"type": "complete_workflow"})
-        await client.register_worker(worker_id="worker", task_queue="queue", capability_manifest={})
-        with pytest.raises(ContinueAsNewTargetUnsupported):
-            await complete(explicit)
 
     assert [protocol for protocol, _ in completions] == ["1.21", "1.21", "1.20"]
     assert completions[0][1]["commands"][0]["target_build"] == "inherited"

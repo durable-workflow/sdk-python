@@ -424,8 +424,7 @@ def test_every_claimed_kind_collides_with_an_upsert_without_its_opener(
             if scope:
                 event.update(id=f"event-{number}", namespace="tenant")
 
-    options = {"allow_cancellation_scope_authoring": True} if scope else {}
-    refused_at(RedriveVisibilityWorkflow, _with(fixture, change), "durable_command_sequence_collision", 2, **options)
+    refused_at(RedriveVisibilityWorkflow, _with(fixture, change), "durable_command_sequence_collision", 2)
 
 
 def test_newly_claimed_kinds_are_claimed() -> None:
@@ -558,7 +557,7 @@ def test_a_malformed_scope_delivery_span_refuses_replay(span: Any) -> None:
         "payload"]["sequence_span"] = span
     with pytest.raises(NonDeterministicReplayError, match="durable_command_sequence_invalid:"):
         replay(RedriveVisibilityWorkflow, history, [], workflow_id=task["workflow_id"], run_id=task["run_id"],
-               payload_codec="avro", allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True)
+               payload_codec="avro")
 
 
 @pytest.mark.parametrize("span", [..., None])
@@ -604,7 +603,7 @@ def test_a_scope_delivery_at_an_upsert_sequence_collides(order: str) -> None:
         "payload"]["sequence"]
     with pytest.raises(NonDeterministicReplayError, match="durable_command_sequence_collision:") as error:
         replay(RedriveVisibilityWorkflow, history, [], workflow_id=task["workflow_id"], run_id=task["run_id"],
-               payload_codec="avro", allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True)
+               payload_codec="avro")
     assert error.value.workflow_sequence == sequence
 
 
@@ -641,7 +640,7 @@ def test_a_secret_shaped_span_never_reaches_the_diagnostic(fixture: str, span: A
         "payload"]["sequence_span"] = span
     with pytest.raises(NonDeterministicReplayError, match="durable_command_sequence_invalid:") as scope_error:
         replay(RedriveVisibilityWorkflow, scope_history, [], workflow_id=task["workflow_id"], run_id=task["run_id"],
-               payload_codec="avro", allow_cancellation_scope_authoring=True, allow_cancellation_scope_delivery=True)
+               payload_codec="avro")
     _assert_no_secret(scope_error.value)
 
 

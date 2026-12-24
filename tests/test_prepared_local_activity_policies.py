@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.cancellation import CancellationPolicy, ParentClosePolicy
-from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import (
     CompleteUpdate,
     LocalActivityExecutionAborted,
     RecordLocalActivity,
-    apply_update,
     query_state,
     replay,
     validate_update,
 )
-from tests.test_cancellation_context import delivery, request
+from tests.applied_messages import answer_update
+from tests.test_cancellation_context import request
 from tests.test_prepared_local_activity_groups import local_event
-from tests.test_prepared_local_activity_worker import PreparedServer, SequentialWorkflow
+from tests.test_prepared_local_activity_worker import PreparedServer
 from tests.test_updates import _update_accepted_event
 
 POLICIES = ("try_cancel", "wait_cancellation_completed")
@@ -95,24 +93,35 @@ def test_cold_replay_retains_policy_and_skips_completed_callback(policy: str | N
     (None, "wait_cancellation_completed"), ("wait_cancellation_completed", None),
     ("wait_cancellation_completed", "try_cancel"), ("try_cancel", "wait_cancellation_completed"),
 ])
-@pytest.mark.parametrize("complete", [False, True])
-def test_changed_policy_fails_pending_and_completed_replay(recorded: str | None, authored: str | None,
-                                                         complete: bool) -> None:
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyWorkflow, history(recorded, complete=complete), [authored], prepare_local_activities=True,
-               local_activity_cancellation_policies=POLICIES)
-
-
-@pytest.mark.parametrize("delivered", [False, True])
-def test_changed_policy_is_rejected_before_request_or_committed_delivery(delivered: bool) -> None:
-    events = [*history("wait_cancellation_completed"), request()]
-    if delivered:
-        marker = delivery()
-        marker["payload"]["call_kind"] = "local_activity"
-        events.append(marker)
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyWorkflow, events, ["try_cancel"], run_id="run-1", prepare_local_activities=True,
-               local_activity_cancellation_policies=POLICIES)
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_later_attempt_keeps_the_options_of_the_first(
+    recorded: str | None, authored: str | None, cancelled: bool,
+) -> None:
+    options = {"prepare_local_activities": True, "local_activity_cancellation_policies": POLICIES}
+    assert replay(PolicyWorkflow, history(recorded, complete=True), [authored], **options).commands == [
+        workflow.CompleteWorkflow(b"completed"),
+    ]
+    events = history(recorded)
+    events[0]["payload"]["activity"] = {
+        **({"cancellation_policy": recorded} if recorded else {}),
+        "retry_policy": {
+            "snapshot_version": 1, "max_attempts": 3, "backoff_seconds": [5], "non_retryable_error_types": [],
+            "start_to_close_timeout": None, "schedule_to_start_timeout": None, "schedule_to_close_timeout": 300,
+            "heartbeat_timeout": 20,
+        },
+    }
+    if cancelled:
+        events.append(request())
+    outcome = replay(PolicyWorkflow, events, [authored], run_id="run-1", **options)
+    if cancelled:
+        assert outcome.cancellation_delivery is not None
+        return
+    assert outcome.prepared_local_activity is not None
+    descriptor = outcome.prepared_local_activity.descriptor("avro")
+    assert descriptor.get("cancellation_policy") == recorded
+    assert descriptor["retry_policy"] == {"max_attempts": 3, "backoff_seconds": [5], "non_retryable_error_types": []}
+    assert descriptor["schedule_to_close_timeout"] == 300 and descriptor["heartbeat_timeout"] == 20
+    assert "start_to_close_timeout" not in descriptor
 
 
 def test_atomic_group_recovery_preserves_policy_from_canonical_nested_snapshot() -> None:
@@ -128,8 +137,9 @@ def test_atomic_group_recovery_preserves_policy_from_canonical_nested_snapshot()
     group = outcome.prepared_local_activity_group
     assert group is not None and group.committed and all(call.recover for call in group.calls)
     assert group.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
-    with pytest.raises(NonDeterministicReplayError, match="local_activity_cancellation_policy_changed"):
-        replay(PolicyGroupWorkflow, events, ["try_cancel"], **options)
+    changed = replay(PolicyGroupWorkflow, events, ["try_cancel"], **options).prepared_local_activity_group
+    assert changed is not None
+    assert changed.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
 
 
 @pytest.mark.parametrize("policy", ["abandon", CancellationPolicy.ABANDON, "unknown", 1, False,
@@ -149,48 +159,10 @@ def test_unsupported_policy_refuses_the_entire_call_before_callback_or_checkpoin
         RecordLocalActivity("prepared.callback", [], cancellation_policy="try_cancel").to_server_command("queue")
 
 
-@pytest.mark.parametrize("advertised,accepted", [(None, ()), (True, ()), ("try_cancel", ()),
-                                               (["abandon", "unknown"], ()),
-                                               (["try_cancel"], ("try_cancel",)), (list(POLICIES), POLICIES)])
-async def test_worker_registers_only_discovered_prepared_policies(monkeypatch: pytest.MonkeyPatch,
-                                                               advertised: Any, accepted: tuple[str, ...]) -> None:
-    server = PreparedServer()
-    capabilities = server.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"]
-    capabilities["prepared_local_activity_cancellation_policies"] = advertised
-    worker = await server.worker(monkeypatch)
-    assert worker._local_activity_cancellation_policies == accepted
-    registration = server.client.register_worker.await_args.kwargs
-    key = "prepared_local_activity_cancellation_policies"
-    assert (key in registration["capabilities"]) is bool(accepted)
-    assert (key in registration["capability_manifest"]) is bool(accepted)
-    if not accepted:
-        server.client.register_worker.reset_mock()
-        worker.capabilities = (*worker.capabilities, key)
-        with pytest.raises(RuntimeError, match="installed prepared policies"):
-            await worker._register()
-        server.client.register_worker.assert_not_awaited()
-
-
 def test_explicit_worker_policy_capability_requires_prepared_admission() -> None:
     with pytest.raises(ValueError, match="require prepared_local_activities"):
         Worker(PreparedServer().client, task_queue="queue",
                capabilities=["prepared_local_activity_cancellation_policies"])
-
-
-async def test_worker_refuses_undiscovered_policy_before_prefix_checkpoint_and_callback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    server = PreparedServer()
-    worker = await server.worker(monkeypatch)
-    marker = tmp_path / "callback"
-    task = server.task(marker)
-    task["arguments"] = serializer.envelope([str(marker), True, "wait_cancellation_completed"])
-    assert await worker._run_workflow_task(task) is None
-    assert not marker.exists() and server.trace == []
-    server.client.prepared_local_activity_operation.assert_not_awaited()
-    server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
-    assert worker.workflows["prepared.sequential"] is SequentialWorkflow
 
 
 @pytest.mark.parametrize("complete", [False, True])
@@ -201,6 +173,6 @@ def test_queries_updates_and_validators_replay_explicit_local_policy_without_run
     expected = b"completed" if complete else None
     assert query_state(PolicyWorkflow, events, [policy], "result", **options) == expected
     assert validate_update(PolicyWorkflow, events, [policy], "inspect", [], **options) == expected
-    updated = apply_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
+    updated = answer_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
                            [policy], "inspect-1", **options)
-    assert isinstance(updated, CompleteUpdate) and updated.result == expected
+    assert updated == CompleteUpdate("inspect-1", None)  # It runs before the workflow goes on.

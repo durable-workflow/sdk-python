@@ -42,7 +42,7 @@ async def observe_local_failure(non_retryable: bool, limit: int) -> dict[str, ob
             client, task_queue="queue", worker_id="original-worker",
             workflows=[LocalFailureObservation], activities=[fail],
         )
-        worker._renew_local_workflow_lease = AsyncMock()  # type: ignore[method-assign]
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
         await worker._run_workflow_task({
             "task_id": "original-task", "workflow_task_attempt": 7, "workflow_id": "workflow", "run_id": "run",
             "workflow_type": "tests.local.failure-observation", "history_events": [],
@@ -110,7 +110,7 @@ async def observe_portable_local_failure(non_retryable: bool, exclusion: str) ->
             lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
         )
         worker = Worker(client, task_queue="queue", workflows=[PortableFailureObservation], activities=[fail])
-        worker._renew_local_workflow_lease = AsyncMock()  # type: ignore[method-assign]
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
         await worker._run_workflow_task({
             "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
             "workflow_type": "tests.local.portable-failure-observation", "history_events": [],
@@ -181,7 +181,7 @@ async def test_unrepresentable_local_failure_type_is_a_reporting_refusal() -> No
 
     async with Client("http://test", worker_token="worker") as client:
         worker = Worker(client, task_queue="queue", activities=[fail])
-        worker._renew_local_workflow_lease = AsyncMock()  # type: ignore[method-assign]
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
         command = RecordLocalActivity("tests.local.large-failure", [])
         with pytest.raises(LocalActivityExecutionAborted, match="failure type cannot cross"):
             await worker._execute_local_activity(

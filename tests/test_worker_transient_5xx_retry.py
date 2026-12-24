@@ -25,6 +25,7 @@ from durable_workflow.errors import ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy, parse_retry_after
 from durable_workflow.workflow import WorkflowContext
 
+from .fake_server import lifecycle_answer, server_time
 from .test_worker import compatible_cluster_info
 
 # The body the Server returns while its database is failing over (durable-workflow/cloud#752).
@@ -69,9 +70,7 @@ class FailoverServer:
         self.workflow_completion_sends: list[bytes] = []
         self.activity_polls = 0
         self.delivered = False
-        info = compatible_cluster_info()
-        info["worker_protocol"]["server_capabilities"].pop("worker_deregistration_fencing", None)  # type: ignore[index]
-        self.info = info
+        self.info = compatible_cluster_info()
 
     def scripted(self, route: str) -> httpx.Response | None:
         script = self.scripts.get(route)
@@ -85,7 +84,8 @@ class FailoverServer:
         if path.endswith("/cluster/info"):
             return httpx.Response(200, json=self.info)
         if path.endswith("/worker/register"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True})
+            return httpx.Response(200, json={"worker_id": "worker-1", "registered": True,
+                                             "registration_token": "a" * 32})
         if path.endswith("/activity-tasks/poll"):
             self.activity_polls += 1
             failure = self.scripted("activity_poll")
@@ -93,7 +93,7 @@ class FailoverServer:
                 return failure
             if not self.delivered:
                 self.delivered = True
-                return httpx.Response(200, json={"task": self.activity_task()})
+                return httpx.Response(200, json={"task": self.activity_task(), "server_time": server_time()})
             await asyncio.sleep(0.01)
             return httpx.Response(200, json={"task": None})
         if path.endswith("/activity-tasks/task-1/complete"):
@@ -109,16 +109,17 @@ class FailoverServer:
                 return failure
             self.completions.append(json.loads(request.content))
             return httpx.Response(200, json={"outcome": "completed"})
-        if path.endswith("/registrations/worker-1"):
-            return httpx.Response(200, json={"worker_id": "worker-1", "outcome": "deregistered",
-                                             "recovered_workflow_task_count": 0})
+        answer = lifecycle_answer(request, self.activity_task())
+        if answer is not None:
+            return answer
         return httpx.Response(200, json={"worker_id": "worker-1", "acknowledged": True})
 
     @staticmethod
     def activity_task() -> dict[str, Any]:
         return {
             "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
-            "activity_type": "failover.echo", "workflow_id": "wf-1", "run_id": "run-1",
+            "activity_execution_id": "execution-1", "activity_type": "failover.echo",
+            "workflow_id": "wf-1", "run_id": "run-1",
             "lease_owner": "worker-1", "task_queue": "q", "lease_expires_at": lease(300),
             "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",
         }
@@ -368,3 +369,74 @@ async def test_transport_retry_honours_retry_after_up_to_its_ceiling(monkeypatch
     policy = TransportRetryPolicy(max_attempts=3, initial_backoff_seconds=0.1, max_backoff_seconds=5.0)
     assert (await policy.execute(send)).status_code == 200
     assert sleeps == [2.0, 5.0]
+
+
+class LocalActivityServer(FailoverServer):
+    """Each renewal gives the workflow task another minute."""
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        for call, answer in (
+            ("heartbeat", {"renewed": True, "lease_owner": "worker-1", "workflow_task_attempt": 1,
+                           "lease_expires_at": lease(60), "cancellation_request": None}),
+            ("fail", {"recorded": True}),
+        ):
+            if path.endswith(f"/workflow-tasks/wt-1/{call}"):
+                failure = self.scripted(call)
+                if failure is None and call == "fail":
+                    self.completions.append(json.loads(request.content))
+                return failure or httpx.Response(200, json={"task_id": "wt-1", **answer})
+        return await super().respond(request)
+
+
+@workflow.defn(name="tests.failover.local")
+class ChargeOnce:
+    def run(self, ctx: WorkflowContext) -> Generator[object, object, object]:
+        return (yield ctx.local_activity("failover.charge", []))
+
+
+async def dispatch(server: LocalActivityServer, name: str, seconds: float) -> tuple[list[str], list[float]]:
+    charged: list[str] = []
+
+    @activity.defn(name="failover.charge")
+    async def charge() -> str:
+        charged.append("charged")
+        return "receipt"
+
+    client, worker, sleeps = failover_worker(server, workflows=[ChargeOnce], activities=[charge])
+    started = {"sequence": 1, "event_type": "WorkflowStarted", "payload": {"workflow_type": name}}
+    try:
+        await worker._dispatch_workflow_task({
+            "task_id": "wt-1", "workflow_task_attempt": 1, "lease_expires_at": lease(seconds),
+            "workflow_type": name, "workflow_id": "wf", "run_id": "run", "payload_codec": "avro",
+            "arguments": serializer.envelope([], codec="avro"), "history_events": [started],
+        })
+    finally:
+        await client.aclose()
+    return charged, sleeps
+
+
+@pytest.mark.usefixtures("ceiling_jitter")
+@pytest.mark.parametrize(("call", "seconds"), [
+    # The lease of the claim is nearly over. Only the renewed one covers the outage.
+    ("workflow_complete", 3),
+    ("heartbeat", 60),
+])
+async def test_a_local_activity_runs_once_when_the_server_is_away_for_ten_seconds(call: str, seconds: float) -> None:
+    server = LocalActivityServer({call: [(503, {}, {})] * 6})
+    charged, sleeps = await dispatch(server, "tests.failover.local", seconds)
+    assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    assert charged == ["charged"]
+    [completion] = server.completions
+    assert [command["type"] for command in completion["commands"]] == ["record_local_activity", "complete_workflow"]
+
+
+@pytest.mark.usefixtures("ceiling_jitter")
+async def test_the_report_of_a_failed_workflow_task_is_sent_until_the_lease_is_over() -> None:
+    server = LocalActivityServer({"fail": [(503, {}, {})] * 6})
+    _, sleeps = await dispatch(server, "tests.failover.unknown", 60)
+    assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    assert len(server.completions) == 1
+    server = LocalActivityServer({"fail": [(503, {}, {})] * 60})
+    _, sleeps = await dispatch(server, "tests.failover.unknown", 0.9)
+    assert sleeps == [0.25, 0.5] and server.completions == []
