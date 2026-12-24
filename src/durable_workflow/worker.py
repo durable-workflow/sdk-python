@@ -668,6 +668,11 @@ def _registration_unknown(error: BaseException) -> bool:
     return isinstance(error, ServerError) and error.reason() == "worker_not_registered"
 
 
+def _registration_superseded(error: BaseException) -> bool:
+    """Whether the Server gave a task of this worker to another one, because it heard nothing for too long."""
+    return isinstance(error, ServerError) and error.reason() == "worker_registration_superseded"
+
+
 def _query_poll_lost_registration(error: BaseException) -> bool:
     """Whether the workflow poll or the heartbeat has to say what became of the registration.
 
@@ -1761,6 +1766,9 @@ class Worker:
         self._register_again_lock = asyncio.Lock()
         self._registered_again_at: float | None = None
         self._register_again_waits = 0
+        # Cleared while a superseded worker finishes its tasks: the Server gives it no others.
+        self._may_poll = asyncio.Event()
+        self._may_poll.set()
         self._registration_refused = False
         self._said_started = False
         self._server_link = _ServerLink()
@@ -5555,6 +5563,7 @@ class Worker:
         failures = _PollFailureBackoff(self._server_link)
         while not self._stop.is_set():
             await self._reserve_workflow_capacity()
+            await self._may_poll.wait()
             if self._stop.is_set():
                 self._release_workflow_capacity()
                 return
@@ -5690,6 +5699,7 @@ class Worker:
                 await asyncio.sleep(0.1)
                 continue
             await self._act_semaphore.acquire()
+            await self._may_poll.wait()
             if self._stop.is_set():
                 self._act_semaphore.release()
                 return
@@ -6324,15 +6334,25 @@ class Worker:
                     raise
 
     async def _registered_again(self, error: Exception, asked_at: float) -> bool:
-        """Whether this worker is registered again, if `error` says that the Server doesn't know it.
+        """Whether this worker is registered again, if `error` says that its registration doesn't count.
 
         That happens when the Server starts with another database, or deletes a registration
         without heartbeats, for example of a computer that slept for a day. No other process
         holds the worker ID then. A Server that refuses the new registration ends the worker,
         as it does at the start. `asked_at` is the refused request's `time.perf_counter()`.
+
+        A superseded registration still takes the results of its activities, but a new one
+        puts them back into the queue. So the worker finishes its tasks before it registers.
         """
-        if not _registration_unknown(error):
+        superseded = _registration_superseded(error)
+        if not superseded and not _registration_unknown(error):
             return False
+        try:
+            return await self._register_again(superseded, asked_at)
+        finally:
+            self._may_poll.set()
+
+    async def _register_again(self, superseded: bool, asked_at: float) -> bool:
         async with self._register_again_lock:
             last = self._registered_again_at
             if last is not None and asked_at <= last:
@@ -6342,12 +6362,22 @@ class Worker:
             delay = min(_REGISTER_AGAIN_MAX_SECONDS, 2.0 ** (self._register_again_waits - 1)) if again else 0.0
             if self._stop.is_set() or self._registration_refused:
                 return False
-            log.warning("the Server no longer knows worker %s; the worker registers again%s",
-                        self.worker_id, f" in {delay:.0f} s" if delay else "")
+            soon = f" in {delay:.0f} s" if delay else ""
+            if superseded:
+                log.warning("the Server heard nothing from worker %s for too long and gave a task of it to another "
+                            "worker; the worker finishes what it runs (%d) and registers again%s",
+                            self.worker_id, len(self._in_flight), soon)
+                self._may_poll.clear()
+                await self._finish_running_tasks()
+            else:
+                log.warning("the Server no longer knows worker %s; the worker registers again%s",
+                            self.worker_id, soon)
             if delay:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=delay)
                     return False
+            if self._stop.is_set():
+                return False
             # The Server can have an empty database, and then none of the runs.
             self._sticky_cache.clear()
             try:
@@ -6361,6 +6391,14 @@ class Worker:
                 raise
             self._registered_again_at = time.perf_counter()
         return True
+
+    async def _finish_running_tasks(self) -> None:
+        stopping = asyncio.ensure_future(self._stop.wait())
+        try:
+            while self._in_flight and not self._stop.is_set():
+                await asyncio.wait({stopping, *self._in_flight}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopping.cancel()
 
     async def _register_for_run(self) -> None:
         try:

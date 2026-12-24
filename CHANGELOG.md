@@ -119,6 +119,12 @@ These public names are gone:
   its workflow task if a renewal of the lease failed for longer than its short retry, or if the
   completion failed after the time that the lease had at first. It now repeats every request about a
   workflow task until the renewed lease is over, also after a 503 whose reason it doesn't know.
+- **A worker could stay idle after the Server had heard nothing from it for about a minute**, for
+  example because the computer slept. If another worker got one of its workflow tasks meanwhile, the
+  first worker never took a task again, although its process went on. You recognize it by the
+  warning `worker heartbeat failed` with `worker_registration_superseded`, again and again. The
+  worker now finishes the activities that it runs, registers again and goes on. With an earlier
+  release, restart the worker.
 - **`SagaCompensationFailed` says why the compensation failed.** The message was `saga compensation
   'refund' failed after …`, without the error of the compensation. It's now `saga compensation
   'refund' failed: no funds (after …)`.

@@ -14,12 +14,12 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import activity, workflow
+from durable_workflow import activity, serializer, workflow
 from durable_workflow.client import Client
 from durable_workflow.errors import ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import Worker
-from tests.fake_server import deregistration
+from tests.fake_server import activity_claim, deregistration, lease_renewal, server_time
 from tests.test_worker import compatible_cluster_info
 
 
@@ -38,6 +38,11 @@ class Runtime:
         self.known: set[str] = set()
         self.registrations = 0
         self.refuse_registration = False
+        # Another worker got a task of this one. Its polls come back empty until it registers again.
+        self.superseded = False
+        self.activity: dict[str, Any] | None = None
+        self.claimed = False
+        self.calls: list[str] = []
         self.answers: Counter[tuple[str, int]] = Counter()
         # Offers a workflow task, and forgets the worker at its request that ends so.
         self.forget_at = ""
@@ -55,6 +60,8 @@ class Runtime:
                         status = 403
                     else:
                         runtime.known.add(body["worker_id"])
+                        runtime.superseded = False
+                        runtime.calls.append("register")
                         runtime.registrations += 1
                 elif "/workflow-tasks/task-1/" in path:
                     runtime.task_requests.append(path.rsplit("/", 1)[1])
@@ -62,6 +69,8 @@ class Runtime:
                         runtime.known.clear()
                     if not runtime.known:
                         status = 409  # As Servers since 3.76.0 answer.
+                elif path == "/worker/heartbeat" and runtime.superseded:
+                    status = 409
                 elif path == "/worker/heartbeat" and body["worker_id"] not in runtime.known:
                     status = 404
                 elif path.endswith("/poll") and body["worker_id"] not in runtime.known:
@@ -69,6 +78,8 @@ class Runtime:
                 runtime.answers[path, status] += 1
                 if status != 200:
                     reason = "worker_not_registered" if status != 403 else "invalid_registration"
+                    if runtime.superseded:
+                        reason = "worker_registration_superseded"
                     reply: Any = {"reason": reason, "server_capabilities": {"a_long_list": True}}
                     if path == "/worker/query-tasks/poll":  # As Servers before 3.76.0 answer.
                         status, reply = 200, {"task": None, "poll_status": "stale_worker_registration"}
@@ -87,6 +98,14 @@ class Runtime:
                         "next_history_page_token": "more" if runtime.forget_at == "history" else None,
                         "history_events": [{"sequence": 1, "event_type": "WorkflowStarted", "payload": {}}],
                     }}
+                elif path == "/worker/activity-tasks/poll" and runtime.activity and not runtime.claimed:
+                    runtime.claimed = True
+                    reply = {"task": runtime.activity, "server_time": server_time()}
+                elif path.endswith("/renew-lease") and runtime.activity:
+                    reply = lease_renewal(runtime.activity, server_time=server_time())
+                elif path.endswith("/activity-tasks/task-2/complete"):
+                    runtime.calls.append("complete")
+                    reply = {"outcome": "completed", "recorded": True}
                 elif path.endswith("/poll"):
                     time.sleep(0.02)
                     reply = {"task": None}
@@ -162,6 +181,50 @@ async def test_a_heartbeat_finds_it_too(runtime: Runtime, roles: dict[str, Any])
         assert await worker._send_heartbeat() == {"acknowledged": True}
 
 
+@pytest.mark.parametrize("busy", [False, True])
+async def test_a_superseded_worker_finishes_its_activities_and_registers_again(
+    runtime: Runtime, caplog: pytest.LogCaptureFixture, busy: bool,
+) -> None:
+    began, finish = asyncio.Event(), asyncio.Event()
+
+    @activity.defn(name="slow")
+    async def slow() -> str:
+        began.set()
+        await finish.wait()
+        return "done"
+
+    if busy:
+        runtime.activity = activity_claim(
+            task_id="task-2", activity_type="slow", task_queue="orders", lease_owner="w",
+            arguments=serializer.envelope([], codec="avro"),
+        )
+    async with runtime.client() as client:
+        worker = Worker(client, task_queue="orders", worker_id="w", workflows=[Idle], activities=[slow],
+                        heartbeat_interval=0.05, shutdown_timeout=2)
+        running = asyncio.ensure_future(worker.run())
+        await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
+        if busy:
+            await asyncio.wait_for(began.wait(), 5)
+        runtime.superseded = True
+        if busy:
+            await until(lambda: "finishes what it runs (1) and registers again" in caplog.text)
+            await asyncio.sleep(0.3)
+            polled = runtime.answers.copy()
+            await asyncio.sleep(0.3)
+            assert runtime.calls == ["register"]
+            assert all(runtime.answers[f"/worker/{kind}-tasks/poll", 200] == polled[f"/worker/{kind}-tasks/poll", 200]
+                       for kind in ("workflow", "activity"))
+            finish.set()
+        await until(lambda: runtime.registrations == 2)
+        polled = runtime.answers.copy()
+        await until(lambda: all(runtime.answers[f"/worker/{kind}-tasks/poll", 200]
+                                > polled[f"/worker/{kind}-tasks/poll", 200] + 2 for kind in ("workflow", "activity")))
+        await worker.stop()
+        await running
+    assert runtime.calls == ["register", *(["complete"] if busy else []), "register"]
+    assert caplog.text.count("registers again") == 1
+
+
 async def test_a_query_poll_leaves_the_registration_to_the_other_polls(runtime: Runtime) -> None:
     async with runtime.client() as client:
         with pytest.raises(ServerError, match="stale_worker_registration"):
@@ -228,7 +291,7 @@ async def test_it_waits_longer_each_time(runtime: Runtime, monkeypatch: pytest.M
 async def test_only_an_unknown_registration_counts(runtime: Runtime) -> None:
     async with runtime.client() as client:
         worker = make_worker(client)
-        for reason in ("stale_worker_registration", "worker_registration_superseded", "unsupported_protocol_version"):
+        for reason in ("stale_worker_registration", "unsupported_protocol_version"):
             assert not await worker._registered_again(ServerError(409, {"reason": reason}), time.perf_counter())
     assert runtime.registrations == 0
 

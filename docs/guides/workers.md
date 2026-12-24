@@ -45,6 +45,10 @@ policy allows another attempt.
 If the Server comes back with an empty database, or no longer knows the worker because your
 laptop slept for more than a day, the worker registers again and logs one line.
 
+If the Server hears nothing from a worker for about a minute, it can give the worker's workflow
+task to another worker. The first worker then takes no new tasks, finishes the activities that it
+runs, registers again and goes on. It logs one warning about it.
+
 A token that a running worker can no longer use is tried again for 5 minutes. Then `run()`
 raises `WorkerTokenRefused`. `refused_token_timeout` changes that time.
 
