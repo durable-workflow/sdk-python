@@ -406,7 +406,7 @@ jobs:
 
   worker-lifecycle:
     needs: [build, verify]
-    uses: ./.github/workflows/worker-lifecycle.yml
+    uses: ./.github/workflows/worker-lifecycle.yml  # local
     with:
       version: ${{ needs.build.outputs.release_tag }}
 
