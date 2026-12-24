@@ -17,7 +17,6 @@ def test_deprecated_name_is_the_same_class() -> None:
     with pytest.raises(errors.ActivityLeaseAuthorityLost):
         raise ActivityWorkerLost("task-1", "attempt_closed")
     assert errors.WORKER_LOST_FAILURE_TYPE == "worker_lost"
-    assert errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS == LEASE_EXPIRED
 
 
 @pytest.mark.parametrize(("fields", "expected"), [
@@ -25,7 +24,7 @@ def test_deprecated_name_is_the_same_class() -> None:
     ({"exception_type": "worker_lost", "exception_class": "WorkerLost\\Php"}, "worker_lost"),
     ({"exception_class": LEASE_EXPIRED, "failure_reason": "lease_expired"}, "lease_expired"),
     ({"exception_class": LEASE_EXPIRED, "failure_reason": "worker_deregistered"}, "worker_deregistered"),
-    ({"exception_class": LEASE_EXPIRED}, "lease_expired"),
+    ({"exception_class": LEASE_EXPIRED}, None),
     ({"exception_type": "ValueError", "exception_class": "builtins.ValueError"}, None),
     ({"exception_type": "ActivityWorkerLost"}, None),
     ({"failure_reason": "lease_expired"}, "lease_expired"),

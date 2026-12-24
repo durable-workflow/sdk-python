@@ -1,7 +1,6 @@
-"""Messages of a stream reach the workflow once each and in order, also in a run that 2.63.1 began.
+"""Messages of a stream reach the workflow once each and in order.
 
-The histories are recorded: a run that began on Server 3.77.0, or one that sdk-python 2.63.1 began on
-3.76.0 and this SDK finished on 3.77.0. The letters in a name are what the workflow does: read
+The histories are recorded on Server 3.77.0. The letters in a name are what the workflow does: read
 ``inbox`` (r) or ``other`` (o), read a batch of ``inbox`` (B), wait for an update (u), a timer (T), an
 activity (a), and a cancellation scope around the steps in parentheses.
 """
@@ -16,20 +15,17 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import _earlier_histories, workflow
+from durable_workflow import workflow
 from durable_workflow.workflow import (
     CompleteWorkflow,
     ReplayOutcome,
     WorkflowContext,
-    commands_to_server_commands,
     replay,
 )
-from tests.test_recorded_runs import CLASSES, FOLDER
 
 RUNS: dict[str, dict[str, Any]] = json.loads(
     (Path(__file__).parent / "fixtures" / "messages-of-a-stream.json").read_text(encoding="utf-8"),
 )
-NEW = [name for name in RUNS if name.startswith("new")]
 
 
 @workflow.defn(name="mx")
@@ -95,41 +91,3 @@ def test_each_task_replays(name: str) -> None:
     }]
     for index in tasks:
         cold(name, index + 1)
-
-
-def test_only_the_cursor_of_the_stream_shows_what_2_63_had_handed_over() -> None:
-    """The recorded case has the sequence for which the cursor of the run isn't enough."""
-    name = "upgraded-rTra"
-    history = RUNS[name]["history"]
-    kinds = [event["event_type"] for event in history]
-    first_new = min(kinds.index("SignalApplied"), kinds.index("ConditionWaitOpened"))
-    cursors = [event["payload"]["stream_key"] for event in history[:first_new]
-               if event["event_type"] == "MessageCursorAdvanced"]
-    assert cursors == ["inbox"]
-
-
-def test_the_cursor_of_the_run_can_pass_a_message_that_nobody_read() -> None:
-    history = RUNS["upgraded-uTra"]["history"]
-    cursors = [event["payload"]["stream_key"] for event in history if event["event_type"] == "MessageCursorAdvanced"]
-    assert [cursor.split(":")[0] for cursor in cursors] == ["instance", "instance", "inbox"]
-
-
-def test_the_rules_for_2_63_change_nothing_in_a_run_that_began_on_3_77_0(monkeypatch: pytest.MonkeyPatch) -> None:
-    def answer(cls: type, run: dict[str, Any], events: int) -> Any:
-        try:
-            outcome = replay(
-                cls, run["history"][:events], json.loads(json.dumps(run["arguments"])),
-                workflow_id=run["workflow_id"], run_id=run["run_id"],
-            )
-        except Exception as error:  # some prefixes are no task
-            return repr(error)
-        return commands_to_server_commands([*outcome.update_answers, *outcome.commands], "queue", size_warning=None)
-
-    runs = [(Reading, RUNS[name]) for name in NEW]
-    for path in sorted(FOLDER.glob("*.json")):
-        run = json.loads(path.read_text(encoding="utf-8"))
-        runs.append((CLASSES[run["workflow"]], run))
-    cases = [(cls, run, events) for cls, run in runs for events in range(2, len(run["history"]) + 1)]
-    expected = [answer(*case) for case in cases]
-    monkeypatch.setattr(_earlier_histories.EarlierHistory, "_recorded_now", lambda *_: True)
-    assert [answer(*case) for case in cases] == expected

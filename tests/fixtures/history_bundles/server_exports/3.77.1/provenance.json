@@ -1,0 +1,49 @@
+{
+  "server": "3.77.1",
+  "image": "sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418",
+  "sdk": "2.64.0",
+  "exports": {
+    "completed": {
+      "file_sha256": "b4557a454fc3361aed596afb29e83ce1b97bbaea0a04e551adc4192755ee67fe",
+      "canonical_checksum": "e192eef9992a67315693d2bdd90f9910d4b934ff6566e7ce2e1d6a80766c1e77",
+      "history_event_count": 11,
+      "schema_version": 2
+    },
+    "pruned": {
+      "file_sha256": "8f10a819df940a4f0895ca237527ae7d97163510976bee51a6151c3aab19e874",
+      "canonical_checksum": "e172e263e21687a9d06cfad70f9f45c4bcda8c72104feb023822f6c15678728e",
+      "history_event_count": 0,
+      "schema_version": 2
+    },
+    "turn_open": {
+      "file_sha256": "b8cd4eadbb4ac15e605db4ec9f89dbce4156a01323d8791f0599e13e75914c87",
+      "canonical_checksum": "73df193dbce3749b6bcf0832ba2265119a396caaa0170c94d6f87bc6ffd4e8b1",
+      "history_event_count": 2,
+      "schema_version": 3
+    },
+    "turns_closed": {
+      "file_sha256": "21e2463c0862babfc3d8482ab0d3bfcb3367917bcb8026a72df87f3791a9df92",
+      "canonical_checksum": "3e2a09bf272e7ea769abbb1fe8cc788aed34ac3987e688ecbbd3aa2bdec6e41f",
+      "history_event_count": 7,
+      "schema_version": 3
+    },
+    "unicode_completed": {
+      "file_sha256": "1ec81b096b8adcad24ede278141e70e28b5ca52a668a5810dc1eea7c335fad6b",
+      "canonical_checksum": "ee830d6f31453574bd4a644be1f3f9e39a0d70cbb83e5016619f5ee2c6394f59",
+      "history_event_count": 11,
+      "schema_version": 2
+    },
+    "unicode_waiting": {
+      "file_sha256": "60894868ec31150fd4f7ad6b9081a45242f2c45c0a06b0c1ddcfef1bbb37550a",
+      "canonical_checksum": "6c7c6b66bb214b46f54bbc9d31c264efc813b64fbaf9ee3a50aadc30fbae2e87",
+      "history_event_count": 6,
+      "schema_version": 2
+    },
+    "waiting": {
+      "file_sha256": "97144255ebd0fe016ed803bb084a2b1f5206cc29a4309bfcb91c9ceb64280043",
+      "canonical_checksum": "8cb9b33aea6c5dc8a5657fa2b879008104e22f52563451dc8465daf5e12de46e",
+      "history_event_count": 6,
+      "schema_version": 2
+    }
+  }
+}

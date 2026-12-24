@@ -29,7 +29,8 @@ CASES = (
 
 
 def export(case: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / f"selection-pair-native-{case}.json").read_text())  # type: ignore[no-any-return]
+    name = f"selection-pair-{case}-3-77" if "condition" in case else f"selection-pair-native-{case}"
+    return json.loads((FIXTURES / f"{name}.json").read_text())  # type: ignore[no-any-return]
 
 
 def wire(case: str, history: list[dict[str, Any]] | None = None, **options: Any) -> list[dict[str, Any]]:

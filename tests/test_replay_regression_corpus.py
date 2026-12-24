@@ -750,24 +750,6 @@ class ApprovalRace:
         return [first.key, answers, sent]
 
 
-@workflow.defn(name="tests.replay.approval-between-steps")
-class ApprovalBetweenSteps:
-    """A run whose worker registered again while it waited (.github#954)."""
-
-    def __init__(self) -> None:
-        self.by: str | None = None
-
-    @workflow.signal("approve")
-    def approve(self, by: str) -> None:
-        self.by = by
-
-    def run(self, ctx: WorkflowContext, order: str):  # type: ignore[no-untyped-def]
-        first = yield ctx.schedule_activity("approval.work", ["reserve " + order])
-        in_time = yield ctx.wait_condition(lambda: self.by is not None, key="approved", timeout=3600)
-        last = yield ctx.schedule_activity("approval.work", ["ship " + order])
-        return f"{first}, {in_time}, {self.by}, {last}"
-
-
 @workflow.defn(name="tests.replay.changed-side-effect-value")
 class ChangedSideEffectValue:
     """The workflow changes what a side effect gave it, in the same workflow task."""
@@ -814,7 +796,6 @@ class StepCorrectedAfterItsError:
 WORKFLOW_TYPES["tests.replay.step-corrected-after-its-error"] = StepCorrectedAfterItsError
 WORKFLOW_TYPES["tests.replay.changed-side-effect-value"] = ChangedSideEffectValue
 WORKFLOW_TYPES["tests.replay.no-yield"] = NoYield
-WORKFLOW_TYPES["tests.replay.approval-between-steps"] = ApprovalBetweenSteps
 WORKFLOW_TYPES["tests.replay.approval-race"] = ApprovalRace
 WORKFLOW_TYPES["tests.replay.quiet-window"] = QuietWindow
 WORKFLOW_TYPES["tests.replay.race-then-step"] = RaceThenStep

@@ -1,15 +1,39 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from typing import Any
 
 import pytest
 
 from durable_workflow import serializer, workflow
+from durable_workflow._cancellation_scope_history import scope_members_from_prefix
 from durable_workflow.cancellation import ScopedCancellationContext
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
 from durable_workflow.workflow import LocalActivityExecutionAborted
-from tests.test_committed_cancellation_scope_history import fixture
+from tests.test_committed_cancellation_scope_history import fixture as native_fixture
+
+
+def fixture(name: str, variant: str) -> dict[str, Any]:
+    """The Server's projection, without the ID that a condition wait had before Server 3.77.
+
+    The ID is part of the fingerprint of a wait and of its time limit, so they change with it.
+    """
+    value = native_fixture(name, variant)
+    before = [event for event in value["history"] if event["event_type"] != "CancellationScopeDelivered"]
+    scopes = [event["payload"]["scope_id"] for event in before if event["event_type"] == "CancellationScopeOpened"]
+
+    def fingerprints() -> list[str]:
+        return [member["descriptor_hash"] for scope in scopes for field in ("timer_members", "wait_members")
+                for member in scope_members_from_prefix(field, before, scope, value["task"]["run_id"])]
+
+    old = fingerprints()
+    for event in value["history"]:
+        event["payload"].pop("condition_wait_occurrence_id", None)
+    text = json.dumps(value)
+    for was, now in zip(old, fingerprints(), strict=True):
+        text = text.replace(was, now)
+    return json.loads(text)  # type: ignore[no-any-return]
 
 
 def run(cls: type, value: dict[str, Any]) -> workflow.ReplayOutcome:

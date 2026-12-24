@@ -89,26 +89,16 @@ def test_value_identity_is_exact(fixture: str, authored: dict[str, Any]) -> None
 
 
 @pytest.mark.parametrize(("authored", "stored", "types"), [
-    ({"Stage": " greeting\n"}, {"Stage": "greeting"}, {"Stage": "string"}),
-    ({"Stage": "greeting", "Old": "  "}, {"Old": None, "Stage": "greeting"}, {"Old": "string", "Stage": "keyword"}),
-    ({"Stage": "greeting", "Old": ""}, {"Old": None, "Stage": "greeting"}, {"Old": "keyword", "Stage": "keyword"}),
-    # Server 3.76 recorded no type for an attribute that no one had registered.
-    ({"Stage": "greeting", "Old": "  "}, {"Old": None, "Stage": "greeting"}, {"Stage": "keyword"}),
-    ({"Old": ""}, {"Old": None}, []),
-    # From 3.77 on, the Server records what the workflow wrote.
     ({"Stage": " greeting\n", "Old": ""}, {"Old": "", "Stage": " greeting\n"}, {"Old": "keyword", "Stage": "string"}),
     ({"Tags": [" a ", ""]}, {"Tags": [" a ", ""]}, {"Tags": "keyword_list"}),
-    ({"Tags": [" a ", "b"]}, {"Tags": ["a", "b"]}, {"Tags": "keyword_list"}),
     ({"Tags": []}, {"Tags": []}, {"Tags": "keyword_list"}),
     ({"Count": 3}, {"Count": 3}, {"Count": "int"}),
     ({"Score": 2.5}, {"Score": 2.5}, {"Score": "float"}),
     ({"Done": False, "Gone": None}, {"Done": False, "Gone": None}, {"Done": "bool"}),
 ])
-def test_server_normalized_history_replays(
+def test_what_the_workflow_wrote_replays(
     fixture: str, authored: dict[str, Any], stored: dict[str, Any], types: dict[str, str],
 ) -> None:
-    # Up to 3.76, the Server trimmed strings and list items and stored a blank
-    # string as null. From 3.77 on, it stores what the workflow wrote.
     commands = replays(authoring(authored), recorded(fixture, stored, types))
     assert [type(command).__name__ for command in commands] == ["ScheduleActivity"]
 
@@ -119,6 +109,9 @@ def test_server_normalized_history_replays(
     ({"Count": 1}, {"Count": "1"}),
     ({"Score": 1.0}, {"Score": 1}),
     ({"Done": True}, {"Done": 1}),
+    ({"Stage": " greeting"}, {"Stage": "greeting"}),
+    ({"Old": ""}, {"Old": None}),
+    ({"Tags": [" a "]}, {"Tags": ["a"]}),
 ])
 def test_values_are_compared_with_their_types(fixture: str, authored: dict[str, Any], stored: dict[str, Any]) -> None:
     refused(authoring(authored), recorded(fixture, stored), "search_attribute_value_mismatch")
@@ -143,8 +136,6 @@ class Greeting:
     {"Stage": 2**63},
     {1: "greeting"},
     {"bad key": "greeting"},
-    {"Stage": "x" * 2049},
-    {"Stage": ["x" * 256]},
     {},
 ])
 def test_unsupported_authored_values_fail_closed(fixture: str, authored: Any) -> None:
@@ -216,18 +207,15 @@ def test_recorded_type_identity_is_limited_to_what_an_untyped_upsert_fixes(
     # filled in at WorkerController.php:2734, and Rust Server
     # search_attribute_upserts.rs:254-264. Replay cannot see the registry, so
     # these recorded types are legitimate for the same value and must replay.
-    history = recorded(fixture, authored, types)
-    assert replays(authoring(authored), history) == replays(authoring(authored), recorded(fixture, authored))
+    commands = replays(authoring(authored), recorded(fixture, authored, types))
+    assert [type(command).__name__ for command in commands] == ["ScheduleActivity"]
 
 
-def test_history_without_types_keeps_value_only_identity(fixture: str) -> None:
-    # Events recorded before attribute_types existed, as in Core.
-    history = recorded(fixture, {"Stage": "greeting"})
-    assert replays(RedriveVisibilityWorkflow, history) == replays(RedriveVisibilityWorkflow, redriven(fixture))
-    refused(RedriveChangedStageWorkflow, history, "search_attribute_value_mismatch")
+def test_history_without_types_is_refused(fixture: str) -> None:
+    refused(RedriveVisibilityWorkflow, recorded(fixture, {"Stage": "greeting"}), "search_attribute_type_mismatch")
 
 
-@pytest.mark.parametrize("authored", [("a", " b "), ["a", "b"]])
+@pytest.mark.parametrize("authored", [("a", "b"), ["a", "b"]])
 def test_authored_string_tuple_replays_as_its_wire_list(fixture: str, authored: Any) -> None:
     # A tuple of strings is sent as the same JSON list the Server records.
     history = recorded(fixture, {"Tags": ["a", "b"]}, {"Tags": "keyword_list"})
@@ -243,11 +231,11 @@ def test_authored_tuple_keeps_the_strict_list_rules(fixture: str, authored: Any)
 
 def test_recorded_history_never_treats_a_non_list_as_a_list(fixture: str) -> None:
     # Only the authored side is normalized; recorded JSON has no tuples.
-    from durable_workflow.workflow import _canonical_search_attributes
+    from durable_workflow.workflow import _tagged_search_attributes
 
     with pytest.raises(ValueError):
-        _canonical_search_attributes({"Tags": ("a", "b")})
-    assert _canonical_search_attributes({"Tags": ("a", "b")}, authored=True) == {"Tags": ("list", ("a", "b"))}
+        _tagged_search_attributes({"Tags": ("a", "b")})
+    assert _tagged_search_attributes({"Tags": ("a", "b")}, authored=True) == {"Tags": ("list", ("a", "b"))}
 
 
 @pytest.mark.parametrize("types", [

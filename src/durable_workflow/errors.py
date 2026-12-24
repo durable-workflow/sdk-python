@@ -166,11 +166,19 @@ ActivityLeaseAuthorityLost = ActivityWorkerLost
 #: not maintain. Recorded as ``exception_type``; it can be listed in an
 #: activity retry policy's ``non_retryable_error_types``.
 WORKER_LOST_FAILURE_TYPE = "worker_lost"
-#: Exception class in older histories for an activity attempt that lost its lease.
-#: They may lack the ``failure_reason`` that :meth:`ActivityFailed.lease_loss_reason` reads.
-ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"
 #: The reasons the Server records for a lease that it settled.
 _LEASE_LOSS_REASONS = ("lease_expired", "worker_deregistered")
+
+
+class RunOfAnEarlierRelease(DurableWorkflowError):
+    """The run began before Server 3.77.1, so this SDK can't go on with it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. "
+            "Your workflow's code isn't the reason. Let the run end with a worker on SDK 2.64.0, "
+            "or continue it as new there, and update the SDK afterwards."
+        )
 
 
 class InvalidWorkflowDefinition(DurableWorkflowError, ValueError):
@@ -1138,7 +1146,8 @@ class NonDeterministicReplayError(DurableWorkflowError):
             message = f"{message} {detail}"
         message = (
             f"{message} Keep yielded workflow steps stable across deployments, put a change behind "
-            "`yield ctx.patched(...)`, or run this workflow on a compatible build."
+            "`yield ctx.patched(...)`, or run this workflow on a compatible build. "
+            "If the run began before Server 3.77.1, it can only end with SDK 2.64.0."
         )
         super().__init__(message)
         self.workflow_sequence = workflow_sequence
@@ -1474,8 +1483,6 @@ class ActivityFailed(DurableWorkflowError):
         self.exception_payload = exception_payload
         self.activity = activity
         self.causes = causes
-        #: The class the event itself names, without the fallback to its exception.
-        self._event_exception_class = exception_class
         #: False when the event is not an ``ActivityFailed``, such as a timeout.
         self._from_failed_event = True
 
@@ -1485,21 +1492,13 @@ class ActivityFailed(DurableWorkflowError):
         ``"worker_lost"`` when a worker released a claim it could not maintain
         (failure type ``worker_lost``). For a lease the Server settled, the
         ``failure_reason`` the Server recorded: ``"lease_expired"`` or
-        ``"worker_deregistered"``. An older history without that reason names
-        only an exception class, and the result is ``"lease_expired"``.
-        ``None`` for any other failure.
+        ``"worker_deregistered"``. ``None`` for any other failure.
         """
         if self.exception_type == WORKER_LOST_FAILURE_TYPE:
             return WORKER_LOST_FAILURE_TYPE
-        if not self._from_failed_event:
-            return None
-        if self.failure_reason is not None:
-            # Only the Server writes this field. An activity can choose any
-            # exception type, so the type alone proves nothing.
-            return self.failure_reason if self.failure_reason in _LEASE_LOSS_REASONS else None
-        if self._event_exception_class == ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS:
-            return "lease_expired"
-        return None
+        # Only the Server writes this field. An activity can choose any
+        # exception type, so the type alone proves nothing.
+        return self.failure_reason if self._from_failed_event and self.failure_reason in _LEASE_LOSS_REASONS else None
 
 
 class WorkflowTerminated(DurableWorkflowError):

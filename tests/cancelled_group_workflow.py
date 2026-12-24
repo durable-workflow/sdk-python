@@ -39,7 +39,7 @@ class CancelledGroupWorkflow:
                 yield timer(300)
             elif shape == "failed":
                 try:
-                    yield [ctx.schedule_activity("tests.failing", []), timer(600)]
+                    yield [ctx.schedule_activity("tests.failing", [], retry_policy={"max_attempts": 1}), timer(600)]
                 except ActivityFailed:
                     yield timer(300)
             elif shape in {"next-race", "next-group"}:

@@ -9,8 +9,7 @@ from durable_workflow import serializer, workflow
 from durable_workflow.cancellation import ScopedCancellationContext
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
 from durable_workflow.workflow import LocalActivityExecutionAborted
-from tests.test_committed_cancellation_scope_history import fixture
-from tests.test_committed_cancellation_scope_replay import append_cleanup_event, run
+from tests.test_committed_cancellation_scope_replay import append_cleanup_event, fixture, run
 
 
 @pytest.mark.parametrize("layout", ["flat", "nested"])

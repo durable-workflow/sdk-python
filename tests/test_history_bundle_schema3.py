@@ -1,4 +1,4 @@
-"""Read portable task turns from Embedded and Native exports."""
+"""Read the workflow task turns in an export with schema version 3."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 
 from durable_workflow.history_bundle_verify import _canonicalize, verify_bundle, verify_bundle_json
 
-FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "schema3_tracked"
+FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "server_exports" / "3.77.1"
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -26,21 +26,25 @@ def _verify_structural_mutation(bundle: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-@pytest.mark.parametrize("name", ["embedded-closed", "native-open-empty", "native-open-staged"])
-def test_schema3_verifies_original_producer_bytes(name: str) -> None:
+@pytest.mark.parametrize(("name", "turns", "inputs", "patch_states"), [
+    ("turns_closed", 3, 2, None), ("turn_open", 1, 0, {}),
+])
+def test_an_export_with_turns_verifies_as_it_is(
+    name: str, turns: int, inputs: int, patch_states: dict[str, str] | None,
+) -> None:
     wire = (FIXTURES / f"{name}.json").read_bytes()
-    provenance = _load("provenance")["bundles"][name]
-    assert hashlib.sha256(wire).hexdigest() == provenance["sha256"]
+    provenance = _load("provenance")["exports"][name]
+    assert hashlib.sha256(wire).hexdigest() == provenance["file_sha256"]
     report = verify_bundle_json(wire.decode("utf-8"))
     assert report["status"] == "ok", report["findings"]
     assert report["bundle"]["schema_version"] == 3
-    assert report["bundle"]["history_event_count"] == provenance["events"]
+    assert report["bundle"]["history_event_count"] == provenance["history_event_count"]
     assert report["integrity"]["checksum_matches"] is True
     bundle = json.loads(wire)
-    assert len(bundle["workflow_task_turns"]) == provenance["turns"]
-    assert len(bundle["workflow_task_turn_inputs"]) == provenance["inputs"]
+    assert len(bundle["workflow_task_turns"]) == turns
+    assert len(bundle["workflow_task_turn_inputs"]) == inputs
     open_turn = bundle.get("workflow_task_open_turn")
-    assert (open_turn["staged_patch_states"] if open_turn is not None else None) == provenance["patch_states"]
+    assert (open_turn["staged_patch_states"] if open_turn is not None else None) == patch_states
 
 
 @pytest.mark.parametrize(("mutation", "rule", "path"), [
@@ -52,7 +56,7 @@ def test_schema3_verifies_original_producer_bytes(name: str) -> None:
     ("absent_event", "bundle.turn_application_invalid", "workflow_task_turn_inputs.0"),
 ])
 def test_schema3_rejects_invalid_turn_or_input_authority(mutation: str, rule: str, path: str) -> None:
-    bundle = _load("embedded-closed")
+    bundle = _load("turns_closed")
     turns = bundle["workflow_task_turns"]
     inputs = bundle["workflow_task_turn_inputs"]
     if mutation == "missing_turns":
@@ -78,7 +82,7 @@ def test_schema3_rejects_invalid_turn_or_input_authority(mutation: str, rule: st
 
 
 def test_open_turn_requires_a_decision_map() -> None:
-    bundle = _load("native-open-empty")
+    bundle = _load("turn_open")
     bundle["workflow_task_open_turn"]["staged_patch_states"] = []
     report = _verify_structural_mutation(bundle)
     assert report["status"] == "failed"
@@ -86,8 +90,8 @@ def test_open_turn_requires_a_decision_map() -> None:
 
 
 def test_dedupe_key_binds_the_open_turn_decisions() -> None:
-    bundle = _load("native-open-staged")
-    bundle["workflow_task_open_turn"]["staged_patch_states"]["rate"] = "inactive"
+    bundle = _load("turn_open")
+    bundle["workflow_task_open_turn"]["staged_patch_states"]["rate"] = "active"
     report = _verify_structural_mutation(bundle)
     assert report["status"] == "failed"
     assert "bundle.turn_dedupe_key_mismatch" in report["summary"]["findings_by_rule"]
@@ -95,7 +99,7 @@ def test_dedupe_key_binds_the_open_turn_decisions() -> None:
 
 def _hashed_as_written(states: dict[str, str]) -> dict[str, Any]:
     """A bundle whose open turn holds these states, hashed as the file says, like Server 3.77.0 does it."""
-    bundle = _load("native-open-empty")
+    bundle = _load("turn_open")
     bundle["workflow_task_open_turn"]["staged_patch_states"] = states
     projection = [bundle[f"workflow_task_{part}"] for part in ("turns", "turn_inputs", "open_turn")]
     prefix = bundle["dedupe_key"].rpartition(":turns:")[0]

@@ -361,9 +361,7 @@ def _check_v2_memo(
     # Compare JSON kinds as well as values (True != 1).
     projection = {key: _memo_value_projection(value) for key, value in entries.items()}
     try:
-        projection_matches = json.dumps(workflow.get("memo"), sort_keys=True) in [
-            json.dumps(form, sort_keys=True) for form in (projection, _as_php_arrays(projection))
-        ]
+        projection_matches = json.dumps(workflow.get("memo"), sort_keys=True) == json.dumps(projection, sort_keys=True)
     except (TypeError, ValueError):
         projection_matches = False
     if not projection_matches:
@@ -593,11 +591,11 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
     if isinstance(open_turn, dict):
         projection.append(open_turn)
     try:
-        digests = [_sha256(form) for form in _canonical_forms(projection)]
+        digest = _sha256(_canonical_json_value(_canonicalize_value(projection)))
     except (TypeError, ValueError):
         return  # The integrity check reports invalid canonical JSON.
     dedupe_key = _string_or_none(bundle.get("dedupe_key"))
-    if dedupe_key is None or not any(dedupe_key.endswith(f":turns:{digest}") for digest in digests):
+    if dedupe_key is None or not dedupe_key.endswith(f":turns:{digest}"):
         findings.append(_finding(
             "bundle.turn_dedupe_key_mismatch", SEVERITY_ERROR,
             "The dedupe key must bind the recorded turns and input applications.", path="dedupe_key",
@@ -845,7 +843,7 @@ def _check_integrity(
         )
 
     try:
-        forms = _canonical_forms({key: value for key, value in bundle.items() if key != "integrity"})
+        canonical_json = _canonicalize(bundle)
     except (TypeError, ValueError) as exc:
         findings.append(
             _finding(
@@ -867,9 +865,7 @@ def _check_integrity(
 
     checksum_ok: bool | None = None
     recomputed_checksum: str | None = None
-    canonical_json = forms[0]
     if checksum_algorithm == "sha256" and checksum is not None:
-        canonical_json = next((form for form in forms if hmac.compare_digest(_sha256(form), checksum)), forms[0])
         recomputed_checksum = _sha256(canonical_json)
         checksum_ok = hmac.compare_digest(recomputed_checksum, checksum)
         if not checksum_ok:
@@ -879,7 +875,8 @@ def _check_integrity(
                     SEVERITY_ERROR,
                     (
                         f"integrity.checksum=[{checksum}] does not match recomputed sha256=[{recomputed_checksum}]. "
-                        "Bundle has been tampered with or canonicalization disagrees."
+                        "Bundle has been tampered with or canonicalization disagrees. Check a file that a Server "
+                        "before 3.77.1 exported with SDK 2.64.0."
                     ),
                     {"expected": recomputed_checksum, "observed": checksum},
                 )
@@ -967,31 +964,6 @@ def _check_integrity(
 
 def _canonicalize(bundle: Mapping[str, Any]) -> str:
     return _canonical_json_value(_canonicalize_value({key: item for key, item in bundle.items() if key != "integrity"}))
-
-
-def _canonical_forms(value: Any) -> list[str]:
-    """The canonical JSON that a hash may cover: that of the file, then the wrong one of Servers 3.0 to 3.76.0."""
-    return [_canonical_json_value(_canonicalize_value(form)) for form in (value, _as_php_arrays(value))]
-
-
-def _as_php_arrays(value: Any) -> Any:
-    """What Servers 3.0 to 3.76.0 compute the checksum over, wrongly.
-
-    An empty map is a list there, and so is a map with the keys "0", "1" and so
-    on, although the file shows maps.
-
-    Delete this in the first release after the one for Server 3.77.0. Then no
-    supported Server writes such files.
-    """
-    if isinstance(value, dict):
-        items = {key: _as_php_arrays(item) for key, item in value.items()}
-        indexes = [str(index) for index in range(len(items))]
-        if list(items) == indexes or (all(isinstance(key, str) for key in items) and sorted(items) == indexes):
-            return [items[index] for index in indexes]
-        return items
-    if isinstance(value, list):
-        return [_as_php_arrays(item) for item in value]
-    return value
 
 
 def _sha256(text: str) -> str:

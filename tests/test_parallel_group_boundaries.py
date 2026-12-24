@@ -26,16 +26,19 @@ class GroupAfterSelection:
         return (yield [ctx.schedule_activity(f"m{i}", [i]) for i in range(2)])
 
 
-@workflow.defn(name="rv348_plain")
+@workflow.defn(name="rv348_handle")
 class GroupAfterUpdate:
     @workflow.update("report")
     def report(self, *_: Any) -> dict[str, str]:
-        # Replay reproduces the update's recorded result in the captured history.
-        return {"compensating": "fail-m0"}
+        return {"compensating": "fail-m1"}
 
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        once = {"max_attempts": 1}
+        won = yield ctx.select({"t": ctx.start_timer(1), "slow": ctx.schedule_activity("slow", [], retry_policy=once)})
+        yield ctx.start_timer(1)
         with suppress(ActivityFailed):
-            yield [ctx.schedule_activity(f"m{i}", [i], retry_policy={"max_attempts": 1}) for i in range(2)]
+            yield [ctx.schedule_activity(f"m{i}", [i], retry_policy=once) for i in range(2)]
+        yield won.handles["slow"].await_result()
         return (yield [ctx.schedule_activity(f"undo{i}", [i]) for i in range(2)])
 
 
@@ -73,9 +76,13 @@ def test_group_after_resolved_selection_schedules_despite_open_loser(record: boo
 
 
 def test_group_after_update_applied_schedules_at_the_next_command_sequence() -> None:
-    captured = fixture("failure-order-released-update-before-new-worker.json")
-    state = replay(GroupAfterUpdate, captured["history"], [], payload_codec=serializer.AVRO_CODEC)
+    history = fixture("an-update-while-a-failed-group-waits.json")["history"]
+    slow = next(i for i, event in enumerate(history)
+                if event["event_type"] == "ActivityCompleted" and event["payload"]["activity_type"] == "slow")
+    applied = next(event["payload"] for event in history if event["event_type"] == "UpdateApplied")
+    state = replay(GroupAfterUpdate, history[:slow + 1], [], payload_codec=serializer.AVRO_CODEC)
     wire = commands_to_server_commands(state.commands, "q", payload_codec=serializer.AVRO_CODEC)
     groups = [command for command in wire if command["type"] == "schedule_activity"]
     assert [command["activity_type"] for command in groups] == ["undo0", "undo1"]
-    assert [command["parallel_group_base_sequence"] for command in groups] == [3, 3]
+    # The update names the step before which it was applied. It takes no sequence itself.
+    assert [command["parallel_group_base_sequence"] for command in groups] == [applied["sequence"]] * 2 == [7, 7]
