@@ -7056,7 +7056,10 @@ def _replay_state(
             return _same_call(cancellation.delivery, boundary)
         return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
                 and cancellation.eligible(boundary.sequence, boundary.sequence_span)
-                and _unrecorded_member(cmd) is None)
+                and _unrecorded_member(cmd) is None
+                # A race that a condition won at once: history holds that condition alone.
+                and (boundary.sequence in selection_opening_payloads or boundary.sequence
+                     not in cancellation.resolved_before_request | cancellation.passed.sequences))
 
     awaited_member: _decided_selection.UnstartedMember | None = None
 
