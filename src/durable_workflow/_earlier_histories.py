@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -37,6 +38,9 @@ from ._applied_messages import Message
 #: Stands in for a row that says nothing about the wait that the workflow wrote.
 REOPENED = "ConditionWaitReopened"
 MESSAGE_STREAM_SIGNAL = "__durable_workflow_message_stream"
+#: After each of these, 2.63 read the whole history again within its task.
+READ_AGAIN = {"CancellationScopeOpened", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
+              "CooperativeCancellationDelivered"}
 _NUMBER = re.compile(r"python:condition-wait:([0-9]+)")
 _IDENTITY = ("condition_key", "condition_definition_fingerprint")
 
@@ -52,6 +56,7 @@ class EarlierHistory:
         self._join_reopened()
         self._now = next((index for index, event in enumerate(events) if self._recorded_now(index, event)), None)
         self._messages: set[int] = set()
+        self._read_again = [index for index, event in enumerate(self.events) if _kind(event) in READ_AGAIN]
         self._held_back = self._lost_races()
 
     # -- Which side of the upgrade ------------------------------------------
@@ -290,6 +295,10 @@ class EarlierHistory:
     def visible(self, message: Message, end: int, resumed_by: int | None) -> bool:
         if id(message) not in self._messages or not self._before_the_upgrade(end):
             return message.index < end
+        if message.name == MESSAGE_STREAM_SIGNAL:
+            # 2.63 took every message of a stream that its history had.
+            after = bisect_right(self._read_again, message.index)
+            return self._in_history_of(message.index, end) or min(self._read_again[after:after + 1], default=end) < end
         if self._held_until(message.index) > (end if resumed_by is None else resumed_by):
             return False
         if resumed_by is None:
