@@ -84,6 +84,30 @@ def test_a_failure_before_the_last_step_of_a_run_that_the_server_closed_is_refus
         workflow.query_state(EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro")
 
 
+@workflow.defn(name="uncaught")
+class CancelledInAScope:
+    @workflow.query("answer")
+    def answer(self) -> str:
+        return "here"
+
+    def run(self, ctx: Any) -> Any:
+        yield from ctx.cancellation_scope(lambda: self.wait(ctx))
+
+    def wait(self, ctx: Any) -> Any:
+        yield ctx.start_timer(600)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "not_delivered"])
+def test_a_query_answers_after_a_scope_got_the_cancellation(outcome: str) -> None:
+    history = json.loads((FIXTURES.parent / "cancelled-in-a-scope.json").read_text())["history"]
+    history[-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
+    identity = {"workflow_id": "cancelled-in-a-scope", "run_id": history[0]["payload"]["workflow_run_id"]}
+    assert workflow.query_state(
+        CancelledInAScope, history, [], "answer", payload_codec="avro", **identity) == "here"
+    [command] = Replayer(workflows=[CancelledInAScope]).replay(history, [], **identity).commands
+    assert isinstance(command, workflow.FailWorkflow)
+
+
 @workflow.defn(name="late-activity")
 class SlowCleanup:
     def __init__(self) -> None:
