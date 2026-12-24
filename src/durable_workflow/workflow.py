@@ -5368,12 +5368,26 @@ PARALLEL_FAILURE_DECISION = "durable_workflow.parallel_failure_decision"
 PARALLEL_FAILURE_ORDER_MARKER = "durable_workflow.parallel_failure_order"
 
 
-def _settled_at_close(event: Any) -> bool:
+def _settled_at_close(event: Any, closed_at: datetime | None) -> bool:
     """Whether this is an activity cancellation recorded by its run's close."""
     if not isinstance(event, Mapping) or _history_event_type(event) != "ActivityCancelled":
         return False
     payload = event.get("payload")
-    return isinstance(payload, Mapping) and payload.get("cancellation_reason") == RUN_CLOSED_CANCELLATION_REASON
+    if isinstance(payload, Mapping) and payload.get("cancellation_reason") == RUN_CLOSED_CANCELLATION_REASON:
+        return True
+    recorded_at = _history_event_time(event)
+    return closed_at is not None and recorded_at is not None and recorded_at >= closed_at
+
+
+def _closed_by_the_server_at(events: Sequence[Any]) -> datetime | None:
+    """When the Server closed a cancelled run whose workflow hadn't ended, for example after its cleanup time."""
+    for event in reversed(events):
+        if isinstance(event, Mapping) and _history_event_type(event) == "WorkflowCancelled":
+            payload = event.get("payload")
+            cleanup = payload.get("cancellation_cleanup") if isinstance(payload, Mapping) else None
+            if isinstance(cleanup, Mapping) and cleanup.get("outcome") not in ("completed", "failed"):
+                return _recorded_time(cleanup.get("finished_at"))
+    return None
 
 
 def _workflow_sequence(payload: Mapping[str, Any]) -> int | None:
@@ -6321,7 +6335,8 @@ def _replay_state(
     # A run-close cancellation never resolves a select() member, never fails
     # an all() group and never supplies replay time: the workflow had closed
     # past it. Every history reader below sees the activity as still open.
-    events = [event for event in retained_events if not _settled_at_close(event)]
+    closed_at = _closed_by_the_server_at(retained_events)
+    events = [event for event in retained_events if not _settled_at_close(event, closed_at)]
     # A scope's cancellation lists the sequences of waits as the Server knows
     # them, so its records are read from the rows as they are.
     physical_events = events

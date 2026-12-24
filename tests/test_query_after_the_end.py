@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import Replayer, workflow
-from durable_workflow.errors import QueryFailed
+from durable_workflow.errors import QueryFailed, WorkflowCancelled
 from tests.ended_workflow import EndedWorkflow
 
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
@@ -77,3 +77,32 @@ def test_a_failure_in_a_run_that_the_server_closed_is_refused(outcome: str) -> N
     value["history"][-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
     with pytest.raises(QueryFailed, match="workflow replay failed before query: the cleanup failed"):
         workflow.query_state(EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro")
+
+
+@workflow.defn(name="late-activity")
+class SlowCleanup:
+    def __init__(self) -> None:
+        self.steps: list[str] = []
+
+    @workflow.query("steps")
+    def read_steps(self) -> list[str]:
+        return self.steps
+
+    def run(self, ctx: Any) -> Any:
+        self.steps.append("started")
+        try:
+            yield ctx.start_timer(600)
+        except WorkflowCancelled:
+            self.steps.append("cleaning up")
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("ok", [8])
+            self.steps.append("cleaned up")
+
+
+@pytest.mark.parametrize("outcome", ["deadline_expired", "invented"])
+def test_a_cleanup_whose_time_is_over_still_waits_for_its_activity(outcome: str) -> None:
+    """The Server cancelled the activity when it closed the run. The workflow never saw that."""
+    history = json.loads((FIXTURES.parent / "cleanup-time-over.json").read_text())["history"]
+    history[-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
+    assert workflow.query_state(SlowCleanup, history, [], "steps", payload_codec="avro") == ["started", "cleaning up"]
+    assert Replayer(workflows=[SlowCleanup]).replay(history, []).commands == []

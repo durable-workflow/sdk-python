@@ -115,6 +115,7 @@ These public names are gone:
 
 ### Fixed
 
+- A query failed on a cancelled run whose cleanup still waited for an activity when its time was over.
 - **`yield [ctx.local_activity(...), ctx.local_activity(...)]` works without a setting.** It
   failed again and again with `local groups require negotiated atomic prepared admission`. A list
   that also has other kinds of steps needs two capabilities, and the error now names them.
