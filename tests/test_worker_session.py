@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from durable_workflow import Client, Worker, WorkerSessionOptions
+from durable_workflow.worker_session import WorkerSession
 from durable_workflow.workflow import ScheduleActivity, commands_to_server_commands
 
 
@@ -61,6 +62,15 @@ async def test_client_session_verbs_use_worker_auth_and_canonical_paths() -> Non
     with pytest.raises(ValueError, match="positive"):
         await client.renew_worker_session("worker-1", "render", 0)
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_the_user_closes_does_not_go_to_the_next_worker() -> None:
+    async with Client("https://server.example", worker_token="worker-only", namespace="ns") as client:
+        with patch.object(client, "_request", new_callable=AsyncMock, return_value={"outcome": "closed"}) as request:
+            await client.close_worker_session("worker-1", "render")
+            await WorkerSession(client, "worker-1", WorkerSessionOptions("render")).close()
+    assert [call.kwargs["json"]["reason"] for call in request.await_args_list] == ["closed_by_activity"] * 2
 
 
 @pytest.mark.asyncio

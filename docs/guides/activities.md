@@ -160,9 +160,9 @@ class InspectFile:
         return (yield ctx.schedule_activity("inspect", [url], queue="files", worker_session=session))
 ```
 
-Start the worker with `capabilities=["local-disk"]`. If it dies, another worker takes the
-session over, but it doesn't have the file. So the second activity must be able to fetch
-it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
+Start the worker with `capabilities=["local-disk"]`. If it stops or
+dies, another worker takes the session over, but it doesn't have the file. So the second
+activity must be able to fetch it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
 
 ## An activity without a workflow
 

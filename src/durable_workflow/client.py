@@ -7248,8 +7248,9 @@ class Client:
         ))
 
     async def close_worker_session(
-        self, worker_id: str, session_id: str, reason: str = "worker_shutdown"
+        self, worker_id: str, session_id: str, reason: str = "closed_by_activity"
     ) -> dict[str, Any]:
+        """End a session for good. With the reason ``worker_shutdown``, another worker may take it over."""
         return cast(dict[str, Any], await self._request(
             "DELETE", f"/worker/sessions/{_path_segment(session_id)}", worker=True,
             json={"worker_id": worker_id, "reason": reason},

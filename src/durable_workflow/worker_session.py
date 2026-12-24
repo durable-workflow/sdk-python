@@ -95,7 +95,8 @@ class WorkerSession:
                 self.worker_id, self.options.session_id, requested_lease
             )
 
-    async def close(self, reason: str = "worker_shutdown") -> dict[str, Any]:
+    async def close(self, reason: str = "closed_by_activity") -> dict[str, Any]:
+        """End the session for good. With the reason ``worker_shutdown``, another worker may take it over."""
         async with self._lock:
             if self._close_response is not None:
                 return self._close_response

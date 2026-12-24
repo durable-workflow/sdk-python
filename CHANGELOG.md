@@ -99,6 +99,10 @@ These public names are gone:
 - The error for a step that a group or the worker doesn't support names only the kind of step, no
   longer its arguments.
 
+- **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.0. Before, a
+  run that still needed the session stood still. `WorkerSession.close()` and
+  `Client.close_worker_session()` end a session for good. Their default reason is now
+  `closed_by_activity`.
 - **With payload protection, `heartbeat()` with details sends the heartbeat without them,** and the
   log says so once. Before, the activity failed and was tried again.
 
