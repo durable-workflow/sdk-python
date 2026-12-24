@@ -2,12 +2,12 @@
 
 These scripts produce the Python receipt for the shared
 [worker lifecycle fixture](https://github.com/durable-workflow/.github/tree/6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e/conformance/lifecycle)
-and check it with that commit's `check_receipts.py`. The tuple is fixed:
+and check it with that commit's `check_receipts.py`:
 
 | Part | Artifact |
 | --- | --- |
-| SDK | `durable-workflow==2.63.1` from PyPI, wheel `sha256:bb109a0a77b07cdc022ee0156b2b99e33ac398dba0ffc89cff86f88692c3f7f3` ([`requirements.txt`](requirements.txt)), or with `--sdk-wheel` a candidate wheel built from this checkout over the same locked dependencies |
-| Runtime | Native 3.76.0, `ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3`, SQLite |
+| SDK | a wheel built from this checkout (`--sdk-wheel`), or the wheel of a published release (`--sdk-version`) with the digest from `.github/release-candidates/<version>.json`. Both use the locked dependencies of the [cross-release replay](../../release/cross_release_replay/requirements.txt) |
+| Runtime | Server 3.77.0, by the digest in [`run.py`](run.py), SQLite |
 | Contract | `durable-workflow/.github` at `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
 
@@ -19,37 +19,33 @@ and `shutdown_expiry` give way to `shutdown_provisional_delivery` and
 `shutdown_provisional_expiry`, and the receipt is validated with
 `--provisional-matrix`. A worker that does not negotiate it (2.48.0 and
 earlier) runs the original seven cells. A `--case` that does not match the
-negotiation is refused. CI passes `--provisional-matrix` to `run.py` for both
-the source candidate and the published release, so a worker that stops
-negotiating provisional delivery fails the job instead of quietly running the
-v1 cells.
+negotiation is refused. CI passes `--provisional-matrix` to `run.py`, so a
+worker that stops negotiating provisional delivery fails the job instead of
+quietly running the v1 cells.
 
-The published release is the newest one on PyPI. It moves with the replay
-corpus pin after each release (see
-[After publication](../../release/cross_release_replay/README.md#after-publication)):
-update `SDK` in [`run.py`](run.py), the `durable-workflow` line in
-[`requirements.txt`](requirements.txt) (the wheel digest from
-`.github/release-candidates/<version>.json`), `RELEASE_SOURCE` and
-`BUDGET_SOURCES` in [`harness.py`](harness.py), this README and the CI job name.
-`tests/test_worker_lifecycle_qualification.py` fails a release prep that would
-leave the pin behind the newest earlier release.
+The receipt of a wheel from this checkout is one of a test build. Its version
+ends in `+source.<commit>`, which PyPI accepts for no release, and
+`run.test_build` says so in words.
 
 ## Running
 
 The `worker-lifecycle` job in `.github/workflows/ci.yml` runs on every push
-and pull request, once on a wheel built from the pushed source and once on the
-published wheel. To run it locally, use Docker and any Python 3.10 or later:
+and pull request, on a wheel built from that commit.
+`.github/workflows/worker-lifecycle.yml` runs on the package from PyPI, after
+each release and by hand. To run it locally, use Docker and any Python 3.10 or
+later:
 
 ```bash
 git clone https://github.com/durable-workflow/.github lifecycle-contract
 git -C lifecycle-contract checkout 6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e
 python scripts/conformance/worker_lifecycle/run.py \
   --contract-checkout lifecycle-contract --out <new directory> \
-  [--sdk-wheel <durable_workflow-*-py3-none-any.whl built from this checkout>]
+  --sdk-wheel <durable_workflow-*-py3-none-any.whl built from this checkout>
 ```
 
 `--case <name>` runs and validates a focused subset. `--name-prefix` names the
-two containers.
+two containers. `DW_LIFECYCLE_SERVER_IMAGE` names another image for the Server,
+to try one that isn't published.
 
 [`run.py`](run.py) refuses a contract checkout whose `HEAD` is not the pinned
 commit. It starts Native with a disposable token and no published port. The
@@ -107,20 +103,17 @@ The SDK keeps its defaults and renews within the lease.
 
 ## Declared budgets
 
-The validator accepts the budgets the runner declares. A source candidate's
-receipt cites its own revision for the same values. Each one is a default of
-the published SDK, which was built from source commit
-[`8bfaacb`](https://github.com/durable-workflow/sdk-python/tree/8bfaacb49509c561e68513655efdc072ef770417).
-The receipt's `run.budgets` repeats these citations, and
-`tests/test_worker_lifecycle_qualification.py` fails if the SDK source stops
-matching them.
+The validator accepts the budgets the runner declares. Each one is a default of
+the SDK. The receipt's `run.budgets` names the commit that the wheel was built
+from, and `tests/test_worker_lifecycle_qualification.py` fails if the SDK source
+stops matching them.
 
 | Budget | Value | Source |
 | --- | --- | --- |
-| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | [`Worker(shutdown_timeout=30.0)`](https://github.com/durable-workflow/sdk-python/blob/8bfaacb49509c561e68513655efdc072ef770417/src/durable_workflow/worker.py#L1966). This equals the fixture's `exit_limit_ms`. |
-| `observation_interval_ms` | 1,000 ms | [`observe_ownership`](https://github.com/durable-workflow/sdk-python/blob/8bfaacb49509c561e68513655efdc072ef770417/src/durable_workflow/worker.py#L5119-L5122) checks the remote claim every 1.0 s. |
-| `observation_request_timeout_ms` | 5,000 ms | [`Client.activity_task_status`](https://github.com/durable-workflow/sdk-python/blob/8bfaacb49509c561e68513655efdc072ef770417/src/durable_workflow/client.py#L8933-L8936) bounds each observation at 5.0 s. |
-| `callback_cleanup_timeout_ms` | 5,000 ms | [`SupervisedCallback.stop`](https://github.com/durable-workflow/sdk-python/blob/8bfaacb49509c561e68513655efdc072ef770417/src/durable_workflow/_activity_process.py#L437-L446) waits 5.0 s for the stopped callback. |
+| SIGTERM drain (`shutdown_timeout`) | 30,000 ms | `Worker(shutdown_timeout=30.0)`. This equals the fixture's `exit_limit_ms`. |
+| `observation_interval_ms` | 1,000 ms | `observe_ownership` checks the remote claim every 1.0 s. |
+| `observation_request_timeout_ms` | 5,000 ms | `Client.activity_task_status` bounds each observation at 5.0 s. |
+| `callback_cleanup_timeout_ms` | 5,000 ms | `SupervisedCallback.stop` waits 5.0 s for the stopped callback. |
 
 The cancellation cell's callback-stop limit is their sum, 11,000 ms, from
 canonical delivery. Request acceptance to delivery is recorded in the same

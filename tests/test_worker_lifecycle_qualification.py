@@ -1,7 +1,7 @@
 """Contract checks for the worker lifecycle qualification (#447).
 
-The live cells need Docker, Native and the published wheel, so they run in
-the ``worker-lifecycle`` CI job. These tests pin what the receipt depends on:
+The live cells need Docker and a Server, so they run in the
+``worker-lifecycle`` CI job. These tests pin what the receipt depends on:
 the declared budgets are the SDK's own defaults, the failure cell raises the
 shared fixture's wrapped failure, durable outcomes leave out retried
 attempts, and the runner is bound to the exact pinned artifacts.
@@ -13,7 +13,6 @@ import asyncio
 import importlib.util
 import inspect
 import json
-import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -58,7 +57,6 @@ def test_declared_budgets_are_the_sdk_defaults() -> None:
     assert status.count(f"timeout={timeout}") == 2
     assert "wait_for(wait_for_stop(), timeout=_STOP_TIMEOUT)" in inspect.getsource(SupervisedCallback.stop)
     assert harness.BUDGET_MS["callback_cleanup_timeout_ms"] / 1000 == _activity_process._STOP_TIMEOUT
-    assert set(harness.BUDGET_SOURCES) == {"shutdown_timeout_ms", *harness.BUDGET_MS}
 
 
 def test_failure_cell_raises_the_shared_wrapped_non_retryable_failure() -> None:
@@ -200,47 +198,16 @@ async def test_delayed_history_does_not_change_the_callback_stop_measurement(mon
                                       "canonical_delivery": 2000, "callback_stopped": 3000}
 
 
-RELEASES = ROOT / ".github" / "release-candidates"
-
-
-def release_version(text: str) -> tuple[int, ...]:
-    assert re.fullmatch(r"\d+\.\d+\.\d+", text), text
-    return tuple(int(part) for part in text.split("."))
-
-
-def test_runner_is_bound_to_the_exact_published_artifacts() -> None:
-    assert re.fullmatch(r"[0-9a-f]{40}", runner.CONTRACT_COMMIT)
-    version = runner.SDK["version"]
-    release = json.loads((RELEASES / f"{version}.json").read_text())
-    assert release["version"] == version
-    assert runner.SDK["sha256"] == release["files"][f"durable_workflow-{version}-py3-none-any.whl"]
-    requirements = (CELLS / "requirements.txt").read_text()
-    assert f"durable-workflow=={runner.SDK['version']} \\\n    --hash=sha256:{runner.SDK['sha256']}\n" in requirements
-    assert release["source_commit"] == harness.RELEASE_SOURCE
-    assert re.fullmatch(r"[0-9a-f]{64}", runner.RUNTIME["sha256"])
-    receipt_image = f"{runner.RUNTIME['name']}@sha256:{runner.RUNTIME['sha256']}"
-    assert receipt_image == runner.NATIVE_IMAGE
-    assert runner.RUNTIME["version"] == "3.76.0"
-
-
-def test_the_published_cell_tracks_the_newest_release() -> None:
-    # Like the replay corpus pin, the published cell moves after each release.
-    # Until the next release is prepared it may name the newest recorded
-    # release or the one before it; preparing a release that leaves the pin
-    # behind the newest earlier release fails here.
-    project = re.search(r'^version = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(), re.MULTILINE)
-    assert project is not None
-    current = release_version(project.group(1))
-    recorded = sorted(release_version(path.stem) for path in RELEASES.glob("*.json"))
-    earlier = [version for version in recorded if version < current]
-    allowed = {earlier[-1]} | ({current} if current in recorded else set())
-    assert release_version(runner.SDK["version"]) in allowed
-    assert f"published {runner.SDK['version']} on Native {runner.RUNTIME['version']}" in (
-        yaml.safe_load(CI.read_text())["jobs"]["worker-lifecycle"]["name"])
-    readme = (CELLS / "README.md").read_text()
-    assert f"`durable-workflow=={runner.SDK['version']}`" in readme
-    assert f"wheel `sha256:{runner.SDK['sha256']}`" in readme
-    assert f"sdk-python/tree/{harness.RELEASE_SOURCE}" in readme
+def test_a_published_release_is_bound_to_its_approved_wheel() -> None:
+    approval = max((ROOT / ".github" / "release-candidates").glob("*.json"),
+                   key=lambda path: tuple(map(int, path.stem.split("."))))
+    release = json.loads(approval.read_text())
+    sdk, revision = runner.published(approval.stem)
+    assert (sdk["version"], revision) == (release["version"], release["source_commit"])
+    assert sdk["sha256"] == release["files"][f"durable_workflow-{sdk['version']}-py3-none-any.whl"]
+    for version in ("0.0.1", "../ci"):
+        with pytest.raises(SystemExit, match="no approved release"):
+            runner.published(version)
 
 
 def test_a_negotiating_worker_runs_the_provisional_matrix() -> None:
@@ -252,26 +219,27 @@ def test_a_negotiating_worker_runs_the_provisional_matrix() -> None:
     assert harness.SINGLE_ATTEMPT_WORKFLOW == fixture.SINGLE_ATTEMPT_WORKFLOW
 
 
-def test_a_candidate_installs_the_same_locked_dependencies_without_the_published_sdk() -> None:
-    requirements = (CELLS / "requirements.txt").read_text()
-    dependencies = runner.candidate_dependencies(requirements)
-    assert "durable-workflow==" not in dependencies and runner.SDK["sha256"] not in dependencies
-    assert dependencies.count("--hash=") == requirements.count("--hash=") - 1
-    assert "httpx==" in dependencies and "fastavro==" in dependencies
+def test_the_dependencies_are_locked_and_leave_out_the_sdk() -> None:
+    requirements = runner.DEPENDENCIES.read_text()
+    assert "httpx==" in requirements and "fastavro==" in requirements and "--hash=" in requirements
+    assert "durable-workflow==" not in requirements
 
 
-def test_ci_runs_the_cells_against_the_pinned_contract() -> None:
-    job = yaml.safe_load(CI.read_text())["jobs"]["worker-lifecycle"]
-    steps = job["steps"]
+@pytest.mark.parametrize(("workflow", "job", "wheel"), [
+    ("ci.yml", "worker-lifecycle", "--sdk-wheel"), ("worker-lifecycle.yml", "published", "--sdk-version"),
+])
+def test_the_workflows_run_the_cells_against_the_pinned_contract(workflow: str, job: str, wheel: str) -> None:
+    steps = yaml.safe_load((CI.parent / workflow).read_text())["jobs"][job]["steps"]
     contract = next(step["run"] for step in steps if "checkout-public-repository.py" in step.get("run", ""))
-    assert contract.split() == [
-        "python", "scripts/ci/checkout-public-repository.py", ".github", ".lifecycle-contract",
+    assert contract.split()[1:] == [
+        "scripts/ci/checkout-public-repository.py", ".github", ".lifecycle-contract",
         "--commit", runner.CONTRACT_COMMIT,
     ]
-    runs = [step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", "")]
-    assert all("--contract-checkout .lifecycle-contract" in run for run in runs)
-    candidate, published = runs
-    assert "--sdk-wheel" in candidate and "--sdk-wheel" not in published
-    assert all("--provisional-matrix" in run for run in runs)
-    pulls = next(step["run"] for step in steps if "docker pull" in step.get("run", ""))
-    assert runner.NATIVE_IMAGE in pulls and runner.PYTHON_IMAGE in pulls
+    [run] = [step["run"] for step in steps if "worker_lifecycle/run.py" in step.get("run", "")]
+    assert "--contract-checkout .lifecycle-contract" in run and "--provisional-matrix" in run and wheel in run
+
+
+def test_every_release_runs_the_cells_on_the_published_package() -> None:
+    job = yaml.safe_load((CI.parent / "publish.yml").read_text())["jobs"]["worker-lifecycle"]
+    assert job == {"needs": ["build", "verify"], "uses": "./.github/workflows/worker-lifecycle.yml",
+                   "with": {"version": "${{ needs.build.outputs.release_tag }}"}}

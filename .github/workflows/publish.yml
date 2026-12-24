@@ -404,6 +404,12 @@ jobs:
           --attempts 30
           --interval-seconds 10
 
+  worker-lifecycle:
+    needs: [build, verify]
+    uses: ./.github/workflows/worker-lifecycle.yml
+    with:
+      version: ${{ needs.build.outputs.release_tag }}
+
   github-release:
     # Creates the source GitHub Release only after verification passes. It
     # runs only the preinstalled GitHub CLI: no checkout and no project code.
