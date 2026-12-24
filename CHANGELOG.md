@@ -19,6 +19,19 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 - **Upgrade all workers of a task queue together.** A run that a new worker has continued can't
   go back to an older one.
 
+**With payload protection, two mistakes in a workflow sent a value readable (2.27.0 to 2.63.1).**
+Look for runs that failed with one of these messages:
+
+- `workflow yielded unsupported command:`, for example after `yield (ctx.schedule_activity(...),)`,
+  because a tuple isn't a list
+- `parallel groups support activities, timers, child workflows, conditions, and nested lists:`
+
+The rest of the message shows what the workflow yielded, with the arguments of the activity or
+child workflow in it. It stands in the run's history, in Waterline and in the error that
+`handle.result()` raises. From this release on, the message names only the kind of step. What the
+Server has already stored stays readable, so change a password or key that is in one of them.
+Steps that the workflow yielded correctly were encrypted.
+
 These public names are gone:
 
 | Gone | Use instead |
@@ -94,6 +107,10 @@ These public names are gone:
 
 - **The error for a step that a group or the worker doesn't support names only the step**, and its
   activity or workflow type. It contained the step's arguments, and the Server stores that text.
+
+- **`heartbeat()` with details fails an activity for good while payload protection is on,** with
+  `HeartbeatDetailsNotProtected`. Nothing readable was sent before either, but the activity was
+  tried again and again. Call `heartbeat()` without details.
 
 ### Added
 

@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from durable_workflow import (
+    ActivityFailure,
     Client,
     PayloadProtection,
     TypedValueError,
@@ -281,14 +282,19 @@ def cancelled() -> None:
     raise ActivityCancelled(f"cancelled while charging {SECRET}")
 
 
-async def protected_activity_requests(activity_fn: Any, arguments: dict[str, str]) -> list[httpx.Request]:
+async def protected_activity_requests(
+    activity_fn: Any, arguments: dict[str, str], **options: Any,
+) -> list[httpx.Request]:
     requests: list[httpx.Request] = []
+    status = {"recorded": True, "task_id": "act", "activity_attempt_id": "attempt", "lease_owner": "owner",
+              "can_continue": True, "cancel_requested": False, "reason": None, "heartbeat_recorded": False,
+              "lease_expires_at": "2100-01-01T00:00:00Z", "deadlines": None, "worker_session": None}
     async with Client("http://test", worker_token="worker", namespace=NAMESPACE, payload_protection=PROTECTION) as c:
         c._cluster_info = {}
         c._http._transport = httpx.MockTransport(
-            lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
+            lambda request: requests.append(request) or httpx.Response(200, json=status),
         )
-        worker = Worker(c, task_queue="q", worker_id="owner", activities=[activity_fn])
+        worker = Worker(c, task_queue="q", worker_id="owner", activities=[activity_fn], **options)
         try:
             await worker._run_activity_task({
                 "task_id": "act", "activity_attempt_id": "attempt",
@@ -330,6 +336,56 @@ async def test_protected_activity_cancellation_reports_fixed_text() -> None:
     body = json.loads(fail.content)
     assert SECRET not in text_of(body)
     assert body["failure"]["message"] == "activity cancelled"
+
+
+@activity.defn(name="card.heartbeat")
+async def heartbeat_with_details() -> None:
+    await activity.context().heartbeat({"card": SECRET})
+
+
+@activity.defn(name="card.heartbeat-sync")
+def heartbeat_with_details_sync() -> None:
+    activity.context().heartbeat_sync({"card": SECRET})
+
+
+@activity.defn(name="card.heartbeat-alone")
+async def heartbeat_without_details() -> None:
+    await activity.context().heartbeat()
+
+
+@activity.defn(name="card.declined")
+def declined() -> None:
+    raise ActivityFailure("CardDeclined", "declined", details={"card": SECRET})
+
+
+@pytest.mark.parametrize(("fn", "processes"), [
+    (heartbeat_with_details, False), (heartbeat_with_details, True), (heartbeat_with_details_sync, False)])
+async def test_a_heartbeat_with_details_fails_the_activity_for_good(fn: Any, processes: bool) -> None:
+    requests = await protected_activity_requests(fn, sealed([], "activity_input"), activity_processes=processes)
+    assert all(SECRET not in request.content.decode() for request in requests)
+    assert not [r for r in requests if r.url.path.endswith("/heartbeat")]
+    (fail,) = [r for r in requests if r.url.path.endswith("/fail")]
+    failure = json.loads(fail.content)["failure"]
+    assert (failure["type"], failure["non_retryable"]) == ("HeartbeatDetailsNotProtected", True)
+    assert failure["message"] == (
+        "Payload protection doesn't cover heartbeat details. Call heartbeat() without details.")
+
+
+async def test_a_heartbeat_without_details_goes_out_under_protection() -> None:
+    requests = await protected_activity_requests(heartbeat_without_details, sealed([], "activity_input"))
+    assert [r.url.path.rsplit("/", 1)[1] for r in requests][-2:] == ["heartbeat", "complete"]
+
+
+@pytest.mark.parametrize("processes", [False, True])
+async def test_a_failure_with_details_is_reported_without_them(
+    processes: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests = await protected_activity_requests(declined, sealed([], "activity_input"), activity_processes=processes)
+    (fail,) = [r for r in requests if r.url.path.endswith("/fail")]
+    failure = json.loads(fail.content)["failure"]
+    assert (failure["type"], failure["message"]) == ("CardDeclined", "declined")
+    assert "details" not in failure and SECRET not in fail.content.decode()
+    assert "reported a failure without its details" in caplog.text
 
 
 # Failure reports built by the task dispatchers and for the workflow start

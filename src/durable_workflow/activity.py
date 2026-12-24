@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
-from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost
+from ._payload_protection import PayloadProtection
+from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost, HeartbeatDetailsNotProtected
 
 if TYPE_CHECKING:
     from .client import Client
@@ -111,10 +112,15 @@ class ActivityContext:
         info: ActivityInfo,
         client: Client,
         heartbeat_callback: Callable[[dict[str, Any] | None], Awaitable[None]] | None = None,
+        payload_protection: bool | None = None,
     ) -> None:
         self._info = info
         self._client = client
         self._heartbeat_callback = heartbeat_callback
+        self._payload_protection = (
+            isinstance(getattr(client, "_payload_protection", None), PayloadProtection)
+            if payload_protection is None else payload_protection
+        )
         self._cancel_requested = False
         self._cannot_continue_reason: str | None = None
         try:
@@ -201,8 +207,14 @@ class ActivityContext:
         client's transport retries. The heartbeat is not retried further, so
         the activity can choose to keep working and heartbeat again later,
         waiting at least its ``retry_after`` when set.
+
+        Raises :class:`~durable_workflow.errors.HeartbeatDetailsNotProtected`
+        for ``details`` while payload protection is on. Nothing is sent then,
+        and the activity isn't tried again.
         """
         self._raise_if_cannot_continue()
+        if details is not None and self._payload_protection:
+            raise HeartbeatDetailsNotProtected()
         authority = self._authority()
         if authority is not None and authority.cancelled:
             self._cancel_requested = True

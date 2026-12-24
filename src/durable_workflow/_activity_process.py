@@ -114,6 +114,7 @@ class CallbackInvocation:
     # Captured from the creating worker task: the child must not report
     # protected plaintext in decoder diagnostics either.
     protected_diagnostics: bool = field(default_factory=diagnostics_protected)
+    payload_protection: bool = False
 
     def serialize(self) -> bytes:
         try:
@@ -192,7 +193,8 @@ def _callback(directory: str, channel: socket.socket) -> None:
         await asyncio.to_thread(heartbeat_request, details)
 
     async def invoke(invocation: CallbackInvocation) -> Any:
-        _set_context(ActivityContext(info=invocation.info, client=cast(Any, None), heartbeat_callback=heartbeat))
+        _set_context(ActivityContext(info=invocation.info, client=cast(Any, None), heartbeat_callback=heartbeat,
+                                     payload_protection=invocation.payload_protection))
         context = ActivityInterceptorContext(
             worker_id=invocation.info.worker_id, task_queue=invocation.info.task_queue,
             task=invocation.task, activity_type=invocation.info.activity_type, args=invocation.args,

@@ -1854,6 +1854,7 @@ class Worker:
         self._abandoned_prepared_local_claims: set[str] = set()
         self._remote_activity_thread_slots = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._wf_semaphore = asyncio.Semaphore(max_concurrent_workflow_tasks)
+        self._left_out_failure_details = False
         self._local_group_slots = asyncio.Semaphore(max_concurrent_workflow_tasks)
         self._act_semaphore = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._shutdown_timeout = shutdown_timeout
@@ -4248,6 +4249,7 @@ class Worker:
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
             observability_supported=self._observability_claim(task, "activity"), remote=True,
+            payload_protection=isinstance(getattr(self.client, "_payload_protection", None), PayloadProtection),
         ), readiness_timeout=self.activity_spawn_timeout)
         self._remote_activity_processes.add(callback)
         claim = current_activity_authority.get()
@@ -4567,7 +4569,9 @@ class Worker:
         if getattr(self.client, "_payload_protection", None) is not None:
             # Failure details have no protected carrier. Report the failure
             # itself rather than letting the refusal drop the whole report.
-            log.warning("activity failure details omitted: the namespace requires payload protection")
+            if not self._left_out_failure_details:
+                self._left_out_failure_details = True
+                log.warning("reported a failure without its details, because payload protection doesn't cover them")
             return None
         if details is _UNENCODABLE_FAILURE_DETAILS:
             return details

@@ -201,7 +201,13 @@ type and the sequence numbers, for example
 `card: expected Card; the protected value is not shown`. Decoder detail,
 messages from dataclass constructors and `__post_init__`, and tracebacks are
 left out, because they can quote the decrypted value. A message your own code
-raises is still sent as written. Heartbeat details, checkpoints, managed ingress and
+raises is still sent as written, but the `details` of a failed activity are left out, and the
+worker's log says so once.
+
+A heartbeat can't carry details: `heartbeat({...})` raises `HeartbeatDetailsNotProtected`, and
+the activity fails without another attempt. Call `heartbeat()` without details.
+
+Checkpoints, managed ingress and
 server-side projections have separate contracts and lie outside this scope.
 For ambiguous responses to protected commands, retry the retained prepared
 command with its original request ID and envelope.
