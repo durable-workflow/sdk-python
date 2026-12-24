@@ -323,13 +323,14 @@ def test_later_child_registration_replaces_result_or_callable() -> None:
     assert env.execute_workflow(FailureBoundary, "child_workflow", None) == "callable: input"
 
 
-@pytest.mark.parametrize("maximum", [True, 0, -1, 1.5, "3"])
+@pytest.mark.parametrize("maximum", [True, 0, -1, 1.5, "many"])
 def test_invalid_retry_budget_refuses_before_invoking_the_mock(maximum: Any) -> None:
     calls: list[str] = []
     env = WorkflowEnvironment()
     env.register_activity("operation", lambda value: calls.append(value))
-    with pytest.raises(ValueError, match="max_attempts"):
+    with pytest.raises(WorkflowFailed, match="^max_attempts must be ") as failed:
         env.execute_workflow(FailureBoundary, "activity", {"max_attempts": maximum})
+    assert failed.value.exception_class == "ValueError"
     assert calls == []
 
 

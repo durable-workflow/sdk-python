@@ -895,14 +895,8 @@ class TestOneActivity:
         value: int,
         message: str,
     ) -> None:
-        cmd = ScheduleActivity(
-            activity_type="charge-card",
-            arguments=[],
-            **{field: value},
-        )
-
         with pytest.raises(ValueError, match=message):
-            cmd.to_server_command("default-queue")
+            ScheduleActivity(activity_type="charge-card", arguments=[], **{field: value})
 
     @pytest.mark.parametrize(
         ("kwargs", "message"),
@@ -1931,14 +1925,8 @@ class TestChildWorkflow:
         value: int,
         message: str,
     ) -> None:
-        cmd = StartChildWorkflow(
-            workflow_type="sub",
-            arguments=[],
-            **{field: value},
-        )
-
         with pytest.raises(ValueError, match=message):
-            cmd.to_server_command("default-q")
+            StartChildWorkflow(workflow_type="sub", arguments=[], **{field: value})
 
     def test_server_command_rejects_child_run_timeout_larger_than_execution_timeout(self) -> None:
         cmd = StartChildWorkflow(

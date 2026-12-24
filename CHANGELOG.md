@@ -111,6 +111,10 @@ These public names are gone:
   longer as `x`, so a search for `x` may not find the run any more. An empty text is a value now. To
   remove an attribute, set it to `None`. The SDK still leaves the spaces out around a date, and
   around a text that would be too long with them.
+- **A time limit, a wait or a number of attempts that isn't a whole number is refused at once,** in the
+  workflow and in the client: `start_to_close_timeout must be a whole number, not 1.5`. A retry policy
+  checks its numbers where you create it. Before, the workflow's task was repeated without an end.
+  `60.0` and `"60"` go out as `60`. Server 3.77.1 no longer takes them as they are.
 
 - **A worker that stops leaves its worker sessions to the next one,** with Server 3.77.1. Before, a
   run that still needed the session stood still. `WorkerSession.close()` and
