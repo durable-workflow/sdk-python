@@ -38,8 +38,10 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 
 **A run now fails if the workflow writes a name or a value that no Server can record.** Before, the Server
 refused the task or shortened the name, and the task came back again and again without an end. A run that
-stands still for this reason fails after the update, too. The error is a `ValueError` at the line in the
-workflow, and it names the option: `activity_type must not begin or end with a space: ' charge'`.
+stands still for this reason fails after the update, too. So does a run that got past such a name only
+because nothing is recorded there, for example at `patched("fix ")` in a run that began before the patch.
+The error is a `ValueError` at the line in the workflow, and it names the option:
+`activity_type must not begin or end with a space: ' charge'`.
 
 - A name must not be empty, and must not have a space or a character that nobody sees, such as a zero-width
   space, at its ends. This goes for activities, child workflows, versions and patches, and for the endpoint,
