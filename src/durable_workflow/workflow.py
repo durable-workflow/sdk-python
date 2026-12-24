@@ -44,6 +44,7 @@ from . import (
     _argument_comparison,
     _behavior_flags,
     _decided_selection,
+    _names,
     _search_attributes,
     _timeout_cleanup,
     _unyielded,
@@ -828,6 +829,7 @@ class ScheduleActivity:
     )
 
     def __post_init__(self) -> None:
+        _names.without_spaces_around("activity_type", self.activity_type)
         # Dataclass and Enum arguments travel as their neutral values, the
         # bytes dataclasses.asdict() and .value give. The codec refuses those
         # values, so no existing history depends on this conversion.
@@ -968,6 +970,8 @@ class RecordLocalActivity:
         self.activity_type = self.activity_type.strip()
         if not self.activity_type:
             raise ValueError("local activity type must be a non-empty string")
+        # Ordinary spaces are gone now. The Server also removes characters that Python counts as text.
+        _names.without_spaces_around("activity_type", self.activity_type)
         self.arguments = _as_it_is_now(list(self.arguments))
         for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
             value = getattr(self, name)
@@ -1577,6 +1581,9 @@ class StartChildWorkflow:
     )
 
     def __post_init__(self) -> None:
+        _names.without_spaces_around("workflow_type", self.workflow_type)
+        if self.task_queue:  # An empty one means the workflow's own queue, as for an activity.
+            _names.not_empty("task_queue", self.task_queue)
         # Dataclass and Enum arguments travel as their neutral values.
         self.arguments = to_payload_values(list(self.arguments))
         if self.result_type is not None:
@@ -1696,6 +1703,10 @@ class NexusServiceCall:
     search_attributes: dict[str, Any] | None = None
     duplicate_start_policy: str | None = None
     target_namespace: str | None = None
+
+    def __post_init__(self) -> None:
+        for option in ("endpoint_name", "service_name", "operation_name"):
+            _names.without_spaces_around(option, getattr(self, option))
 
     def to_server_command(
         self,
@@ -1848,6 +1859,10 @@ class SignalExternalWorkflow:
             raise ValueError("signal_external_workflow run_id must be None or a non-blank string")
         # Refused here, in workflow code, rather than as a 422 that fails the task.
         validate_signal_name(self.signal_name)
+        _names.without_spaces_around("signal_name", self.signal_name)
+        _names.without_spaces_around("workflow_id", self.workflow_id)
+        if self.run_id is not None:
+            _names.without_spaces_around("run_id", self.run_id)
         # Dataclass and Enum arguments travel as their neutral values.
         self.arguments = to_payload_values(list(self.arguments))
 
@@ -1928,6 +1943,9 @@ class RecordVersionMarker:
     min_supported: int
     max_supported: int
     result_kind: str = "version"
+
+    def __post_init__(self) -> None:
+        _names.without_spaces_around("change_id", self.change_id)
 
     def __bool__(self) -> bool:
         return _unyielded.used_as_truth_value(self, _ACTIVE_WORKFLOW_REPLAY.get())
@@ -2201,6 +2219,11 @@ class WaitCondition:
         repr=False,
         compare=False,
     )
+
+    def __post_init__(self) -> None:
+        # An empty key is the same as none.
+        if self.condition_key is not None and self.condition_key.strip(_names.REMOVED):
+            _names.without_spaces_around("key", self.condition_key)
 
     def __bool__(self) -> bool:
         return _unyielded.used_as_truth_value(self, _ACTIVE_WORKFLOW_REPLAY.get())
@@ -3607,8 +3630,7 @@ class WorkflowContext:
         workflow command identity is used to derive stable per-item idempotency
         keys.
         """
-        if not stream_name:
-            raise ValueError("stream_name must not be empty")
+        _names.stream("stream_name", stream_name)
         if not items:
             raise ValueError("items must not be empty")
 
@@ -3667,8 +3689,7 @@ class WorkflowContext:
         retention_seconds: int | None = None,
     ) -> RecordSideEffect:
         """Mark a run-scoped output stream errored at a replay-safe boundary."""
-        if not error_reason:
-            raise ValueError("error_reason must not be empty")
+        _names.not_empty("error_reason", error_reason)
         return self._finish_workflow_stream(
             stream_name,
             error_reason=error_reason,
@@ -3682,8 +3703,7 @@ class WorkflowContext:
         error_reason: str | None,
         retention_seconds: int | None,
     ) -> RecordSideEffect:
-        if not stream_name:
-            raise ValueError("stream_name must not be empty")
+        _names.stream("stream_name", stream_name)
         retention_seconds = whole("retention_seconds", retention_seconds)
         command_ordinal = self._workflow_stream_command_counter
         self._workflow_stream_command_counter += 1
@@ -3943,7 +3963,9 @@ class WorkflowContext:
         The Server records a text as written. Only a date, and a text that is
         too long with the space around it, is sent without that space.
         """
-        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
+        sent = _as_it_is_now(_search_attributes.as_sent(attributes))
+        _tagged_search_attributes(sent, authored=True)
+        return UpsertSearchAttributes(attributes=sent)
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
