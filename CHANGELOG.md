@@ -6,8 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**This release needs Durable Workflow Server 3.77.0 or later.** Stop the workers,
-update the Server, then start the workers with this release. A worker checks the version once, when it starts, and says what it found:
+**This release needs Durable Workflow Server 3.77.0 or later.** Stop the workers, update the
+Server, then start the workers with this release. A worker checks the version once, when it
+starts, and says what it found:
 
 ```text
 This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
