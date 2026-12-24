@@ -76,6 +76,10 @@ def claimed_task(kind: str = "timer", *, observed: bool = True) -> dict[str, Any
     }
 
 
+# Then no request is repeated.
+LEASE_OVER = {"lease_expires_at": "2026-01-01T00:00:00Z"}
+
+
 def lease_ack(*, observed: bool = False) -> dict[str, Any]:
     return {
         "task_id": "task-1", "lease_owner": "cooperative-worker", "workflow_task_attempt": 4,
@@ -228,10 +232,28 @@ async def test_lost_delivery_ack_is_resolved_only_from_canonical_history() -> No
     server = ClaimServer()
     server.delivery_error = TimeoutError("ack lost after commit")
     worker = await server.worker()
-    commands = await worker._run_workflow_task(claimed_task())
+    commands = await worker._run_workflow_task({**claimed_task(), **LEASE_OVER})
     assert commands is not None and commands[0]["type"] == "start_timer"
     assert server.trace == ["history", "delivery", "history", "completion"]
     assert server.client.deliver_workflow_cancellation.await_count == 1
+
+
+async def test_a_delivery_is_repeated_while_the_server_is_away() -> None:
+    server = ClaimServer()
+    worker = await server.worker()
+    worker._retry_sleep = AsyncMock()
+    away = [ServerError(503, {"reason": "invented"})] * 5
+
+    async def deliver(**kwargs: Any) -> dict[str, Any]:
+        if away:
+            raise away.pop()
+        return await server.deliver(**kwargs)
+
+    server.client.deliver_workflow_cancellation.side_effect = deliver
+    commands = await worker._run_workflow_task(claimed_task())
+    assert commands is not None and commands[0]["type"] == "start_timer"
+    assert server.trace == ["history", "delivery", "history", "completion"]
+    assert worker._retry_sleep.await_count == 5
 
 
 def advertise_nexus(server: ClaimServer) -> None:
@@ -317,7 +339,7 @@ async def test_lost_nexus_delivery_ack_requires_original_canonical_marker() -> N
     advertise_nexus(server)
     server.delivery_error = TimeoutError("lost after original commit")
     worker = await server.worker(workflows=[CooperativeNexusCaller])
-    commands = await worker._run_workflow_task(nexus_claim())
+    commands = await worker._run_workflow_task({**nexus_claim(), **LEASE_OVER})
     assert commands is not None and len(commands) == 1 and commands[0]["type"] == "start_timer"
     assert server.trace == ["history", "delivery", "history", "completion"]
     assert server.client.deliver_workflow_cancellation.await_count == 1
@@ -342,7 +364,7 @@ async def test_ack_without_matching_marker_cannot_run_cleanup_or_complete(
     server.commit_delivery = False
     server.delivery_error = error
     worker = await server.worker()
-    assert await worker._run_workflow_task(claimed_task()) is None
+    assert await worker._run_workflow_task({**claimed_task(), **LEASE_OVER}) is None
     assert server.trace == ["history", "delivery", "history"]
     server.client.complete_workflow_task.assert_not_awaited()
     server.client.fail_workflow_task.assert_not_awaited()

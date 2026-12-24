@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -50,6 +51,8 @@ def task(history: list[dict[str, Any]]) -> dict[str, Any]:
         "task_id": "task-one", "workflow_type": "tests.scope-after-a-side-effect", "workflow_id": "workflow-one",
         "run_id": "run-one", "workflow_task_attempt": 1, "history_events": history,
         "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
+        # Nothing is repeated once the lease is over.
+        "lease_expires_at": "2026-01-01T00:00:00Z",
     }
 
 
@@ -151,6 +154,28 @@ async def test_an_unanswered_delivery_retries_the_task(
     phases = [call.kwargs["phase"] for call in client.cancellation_scope_boundary_on_claim.await_args_list]
     assert phases == (["prepare"] if phase == "prepare" else ["prepare", "deliver"])
     assert_retried(client)
+
+
+@pytest.mark.parametrize("request_name", ["checkpoint", "open"])
+async def test_a_request_before_the_scope_is_repeated_while_the_lease_lasts(
+    request_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, client = scope_worker(ScopeAfterASideEffect)
+    sleeps = AsyncMock()
+    worker._retry_sleep = sleeps
+    away = [ServerError(503, {"reason": "invented"})] * 4 + [TimeoutError()]
+    refusal = ServerError(409, {"reason": "cancellation_scope_run_not_active"})
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = (
+        [*away, {"history_refresh_page_token": "MA=="}] if request_name == "checkpoint" else None)
+    client.open_cancellation_scope_on_claim.side_effect = [*away, refusal] if request_name == "open" else refusal
+    history = [started()] if request_name == "checkpoint" else [started(), side_effect()]
+    histories(worker, monkeypatch, history, [started(), side_effect()])
+    lease = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    await worker._run_workflow_task({**task(history), "lease_expires_at": lease})
+    assert sleeps.await_count == 5
+    checkpoints = client.checkpoint_cancellation_scope_prefix_on_claim.await_count
+    openings = client.open_cancellation_scope_on_claim.await_count
+    assert (checkpoints, openings) == ((6, 1) if request_name == "checkpoint" else (0, 6))
 
 
 def respond(change: dict[str, Any]) -> Callable[..., Awaitable[dict[str, Any]]]:

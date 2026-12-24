@@ -11,7 +11,7 @@ import pytest
 from durable_workflow import Client, Worker, activity
 from durable_workflow.errors import ServerError, Unauthorized
 from durable_workflow.retry_policy import TransportRetryPolicy
-from durable_workflow.worker import _transient_retry_delay, _transient_runtime_error
+from durable_workflow.worker import _outlasted_by_the_lease, _transient_retry_delay, _transient_runtime_error
 
 from .fake_server import lifecycle_answer
 from .test_worker import compatible_cluster_info
@@ -50,6 +50,17 @@ STORAGE_UNAVAILABLE = {"reason": "storage_unavailable", "message": "storage_unav
 ])
 def test_transient_classification(error: Exception, transient: bool) -> None:
     assert _transient_runtime_error(error) is transient
+
+
+@pytest.mark.parametrize(("error", "repeated"), [
+    (ServerError(503, {"reason": "failure_codec_unavailable"}), True),
+    (ServerError(503, {"reason": "invented", "retryable": True}), True),
+    (ServerError(503, {"reason": "invented", "retryable": False}), False),
+    (ServerError(503, {"reason": "storage_pressure"}), False),
+    (ServerError(500, {"reason": "invented"}), False),
+])
+def test_the_requests_of_a_claimed_task_outlast_a_503_with_any_reason(error: Exception, repeated: bool) -> None:
+    assert _outlasted_by_the_lease(error) is repeated
 
 
 @pytest.mark.parametrize(("failures", "ceiling"), [(1, 0.25), (2, 0.5), (3, 1.0), (4, 2.0), (5, 4.0), (12, 4.0)])

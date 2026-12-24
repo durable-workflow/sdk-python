@@ -362,9 +362,8 @@ async def test_actual_worker_replays_proved_preparation_before_delivery_and_clea
     assert [call.args[1].rsplit("/", 1)[-1] for call in send.await_args_list] == [
         "prepare", "history", "deliver", "history",
     ]
-    assert [call.kwargs["timeout"] for call in send.await_args_list] == sorted(
-        [call.kwargs["timeout"] for call in send.await_args_list], reverse=True,
-    )
+    prepare, its_history, deliver, last_history = [call.kwargs["timeout"] for call in send.await_args_list]
+    assert 5 >= prepare > its_history > 0 and 5 >= deliver > last_history > 0
 
 
 async def test_lost_acknowledgment_reuses_original_claim_and_worker_credentials() -> None:

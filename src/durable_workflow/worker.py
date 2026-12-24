@@ -89,6 +89,7 @@ from ._activity_process import (
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
     CancellationScopeBudgetExceeded,
+    CancellationScopeDeliveryIntent,
     CancellationScopeDeliveryReceipt,
 )
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
@@ -540,8 +541,11 @@ def _outlasted_by_the_lease(error: BaseException) -> bool:
     """Whether a claimed task's request is worth repeating while the lease lasts.
 
     A running worker also rides out a refused token (see ``_refused_token``),
-    so a short refusal doesn't lose the outcome of finished work.
+    so a short refusal doesn't lose the outcome of finished work. A 503 may
+    have a reason that this SDK doesn't know: only ``retryable: false`` ends it.
     """
+    if isinstance(error, ServerError) and error.status == 503 and not _is_storage_admission_error(error):
+        return not (isinstance(error.body, Mapping) and error.body.get("retryable") is False)
     return _transient_runtime_error(error) or _auth_refusal(error)
 
 
@@ -2302,10 +2306,11 @@ class Worker:
     async def _renew_workflow_payload_lease(self, task: dict[str, Any]) -> None:
         if self._stop.is_set() or self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
-        response = await self.client.heartbeat_workflow_task(
+        response = await self._while_leased(task, "lease renewal", functools.partial(
+            self.client.heartbeat_workflow_task,
             task_id=task["task_id"], lease_owner=self.worker_id,
             workflow_task_attempt=task["workflow_task_attempt"],
-        )
+        ))
         if self._stop.is_set() or self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
         if not isinstance(response, Mapping) or any((
@@ -2342,9 +2347,7 @@ class Worker:
         task_id = str(task["task_id"])
         attempt = int(task.get("workflow_task_attempt", 1))
         try:
-            response = await self._send_while_leased(
-                task_id, "lease renewal", lambda: task.get("lease_expires_at"), lambda: self._local_heartbeat(task),
-            )
+            response = await self._while_leased(task, "lease renewal", lambda: self._local_heartbeat(task))
         except LocalActivityExecutionAborted:
             raise
         except Exception as exc:
@@ -2410,9 +2413,10 @@ class Worker:
                 else:
                     prefix = cached
             try:
-                snapshot = await self.client.tracked_workflow_task_history(
+                snapshot = await self._while_leased(task, "history request", functools.partial(
+                    self.client.tracked_workflow_task_history,
                     task, cached_prefix=prefix, refresh_page_token=first_page_token,
-                )
+                ))
                 if prefix:
                     self._sticky_cache.record_replay(hit=True)
             except ActivityFailureCauseReaderRequired as error:
@@ -2484,10 +2488,11 @@ class Worker:
                 raise LocalActivityExecutionAborted("workflow history paging did not advance its opaque token")
             seen.add(token)
             try:
-                page = await self.client.workflow_task_history(
+                page = await self._while_leased(task, "history request", functools.partial(
+                    self.client.workflow_task_history,
                     task_id=task["task_id"], next_history_page_token=token,
                     lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-                )
+                ))
             except ActivityFailureCauseReaderRequired as error:
                 raise _cause_reader_required(task) from error
             if not isinstance(page, Mapping) or not isinstance(page.get("history_events"), list):
@@ -2552,7 +2557,7 @@ class Worker:
             observed = self._observe_workflow_cancellation(task, observation)
             history = await self._refresh_cancellation_history(task, observed)
         delivery_attempts = 0
-        scope_claims: dict[str, tuple[CancellationScopeBudget, CancellationScopeDeliveryReceipt | None, bool]] = {}
+        scope_claims: dict[str, tuple[CancellationScopeDeliveryReceipt | None, bool]] = {}
         for _ in range(1000):
             snapshot = task.get("_tracked_turn_history")
             tracked_turns = (
@@ -2607,12 +2612,7 @@ class Worker:
                 if outcome.cancellation_scope_delivery is not None:
                     scope_intent = outcome.cancellation_scope_delivery
                     key = scope_intent.context.scope_id
-                    if key not in scope_claims:
-                        budget = CancellationScopeBudget.start()
-                        budget.restrict(scope_intent.context.deadline)
-                        scope_claims[key] = (budget, None, False)
-                    budget, prepared, delivered = scope_claims[key]
-                    budget.remaining()
+                    prepared, delivered = scope_claims.get(key, (None, False))
                     if delivered:
                         raise LocalActivityExecutionAborted(
                             "scope replay did not consume its original committed delivery",
@@ -2627,12 +2627,9 @@ class Worker:
                         )
                         replayed_receipt.assert_original_preparation(prepared)
                     try:
-                        receipt = await _claim_request(self.client.cancellation_scope_boundary_on_claim(
-                            task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
-                            lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-                            scope_id=key, boundary=scope_intent.boundary,
-                            phase="prepare" if prepared is None else "deliver", preparation=prepared,
-                            budget=budget, enforce_authority_deadline=True,
+                        receipt = await _claim_request(self._while_leased(
+                            task, "scope delivery",
+                            functools.partial(self._send_scope_boundary, task, scope_intent, prepared),
                         ))
                     except ServerError as error:
                         if prepared is None or error.status != 409 or error.reason() not in _SCOPE_DELIVERY_WAITS:
@@ -2646,17 +2643,17 @@ class Worker:
                         return outcome, history
                     if receipt.preparation.context != scope_intent.context:
                         raise LocalActivityExecutionAborted("scope receipt changes its selected original request")
-                    budget.restrict(receipt.preparation.authority_deadline)
                     history = list(receipt.history)
-                    scope_claims[key] = (budget, receipt, prepared is not None)
+                    scope_claims[key] = (receipt, prepared is not None)
                     continue
                 if outcome.cancellation_scope_opening is not None:
                     opening = outcome.cancellation_scope_opening
-                    opening_receipt = await _claim_request(self.client.open_cancellation_scope_on_claim(
+                    opening_receipt = await _claim_request(self._while_leased(task, "scope opening", functools.partial(
+                        self.client.open_cancellation_scope_on_claim,
                         task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
                         workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
                         parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                    ))
+                    )))
                     history = list(opening_receipt.history)
                     continue
                 if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
@@ -2706,13 +2703,14 @@ class Worker:
             observed = self._observe_workflow_cancellation(task, task.get("cancellation_request"))
             delivery_error: Exception | None = None
             try:
-                delivery_reply = await self.client.deliver_workflow_cancellation(
+                delivery_reply = await self._while_leased(task, "cancellation delivery", functools.partial(
+                    self.client.deliver_workflow_cancellation,
                     task_id=task["task_id"], lease_owner=self.worker_id,
                     workflow_task_attempt=task.get("workflow_task_attempt", 1),
                     request_id=intent.request_id, sequence=intent.sequence, call_kind=intent.call_kind,
                     sequence_span=intent.sequence_span, operation_sequence=intent.operation_sequence,
                     operation_sequence_span=intent.operation_sequence_span,
-                )
+                ))
                 if delivery_reply.get("delivered") is False:
                     pending_reasons = {
                         "service_operation": {"cancellation_waiting_for_service_operation"},
@@ -2741,6 +2739,24 @@ class Worker:
                     "delivery was not proved by matching canonical history",
                 ) from delivery_error
         raise LocalActivityExecutionAborted("workflow exceeded the prepared local replay admission limit")
+
+    async def _send_scope_boundary(
+        self, task: dict[str, Any], intent: CancellationScopeDeliveryIntent,
+        prepared: CancellationScopeDeliveryReceipt | None,
+    ) -> CancellationScopeDeliveryReceipt:
+        budget = CancellationScopeBudget.start()
+        budget.restrict(intent.context.deadline if prepared is None else prepared.preparation.authority_deadline)
+        try:
+            return await self.client.cancellation_scope_boundary_on_claim(
+                task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
+                lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
+                scope_id=intent.context.scope_id, boundary=intent.boundary,
+                phase="prepare" if prepared is None else "deliver", preparation=prepared,
+                budget=budget, enforce_authority_deadline=True,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as error:
+            # An activity in the scope hasn't stopped yet. Another task asks again.
+            raise CancellationScopeBudgetExceeded("the scope's delivery got no answer in time") from error
 
     async def _refresh_prepared_local_history(
         self, task: dict[str, Any], receipt: Mapping[str, Any],
@@ -2868,13 +2884,14 @@ class Worker:
             for command in wire
         ):
             return None
-        receipt = await _claim_request(self.client.checkpoint_cancellation_scope_prefix_on_claim(
+        receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
+            self.client.checkpoint_cancellation_scope_prefix_on_claim,
             task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
             workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
             _protected_completion=(
                 _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
             ),
-        ))
+        )))
         token = receipt.get("history_refresh_page_token")
         history = await _claim_request(self._load_workflow_claim_history(
             task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
@@ -4044,9 +4061,13 @@ class Worker:
                 )
                 await self._sleep_before_retry(delay)
 
+    async def _while_leased(self, task: Mapping[str, Any], what: str, send: Callable[[], Awaitable[_R]]) -> _R:
+        """Repeat a request in the middle of a task: without its answer, the local activities before it run again."""
+        return await self._send_while_leased(str(task["task_id"]), what, lambda: task.get("lease_expires_at"), send)
+
     async def _send_while_leased(
-        self, task_id: str, what: str, lease: Callable[[], object], send: Callable[[], Awaitable[Any]],
-    ) -> Any:
+        self, task_id: str, what: str, lease: Callable[[], object], send: Callable[[], Awaitable[_R]],
+    ) -> _R:
         """Repeat a request about a workflow task while the Server is unavailable and the lease lasts."""
         started, failures = time.monotonic(), 0
         while True:
@@ -4054,7 +4075,8 @@ class Worker:
                 return await send()
             except Exception as error:
                 # The client itself waits while the Server's storage is full.
-                if _is_storage_admission_error(error) or not _outlasted_by_the_lease(error):
+                if (_is_storage_admission_error(error) or isinstance(error, CancellationScopeBudgetExceeded)
+                        or not _unanswered(error)):
                     raise
                 failures += 1
                 delay = _transient_backoff(failures, error)

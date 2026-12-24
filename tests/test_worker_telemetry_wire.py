@@ -59,7 +59,7 @@ async def fixture(task: dict[str, Any], *, refuse_history: bool = False) -> tupl
         if answer is not None:
             return answer
         if "/history" in request.url.path and refuse_history:
-            return httpx.Response(403, json={"reason": "original_claim_refused", "message": "original refusal"})
+            return httpx.Response(409, json={"reason": "original_claim_refused", "message": "original refusal"})
         if request.url.path.endswith("/complete"):
             return httpx.Response(200, json={"recorded": True})
         raise AssertionError(f"Unexpected request {request.method} {request.url.path}")

@@ -117,8 +117,8 @@ These public names are gone:
 
 - **A local activity could run twice when the Server was away for a few seconds.** The worker gave up
   its workflow task if a renewal of the lease failed for longer than its short retry, or if the
-  completion failed after the time that the lease had at first. It now repeats both, and the report
-  of a failed workflow task, until the renewed lease is over.
+  completion failed after the time that the lease had at first. It now repeats every request about a
+  workflow task until the renewed lease is over, also after a 503 whose reason it doesn't know.
 - **`SagaCompensationFailed` says why the compensation failed.** The message was `saga compensation
   'refund' failed after …`, without the error of the compensation. It's now `saga compensation
   'refund' failed: no funds (after …)`.
