@@ -7056,7 +7056,10 @@ def _replay_state(
             return _same_call(cancellation.delivery, boundary)
         return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
                 and cancellation.eligible(boundary.sequence, boundary.sequence_span)
-                and _unrecorded_member(cmd) is None)
+                and _unrecorded_member(cmd) is None
+                # A race that a condition won at once: history holds that condition alone.
+                and (boundary.sequence in selection_opening_payloads or boundary.sequence
+                     not in cancellation.resolved_before_request | cancellation.passed.sequences))
 
     awaited_member: _decided_selection.UnstartedMember | None = None
 
@@ -7431,6 +7434,12 @@ def _replay_state(
     ), [])
     update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
 
+    def _in_stream(received: Mapping[str, Any]) -> tuple[str, int]:
+        """The stream of a received message, and its position there."""
+        arguments = _decode_received_signal_args(received, MESSAGE_STREAM_SIGNAL)
+        envelope = arguments[0] if arguments and isinstance(arguments[0], Mapping) else {}
+        return envelope.get("stream_name", ""), envelope.get("position") or 0
+
     # Where each step of the workflow begins in history, by its sequence. The
     # second list has the first index of all steps from there on.
     steps_begin = {
@@ -7452,7 +7461,7 @@ def _replay_state(
     # The last sequence that the workflow has passed.
     passed_sequence = 0
     passed_results = passed_waits = 0
-    messages = _applied_messages.AppliedMessages(earlier.place(_applied_messages.read(events)), earlier)
+    messages = _applied_messages.AppliedMessages(earlier.place(_applied_messages.read(events), _in_stream), earlier)
     # The recorded event with which the workflow goes on.
     resumed_by: int | None = None
     update_answers: list[Command] = []

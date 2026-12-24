@@ -164,9 +164,10 @@ These public names are gone:
   `await client.get_workflow_handle(workflow_id).repair()`.
 - `yield handle.cancel()` on a condition that lost its race did stop the run. It now does nothing,
   because the wait has ended.
-- A run stood still when a scope was cancelled after a race in it, in `ctx.select`, that a condition
-  had won at once. The worker looked for the cancellation at the race that the workflow had already
-  left. It now arrives at the step after it, also in runs that already stood still.
+- A run stood still when it was cancelled, or its scope was, after a race in `ctx.select` that a
+  condition had won at once. The worker looked for the cancellation at the race that the workflow
+  had already left. It now arrives at the step where the workflow waits, also in runs that already
+  stood still.
 - **A cancelled run stopped a refund, or another cleanup, that was running in a scope.** It
   happened if the run was cancelled while a `ctx.cancellation_shield()`, or a `ctx.saga()` that was
   undoing steps, was open inside `ctx.cancellation_scope()`. The shield's steps now finish first, as
@@ -180,6 +181,23 @@ These public names are gone:
   delivery changes its original call kind or range`, and for the empty list also by `group contains
   an unqualified member`. The cleanup now runs. A run that stood still before the upgrade goes on too,
   unless its cleanup time is over.
+- **`receive(max_items)` could lose a message.** If more messages arrived after a batch that had room
+  for them, a later replay added them to that batch, and the workflow never acted on them. A batch now
+  keeps its size, and a later message goes to the next `receive()`. This only concerns `max_items`
+  above 1; `receive_one()` was right. A run in which it had already happened can stand still after the
+  upgrade. You recognize it by `NonDeterministicReplayError` with `recorded ['ConditionWaitOpened']` or
+  `condition_key_changed` at a step where the workflow reads a stream. Terminate it and start the
+  workflow again with the messages that it hasn't handled. To avoid that, let runs that read batches
+  finish before you upgrade.
+- **A run that stood still with 2.63.1 after a race can stay that way.** It had waited for a signal that
+  was already there, went on into `ctx.select()` with a condition, and got another message while the
+  race was open. Its history has a `SelectionResolved` for a condition that wasn't true, followed by
+  `ConditionWaitOpened` for the earlier wait. Terminate it and start the workflow again.
+- A run from 2.63.1 can stand still if a signal arrived in the moment in which the worker opened a scope
+  or delivered a cancellation, and you upgraded before the worker's next task for that run. It only
+  concerns a run that had not waited for a condition or received a signal or an update before. You
+  recognize it by `NonDeterministicReplayError` at the step after that signal. Terminate it and start
+  the workflow again.
 - A run with payload protection that cancelled one of its scopes stood still. The worker now sends
   the cancellation, without the reason, because nothing encrypts it.
 - When the Server refuses a worker, the worker's log shows the Server's reason in words, for example

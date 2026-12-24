@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -37,6 +38,9 @@ from ._applied_messages import Message
 #: Stands in for a row that says nothing about the wait that the workflow wrote.
 REOPENED = "ConditionWaitReopened"
 MESSAGE_STREAM_SIGNAL = "__durable_workflow_message_stream"
+#: After each of these, 2.63 read the whole history again within its task.
+READ_AGAIN = {"CancellationScopeOpened", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
+              "CooperativeCancellationDelivered"}
 _NUMBER = re.compile(r"python:condition-wait:([0-9]+)")
 _IDENTITY = ("condition_key", "condition_definition_fingerprint")
 
@@ -52,6 +56,10 @@ class EarlierHistory:
         self._join_reopened()
         self._now = next((index for index, event in enumerate(events) if self._recorded_now(index, event)), None)
         self._messages: set[int] = set()
+        # The form of these rows shows which Server wrote them. Before the first new one, they are from 3.76.0.
+        self._older = any(_kind(event) in ("ConditionWaitOpened", "SignalApplied", "UpdateAccepted")
+                          for event in self.events[:self._now])
+        self._read_again = [index for index, event in enumerate(self.events) if _kind(event) in READ_AGAIN]
         self._held_back = self._lost_races()
 
     # -- Which side of the upgrade ------------------------------------------
@@ -183,10 +191,35 @@ class EarlierHistory:
 
     # -- When a handler ran -------------------------------------------------
 
-    def place(self, messages: list[Message]) -> list[Message]:
-        """The messages, each earlier one at the place where 2.63 received it."""
+    def place(
+        self, messages: list[Message], in_stream: Callable[[Mapping[str, Any]], tuple[str, int]],
+    ) -> list[Message]:
+        """The messages, each earlier one at the place where 2.63 received it.
+
+        ``in_stream`` reads the name of a stream and the position in it from a received message.
+        """
         receipts = {_text(_payload(event), "signal_id"): index for index, event in enumerate(self.events)
                     if _kind(event) == "SignalReceived"}
+        # The rows from before the upgrade. The run's cursor counts all messages, a stream's only its own.
+        cursors: dict[str, int] = {}
+        for event in self.events[:self._now]:
+            if _kind(event) == "MessageCursorAdvanced":
+                key, position = _text(_payload(event), "stream_key"), _payload(event).get("new_position") or 0
+                cursors[key] = max(cursors.get(key, 0), position)
+        of_the_run = cursors.get("instance:" + next((
+            _text(_payload(event), "workflow_instance_id") for event in self.events if _kind(event) == "WorkflowStarted"
+        ), ""), 0)
+
+        def handed_over(message: Mapping[str, Any]) -> bool:
+            """Whether 2.63 gave the workflow this message of a stream without a wait, if it called ``receive()``.
+
+            The workflow need not have read it.
+            """
+            if _message_number(_payload(message)) <= of_the_run:
+                return True
+            stream, position = in_stream(message)
+            return 0 < position <= cursors.get(stream, 0)
+
         applied: set[str] = set()
         for message in messages:
             if message.kind == "update":
@@ -196,21 +229,21 @@ class EarlierHistory:
             signal_id = _text(_payload(message.event), "signal_id")
             applied.add(signal_id)
             receipt = receipts[signal_id]
-            if "value" in _payload(self.events[message.index]) or self._was_seen(receipt, message.index):
+            if "value" in _payload(self.events[message.index]) or (
+                handed_over(message.event) if message.name == MESSAGE_STREAM_SIGNAL
+                else self._was_seen(receipt, message.index)
+            ):
                 message.index = receipt
                 self._messages.add(id(message))
         # A signal that ended a condition's wait can have no SignalApplied.
         ended = {_text(_payload(event), name) for event in self.events if _kind(event) == "ConditionWaitSatisfied"
                  for name in ("workflow_signal_id", "signal_id")}
-        taken = max((_payload(event).get("new_position") or 0 for event in self.events[:self._now]
-                     if _kind(event) == "MessageCursorAdvanced"
-                     and _text(_payload(event), "stream_key").startswith("instance:")), default=0)
         for signal_id, receipt in receipts.items():
             payload = _payload(self.events[receipt])
             name = _text(payload, "signal_name")
             if name and signal_id not in applied and self._before_the_upgrade(receipt) and (
                 signal_id in ended or type(payload.get("workflow_sequence")) is int
-                or name == MESSAGE_STREAM_SIGNAL and _message_number(payload) <= taken
+                or name == MESSAGE_STREAM_SIGNAL and handed_over(self.events[receipt])
             ):
                 message = Message("signal", name, receipt, self.events[receipt], condition_open=True)
                 self._messages.add(id(message))
@@ -256,23 +289,32 @@ class EarlierHistory:
         task = _payload(self.events[index]).get("task")
         return self._time(task.get("leased_at")) if isinstance(task, Mapping) else None
 
-    def _in_history_of(self, index: int, recorded: int) -> bool:
-        """Whether the task that recorded ``recorded`` had the event at ``index`` in its history."""
+    def _in_history_of(self, index: int, recorded: int, *, again: bool = False) -> bool:
+        """Whether the task that recorded ``recorded`` had the event at ``index`` in its history.
+
+        With ``again``, also if it got the event when it read the history again.
+        """
         event = self.events[index]
         at, leased = self._time(event.get("timestamp") or event.get("recorded_at")), self._leased_at(recorded)
-        return index < recorded and (at is None or leased is None or at <= leased)
+        after = bisect_right(self._read_again, index)
+        return index < recorded and (at is None or leased is None or at <= leased) or (
+            again and min(self._read_again[after:after + 1], default=recorded) < recorded
+        )
 
     def visible(self, message: Message, end: int, resumed_by: int | None) -> bool:
         if id(message) not in self._messages or not self._before_the_upgrade(end):
             return message.index < end
+        if message.name == MESSAGE_STREAM_SIGNAL:
+            # 2.63 took every message of a stream that its history had.
+            return self._in_history_of(message.index, end, again=True)
         if self._held_until(message.index) > (end if resumed_by is None else resumed_by):
             return False
         if resumed_by is None:
-            return self._in_history_of(message.index, end)
+            return self._in_history_of(message.index, end, again=self._older)
         if _kind(self.events[resumed_by]) == "ConditionWaitSatisfied":
-            return self._in_history_of(message.index, resumed_by)
+            return self._in_history_of(message.index, resumed_by, again=self._older)
         # What arrived after the result that the workflow goes on with waited for the workflow's next step.
-        return message.index < resumed_by and self._in_history_of(message.index, end)
+        return message.index < resumed_by and self._in_history_of(message.index, end, again=self._older)
 
 
 def names_this_saga(message: Any, exception: Mapping[str, Any] | None) -> bool:
