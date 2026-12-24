@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import Client, Worker, activity, workflow
+from durable_workflow import CancellationScopeCancelled, Client, Worker, activity, workflow
 from durable_workflow.errors import ActivityFailed
 from durable_workflow.workflow import LocalActivityExecutionAborted, RecordLocalActivity, replay
 from tests.local_groups_workflow import RefundTwo
@@ -132,6 +132,33 @@ def test_a_group_with_other_steps_says_what_it_needs() -> None:
         r"needs a worker with capabilities=\['prepared_local_activities', 'prepared_local_activity_groups'\]$"
     )):
         replay(Group, [], ["mixed"], local_activity_executor=lambda _: pytest.fail("it ran"))
+
+
+def test_a_mixed_group_that_no_worker_can_run_ends_the_run(caplog: pytest.LogCaptureFixture) -> None:
+    @workflow.defn(name="refund-two")
+    class Mixed(RefundTwo):
+        def run(self, ctx, in_scope):  # type: ignore[no-untyped-def]
+            def wait(_scope: Any) -> Any:
+                yield ctx.start_timer(600)
+
+            try:
+                yield from ctx.cancellation_scope(wait)
+            except CancellationScopeCancelled:
+                with ctx.cancellation_shield():
+                    try:
+                        yield [ctx.local_activity("refund", ["first", 1]), ctx.start_timer(1)]
+                    except Exception:
+                        yield ctx.side_effect(lambda: "the workflow's code got the error")
+
+    run = recorded("scope")
+    (command,) = replay(
+        Mixed, run["history"][:position(run, "CancellationScopeDelivered")], [True], workflow_id=run["workflow_id"],
+        run_id=run["run_id"], payload_codec="avro", **PREPARED,
+        local_activity_executor=lambda _: pytest.fail("it ran"),
+    ).commands
+    assert isinstance(command, workflow.FailWorkflow)
+    assert command.message.endswith("Put the local activities in a list of their own.")
+    assert f"workflow {run['workflow_id']}, run {run['run_id']}: {command.message}" in caplog.text
 
 
 async def in_worker(names: list[str], fn: Any, cancelled: list[bool] | None = None, **options: Any) -> Any:

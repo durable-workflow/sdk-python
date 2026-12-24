@@ -110,6 +110,7 @@ from .errors import (
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
+    NonRetryableError,
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
@@ -2750,6 +2751,7 @@ def commands_to_server_commands(
 # ── Context passed to the workflow's run() ───────────────────────────
 
 _REPLAY_LOGGER = logging.getLogger("durable_workflow.workflow.replay")
+_LOG = logging.getLogger("durable_workflow.workflow")
 
 
 class _ReplayLogger:
@@ -9660,11 +9662,19 @@ def _replay_state(
                     if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
                         current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
                     ):
+                        if prepare_local_activity_groups:
+                            # No worker can run it, so the run ends here instead of waiting for one.
+                            refused = NonRetryableError(
+                                "The cleanup after a cancelled scope can't run a list of local activities and other "
+                                "steps while the run itself is being cancelled. Put the local activities in a list "
+                                "of their own.",
+                            )
+                            # The Server ends the run as cancelled and doesn't keep this text.
+                            _LOG.error("workflow %s, run %s: %s", ctx.workflow_id, ctx.run_id, refused)
+                            raise refused
                         raise LocalActivityExecutionAborted(
                             "a group of local activities and other steps needs a worker with "
-                            "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']"
-                            + (", and can't run before the run's own cancellation arrives"
-                               if prepare_local_activity_groups else ""),
+                            "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']",
                         )
                     if payload_protection is not None:
                         raise _unprotected_step("local activities", "run")
