@@ -275,6 +275,14 @@ class EarlierHistory:
         return message.index < resumed_by and self._in_history_of(message.index, end)
 
 
+def names_this_saga(message: Any, exception: Mapping[str, Any] | None) -> bool:
+    """Whether 2.63 gave this failed compensation the message, which didn't say why it failed."""
+    if not isinstance(message, str) or not exception or "compensation_failure" not in exception:
+        return False
+    activity, cause = exception["compensation_failure"]["activity_type"], exception["initiating_failure"]["type"]
+    return message.startswith(f"saga compensation {activity!r} failed after {cause}: ")
+
+
 def _holds(condition: Any) -> bool:
     try:
         return bool(condition.predicate())

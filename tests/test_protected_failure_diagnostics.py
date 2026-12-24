@@ -29,6 +29,7 @@ from durable_workflow._failure_reporting import exception_message, failure_stack
 from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadProtection
 from durable_workflow._typed_values import decode_payload_value, protected_diagnostics
 from durable_workflow.activity import ActivityInfo
+from durable_workflow.errors import SagaCompensationFailed
 
 pytest.importorskip("nacl.bindings")
 
@@ -536,3 +537,17 @@ async def test_unprotected_workflow_start_input_decode_failure_report_is_unchang
     assert failure["type"] == type(error).__name__
     assert failure["stack_trace"] == "".join(traceback.format_exception(type(error), error, error.__traceback__))
     assert failure["stack_trace"].startswith("Traceback (most recent call last):")
+
+
+def test_the_message_of_a_failed_compensation_is_protected_like_every_other() -> None:
+    with pytest.raises(TypedValueError) as caught:
+        decode_payload_value({"number": "x"}, int)
+    error = caught.value
+
+    def text() -> str:
+        return str(SagaCompensationFailed(
+            error, error, compensation_activity_type="refund", compensation_registration_order=1))
+
+    assert text().count("got object") == 2
+    with protected_diagnostics(True):
+        assert text().count("expected int; the protected value is not shown") == 2 and "got object" not in text()

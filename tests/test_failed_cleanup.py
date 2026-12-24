@@ -90,7 +90,8 @@ def test_a_cleanup_that_ends_with_the_cancellation_went_well(body: Callable[[Wor
     (failed_refund, "CardRefused", "no funds"),
     (own_error, "ValueError", "no stock"),
     (own_cancellation, "WorkflowCancelled", "in doubt"),
-    (failed_saga, SagaCompensationFailed.__name__, "'refund' failed"),
+    (failed_saga, SagaCompensationFailed.__name__,
+     "saga compensation 'refund' failed: no funds (after WorkflowCancelled: workflow cancellation was requested)"),
 ])
 def test_every_other_error_is_a_failed_cleanup(
     body: Callable[[WorkflowContext], Any], failure: str, message: str,

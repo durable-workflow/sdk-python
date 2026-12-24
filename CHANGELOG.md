@@ -115,7 +115,12 @@ These public names are gone:
 
 ### Fixed
 
-- A query failed on a cancelled run whose cleanup still waited for an activity when its time was over.
+- **`SagaCompensationFailed` says why the compensation failed.** The message was `saga compensation
+  'refund' failed after …`, without the error of the compensation. It's now `saga compensation
+  'refund' failed: no funds (after …)`.
+- **A query on a cancelled run failed with `workflow replay failed before query`** if the
+  cancellation came through a scope, or if the cleanup still waited for an activity when its time was
+  over.
 - **`yield [ctx.local_activity(...), ctx.local_activity(...)]` works without a setting.** It
   failed again and again with `local groups require negotiated atomic prepared admission`. A list
   that also has other kinds of steps needs two capabilities, and the error now names them.

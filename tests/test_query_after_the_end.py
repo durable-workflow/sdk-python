@@ -71,10 +71,15 @@ def test_a_cleanup_outcome_that_the_sdk_does_not_know_breaks_no_query_and_no_rep
     assert isinstance(command, workflow.FailWorkflow) and command.message == "the cleanup failed"
 
 
-@pytest.mark.parametrize("outcome", ["not_delivered", "deadline_expired"])
-def test_a_failure_in_a_run_that_the_server_closed_is_refused(outcome: str) -> None:
+@pytest.mark.parametrize("outcome", ["not_delivered", "deadline_expired", "invented"])
+def test_a_failure_before_the_last_step_of_a_run_that_the_server_closed_is_refused(outcome: str) -> None:
     value = json.loads((FIXTURES / "ended-cleanup-failed.json").read_text())
     value["history"][-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
+    assert workflow.query_state(
+        EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro",
+    ) == ["started", "cleaned up"]
+    later = {"event_type": "TimerScheduled", "payload": {"sequence": 90, "delay_seconds": 1}}
+    value["history"].insert(-1, {**value["history"][-2], **later, "id": "later"})
     with pytest.raises(QueryFailed, match="workflow replay failed before query: the cleanup failed"):
         workflow.query_state(EndedWorkflow, value["history"], ["cleanup-failed"], "steps", payload_codec="avro")
 

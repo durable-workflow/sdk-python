@@ -4879,14 +4879,16 @@ def _is_the_end_of_the_run(
             continue
         if event_type == "WorkflowCancelled":
             # A cancelled run closes as cancelled whatever its workflow raises. With
-            # these two outcomes the Server closed it, not the workflow.
+            # another outcome, a scope got the cancellation or the Server closed the run.
             cleanup = payload.get("cancellation_cleanup")
-            return cancelled and isinstance(cleanup, Mapping) and cleanup.get("outcome") not in (
-                "not_delivered", "deadline_expired")
+            if isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed"):
+                return cancelled
+            return not steps_left
         if event_type == "WorkflowTimedOut":
             return failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
-            return payload.get("message") == failure.message
+            recorded = payload.get("message")
+            return recorded == failure.message or _earlier_histories.names_this_saga(recorded, failure.exception)
     return not steps_left
 
 

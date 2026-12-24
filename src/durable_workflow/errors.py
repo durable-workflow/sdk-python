@@ -1540,9 +1540,11 @@ class SagaCompensationFailed(DurableWorkflowError):
         compensation_activity_type: str,
         compensation_registration_order: int,
     ) -> None:
+        from ._failure_reporting import exception_message
+
         super().__init__(
-            f"saga compensation {compensation_activity_type!r} failed after "
-            f"{type(initiating_failure).__name__}: {initiating_failure}"
+            f"saga compensation {compensation_activity_type!r} failed: {exception_message(compensation_failure)} "
+            f"(after {type(initiating_failure).__name__}: {exception_message(initiating_failure)})"
         )
         self.initiating_failure = initiating_failure
         self.compensation_failure = compensation_failure
