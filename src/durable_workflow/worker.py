@@ -158,6 +158,7 @@ from .errors import (
     PayloadTypeMismatch,
     QueryFailed,
     QueryTaskAuthorityLost,
+    RunOfAnEarlierRelease,
     ServerError,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -3708,7 +3709,7 @@ class Worker:
             except Exception as fe:
                 log.warning("failed to report an unanswered workflow task request: %s", fe)
             return None
-        except (CancellationScopeNotSupported, CancelledScopeLoop, StepNeverYielded) as e:
+        except (CancellationScopeNotSupported, CancelledScopeLoop, RunOfAnEarlierRelease, StepNeverYielded) as e:
             await self._fail_refused_step(task_id, attempt, e)
             return None
         except AvroNotInstalledError as e:

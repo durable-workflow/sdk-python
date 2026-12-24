@@ -1,4 +1,4 @@
-"""Retention-pruned history bundles fail verification, matching PHP (#228)."""
+"""An export of a run whose history the Server has deleted after its retention time fails verification (#228)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ from durable_workflow.history_bundle_verify import main, verify_bundle, verify_b
 from durable_workflow.replay_verify import main as replay_main
 from durable_workflow.replay_verify import simulate_bundles
 
-FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "retention_pruned"
-BUNDLE = FIXTURES / "pruned-bundle.json"
+FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "server_exports" / "3.77.1"
+BUNDLE = FIXTURES / "pruned.json"
 
 
 def provenance() -> dict[str, Any]:
-    return json.loads((FIXTURES / "provenance.json").read_text())
+    return json.loads((FIXTURES / "provenance.json").read_text())["exports"]["pruned"]  # type: ignore[no-any-return]
 
 
 def bundle() -> dict[str, Any]:
@@ -41,18 +41,24 @@ def rules(report: dict[str, Any]) -> list[str]:
     return [finding["rule"] for finding in report["findings"]]
 
 
-def test_fixture_is_the_untouched_php_export() -> None:
+def test_fixture_is_the_untouched_export() -> None:
     record = provenance()
     assert hashlib.sha256(BUNDLE.read_bytes()).hexdigest() == record["file_sha256"]
 
 
-def test_pruned_php_export_fails_exactly_like_php() -> None:
+def test_a_pruned_export_fails_and_says_when_it_was_pruned() -> None:
     record = provenance()
+    pruned_at = bundle()["workflow"]["details_pruned_at"]
 
     report = verify_bundle_json(BUNDLE.read_text())
 
-    assert report["status"] == record["expected_php_verification"]["status"] == "failed"
-    assert report["findings"] == record["expected_php_verification"]["findings"]
+    assert report["status"] == "failed"
+    assert report["findings"] == [{
+        "rule": "history.details_pruned", "severity": "error", "path": "workflow.details_state",
+        "message": f"Retention cleanup pruned this run's details at {pruned_at}; "
+                   "the bundle has no history to replay or import.",
+        "context": {"details_pruned_at": pruned_at, "history_complete": False},
+    }]
     assert report["integrity"]["checksum_matches"] is True
     assert report["integrity"]["recomputed_checksum"] == record["canonical_checksum"]
     assert report["summary"]["errors"] == 1
@@ -116,7 +122,7 @@ def test_only_the_exact_pruned_marker_fails(state: object) -> None:
 def test_simulation_and_both_cli_entry_points_block_a_pruned_bundle(tmp_path: Path) -> None:
     directory = tmp_path / "bundles"
     directory.mkdir()
-    shutil.copyfile(BUNDLE, directory / "pruned-bundle.json")
+    shutil.copyfile(BUNDLE, directory / "pruned.json")
 
     simulation = simulate_bundles(directory).to_dict()
     assert simulation["verdict"] == "failed"

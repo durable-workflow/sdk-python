@@ -6,6 +6,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Runs that began before Durable Workflow Server 3.77.1 have to end, or continue as new, with SDK
+2.64.0 before you update.** Runs that 2.64.0 began on Server 3.77.1 or later go on.
+
+**Workflows that wait for months:** an open run goes on after an upgrade to the next minor version. A
+run that began two minor versions earlier may stop with an error. Before you upgrade, read
+[Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
+
+These older runs stop:
+
+- A run that waited for a condition, or received a signal, an update or a message of a stream, before
+  the Server was updated. Its worker logs `RunOfAnEarlierRelease`:
+
+  ```text
+  This run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then.
+  Your workflow's code isn't the reason. Let the run end with a worker on SDK 2.64.0, or continue it as
+  new there, and update the SDK afterwards.
+  ```
+
+- A run in which SDK 2.63 reached a condition or a `ctx.select()` that was already decided, and one that
+  wrote a search attribute with spaces around its text, or an empty one, on an earlier Server. It stops with
+  `NonDeterministicReplayError`, whose message also names SDK 2.64.0.
+
+A run that stops isn't lost. It stays open, and goes on where it was when its worker runs SDK 2.64.0 again.
+
+- **History exports** of a Server before 3.77.1 fail the check with `integrity.checksum_mismatch` if they
+  hold an empty map or a map with the keys 0, 1 and so on. Check them with SDK 2.64.0.
+- **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
+  why a worker was lost.
+- **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
+
 ## [2.64.0]
 
 **This release needs Durable Workflow Server 3.77.1 or later.** Stop the workers, update the

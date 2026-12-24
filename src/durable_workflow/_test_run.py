@@ -36,6 +36,15 @@ from .workflow import (
     _ResolveConditionWait,
 )
 
+
+def _attribute_type(value: Any) -> str:
+    """The type that a Server records for a search attribute. A list's is the one it has to be registered with."""
+    if isinstance(value, list):
+        return "keyword_list"
+    if isinstance(value, str):
+        return "string" if len(value) > 255 or any(map(str.isspace, value)) else "keyword"
+    return type(value).__name__
+
 Payload = dict[str, Any]
 #: Runs a mock and returns its terminal event, or None if it never finishes.
 RunMock = Callable[[Any], Payload | None]
@@ -221,8 +230,12 @@ class RunHistory:
             })
         elif isinstance(command, UpsertSearchAttributes):
             # The JSON wire form, as the Server records it; replay checks the workflow's update against it.
+            attributes = json.loads(json.dumps(command.attributes))
             self.append("SearchAttributesUpserted", {
-                "sequence": self.next_sequence(), "attributes": json.loads(json.dumps(command.attributes)),
+                "sequence": self.next_sequence(), "attributes": attributes,
+                "attribute_types": {
+                    key: _attribute_type(value) for key, value in attributes.items() if value is not None
+                },
             })
         elif isinstance(command, UpsertMemo):
             merged = {**self._memo, **command.entries}

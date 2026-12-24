@@ -22,11 +22,8 @@ CASES = ("timer-run", "timer-scope", "wait-run", "wait-scope", "after-scope", "w
 
 
 def recorded(case: str) -> dict[str, Any]:
-    # Offline replay can't tell that the first two came from a Server with scoped
-    # waits (sdk-python#628), and the last one replayed before the fix as well.
-    # So they aren't in the replay corpus.
     folder = "cancelled_waits" if case in {"timer-scope", "after-scope"} else "replay_regressions"
-    return json.loads((FIXTURES / folder / f"cancelled-wait-{case}.json").read_text())  # type: ignore[no-any-return]
+    return json.loads((FIXTURES / folder / f"cancelled-wait-{case}-3-77.json").read_text())  # type: ignore[no-any-return]
 
 
 def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.ReplayOutcome:
@@ -63,9 +60,9 @@ def test_the_open_step_raises_the_delivered_cancellation(case: str) -> None:
     assert outcome.commands == [workflow.CompleteWorkflow(result=value["expected"]["command_sequence"][0]["result"])]
 
 
-def test_a_woken_wait_takes_the_cancellation_at_its_latest_opening() -> None:
+def test_a_woken_wait_stays_the_same_wait_and_takes_the_cancellation() -> None:
     history = recorded("woken-scope")["history"]
     opened = [event["payload"]["sequence"] for event in history if event["event_type"] == "ConditionWaitOpened"]
     delivered = [event["payload"]["sequence"] for event in history if event["event_type"] == DELIVERY[0]]
-    assert len(opened) == 3
-    assert delivered == opened[-1:]
+    assert len(opened) == 1
+    assert delivered == opened

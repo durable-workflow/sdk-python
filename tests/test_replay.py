@@ -1286,7 +1286,8 @@ class TestContinueAsNew:
             workflow_cls,
             [
                 {"event_type": "SearchAttributesUpserted",
-                 "payload": {"sequence": 1, "attributes": {"stage": "continued"}}},
+                 "payload": {"sequence": 1, "attributes": {"stage": "continued"},
+                             "attribute_types": {"stage": "keyword"}}},
                 {
                     "event_type": "MemoUpserted",
                     "payload": {"sequence": 2, "entries": entries, "merged": merged},
@@ -2139,7 +2140,8 @@ class TestSearchAttributeUpsert:
     def test_with_upsert_in_history(self) -> None:
         history = [
             {"event_type": "SearchAttributesUpserted",
-             "payload": {"sequence": 1, "attributes": {"status": "processing"}}},
+             "payload": {"sequence": 1, "attributes": {"status": "processing"},
+                         "attribute_types": {"status": "keyword"}}},
             {"event_type": "ActivityCompleted", "payload": {"result": _avro("result")}},
         ]
         outcome = replay(SearchAttrWorkflow, history, [])

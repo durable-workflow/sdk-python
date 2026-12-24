@@ -44,7 +44,6 @@ from . import (
     _argument_comparison,
     _behavior_flags,
     _decided_selection,
-    _earlier_histories,
     _search_attributes,
     _timeout_cleanup,
     _unyielded,
@@ -116,6 +115,7 @@ from .errors import (
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
+    RunOfAnEarlierRelease,
     SagaCompensationFailed,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -2011,8 +2011,6 @@ def _memo_replay_identity(value: Mapping[str, Any]) -> str:
 # SearchAttributesUpserted. Replay compares the canonical forms exactly and
 # refuses anything outside this portable value domain.
 _SEARCH_ATTRIBUTE_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-_SEARCH_ATTRIBUTE_MAX_STRING_LENGTH = 2048
-_SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH = 255
 _SEARCH_ATTRIBUTE_TYPES = frozenset({"string", "keyword", "keyword_list", "int", "float", "bool", "datetime"})
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 
@@ -2036,8 +2034,8 @@ def _json_type_name(value: Any) -> str:
     return "unsupported value"
 
 
-def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> dict[str, tuple[str, Any]]:
-    """Return the type-tagged canonical form of a search-attribute update.
+def _tagged_search_attributes(attributes: Any, *, authored: bool = False) -> dict[str, tuple[str, Any]]:
+    """Return a search-attribute update with the type of each value.
 
     Raises ValueError for any value Core's UpsertSearchAttributesCall rejects.
     The type tag keeps distinct values distinct (1, 1.0, True and "1"). An
@@ -2045,7 +2043,7 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
     """
     if not isinstance(attributes, Mapping) or not attributes:
         raise ValueError("search attributes must be a non-empty object")
-    canonical: dict[str, tuple[str, Any]] = {}
+    tagged: dict[str, tuple[str, Any]] = {}
     for key, value in attributes.items():
         if not isinstance(key, str) or _SEARCH_ATTRIBUTE_KEY_PATTERN.fullmatch(key) is None:
             # Name only the type: an invalid key may carry arbitrary data.
@@ -2053,38 +2051,26 @@ def _canonical_search_attributes(attributes: Any, *, authored: bool = False) -> 
         if authored and type(value) is tuple:
             value = list(value)
         if value is None:
-            canonical[key] = ("null", None)
+            tagged[key] = ("null", None)
         elif isinstance(value, bool):
-            canonical[key] = ("bool", value)
+            tagged[key] = ("bool", value)
         elif isinstance(value, int):
             if not _INT64_MIN <= value <= _INT64_MAX:
                 raise ValueError(f"search attribute [{key}] integer is outside the 64-bit range")
-            canonical[key] = ("int", value)
+            tagged[key] = ("int", value)
         elif isinstance(value, float):
             if not math.isfinite(value):
                 raise ValueError(f"search attribute [{key}] must be a finite number")
-            canonical[key] = ("float", value)
+            tagged[key] = ("float", value)
         elif isinstance(value, str):
-            trimmed = value.strip(_search_attributes.TRIMMED)
-            if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_STRING_LENGTH:
-                raise ValueError(f"search attribute [{key}] exceeds {_SEARCH_ATTRIBUTE_MAX_STRING_LENGTH} characters")
-            canonical[key] = ("string", trimmed) if trimmed else ("null", None)
-        elif type(value) is list or isinstance(value, Mapping) and not value:
-            # PHP decodes an empty JSON object as an empty list.
-            items: list[str] = []
-            for item in value:
-                if not isinstance(item, str):
-                    raise ValueError(f"search attribute [{key}] list values must contain only strings")
-                trimmed = item.strip(_search_attributes.TRIMMED)
-                if len(trimmed) > _SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH:
-                    raise ValueError(
-                        f"search attribute [{key}] list values exceed {_SEARCH_ATTRIBUTE_MAX_KEYWORD_LENGTH} characters"
-                    )
-                items.append(trimmed)
-            canonical[key] = ("list", tuple(items))
+            tagged[key] = ("string", value)
+        elif type(value) is list:
+            if not all(isinstance(item, str) for item in value):
+                raise ValueError(f"search attribute [{key}] list values must contain only strings")
+            tagged[key] = ("list", tuple(value))
         else:
             raise ValueError(f"search attribute [{key}] must be a string, number, boolean, string list or null")
-    return canonical
+    return tagged
 
 
 def _search_attribute_type_choices(value: Any) -> frozenset[str]:
@@ -2111,21 +2097,12 @@ def _search_attribute_type_choices(value: Any) -> frozenset[str]:
     return frozenset({"keyword_list"})
 
 
-def _search_attribute_types_mismatch(
-    recorded: Any, values: Mapping[str, Any], authored: Mapping[str, Any],
-) -> str | None:
-    """``recorded`` are the types and ``values`` the values in the event, which equal the authored ones."""
-    if isinstance(recorded, list) and not recorded:
-        recorded = {}  # PHP serializes an empty map as a JSON list.
+def _search_attribute_types_mismatch(recorded: Any, authored: Mapping[str, Any]) -> str | None:
     if not isinstance(recorded, Mapping):
         return "recorded attribute_types is not an object"
-    # A null value has no type. A Server before 3.77 recorded a blank text as
-    # null, with a type or without one.
+    # A null value has no type.
     typed = {key for key, value in authored.items() if value is not None}
-    untyped = typed - set(recorded)
-    if not all(isinstance(key, str) for key in recorded) or not set(recorded) <= typed or any(
-        values[key] is not None for key in untyped
-    ):
+    if not all(isinstance(key, str) for key in recorded) or set(recorded) != typed:
         return "recorded attribute_types names different keys from the current update"
     for key in sorted(recorded):
         kind = recorded[key]
@@ -2213,7 +2190,7 @@ class WaitCondition:
     condition_key: str | None = None
     condition_definition_fingerprint: str | None = None
     timeout_seconds: int | None = None
-    #: Which of the workflow's conditions this is. Only histories from before Server 3.77.0 record it.
+    #: Which of the workflow's conditions this is, as its identity in a race that never opened it.
     condition_wait_occurrence_id: str | None = None
     _cancellation_scope_id: str = field(
         default_factory=_authored_shieldable_scope, init=False, repr=False, compare=False,
@@ -4903,8 +4880,7 @@ def _is_the_end_of_the_run(
         if event_type == "WorkflowTimedOut":
             return failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
-            recorded = payload.get("message")
-            return recorded == failure.message or _earlier_histories.names_this_saga(recorded, failure.exception)
+            return payload.get("message") == failure.message
     return not steps_left
 
 
@@ -5384,6 +5360,27 @@ PARALLEL_FAILURE_DECISION = "durable_workflow.parallel_failure_decision"
 # without it keeps the failure selection of the workers that ran it before, for
 # its whole life. Every worker reads it; writing it is opt-in in this release.
 PARALLEL_FAILURE_ORDER_MARKER = "durable_workflow.parallel_failure_order"
+
+
+#: Fields that Server 3.76 wrote into these events, and that later ones don't have.
+_ONLY_BEFORE_3_77 = {
+    "ConditionWaitOpened": "condition_wait_occurrence_id", "SignalApplied": "value", "UpdateAccepted": "ordering_state",
+}
+
+
+def _began_before_3_77(events: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether an earlier Server recorded a wait or a message of this run. Other steps look the same."""
+    applied = False
+    for event in events:
+        kind, payload = _history_event_type(event), event.get("payload") or {}
+        applied = applied or kind == "SignalApplied"
+        if payload.get(_ONLY_BEFORE_3_77.get(kind or "")) is not None or (
+            # A stream's message was read before the Server recorded it as applied.
+            kind == "MessageCursorAdvanced" and not applied
+            and isinstance(stream := payload.get("stream_key"), str) and not stream.startswith("instance:")
+        ):
+            return True
+    return False
 
 
 def _settled_at_close(event: Any, closed_at: datetime | None) -> bool:
@@ -6099,11 +6096,11 @@ def _recorded_detail_mismatch(
         if "search_attributes" not in step.details:
             return "search_attribute_update_missing: SearchAttributesUpserted history is missing its attributes."
         try:
-            authored_attributes = _canonical_search_attributes(command.attributes, authored=True)
+            authored_attributes = _tagged_search_attributes(command.attributes, authored=True)
         except ValueError as exc:
             return f"search_attribute_value_mismatch: the current search attribute update is invalid: {exc}"
         try:
-            recorded_attributes = _canonical_search_attributes(step.details["search_attributes"])
+            recorded_attributes = _tagged_search_attributes(step.details["search_attributes"])
         except ValueError as exc:
             return f"search_attribute_value_mismatch: SearchAttributesUpserted history has invalid attributes: {exc}"
         if recorded_attributes != authored_attributes:
@@ -6111,14 +6108,9 @@ def _recorded_detail_mismatch(
                 "search_attribute_value_mismatch: Recorded search attributes differ from the current "
                 "workflow search attribute update."
             )
-        # Events recorded before attribute_types existed keep value-only
-        # compatibility, as in Core's SearchAttributeReplayIdentity.
-        if "search_attribute_types" in step.details:
-            problem = _search_attribute_types_mismatch(
-                step.details["search_attribute_types"], step.details["search_attributes"], command.attributes,
-            )
-            if problem is not None:
-                return f"search_attribute_type_mismatch: {problem}."
+        problem = _search_attribute_types_mismatch(step.details.get("search_attribute_types"), command.attributes)
+        if problem is not None:
+            return f"search_attribute_type_mismatch: {problem}."
     return None
 
 
@@ -6215,7 +6207,6 @@ def _activity_failed_from_payload(payload: Mapping[str, Any], *, event_type: str
         failure_reason=_optional_str(payload.get("failure_reason")),
         causes=_activity_failure_causes(exception_payload) if event_type == "ActivityFailed" else (),
     )
-    failed._event_exception_class = _optional_str(payload.get("exception_class"))
     failed._from_failed_event = event_type == "ActivityFailed"
     return failed
 
@@ -6357,11 +6348,8 @@ def _replay_state(
     # past it. Every history reader below sees the activity as still open.
     closed_at = _closed_by_the_server_at(retained_events)
     events = [event for event in retained_events if not _settled_at_close(event, closed_at)]
-    # A scope's cancellation lists the sequences of waits as the Server knows
-    # them, so its records are read from the rows as they are.
-    physical_events = events
-    earlier = _earlier_histories.EarlierHistory(events, _recorded_time)
-    events = earlier.events
+    if _began_before_3_77(events):
+        raise RunOfAnEarlierRelease
     # Scope requests an update handler made are not workflow code's steps,
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)
@@ -6371,7 +6359,7 @@ def _replay_state(
     # read it more permissively.
     _assert_delivery_spans(events)
     try:
-        scope_history = CancellationScopeHistory.read(physical_events, run_id)
+        scope_history = CancellationScopeHistory.read(events, run_id)
     except ValueError as error:
         raise LocalActivityExecutionAborted(str(error)) from error
     cancellation = read_cancellation_history(
@@ -6386,7 +6374,7 @@ def _replay_state(
     workflow_id = workflow_id or _workflow_id_from_history(events)
     try:
         committed_scopes = CommittedCancellationScopeHistory.read(
-            physical_events, run_id, workflow_id or "", scope_history,
+            events, run_id, workflow_id or "", scope_history,
         )
     except (ValueError, TypeError, KeyError) as error:
         raise LocalActivityExecutionAborted(str(error)) from error
@@ -6993,12 +6981,6 @@ def _replay_state(
             if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
                 yield sequence, activity["arguments"]
 
-    def _unrecorded_member(group: SelectGroup) -> int | None:
-        """The member with which this selection ended at once, if history goes on behind it without recording it."""
-        return earlier.decided_member(
-            [operation for _, operation in group.operations], _next_index(), closed=has_terminal_history,
-        )
-
     def _decided_member(group: SelectGroup) -> int | None:
         """The first member that is decided when this selection begins, or None if its members were or will be opened.
 
@@ -7006,17 +6988,8 @@ def _replay_state(
         them. The workflow awaits it alone, and no other member starts.
         """
         members = [operation for _, operation in group.operations]
-        next_sequence = _next_sequence()
-        if next_sequence in selection_opening_payloads:
-            leaves = [leaf for member in members
-                      for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
-            if all(not isinstance(leaf, WaitCondition)
-                   or earlier.records(selection_opening_payloads.get(sequence, {}), leaf)
-                   for sequence, leaf in enumerate(leaves, start=next_sequence)):
-                return None
-        unrecorded = _unrecorded_member(group)
-        if unrecorded is not None:
-            return unrecorded
+        if _next_sequence() in selection_opening_payloads:
+            return None
 
         def decided(condition: Any) -> bool:
             if not isinstance(condition, WaitCondition):
@@ -7032,15 +7005,12 @@ def _replay_state(
         )), None)
 
     def _left_nothing(command: Any) -> bool:
-        """Whether this condition is already true and has no place in history.
+        """Whether this condition is already true in a scope whose cancellation the workflow received.
 
-        That is so in a scope whose cancellation the workflow already received:
-        the Server admits no step there, and the workflow goes on.
+        The Server admits no step there, so nothing is recorded, and the workflow goes on.
         """
-        if not isinstance(command, WaitCondition):
+        if not isinstance(command, WaitCondition) or _cancelled_scope(command) is None:
             return False
-        if _cancelled_scope(command) is None:
-            return earlier.left_nothing(command, _next_index(), closed=has_terminal_history)
         try:
             return bool(command.predicate())
         except Exception:
@@ -7072,7 +7042,6 @@ def _replay_state(
             return _same_call(cancellation.delivery, boundary)
         return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
                 and cancellation.eligible(boundary.sequence, boundary.sequence_span)
-                and _unrecorded_member(cmd) is None
                 # A race that a condition won at once: history holds that condition alone.
                 and (boundary.sequence in selection_opening_payloads or boundary.sequence
                      not in cancellation.resolved_before_request | cancellation.passed.sequences))
@@ -7419,7 +7388,7 @@ def _replay_state(
                     "attributes.",
                 )
             try:
-                _canonical_search_attributes(payload["attributes"])
+                _tagged_search_attributes(payload["attributes"])
             except ValueError as exc:
                 raise NonDeterministicReplayError(
                     upsert_sequence,
@@ -7450,17 +7419,11 @@ def _replay_state(
     ), [])
     update_registry: dict[str, str] = getattr(workflow_cls, "__workflow_updates__", {}) or {}
 
-    def _in_stream(received: Mapping[str, Any]) -> tuple[str, int]:
-        """The stream of a received message, and its position there."""
-        arguments = _decode_received_signal_args(received, MESSAGE_STREAM_SIGNAL)
-        envelope = arguments[0] if arguments and isinstance(arguments[0], Mapping) else {}
-        return envelope.get("stream_name", ""), envelope.get("position") or 0
-
     # Where each step of the workflow begins in history, by its sequence. The
     # second list has the first index of all steps from there on.
     steps_begin = {
         sequence: index for sequence, index in first_command_index_by_sequence.items()
-        if sequence not in update_requests and sequence not in earlier.skipped
+        if sequence not in update_requests
     }
     for recorded in [*recorded_steps, *recorded_wait_steps, *recorded_pending_steps]:
         if recorded.history_index is not None:
@@ -7477,7 +7440,7 @@ def _replay_state(
     # The last sequence that the workflow has passed.
     passed_sequence = 0
     passed_results = passed_waits = 0
-    messages = _applied_messages.AppliedMessages(earlier.place(_applied_messages.read(events), _in_stream), earlier)
+    messages = _applied_messages.AppliedMessages(_applied_messages.read(events))
     # The recorded event with which the workflow goes on.
     resumed_by: int | None = None
     update_answers: list[Command] = []
@@ -7522,9 +7485,9 @@ def _replay_state(
             outcome, resumed_by = resumed_by, None
             if tracked_turns is not None:
                 # Without an outcome, a step ended with nothing recorded, in the turn that recorded the next one.
-                enters = end if outcome is None or earlier.went_on_later(outcome) else outcome
+                enters = end if outcome is None else outcome
                 tracked_turns.enter(None if enters is None else events[enters], recorded_by_turn=enters != outcome)
-        for message in messages.before(end, outcome):
+        for message in messages.before(end):
             if message.kind == "update":
                 _run_update(message)
             elif message.name == MESSAGE_STREAM_SIGNAL:
@@ -8513,9 +8476,9 @@ def _replay_state(
         raise RuntimeError("parallel result shape did not consume every durable result")
 
     def _skip_update_requests() -> None:
-        """Step past sequences that are no step of the workflow, such as an update handler's scope requests."""
+        """Step past the scope requests of update handlers. They are no steps of the workflow."""
         nonlocal authored_sequence
-        while authored_sequence in update_requests or authored_sequence in earlier.skipped:
+        while authored_sequence in update_requests:
             authored_sequence += 1
 
     def _cancellation_boundary(command: Any) -> CancellationDelivery | None:
@@ -8947,7 +8910,7 @@ def _replay_state(
         nonlocal resumed_by
         resumed_by = satisfied_index
         payload = events[satisfied_index].get("payload") or {}
-        ctx._clock.advance(_recorded_time(payload.get("resolved_at") or earlier.became_true_at(payload)))
+        ctx._clock.advance(_recorded_time(payload.get("resolved_at")))
 
     def _assert_scope_delivery_matches(boundary: CancellationDelivery | None, delivery: ScopeBoundary) -> None:
         recorded = delivery.boundary
@@ -9246,8 +9209,7 @@ def _replay_state(
         That ended their waits. If the workflow awaits the member, it waits for them again.
         """
         if (authored_selection_handles.get(id(handle)) is not handle
-                or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members
-                or earlier.cancelled_at_member(handle.base_sequence)):
+                or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members):
             return None
         shape = None
         leaves = [handle.operation]
@@ -9383,8 +9345,7 @@ def _replay_state(
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
-                if (boundary is not None and _unrecorded_member(cmd) is None
-                        and _pending_scope_delivery(cmd, boundary)):
+                if boundary is not None and _pending_scope_delivery(cmd, boundary):
                     return _state(pending)
                 decided = _decided_member(cmd)
                 if decided is not None:
@@ -9525,9 +9486,7 @@ def _replay_state(
                             ):
                                 if (isinstance(leaf, WaitCondition) and sequence not in selection_resolutions
                                         and not reconstruction_only and _holds(leaf)):
-                                    pending.append(_ResolveConditionWait(earlier.open_sequence(
-                                        _selection_leaf_identity("condition", sequence), sequence,
-                                    )))
+                                    pending.append(_ResolveConditionWait(sequence))
                                     selection_resolutions[sequence] = True
                             if len(pending) == before:
                                 continue
@@ -10016,9 +9975,7 @@ def _replay_state(
                         if reconstruction_only or not _holds(cmd):
                             _set_replaying(False)
                             return _state(pending)
-                        pending.append(_ResolveConditionWait(
-                            earlier.open_sequence(wait_id, wait_step.workflow_sequence),
-                        ))
+                        pending.append(_ResolveConditionWait(wait_step.workflow_sequence))
                         ctx._clock.advance(task_time)
                     elif resolution == "satisfied":
                         _observe_condition(condition_wait_terminal_indexes[wait_id])

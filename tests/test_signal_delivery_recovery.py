@@ -104,7 +104,7 @@ def history(*, applied: bool = True, fired: bool = True, protected: bool = False
                             "workflow_run_id": "signal-run", "arguments": envelope}),
     ]
     if applied:
-        rows += [("MessageCursorAdvanced", {}), ("SignalApplied", {**identity, "value": envelope})]
+        rows += [("MessageCursorAdvanced", {}), ("SignalApplied", identity)]
     if fired:
         rows.append(("TimerFired", timer))
     events = [{"sequence": index, "event_type": event_type, "payload": payload}

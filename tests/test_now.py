@@ -25,9 +25,9 @@ def test_the_test_environment_moves_on_with_its_timers() -> None:
 
 
 def test_every_step_of_a_live_history_keeps_its_time() -> None:
-    history, result = recorded("now-after-each-step")
+    history, result = recorded("now-after-each-step-3-77")
     assert list(result.values()) == sorted(result.values())
     assert result["side effect"] == result["activity"]
     satisfied = next(e for e in history if e["event_type"] == "ConditionWaitSatisfied")["payload"]
-    assert result["condition"] == satisfied["condition_wait_resolution_clock"]["resolved_at"].replace("Z", "+00:00")
+    assert result["condition"] == satisfied["resolved_at"].replace("Z", "+00:00")
     assert replay(StepsWorkflow, history, []).commands == [CompleteWorkflow(result)]

@@ -1,6 +1,6 @@
 """Update handlers that cancel a cancellation scope (sdk-python#548).
 
-The histories are the live Native 3.65.0 exports in the replay corpus.
+The histories are live exports of Server 3.77.1 in the replay corpus.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
 
 
 def fixture(name: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / f"cancellation-scope-update-native-{name}.json").read_text(encoding="utf-8"))
+    return json.loads((FIXTURES / f"cancellation-scope-update-{name}-3-77.json").read_text(encoding="utf-8"))
 
 
 CANCEL = fixture("cancel")

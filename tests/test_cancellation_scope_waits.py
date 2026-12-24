@@ -22,6 +22,7 @@ from durable_workflow._cooperative_cancellation import CancellationDelivery
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import LocalActivityExecutionAborted
+from tests.integration.test_cancellation_scope_abandon import ABANDON, ScopeAbandonWorkflow
 from tests.integration.test_cancellation_scope_waits import WAITS, ScopeWaitsWorkflow
 from tests.test_cancellation_scope_native import opening, started
 
@@ -30,7 +31,7 @@ CASES = ("direct", "handle", "timer", "resolved", "kept", "nested", "run")
 
 
 def export(case: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / f"cancellation-scope-wait-native-{case}.json").read_text())  # type: ignore[no-any-return]
+    return json.loads((FIXTURES / f"cancellation-scope-wait-{case}-3-77.json").read_text())  # type: ignore[no-any-return]
 
 
 def replay(value: dict[str, Any], cls: type = ScopeWaitsWorkflow) -> workflow.ReplayOutcome:
@@ -81,7 +82,7 @@ def test_a_scoped_condition_wait_joins_its_scope() -> None:
     assert "resolution_clock_policy" not in wire[0]
 
 
-# Native 3.63.2 exports
+# Exports of Server 3.77.1
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -89,7 +90,8 @@ def test_native_exports_replay_to_their_recorded_decision(case: str) -> None:
     value = export(case)
     outcome = replay(value)
     expected = value["expected"]["command_sequence"]
-    assert [type(command).__name__ for command in outcome.commands] == [doc["command_type"] for doc in expected]
+    kinds = {"complete_workflow": workflow.CompleteWorkflow, "fail_workflow": workflow.FailWorkflow}
+    assert [type(command) for command in outcome.commands] == [kinds[doc["type"]] for doc in expected]
     if expected[0]["type"] == "complete_workflow":
         assert outcome.commands[0].result == expected[0]["result"]
 
@@ -99,8 +101,9 @@ def test_wait_members_are_recomputed_from_history_with_their_descriptor_hash(cas
     value = export(case)
     preparation = events(value, "CancellationScopeDeliveryPrepared")[0]
     frozen = frozen_wait_members(preparation["payload"])
-    assert [member["kind"] for _, member in frozen] == ["condition"]
-    (scope_id, member), = frozen
+    # A condition that lost its race stays open, and awaiting it opens another wait.
+    assert [member["kind"] for _, member in frozen] == ["condition"] * (2 if case in ("handle", "kept") else 1)
+    scope_id, member = frozen[0]
     members = [member]
     # The nested case freezes the wait as its inner scope's member.
     assert (scope_id == preparation["payload"]["scope_id"]) is (case != "nested")
@@ -113,7 +116,7 @@ def test_wait_members_are_recomputed_from_history_with_their_descriptor_hash(cas
     facts = [
         scope_id, opened["id"], "condition", payload["sequence"],
         payload["condition_wait_id"], timer["id"], timer["payload"]["timer_id"], payload["timeout_seconds"], None,
-        payload["condition_wait_occurrence_id"], payload["condition_key"],
+        None, payload["condition_key"],
         payload["condition_definition_fingerprint"], _group_path(payload),
     ]
     assert members[0]["descriptor_hash"] == _hash(facts)
@@ -189,16 +192,14 @@ def test_a_cancelled_wait_with_another_outcome_is_refused() -> None:
         committed(value)
 
 
-def test_a_signal_received_before_the_fence_is_applied_by_a_later_task() -> None:
+def test_a_signal_received_before_the_fence_is_seen_after_the_scope() -> None:
     value = export("kept")
     kinds = [event["event_type"] for event in value["history"]]
+    # The signal makes the scoped condition true, but the scope is already being cancelled.
     assert (kinds.index("SignalReceived") < kinds.index("ScopeCancellationRequested")
-            < kinds.index("ConditionWaitCancelled") < kinds.index("CancellationScopeDelivered")
-            < kinds.index("SignalApplied") < kinds.index("WorkflowCompleted"))
-    delivered = events(value, "CancellationScopeDelivered")[0]
-    applied = events(value, "SignalApplied")[0]
-    assert applied["workflow_task_id"] != delivered["workflow_task_id"]
-    assert "ConditionWaitSatisfied" not in kinds
+            < kinds.index("SignalApplied") < kinds.index("CancellationScopeDeliveryPrepared")
+            < kinds.index("ConditionWaitCancelled") < kinds.index("ConditionWaitSatisfied"))
+    assert events(value, "ConditionWaitSatisfied")[0]["payload"]["condition_key"] == "after"
     result = replay(value).commands[0].result
     assert (result["scope"], result["after"]) == ("cancelled at handle", True)
 
@@ -255,8 +256,14 @@ def test_no_wait_receipts_are_needed_without_frozen_waits() -> None:
 # Selection handles
 
 
+def handle() -> dict[str, Any]:
+    """A timer won a race against a scoped activity, whose handle the workflow then awaits."""
+    folder = Path(__file__).parent / "fixtures" / "scope_abandon"
+    return json.loads((folder / "handle-3-77.json").read_text())  # type: ignore[no-any-return]
+
+
 def test_a_selection_handle_delivery_names_its_members_range() -> None:
-    value = export("handle")
+    value = handle()
     delivery = committed(value).deliveries
     (boundary,) = [item.boundary for item in delivery.values()]
     assert (boundary.call_kind, boundary.operation_sequence, boundary.operation_sequence_span) == (
@@ -267,7 +274,7 @@ def test_a_selection_handle_delivery_names_its_members_range() -> None:
 
 @pytest.mark.parametrize("operation,span", [(1, 1), (3, 2), (2, 2)])
 def test_a_selection_handle_over_no_selection_member_is_refused(operation: int, span: int) -> None:
-    value = export("handle")
+    value = handle()
     for event in events(value, "CancellationScopeDeliveryPrepared") + events(value, "CancellationScopeDelivered"):
         event["payload"].update(operation_sequence=operation, operation_sequence_span=span)
     with pytest.raises(ValueError, match="selection handle|invalid_cancellation_scope_history"):
@@ -275,12 +282,15 @@ def test_a_selection_handle_over_no_selection_member_is_refused(operation: int, 
 
 
 def test_a_selection_handle_over_another_member_is_nondeterministic() -> None:
-    value = export("handle")
+    value = handle()
     for event in events(value, "CancellationScopeDeliveryPrepared") + events(value, "CancellationScopeDelivered"):
         event["payload"]["operation_sequence"] = 2
-    committed(value)  # the child is a member of the same selection
+    committed(value)  # the timer is a member of the same selection
     with pytest.raises(NonDeterministicReplayError):
-        replay(value)
+        Replayer(workflows=[ScopeAbandonWorkflow]).replay(
+            deepcopy(value["history"]), value["workflow"]["input"], workflow_type=ABANDON,
+            workflow_id=value["workflow"]["workflow_id"], run_id=value["workflow"]["run_id"], payload_codec="avro",
+        )
 
 
 def boundary_arguments(boundary: CancellationDelivery) -> dict[str, Any]:

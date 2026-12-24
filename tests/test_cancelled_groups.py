@@ -1,8 +1,7 @@
 """A scope cancelled around a group or a race, and the steps after it (sdk-python#633, #639).
 
 The histories were recorded live, and each replays to its end. The other
-cancelled-group-*.json are in the replay corpus. These four replay to the end on
-2.56.3 too: its faults show at the task that takes the next step.
+cancelled-group-*.json are in the replay corpus.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ AFTER_AN_UPDATE = ("update", "patched")
 
 def recorded(shape: str) -> dict[str, Any]:
     folder = "replay_regressions" if shape in CORPUS else "cancelled_groups"
-    return json.loads((FIXTURES / folder / f"cancelled-group-{shape}.json").read_text())  # type: ignore[no-any-return]
+    return json.loads((FIXTURES / folder / f"cancelled-group-{shape}-3-77.json").read_text())  # type: ignore[no-any-return]
 
 
 def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.ReplayOutcome:

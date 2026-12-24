@@ -1,10 +1,11 @@
-"""Unmodified published exports and negative controls for schema-2 integrity."""
+"""Exports of a Server as they are, and changed copies that must not pass."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +16,14 @@ from durable_workflow.history_bundle_verify import _canonicalize, main, verify_b
 from durable_workflow.replay_verify import main as replay_main
 from durable_workflow.replay_verify import simulate_bundles
 
-FIXTURES = Path(__file__).parent / "fixtures" / "history_bundles" / "schema2_published"
+BUNDLES = Path(__file__).parent / "fixtures" / "history_bundles"
+FIXTURES = BUNDLES / "schema2_published"
+EXPORTS = BUNDLES / "server_exports" / "3.77.1"
+NAMES = ["waiting", "completed", "unicode_waiting", "unicode_completed"]
 
 
 def _bundle(name: str = "completed") -> dict[str, Any]:
-    return json.loads((FIXTURES / "bundles" / f"{name}.json").read_text())
+    return json.loads((EXPORTS / f"{name}.json").read_text())
 
 
 def _resign_negative_control(bundle: dict[str, Any], key: str | None = None) -> dict[str, Any]:
@@ -43,10 +47,10 @@ def _rules(report: dict[str, Any]) -> set[str]:
     return {finding["rule"] for finding in report["findings"]}
 
 
-@pytest.mark.parametrize("name", ["waiting", "completed", "unicode_waiting", "unicode_completed"])
-def test_genuine_published_schema2_export_verifies_without_rewriting(name: str) -> None:
-    raw = (FIXTURES / "bundles" / f"{name}.json").read_bytes()
-    provenance = json.loads((FIXTURES / "provenance.json").read_text())["exports"][name]
+@pytest.mark.parametrize("name", NAMES)
+def test_an_export_verifies_as_it_is(name: str) -> None:
+    raw = (EXPORTS / f"{name}.json").read_bytes()
+    provenance = json.loads((EXPORTS / "provenance.json").read_text())["exports"][name]
     assert hashlib.sha256(raw).hexdigest() == provenance["file_sha256"]
     report = verify_bundle_json(raw.decode())
     assert report["status"] == "ok", report["findings"]
@@ -56,20 +60,29 @@ def test_genuine_published_schema2_export_verifies_without_rewriting(name: str) 
     assert report["bundle"]["history_event_count"] == provenance["history_event_count"]
 
 
-def test_genuine_export_directory_is_integrity_only() -> None:
-    report = simulate_bundles(FIXTURES / "bundles").to_dict()
+@pytest.fixture
+def directory(tmp_path: Path) -> Path:
+    folder = tmp_path / "bundles"
+    folder.mkdir()
+    for name in NAMES:
+        shutil.copyfile(EXPORTS / f"{name}.json", folder / f"{name}.json")
+    return folder
+
+
+def test_a_directory_of_exports_is_checked_for_integrity_only(directory: Path) -> None:
+    report = simulate_bundles(directory).to_dict()
     assert report["verdict"] == "ok"
     assert report["promotion_decision"] == "review_before_promote"
     assert report["evidence"]["replay_checked_count"] == 0
     assert report["evidence"]["replay_skipped"] is True
 
 
-def test_both_actual_cli_entry_points_accept_unmodified_exports(tmp_path: Path) -> None:
+def test_both_commands_accept_exports_as_they_are(directory: Path, tmp_path: Path) -> None:
     single = tmp_path / "single.json"
     simulation = tmp_path / "simulation.json"
-    assert main([str(FIXTURES / "bundles" / "completed.json"), "--output", str(single)]) == 0
+    assert main([str(EXPORTS / "completed.json"), "--output", str(single)]) == 0
     assert replay_main([
-        str(FIXTURES / "bundles"), "--simulate-bundles", "--output", str(simulation),
+        str(directory), "--simulate-bundles", "--output", str(simulation),
     ]) == 0
     assert json.loads(single.read_text())["integrity"]["checksum_matches"] is True
     assert json.loads(simulation.read_text())["promotion_decision"] == "review_before_promote"

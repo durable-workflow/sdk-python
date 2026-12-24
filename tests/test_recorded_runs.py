@@ -1,9 +1,4 @@
-"""Runs that a Server recorded, replayed cold: complete, and at each workflow task.
-
-``from_3_76_0`` holds runs that sdk-python 2.63.1 began on Server 3.76.0 and
-this SDK finished on 3.77.0. Delete them together with
-``durable_workflow._earlier_histories``.
-"""
+"""Runs that a Server recorded, replayed cold: complete, and at each workflow task."""
 
 from __future__ import annotations
 
@@ -24,12 +19,7 @@ from durable_workflow.workflow import (
 from tests.recorded_workflows import WORKFLOWS
 
 FOLDER = Path(__file__).parent / "fixtures" / "recorded_runs"
-RUNS = sorted(path.relative_to(FOLDER).with_suffix("").as_posix() for path in FOLDER.rglob("*.json"))
-#: 2.63.1 delivered the run's cancellation of a scope to a shield in it.
-INTERRUPTED_IN_A_SHIELD = {
-    f"from_3_76_0/{form}-{end}" for form in ("shield", "saga")
-    for end in ("interrupted", "interrupted-cleaned-later", "prepared")
-}
+RUNS = sorted(path.relative_to(FOLDER).with_suffix("").as_posix() for path in FOLDER.glob("*.json"))
 CLASSES = {cls.__workflow_name__: cls for cls in WORKFLOWS}  # type: ignore[attr-defined]
 
 
@@ -70,9 +60,6 @@ def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
     for task in run["tasks"]:
         expected = [{key: value for key, value in command.items() if key != "queue"} for command in task["commands"]]
         answer = sent(cold(run, task["events"], task["started_at"]))
-        if run["recorded_by"]["sdk"] == "2.63.1":
-            for command in answer:  # it didn't say yet that a run ends because of the cancellation
-                command.pop("failure", None)
         assert answer == expected, task["events"]
 
 
@@ -85,10 +72,6 @@ def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did()
             if event["event_type"] != "CancellationScopeDelivered":
                 continue
             before = index - kinds[index::-1].index("CancellationScopeDeliveryPrepared")
-            if name in INTERRUPTED_IN_A_SHIELD:
-                # Before the interruption was recorded, this SDK lets the shield end.
-                assert cold(run, before).cancellation_scope_delivery is None, name
-                before += 1
             delivery = cold(run, before).cancellation_scope_delivery
             assert delivery is not None, (name, index)
             assert delivery.boundary.sequence == event["payload"]["sequence"], (name, index)

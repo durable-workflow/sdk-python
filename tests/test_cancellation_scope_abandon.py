@@ -20,7 +20,7 @@ CASES = ("handle", "direct", "finished")
 
 
 def export(case: str) -> dict[str, Any]:
-    value: dict[str, Any] = json.loads((FIXTURES / f"{case}.json").read_text())
+    value: dict[str, Any] = json.loads((FIXTURES / f"{case}-3-77.json").read_text())
     # The runs ended in the task that applied their last signal.
     return {**value, "history": applied(value["history"])}
 
@@ -81,7 +81,7 @@ def test_a_scoped_abandon_activity_needs_a_finite_schedule_to_close_timeout() ->
     )]
 
 
-# Native 3.67.0 exports
+# Exports of Server 3.77.1
 
 
 def test_delivery_leaves_the_abandoned_activity_running_and_fences_nothing() -> None:
@@ -102,7 +102,7 @@ def test_delivery_leaves_the_abandoned_activity_running_and_fences_nothing() -> 
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_native_3_67_abandon_exports_replay_to_their_recorded_result(case: str) -> None:
+def test_abandon_exports_replay_to_their_recorded_result(case: str) -> None:
     value = export(case)
     expected = value["expected"]["command_sequence"][-1]["result"]
     assert replay(value).commands[-1] == workflow.CompleteWorkflow(result=expected)

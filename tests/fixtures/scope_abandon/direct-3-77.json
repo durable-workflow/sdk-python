@@ -1,0 +1,1122 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "cancellation-scope-abandon-direct-3-77",
+  "protocol_version": "1.20",
+  "fixture_revision": 2,
+  "bindings": [
+    "python"
+  ],
+  "supersedes": [
+    "cancellation-scope-abandon-native-direct"
+  ],
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. An update handler cancels a scope while the run waits on its abandon activity, which goes on.",
+  "workflow": {
+    "type": "tests.python-scope-abandon",
+    "input": [
+      "direct",
+      "py-scope-abandon-direct-b682b164"
+    ],
+    "payload_codec": "avro",
+    "workflow_id": "py-scope-abandon-direct-b682b164",
+    "run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8"
+  },
+  "history": [
+    {
+      "id": "01MAMXKWTJA4S32TD3BG5F16H0",
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+      "recorded_at": "2026-12-24T20:59:22.834000Z",
+      "payload": {
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "workflow_type": "tests.python-scope-abandon",
+        "workflow_class": "tests.python-scope-abandon",
+        "workflow_command_id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgxkaXJlY3QKQHB5LXNjb3BlLWFiYW5kb24tZGlyZWN0LWI2ODJiMTY0AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:b3c89e74a44e4680f0e5e6713044c2123515ee27199b9360c94b847e92f2e5eb",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T20:59:22.833000Z",
+          "applied_at": "2026-12-24T20:59:22.833000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKWTJA4S32TD3BG5F16H1",
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+      "recorded_at": "2026-12-24T20:59:22.834000Z",
+      "payload": {
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "workflow_type": "tests.python-scope-abandon",
+        "workflow_class": "tests.python-scope-abandon",
+        "workflow_command_id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+        "workflow_definition_fingerprint": "sha256:b497271289c6cbfb79da4738d983a787f00f58bc7a52482ee98e11ef84d39029",
+        "workflow_definition_fingerprint_source": "worker",
+        "declared_signals": [
+          "done"
+        ],
+        "declared_signal_contracts": [
+          {
+            "name": "done",
+            "parameters": []
+          }
+        ],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [
+          "stop"
+        ],
+        "declared_update_contracts": [
+          {
+            "name": "stop",
+            "parameters": [
+              {
+                "name": "reason",
+                "position": 0,
+                "required": true,
+                "variadic": false,
+                "default_available": false,
+                "default": null,
+                "type": "string",
+                "allows_null": false
+              }
+            ]
+          }
+        ],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:tests.python-scope-abandon",
+        "command": {
+          "id": "01MAMXKWTH69ZB9X1T4AK2VRJ9",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgxkaXJlY3QKQHB5LXNjb3BlLWFiYW5kb24tZGlyZWN0LWI2ODJiMTY0AA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:b3c89e74a44e4680f0e5e6713044c2123515ee27199b9360c94b847e92f2e5eb",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-24T20:59:22.833000Z",
+          "applied_at": "2026-12-24T20:59:22.833000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKWTWDE8KMSEQV2B5HDZ4",
+      "sequence": 3,
+      "event_type": "CancellationScopeOpened",
+      "workflow_task_id": "01MAMXKWTJA4S32TD3BG5F16H2",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:22.844000Z",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "sequence": 1,
+        "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+        "parent_scope_id": "root",
+        "shield_parent": false,
+        "task": {
+          "id": "01MAMXKWTJA4S32TD3BG5F16H2",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:22.834000Z",
+          "leased_at": "2026-12-24T20:59:22.837000Z",
+          "lease_expires_at": "2026-12-24T21:00:22.837000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:22.834000Z",
+          "last_dispatched_at": "2026-12-24T20:59:22.834000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKWV7CW0ANYW3VC0D3CW7",
+      "sequence": 4,
+      "event_type": "ActivityScheduled",
+      "workflow_task_id": "01MAMXKWTJA4S32TD3BG5F16H2",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:22.855000Z",
+      "payload": {
+        "activity_execution_id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+        "activity_type": "tests.python-scope-abandon-work",
+        "activity_class": "tests.python-scope-abandon-work",
+        "sequence": 2,
+        "activity": {
+          "id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "idempotency_key": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "sequence": 2,
+          "type": "tests.python-scope-abandon-work",
+          "class": "tests.python-scope-abandon-work",
+          "local_activity": false,
+          "activity_type": "tests.python-scope-abandon-work",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCkBweS1zY29wZS1hYmFuZG9uLWRpcmVjdC1iNjgyYjE2NAA="
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": 300,
+            "heartbeat_timeout": null
+          },
+          "status": "pending",
+          "attempt_count": 0,
+          "closed_at": null,
+          "attempt_id": null,
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "py-scope-abandon-direct-b682b164",
+          "cancellation_policy": "abandon",
+          "cancellation_scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+          "schedule_to_close_deadline_at": "2026-12-24T21:04:22.855000Z"
+        },
+        "task": {
+          "id": "01MAMXKWTJA4S32TD3BG5F16H2",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:22.834000Z",
+          "leased_at": "2026-12-24T20:59:22.837000Z",
+          "lease_expires_at": "2026-12-24T21:00:22.837000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:22.834000Z",
+          "last_dispatched_at": "2026-12-24T20:59:22.834000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKWVEBM37936H2JGEBA6N",
+      "sequence": 5,
+      "event_type": "ActivityStarted",
+      "workflow_task_id": "01MAMXKWV7CW0ANYW3VC0D3CW8",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:22.862000Z",
+      "payload": {
+        "activity_execution_id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+        "activity_type": "tests.python-scope-abandon-work",
+        "activity_class": "tests.python-scope-abandon-work",
+        "sequence": 2,
+        "activity": {
+          "id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "idempotency_key": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "sequence": 2,
+          "type": "tests.python-scope-abandon-work",
+          "class": "tests.python-scope-abandon-work",
+          "local_activity": false,
+          "activity_type": "tests.python-scope-abandon-work",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCkBweS1zY29wZS1hYmFuZG9uLWRpcmVjdC1iNjgyYjE2NAA="
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": 300,
+            "heartbeat_timeout": null
+          },
+          "status": "running",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01MAMXKWVA0XDPMNVD3ZXN4SF6",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "py-scope-abandon-direct-b682b164",
+          "cancellation_policy": "abandon",
+          "cancellation_scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+          "schedule_to_close_deadline_at": "2026-12-24T21:04:22.855000Z",
+          "started_at": "2026-12-24T20:59:22.862Z"
+        },
+        "activity_attempt_id": "01MAMXKWVA0XDPMNVD3ZXN4SF6",
+        "attempt_number": 1,
+        "task": {
+          "id": "01MAMXKWV7CW0ANYW3VC0D3CW8",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-24T20:59:22.855Z",
+          "leased_at": "2026-12-24T20:59:22.858Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker",
+          "lease_expires_at": "2026-12-24T21:04:22.862Z",
+          "attempt_count": 1,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX2RXQDTPFM2QFCZQ1GT",
+      "sequence": 6,
+      "event_type": "UpdateAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+      "recorded_at": "2026-12-24T20:59:23.096000Z",
+      "payload": {
+        "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+        "update_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV2",
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "update_name": "stop",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCChhzdG9wIHdhaXRpbmcA"
+        },
+        "request_id": "sdk-python-update-e38a7f76fb0840b1b576693d9adc333c",
+        "command": {
+          "id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+          "sequence": 2,
+          "message_sequence": 1,
+          "type": "update",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "target_name": "stop",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCChhzdG9wIHdhaXRpbmcACG5hbWUKCHN0b3AidmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/py-scope-abandon-direct-b682b164/update/stop",
+          "request_fingerprint": "sha256:83161e55492f2ad0f96ba65f285f716fbfa3f80dee2f89a75a2d8151eafc5aa8",
+          "request_id": "update-v1:9dc7875756acfe9b1cab7ec989ace5f8d74900a6e28037e2d39099176ed5876f",
+          "status": "accepted",
+          "accepted_at": "2026-12-24T20:59:23.095000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX2WCBFQPB0HVCK753NC",
+      "sequence": 7,
+      "event_type": "UpdateApplied",
+      "workflow_task_id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+      "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+      "recorded_at": "2026-12-24T20:59:23.099000Z",
+      "payload": {
+        "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+        "update_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV2",
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "update_name": "stop",
+        "sequence": 3,
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCChhzdG9wIHdhaXRpbmcA"
+        },
+        "task": {
+          "id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.096000Z"
+        },
+        "command": {
+          "id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+          "sequence": 2,
+          "message_sequence": 1,
+          "type": "update",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "target_name": "stop",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCChhzdG9wIHdhaXRpbmcACG5hbWUKCHN0b3AidmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/py-scope-abandon-direct-b682b164/update/stop",
+          "request_fingerprint": "sha256:83161e55492f2ad0f96ba65f285f716fbfa3f80dee2f89a75a2d8151eafc5aa8",
+          "request_id": "update-v1:9dc7875756acfe9b1cab7ec989ace5f8d74900a6e28037e2d39099176ed5876f",
+          "status": "accepted",
+          "accepted_at": "2026-12-24T20:59:23.095000Z",
+          "applied_at": "2026-12-24T20:59:23.099000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX2WCBFQPB0HVCK753ND",
+      "sequence": 8,
+      "event_type": "MessageCursorAdvanced",
+      "workflow_task_id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.100000Z",
+      "payload": {
+        "stream_key": "instance:py-scope-abandon-direct-b682b164",
+        "previous_position": 0,
+        "new_position": 1,
+        "task": {
+          "id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.096000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX357QNMDEBPG012XTH8",
+      "sequence": 9,
+      "event_type": "CancellationScopeRequested",
+      "workflow_task_id": null,
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.109000Z",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-request/v1",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+        "parent_scope_id": null,
+        "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_workflow_instance_id": "py-scope-abandon-direct-b682b164",
+            "root_workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+            "parent_request_id": null,
+            "reason": "stop waiting",
+            "requester": {
+              "type": "workflow",
+              "id": "py-scope-abandon-direct-b682b164",
+              "label": "Workflow"
+            },
+            "source": "workflow",
+            "requested_at": "2026-12-24T20:59:23.109000Z",
+            "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z",
+            "lineage": [
+              {
+                "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+                "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+                "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8"
+              }
+            ]
+          },
+          "lineage": [
+            {
+              "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+              "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+              "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+              "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+              "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX357QNMDEBPG012XTH9",
+      "sequence": 10,
+      "event_type": "ScopeCancellationRequested",
+      "workflow_task_id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.109000Z",
+      "payload": {
+        "schema": "durable-workflow.scope-cancellation-request/v1",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "sequence": 3,
+        "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+        "request_outcome": "accepted",
+        "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+        "request_history_event_id": "01MAMXKX357QNMDEBPG012XTH8",
+        "reason": "stop waiting",
+        "cleanup_timeout_seconds": 30,
+        "task": {
+          "id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.096000Z",
+          "leased_at": "2026-12-24T20:59:23.099000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.099000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.096000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX357QNMDEBPG012XTHA",
+      "sequence": 11,
+      "event_type": "UpdateCompleted",
+      "workflow_task_id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+      "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+      "recorded_at": "2026-12-24T20:59:23.109000Z",
+      "payload": {
+        "workflow_command_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+        "update_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV2",
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "update_name": "stop",
+        "sequence": 3,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwo0MDFNQU1YS1dUV0RFOEtNU0VRVjJCNUhEWjM="
+        },
+        "task": {
+          "id": "01MAMXKX2RXQDTPFM2QFCZQ1GV",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.096000Z",
+          "leased_at": "2026-12-24T20:59:23.099000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.099000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.096000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.096000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        },
+        "command": {
+          "id": "01MAMXKX2QH1Y1WQ2YZKGNXDV1",
+          "sequence": 2,
+          "message_sequence": 1,
+          "type": "update",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "target_name": "stop",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCChhzdG9wIHdhaXRpbmcACG5hbWUKCHN0b3AidmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/py-scope-abandon-direct-b682b164/update/stop",
+          "request_fingerprint": "sha256:83161e55492f2ad0f96ba65f285f716fbfa3f80dee2f89a75a2d8151eafc5aa8",
+          "request_id": "update-v1:9dc7875756acfe9b1cab7ec989ace5f8d74900a6e28037e2d39099176ed5876f",
+          "status": "accepted",
+          "accepted_at": "2026-12-24T20:59:23.095000Z",
+          "applied_at": "2026-12-24T20:59:23.099000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX3FCCTKH2DT2BQRR126",
+      "sequence": 12,
+      "event_type": "CancellationScopeDeliveryPrepared",
+      "workflow_task_id": "01MAMXKX36PXF71KQH0CFJBERB",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.119000Z",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-preparation/v5",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+        "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_workflow_instance_id": "py-scope-abandon-direct-b682b164",
+            "root_workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+            "parent_request_id": null,
+            "reason": "stop waiting",
+            "requester": {
+              "type": "workflow",
+              "id": "py-scope-abandon-direct-b682b164",
+              "label": "Workflow"
+            },
+            "source": "workflow",
+            "requested_at": "2026-12-24T20:59:23.109000Z",
+            "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z",
+            "lineage": [
+              {
+                "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+                "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+                "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8"
+              }
+            ]
+          },
+          "lineage": [
+            {
+              "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+              "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+              "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+              "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+              "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z"
+            }
+          ]
+        },
+        "sequence": 2,
+        "call_kind": "activity",
+        "sequence_span": 1,
+        "operation_sequence": null,
+        "operation_sequence_span": 1,
+        "authority_deadline_at": "2026-12-24T20:59:53.109000Z",
+        "activity_members": [
+          {
+            "sequence": 2,
+            "activity_execution_id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+            "descriptor_hash": "9b3bdf83cff8f446c69b33fa2d1cedb7141c4fc6a62a838e6d912e17ce661e8f"
+          }
+        ],
+        "timer_members": [],
+        "wait_members": [],
+        "child_members": [],
+        "descendant_members": [],
+        "task": {
+          "id": "01MAMXKX36PXF71KQH0CFJBERB",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.110000Z",
+          "leased_at": "2026-12-24T20:59:23.111000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.111000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.110000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.110000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX3V9VZW5C0ZN83NG1XM",
+      "sequence": 13,
+      "event_type": "CancellationScopeDelivered",
+      "workflow_task_id": "01MAMXKX36PXF71KQH0CFJBERB",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.131000Z",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-delivery/v1",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+        "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_request_id": "01MAMXKX357QNMDEBPG012XTH7",
+            "root_workflow_instance_id": "py-scope-abandon-direct-b682b164",
+            "root_workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+            "parent_request_id": null,
+            "reason": "stop waiting",
+            "requester": {
+              "type": "workflow",
+              "id": "py-scope-abandon-direct-b682b164",
+              "label": "Workflow"
+            },
+            "source": "workflow",
+            "requested_at": "2026-12-24T20:59:23.109000Z",
+            "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z",
+            "lineage": [
+              {
+                "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+                "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+                "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8"
+              }
+            ]
+          },
+          "lineage": [
+            {
+              "request_id": "01MAMXKX357QNMDEBPG012XTH7",
+              "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+              "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+              "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+              "cleanup_deadline_at": "2026-12-24T20:59:53.109000Z"
+            }
+          ]
+        },
+        "sequence": 2,
+        "call_kind": "activity",
+        "sequence_span": 1,
+        "operation_sequence": null,
+        "operation_sequence_span": 1,
+        "authority_deadline_at": "2026-12-24T20:59:53.109000Z",
+        "preparation_history_event_id": "01MAMXKX3FCCTKH2DT2BQRR126",
+        "task": {
+          "id": "01MAMXKX36PXF71KQH0CFJBERB",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.110000Z",
+          "leased_at": "2026-12-24T20:59:23.111000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.130000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.110000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.110000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKX46GJKBG2BRBY04EZGT",
+      "sequence": 14,
+      "event_type": "ConditionWaitOpened",
+      "workflow_task_id": "01MAMXKX36PXF71KQH0CFJBERB",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.142000Z",
+      "payload": {
+        "condition_definition_fingerprint": "dwpy2:sha256:b4ce0d83ffee840b9a60db69e0d76fe35d880d0adc236f70c85e61ec2aa19710",
+        "condition_key": "done",
+        "condition_wait_id": "01MAMXKX46GJKBG2BRBY04EZGS",
+        "sequence": 4,
+        "task": {
+          "id": "01MAMXKX36PXF71KQH0CFJBERB",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.110000Z",
+          "leased_at": "2026-12-24T20:59:23.111000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.131000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.110000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.110000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXEPTSR90QAVBKBRDXTZ",
+      "sequence": 15,
+      "event_type": "ActivityCompleted",
+      "workflow_task_id": "01MAMXKWV7CW0ANYW3VC0D3CW8",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.478000Z",
+      "payload": {
+        "activity_execution_id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+        "activity_type": "tests.python-scope-abandon-work",
+        "activity_class": "tests.python-scope-abandon-work",
+        "sequence": 2,
+        "activity": {
+          "id": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "idempotency_key": "01MAMXKWV7CW0ANYW3VC0D3CW6",
+          "sequence": 2,
+          "type": "tests.python-scope-abandon-work",
+          "class": "tests.python-scope-abandon-work",
+          "local_activity": false,
+          "activity_type": "tests.python-scope-abandon-work",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCCkBweS1zY29wZS1hYmFuZG9uLWRpcmVjdC1iNjgyYjE2NAA="
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": 300,
+            "heartbeat_timeout": null
+          },
+          "status": "completed",
+          "attempt_count": 1,
+          "closed_at": "2026-12-24T20:59:23.477Z",
+          "attempt_id": "01MAMXKWVA0XDPMNVD3ZXN4SF6",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "py-scope-abandon-direct-b682b164",
+          "cancellation_policy": "abandon",
+          "cancellation_scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+          "schedule_to_close_deadline_at": "2026-12-24T21:04:22.855000Z",
+          "started_at": "2026-12-24T20:59:22.862Z"
+        },
+        "activity_attempt_id": "01MAMXKWVA0XDPMNVD3ZXN4SF6",
+        "attempt_number": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwpcd29yayBweS1zY29wZS1hYmFuZG9uLWRpcmVjdC1iNjgyYjE2NCBmaW5pc2hlZA=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAMXKWV7CW0ANYW3VC0D3CW8",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-24T20:59:22.855Z",
+          "leased_at": "2026-12-24T20:59:22.858Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker",
+          "lease_expires_at": "2026-12-24T21:04:22.865Z",
+          "attempt_count": 1,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXKTPB2XN8E2G3G8R9NN",
+      "sequence": 16,
+      "event_type": "SignalReceived",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+      "recorded_at": "2026-12-24T20:59:23.642000Z",
+      "payload": {
+        "workflow_command_id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+        "signal_id": "01MAMXKXKSEBCHWN0BMG8BFXX2",
+        "workflow_instance_id": "py-scope-abandon-direct-b682b164",
+        "workflow_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+        "signal_name": "done",
+        "signal_wait_id": "signal-command:01MAMXKXKSEBCHWN0BMG8BFXX1",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwA"
+        },
+        "payload_codec": "avro",
+        "command": {
+          "id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+          "sequence": 3,
+          "message_sequence": 2,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "target_name": "done",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwACG5hbWUKCGRvbmUidmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/py-scope-abandon-direct-b682b164/runs/01MAMXKWTH69ZB9X1T4AK2VRJ8/signal/done",
+          "request_fingerprint": "sha256:62b80a5c6e5f8c9694c5cb256297ea5b6c1507852a55be7091c4dae09cbe08ad",
+          "request_id": "signal-v1:136d6966b77e45158f646cc0269afbc5714ff42cf0d493845a5d8ce8f19d6ee2",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-24T20:59:23.641000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXKY0A53DE67P53PR3R2",
+      "sequence": 17,
+      "event_type": "SignalApplied",
+      "workflow_task_id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+      "workflow_command_id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+      "recorded_at": "2026-12-24T20:59:23.645000Z",
+      "payload": {
+        "workflow_command_id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+        "signal_id": "01MAMXKXKSEBCHWN0BMG8BFXX2",
+        "signal_name": "done",
+        "task": {
+          "id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.642000Z"
+        },
+        "command": {
+          "id": "01MAMXKXKSEBCHWN0BMG8BFXX1",
+          "sequence": 3,
+          "message_sequence": 2,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "01MAMXKWTH69ZB9X1T4AK2VRJ8",
+          "target_name": "done",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwACG5hbWUKCGRvbmUidmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/py-scope-abandon-direct-b682b164/runs/01MAMXKWTH69ZB9X1T4AK2VRJ8/signal/done",
+          "request_fingerprint": "sha256:62b80a5c6e5f8c9694c5cb256297ea5b6c1507852a55be7091c4dae09cbe08ad",
+          "request_id": "signal-v1:136d6966b77e45158f646cc0269afbc5714ff42cf0d493845a5d8ce8f19d6ee2",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-24T20:59:23.641000Z",
+          "applied_at": "2026-12-24T20:59:23.645000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXKY0A53DE67P53PR3R3",
+      "sequence": 18,
+      "event_type": "MessageCursorAdvanced",
+      "workflow_task_id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.646000Z",
+      "payload": {
+        "stream_key": "instance:py-scope-abandon-direct-b682b164",
+        "previous_position": 1,
+        "new_position": 2,
+        "task": {
+          "id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.642000Z"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXMA4KJNNJ0TDVAJM643",
+      "sequence": 19,
+      "event_type": "ConditionWaitSatisfied",
+      "workflow_task_id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.658000Z",
+      "payload": {
+        "condition_wait_id": "01MAMXKX46GJKBG2BRBY04EZGS",
+        "condition_key": "done",
+        "condition_definition_fingerprint": "dwpy2:sha256:b4ce0d83ffee840b9a60db69e0d76fe35d880d0adc236f70c85e61ec2aa19710",
+        "sequence": 4,
+        "history_sequence": 18,
+        "resolved_at": "2026-12-24T20:59:23.646000Z",
+        "task": {
+          "id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.642000Z",
+          "leased_at": "2026-12-24T20:59:23.645000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.645000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.642000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        }
+      }
+    },
+    {
+      "id": "01MAMXKXMA4KJNNJ0TDVAJM644",
+      "sequence": 20,
+      "event_type": "WorkflowCompleted",
+      "workflow_task_id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-24T20:59:23.658000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4ICGNhc2UKDGRpcmVjdBBzY29wZV9pZAo0MDFNQU1YS1dUV0RFOEtNU0VRVjJCNUhEWjMSY2FuY2VsbGVkCjQwMU1BTVhLV1RXREU4S01TRVFWMkI1SERaMwpzY29wZQoqY2FuY2VsbGVkIGF0IGFjdGl2aXR5AA=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAMXKXKTPB2XN8E2G3G8R9NP",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "py-scope-abandon-direct-b682b164",
+          "connection": "sqlite",
+          "available_at": "2026-12-24T20:59:23.642000Z",
+          "leased_at": "2026-12-24T20:59:23.645000Z",
+          "lease_expires_at": "2026-12-24T21:00:23.645000Z",
+          "last_dispatch_attempt_at": "2026-12-24T20:59:23.642000Z",
+          "last_dispatched_at": "2026-12-24T20:59:23.642000Z",
+          "lease_owner": "py-scope-abandon-direct-b682b164-worker"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": {
+          "case": "direct",
+          "scope_id": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+          "cancelled": "01MAMXKWTWDE8KMSEQV2B5HDZ3",
+          "scope": "cancelled at activity"
+        }
+      }
+    ]
+  }
+}

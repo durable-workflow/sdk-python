@@ -171,6 +171,7 @@ PHP_HISTORY_EVENT_EXPECTED_KEYS = {
     "SearchAttributesUpserted": [
         "sequence",
         "attributes",
+        "attribute_types",
         "merged",
     ],
 }
@@ -360,6 +361,7 @@ PHP_HISTORY_EVENT_FIXTURES = [
         "payload": {
             "sequence": 9,
             "attributes": {"status": "done"},
+            "attribute_types": {"status": "keyword"},
             "merged": True,
         },
     },

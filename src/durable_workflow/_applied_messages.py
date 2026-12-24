@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 
 @dataclass
@@ -33,10 +33,6 @@ class Message:
     condition_open: bool = False
     #: The payload of an update's ``UpdateCompleted``, or None if this task has to answer it.
     answer: Mapping[str, Any] | None = None
-
-
-class Visibility(Protocol):
-    def visible(self, message: Message, end: int, resumed_by: int | None) -> bool: ...
 
 
 def read(events: Sequence[Mapping[str, Any]]) -> list[Message]:
@@ -84,20 +80,15 @@ def read(events: Sequence[Mapping[str, Any]]) -> list[Message]:
 class AppliedMessages:
     """Hands out each message once, when replay reaches its place."""
 
-    def __init__(self, messages: Sequence[Message], earlier: Visibility) -> None:
-        self._left = deque(sorted(messages, key=lambda message: message.index))
-        self._earlier = earlier
+    def __init__(self, messages: Sequence[Message]) -> None:
+        self._left = deque(messages)
 
     def __bool__(self) -> bool:
         return bool(self._left)
 
-    def before(self, end: int | None, resumed_by: int | None = None) -> Iterator[Message]:
-        """What the workflow sees before the history index ``end``, its next recorded step.
-
-        Without one, that is every message. ``resumed_by`` is the event with
-        which the workflow goes on. Only earlier histories need it.
-        """
-        while self._left and (end is None or self._earlier.visible(self._left[0], end, resumed_by)):
+    def before(self, end: int | None) -> Iterator[Message]:
+        """What the workflow sees before the history index ``end``, its next recorded step, or every message."""
+        while self._left and (end is None or self._left[0].index < end):
             yield self._left.popleft()
 
 

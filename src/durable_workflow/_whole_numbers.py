@@ -9,8 +9,7 @@ from typing import Any
 def whole(name: str, value: Any, minimum: int = 1) -> Any:
     """``value`` as an integer, or a ValueError that names the option.
 
-    Server 3.76 also took ``60.0`` and ``"60"``, so open runs may have been
-    recorded with them. What it never took is refused.
+    ``60.0`` and ``"60"``, as from an environment variable, become ``60``.
     """
     if value is None:
         return None
