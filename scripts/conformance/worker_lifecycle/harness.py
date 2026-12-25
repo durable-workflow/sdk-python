@@ -379,11 +379,12 @@ class Lifecycle:
             return None
         return await until(f"{kind} in history", check, timeout)
 
-    async def start(self, queue: str, workflow_type: str = WORKFLOW) -> dict[str, str]:
-        handle = await self.client.start_workflow(workflow_type=workflow_type, workflow_id=queue, task_queue=queue,
-                                                  input=[])
+    async def start(self, queue: str, workflow_type: str = WORKFLOW, workflow_id: str | None = None) -> dict[str, str]:
+        workflow_id = workflow_id or queue
+        handle = await self.client.start_workflow(workflow_type=workflow_type, workflow_id=workflow_id,
+                                                  task_queue=queue, input=[])
         assert handle.run_id is not None
-        return {"workflow_id": queue, "run_id": handle.run_id}
+        return {"workflow_id": workflow_id, "run_id": handle.run_id}
 
     async def settled(self, run: dict[str, str]) -> list[dict[str, Any]]:
         closed = ("WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled")
@@ -821,8 +822,13 @@ async def shutdown_provisional_delivery(life: Lifecycle) -> dict[str, Any]:
     queue = f"lifecycle-provisional-{uuid.uuid4().hex[:8]}"
     await life.worker("driver", queue, "driver")
     proxy = await life.proxy()
+    original = await life.worker("activity", queue, "original", "drain", proxy)
+    # A stopping worker keeps its polls open only while it still runs something.
+    busy = await life.start(queue, workflow_id=f"{queue}-busy")
+    _, running = await original.stage("callback_started")
+    proxy.claim = None
+    proxy.claimed.clear()
     proxy.hold_claim = True
-    original = await life.worker("activity", queue, "original", "hold", proxy)
     origin = now()
     run = await life.start(queue, SINGLE_ATTEMPT_WORKFLOW)
     await until("the held reservation", proxy.claimed.is_set)
@@ -836,6 +842,7 @@ async def shutdown_provisional_delivery(life: Lifecycle) -> dict[str, Any]:
     release = await until("the release acknowledgement", lambda: proxy.releases[0] if proxy.releases else None)
     if release["status"] != 200:
         raise LifecycleFailure(f"Native refused the provisional release with status {release['status']}")
+    life.release(queue)
     exit_at, status = await original.wait_exit(SHUTDOWN_TIMEOUT_MS / 1000 + 5)
     replacement_started = now()
     replacement, recorded_at, events = await complete_replacement(life, queue, run)
@@ -848,7 +855,36 @@ async def shutdown_provisional_delivery(life: Lifecycle) -> dict[str, Any]:
                                       reply_released=released_at, release_acknowledged=release["at"],
                                       exit=exit_at, replacement_started=replacement_started,
                                       outcome_recorded=recorded_at)
+    finished = [event["payload"]["activity_attempt_id"] for event in await life.settled(busy)
+                if event["event_type"] == "ActivityCompleted"]
+    if finished != [running["attempt_id"]]:
+        raise LifecycleFailure("the stopping worker didn't finish the activity that it ran")
     return receipt
+
+
+async def shutdown_provisional_idle(life: Lifecycle) -> None:
+    """An idle worker signs off at once, and the delivery on its way to it starts once, on another worker."""
+    queue = f"lifecycle-provisional-idle-{uuid.uuid4().hex[:8]}"
+    await life.worker("driver", queue, "driver")
+    proxy = await life.proxy()
+    proxy.hold_claim = True
+    original = await life.worker("activity", queue, "original", "hold", proxy)
+    run = await life.start(queue, SINGLE_ATTEMPT_WORKFLOW)
+    await until("the held reservation", proxy.claimed.is_set)
+    claim = provisional_claim(proxy)
+    replacement = await life.worker("activity", queue, "replacement", "complete")
+    original.signal(signal.SIGTERM)
+    _, status = await original.wait_exit(SHUTDOWN_TIMEOUT_MS / 1000 + 5)
+    if status != 0 or proxy.deregistered_at is None:
+        raise LifecycleFailure(f"the idle worker exited with {status}, signed off: {proxy.deregistered_at is not None}")
+    recorded_at, _ = await life.first_event(run, "ActivityCompleted")
+    if recorded_at - proxy.deregistered_at > 2:
+        raise LifecycleFailure(f"the activity ended {recorded_at - proxy.deregistered_at:.1f} s after the sign-off")
+    receipt = provisional_receipt(run, await life.settled(run), claim, original, replacement)
+    if (proxy.releases or receipt["original_attempt"]["callbacks"] or receipt["scheduled_retries"]
+            or receipt["replacement_attempt"]["number"] != 1 or receipt["replacement_attempt"]["callbacks"] != 1):
+        raise LifecycleFailure(f"the delivery didn't start once, on the second worker: {receipt}")
+    await replacement.stop()
 
 
 async def shutdown_provisional_expiry(life: Lifecycle) -> dict[str, Any]:
@@ -953,6 +989,11 @@ async def main() -> int:
                 started = now()
                 receipt["cases"][name] = await cells[name](life)
                 print(f"{name}: observed in {now() - started:.1f} s", flush=True)
+        if provisional and not args.case:
+            # The shared contract has no cell for it, so it isn't in the receipt.
+            async with Lifecycle(args, client) as life:
+                await shutdown_provisional_idle(life)
+                print("shutdown_provisional_idle: observed", flush=True)
     Path(args.out, "worker-lifecycle-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     return 0
 
