@@ -169,7 +169,7 @@ def test_pending_ancestor_retains_original_identity_range_and_preparation_withou
     assert seen == {}
 
 
-def test_pending_ancestor_cannot_bypass_a_competing_intermediate_request() -> None:
+def test_the_outer_one_of_two_requests_of_their_own_is_delivered_first() -> None:
     value = fixture("committed-scope-operation-projections.json", "competing")
     value["history"] = [
         row for row in value["history"]
@@ -180,8 +180,12 @@ def test_pending_ancestor_cannot_bypass_a_competing_intermediate_request() -> No
     committed = CommittedCancellationScopeHistory.read(
         value["history"], value["task"]["run_id"], value["task"]["workflow_id"], scopes,
     )
-    with pytest.raises(ValueError, match="original ancestor lineage"):
-        committed.pending_request_for_scope("desc-grandchild", scopes)
+    request = committed.pending_request_for_scope("desc-grandchild", scopes)
+    assert request is not None
+    assert request.context.scope_id == next(
+        row["payload"]["parent_scope_id"] for row in value["history"]
+        if row["event_type"] == "CancellationScopeOpened" and row["payload"]["scope_id"] == "desc-child"
+    )
 
 
 @pytest.mark.parametrize("layout", ["timer", "group"])
@@ -333,17 +337,14 @@ def test_descendant_cleanup_cannot_borrow_or_change_authority_before_workflow_co
     assert entered == []
 
 
-def test_competing_descendant_root_is_refused_before_workflow_construction() -> None:
+def test_a_delivery_brings_a_competing_request_inside_along_unchanged() -> None:
     value = fixture("committed-scope-operation-projections.json", "competing")
-    entered: list[bool] = []
-
-    class Probe:
-        def __init__(self) -> None:
-            entered.append(True)
-
-        def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
-            yield ctx.start_timer(1)
-
-    with pytest.raises(LocalActivityExecutionAborted, match="descendant.*root"):
-        run(Probe, value)
-    assert entered == []
+    scopes = CancellationScopeHistory.read(value["history"], value["task"]["run_id"])
+    committed = CommittedCancellationScopeHistory.read(
+        value["history"], value["task"]["run_id"], value["task"]["workflow_id"], scopes,
+    )
+    (delivery,) = committed.deliveries.values()
+    states = committed.scope_states_for_boundary(delivery)
+    assert {scope: context.request_id for scope, (context, _) in states.items() if scope != delivery.context.scope_id
+            } == {"desc-child": "independent-child-request", "desc-grandchild": "inherited-grandchild-request"}
+    assert states["desc-child"][0].root_context != delivery.context.root_context

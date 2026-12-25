@@ -71,6 +71,7 @@ from tests.local_cleanup_workflows import LocalActivityAndTheCleanupTime, LocalA
 from tests.mixed_cleanup_workflows import StepsInACleanup
 from tests.names_workflows import NameOfSpaces, PatchWithASpace, SpaceAroundAName
 from tests.now_workflows import StepsWorkflow
+from tests.overlapping_scopes_workflows import OuterScopeAfterInner
 from tests.query_task_helpers import leased_query_task
 from tests.recorded_workflows import Approval
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
@@ -812,7 +813,7 @@ WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
 WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
-    LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup,
+    LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
 )})
 
 
