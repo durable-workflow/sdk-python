@@ -2,10 +2,10 @@
 
 A worker that delivers cooperative cancellation advertises ``timeout_cleanup``
 version 1, so the Server admits starts that reserve cleanup time on its queue.
-When the engine's timeout request reaches workflow code as
-:class:`~durable_workflow.errors.WorkflowTimeoutCleanupRequested` and the
-workflow lets that exception escape, uncaught or re-raised, the
-``fail_workflow`` command carries ``failure.interruption: "timeout_cleanup"``.
+When the engine's timeout request reaches workflow code, at a step of the run
+or of a scope, and the workflow lets that exception escape, uncaught or
+re-raised, the ``fail_workflow`` command carries
+``failure.interruption: "timeout_cleanup"``.
 The Server then records the cleanup as completed, and the run still closes as
 timed out. Any other failure, including one that wraps the interruption, is an
 ordinary failure, which the Server records as failed cleanup. The marker never
@@ -21,8 +21,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from .cancellation import CancellationContext
-from .errors import WorkflowCancelled, WorkflowTimeoutCleanupRequested
+from ._cooperative_cancellation import CancellationRequest
+from .cancellation import ScopedCancellationContext
+from .errors import WorkflowCancelled
 
 CAPABILITY = "timeout_cleanup"
 INTERRUPTION = "timeout_cleanup"
@@ -74,47 +75,25 @@ def manifest_entry() -> dict[str, Any]:
 
 
 def failure_interruption(
-    failure: BaseException, *, delivered: Sequence[BaseException], run_id: str, cancelled: bool = False,
+    failure: BaseException, *, delivered: Sequence[BaseException], request: CancellationRequest | None,
 ) -> str | None:
-    """The marker for an escaped interruption, else ``None``.
+    """The marker for an interruption that escaped, else ``None``.
 
-    ``cancelled`` says that the run itself was asked to cancel. Then its marker
-    is ``"cancellation"`` if a cancellation that the runtime raised escapes, from
-    the run or a scope, also below another cancellation that was raised from it.
+    ``request`` is the run's own request. The marker needs the very exception that the
+    runtime raised for it (.github#985). One that the application made, or raised from the
+    interruption, has none: it can stand for a second error.
 
-    For a timeout, only the exception object the runtime raised for this run's root request
-    with ``cause: "timeout"`` qualifies. An exception the application
-    constructs, a different exception raised from or wrapping the delivered
-    one, an ordinary or explicit ``cause: "cancellation"`` request and a
-    descendant or scoped request are not marked. The type alone never decides.
+    In a scope, the lineage names the run's request with the scope ``root``. A child's lineage
+    names its parent's request before that. A scope that the workflow cancelled itself has only
+    a request of its own, so a cleanup that gives up on it has no marker.
     """
-    if cancelled:
-        return CANCELLATION if _is_a_delivered_cancellation(failure, delivered) else None
-    if not isinstance(failure, WorkflowTimeoutCleanupRequested):
-        return None
-    if not any(failure is candidate for candidate in delivered):
+    if request is None or not isinstance(failure, WorkflowCancelled) or not any(failure is one for one in delivered):
         return None
     context = failure.context
-    if (
-        not isinstance(context, CancellationContext)
-        or not context.is_timeout
-        or context.scope_origin is not None
-        or failure.request_id is None
-        or failure.request_id != context.request_id
-        or context.request_id != context.root_request_id
-        or context.parent_request_id is not None
-        or not run_id
-        or context.root_workflow_run_id != run_id
-    ):
+    requests = (
+        [entry.request_id for entry in context.lineage if entry.scope_id == "root"]
+        if isinstance(context, ScopedCancellationContext) else [failure.request_id]
+    )
+    if request.request_id not in requests:
         return None
-    return INTERRUPTION
-
-
-def _is_a_delivered_cancellation(failure: BaseException | None, delivered: Sequence[BaseException]) -> bool:
-    for _ in range(10):  # ``raise error from error`` makes a circle.
-        if not isinstance(failure, WorkflowCancelled):
-            return False
-        if any(failure is candidate for candidate in delivered):
-            return True
-        failure = failure.__cause__
-    return False
+    return INTERRUPTION if request.context is not None and request.context.is_timeout else CANCELLATION

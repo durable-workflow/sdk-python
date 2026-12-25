@@ -81,15 +81,15 @@ def failed_saga(ctx: WorkflowContext) -> Any:
         yield from saga.compensate(error)
 
 
-@pytest.mark.parametrize("body", [again, in_other_words])
-def test_a_cleanup_that_ends_with_the_cancellation_went_well(body: Callable[[WorkflowContext], Any]) -> None:
-    assert cancelled(body).cleanup_failure is None
+def test_a_cleanup_that_ends_with_the_cancellation_went_well() -> None:
+    assert cancelled(again).cleanup_failure is None
 
 
 @pytest.mark.parametrize(("body", "failure", "message"), [
     (failed_refund, "CardRefused", "no funds"),
     (own_error, "ValueError", "no stock"),
     (own_cancellation, "WorkflowCancelled", "in doubt"),
+    (in_other_words, "WorkflowCancelled", "the order was withdrawn"),
     (failed_saga, SagaCompensationFailed.__name__,
      "saga compensation 'refund' failed: no funds (after WorkflowCancelled: workflow cancellation was requested)"),
 ])
@@ -102,7 +102,7 @@ def test_every_other_error_is_a_failed_cleanup(
     assert str(error) == f"workflow was cancelled (the cleanup failed: {failure}: {error.cleanup_failure['message']})"
 
 
-def test_the_cancellation_of_a_scope_counts_only_if_the_run_was_cancelled() -> None:
+def test_the_cancellation_of_the_run_counts_in_a_scope() -> None:
     class InAScope:
         def run(self, ctx: WorkflowContext) -> Any:
             def body() -> Any:
@@ -117,10 +117,6 @@ def test_the_cancellation_of_a_scope_counts_only_if_the_run_was_cancelled() -> N
     ).commands
     assert isinstance(failure, workflow.FailWorkflow)
     assert (failure.exception_type, failure.interruption) == ("CancellationScopeCancelled", "cancellation")
-
-    ctx = WorkflowContext(run_id="run")
-    delivered = ctx._delivered_cancellation("cancelled", request_id="request", context=None)
-    assert ctx._workflow_failure(delivered, cancelled=False).interruption is None
 
 
 @pytest.mark.parametrize(("payload", "text", "failure"), [

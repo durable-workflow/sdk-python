@@ -38,10 +38,11 @@ A run closes at once, without a cleanup, if no worker has picked it up or if its
 than 10,000 events. Let long workflows continue as new before that. You see it in the answer of
 `cancel()`: its `cancellation_request` is `None`.
 
-If the cleanup ends with another error, for example because `release` failed for good, the
-status is `cancelled` too, and the `closed_reason` is `cleanup_failed`. `handle.result()` then
-raises a `WorkflowCancelled` that names the error. Its `cleanup_failure` has the `type` and the
-`message`, and is `None` if the cleanup went well.
+If the cleanup ends with another error, for example because `release` failed for good, or with
+the cancellation of a scope that you cancelled yourself, the status is `cancelled` too, and the
+`closed_reason` is `cleanup_failed`. `handle.result()` then raises a `WorkflowCancelled` that
+names the error. Its `cleanup_failure` has the `type` and the `message`, and is `None` if the
+cleanup went well.
 
 ## Clean up before a deadline
 
