@@ -18,10 +18,10 @@ RUNS = [
     ("after", "activity", "update", [*LEFT, "wait: outer", *OUTER, "after: ok"], ("ActivityStarted", 1)),
     ("after", "timer", "run", [*LEFT, "wait: outer", *OUTER, "after: run"], ("TimerScheduled", 3)),
     ("after", "activity", "run", [*LEFT, "wait: outer", *OUTER, "after: run"], ("ActivityStarted", 1)),
-    # The shield of the cleanup holds the run's cancellation back, and not yet one by the workflow (server#2054).
+    # The shield of the cleanup holds back the cancellation of the run and of the outer scope (sdk-python#756).
     ("cleanup", "timer", "run", [CLEANED[0], "wait: ok", *CLEANED[1:], "outer: outer", *OUTER, "after: run"],
      ("TimerScheduled", 2)),
-    ("cleanup", "activity", "update", [CLEANED[0], "wait: outer", *CLEANED[1:], "outer: outer", *OUTER, "after: ok"],
+    ("cleanup", "activity", "update", [CLEANED[0], "wait: ok", *CLEANED[1:], "outer: outer", *OUTER, "after: ok"],
      ("ActivityStarted", 1)),
     ("together", "timer", "update", [*CLEANED, "outer: outer", *OUTER, "after: ok"], ("TimerScheduled", 1)),
     ("self", "timer", "workflow", [*LEFT, "outer: outer", *OUTER, "after: ok"], None),
