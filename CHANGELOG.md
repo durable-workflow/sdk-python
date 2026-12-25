@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Up to 2.64.0, a cancelled saga inside a cancellation scope undid nothing: refunds that it had to make never ran.** This
+version undoes its steps. You are affected if a workflow uses `ctx.saga()` inside `ctx.cancellation_scope()`, and the run
+or the scope was cancelled while the saga waited for a step. If the scope was cancelled while the saga was undoing its
+steps, the rest wasn't undone. A saga without a scope always undid its steps.
+
+- **Look at your cancelled runs, and at runs that went on after a cancelled scope.** What such a saga had charged or booked
+  is still charged or booked. In the run's history, undo steps are missing after the cancellation, and the workflow got
+  a `SagaCompensationFailed`.
+- This version doesn't repair those runs: a run that went past the failed saga goes on as it was.
+- A run that still waits in the saga when you update is safe. If it's cancelled later, its steps are undone.
+
 **Runs that began before Durable Workflow Server 3.77.1 have to end, or continue as new, with SDK
 2.64.0 before you update.** Runs that 2.64.0 began on Server 3.77.1 or later go on.
 

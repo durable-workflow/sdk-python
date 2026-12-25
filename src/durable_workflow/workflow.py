@@ -838,6 +838,8 @@ class ScheduleActivity:
     _cancellation_scope_id: str = field(
         default_factory=_authored_shieldable_scope, init=False, repr=False, compare=False,
     )
+    # The cancelled scope that a saga's undo step was registered in.
+    _left_scope_id: str | None = field(default=None, init=False, repr=False, compare=False)
     _parallel_group_path: list[dict[str, Any]] | None = field(
         default=None,
         init=False,
@@ -2902,8 +2904,14 @@ class Saga:
         self._closed = True
         with self._context.cancellation_shield():
             for compensation in reversed(self._compensations):
+                command = compensation.command
+                registered_in = command._cancellation_scope_id
+                if registered_in in self._context._scope_cancellation_states:
+                    # Nothing new starts in a cancelled scope, so the step moves out of it (sdk-python#758).
+                    command = replace(command)
+                    command._left_scope_id = registered_in
                 try:
-                    yield compensation.command
+                    yield command
                 except (Exception, WorkflowCancelled) as compensation_failure:
                     raise SagaCompensationFailed(
                         initiating_failure,
@@ -8597,10 +8605,11 @@ def _replay_state(
         return None if _left_nothing(operation) else _cancelled_scope(operation)
 
     def _skipped_cleanup(operation: Any) -> ScopedCancellationContext | None:
-        """The cancellation that SDK 2.64.0 raised for a local activity in the shield of a cancelled scope.
+        """The cancellation that SDK 2.64.0 raised for cleanup in the shield of a cancelled scope.
 
-        It never ran the activity there (sdk-python#749). A run that has gone on without it still does:
-        history has another step in its place, or none before the run's end.
+        It never ran a local activity there (sdk-python#749), or what a saga in the scope had to undo
+        (sdk-python#758). A run that has gone on without it still does: history has another step in its
+        place, or none before the run's end.
         """
         if not ctx._scope_cancellation_states:
             return None
@@ -8608,9 +8617,13 @@ def _replay_state(
         leaves = [leaf for member in members
                   for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
         left = next((leaf._left_scope_id for leaf in leaves
-                     if isinstance(leaf, RecordLocalActivity) and leaf._left_scope_id is not None), None)
+                     if isinstance(leaf, RecordLocalActivity | ScheduleActivity)
+                     and leaf._left_scope_id is not None), None)
+        if left is None:
+            return None
+        _skip_update_requests()
         last = max(first_command_index_by_sequence, default=0)
-        if left is None or authored_sequence > last and authored_close_index is None:
+        if authored_sequence > last and authored_close_index is None:
             return None
         recorded = {step.workflow_sequence: step for step in _unconsumed_recorded_steps()}
         check = _argument_comparison.ArgumentCheck(
@@ -8626,9 +8639,8 @@ def _replay_state(
                 return ctx._scope_cancellation_states[left]
             if step.shape != _command_history_shape(leaf) or _recorded_detail_mismatch(leaf, step) is not None:
                 return ctx._scope_cancellation_states[left]
-            if isinstance(leaf, RecordLocalActivity):
-                check.activity("local activity", leaf.activity_type, sequence, leaf.arguments,
-                               _recorded_activity_arguments)
+            if isinstance(leaf, RecordLocalActivity | ScheduleActivity):
+                check.activity("activity", leaf.activity_type, sequence, leaf.arguments, _recorded_activity_arguments)
                 if check.changed:
                     return ctx._scope_cancellation_states[left]
         return None
