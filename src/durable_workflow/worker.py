@@ -5573,16 +5573,15 @@ class Worker:
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("workflow_poll")
-                with self._polls.poll():
-                    task = await self.client.poll_workflow_task(
-                        worker_id=self.worker_id,
-                        task_queue=self.task_queue,
-                        timeout=self._poll_timeout,
-                        build_id=self.build_id,
-                        task_kinds=self._workflow_poll_task_kinds(),
-                        history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
-                        **self._workflow_protocol_options(),
-                    )
+                task = await self._polls.answer(self.client.poll_workflow_task(
+                    worker_id=self.worker_id,
+                    task_queue=self.task_queue,
+                    timeout=self._poll_timeout,
+                    build_id=self.build_id,
+                    task_kinds=self._workflow_poll_task_kinds(),
+                    history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
+                    **self._workflow_protocol_options(),
+                ))
             except asyncio.CancelledError:
                 self._status.request_abandoned("workflow_poll")
                 self._release_workflow_capacity()
@@ -5707,14 +5706,13 @@ class Worker:
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("activity_poll")
-                with self._polls.poll():
-                    task = await self.client.poll_activity_task(
-                        worker_id=self.worker_id,
-                        task_queue=self.task_queue,
-                        timeout=self._poll_timeout,
-                        build_id=self.build_id,
-                        release_provisional=self._stop.is_set,
-                    )
+                task = await self._polls.answer(self.client.poll_activity_task(
+                    worker_id=self.worker_id,
+                    task_queue=self.task_queue,
+                    timeout=self._poll_timeout,
+                    build_id=self.build_id,
+                    release_provisional=self._stop.is_set,
+                ))
             except asyncio.CancelledError:
                 self._status.request_abandoned("activity_poll")
                 self._act_semaphore.release()
@@ -5800,13 +5798,12 @@ class Worker:
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("query_poll")
-                with polls.poll():
-                    task = await client.poll_query_task(
-                        worker_id=self.worker_id,
-                        task_queue=self.task_queue,
-                        timeout=self._poll_timeout,
-                        build_id=self.build_id,
-                    )
+                task = await polls.answer(client.poll_query_task(
+                    worker_id=self.worker_id,
+                    task_queue=self.task_queue,
+                    timeout=self._poll_timeout,
+                    build_id=self.build_id,
+                ))
             except asyncio.CancelledError:
                 self._status.request_abandoned("query_poll")
                 raise
@@ -6763,16 +6760,15 @@ class Worker:
                 await self._reserve_workflow_capacity()
                 try:
                     poll_start = time.perf_counter()
-                    with self._polls.poll():
-                        task = await self.client.poll_workflow_task(
-                            worker_id=self.worker_id,
-                            task_queue=self.task_queue,
-                            timeout=self._poll_timeout,
-                            build_id=self.build_id,
-                            task_kinds=self._workflow_poll_task_kinds(),
-                            history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
-                            **self._workflow_protocol_options(),
-                        )
+                    task = await self._polls.answer(self.client.poll_workflow_task(
+                        worker_id=self.worker_id,
+                        task_queue=self.task_queue,
+                        timeout=self._poll_timeout,
+                        build_id=self.build_id,
+                        task_kinds=self._workflow_poll_task_kinds(),
+                        history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
+                        **self._workflow_protocol_options(),
+                    ))
                 except BaseException as error:
                     self._release_workflow_capacity()
                     if isinstance(error, Exception) and await self._retry_run_until_poll_refusal(
@@ -6816,14 +6812,13 @@ class Worker:
                     continue
                 poll_start = time.perf_counter()
                 try:
-                    with self._polls.poll():
-                        task = await self.client.poll_activity_task(
-                            worker_id=self.worker_id,
-                            task_queue=self.task_queue,
-                            timeout=self._poll_timeout,
-                            build_id=self.build_id,
-                            release_provisional=self._stop.is_set,
-                        )
+                    task = await self._polls.answer(self.client.poll_activity_task(
+                        worker_id=self.worker_id,
+                        task_queue=self.task_queue,
+                        timeout=self._poll_timeout,
+                        build_id=self.build_id,
+                        release_provisional=self._stop.is_set,
+                    ))
                 except Exception as error:
                     if await self._retry_run_until_poll_refusal(
                         error, "activity", poll_start, deadline, failures["activity"],

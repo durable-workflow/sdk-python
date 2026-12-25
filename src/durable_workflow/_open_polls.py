@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
 # Bounds the last question of a stopping worker when the Server is slow or away.
 CLOSING_SECONDS = 3.0
 _ANSWER_SECONDS = 2.0
+
+_Answer = TypeVar("_Answer")
 
 _stop: ContextVar[asyncio.Event | None] = ContextVar("durable_workflow_poll_stop", default=None)
 
@@ -24,13 +25,12 @@ class OpenPolls:
         self.stop = stop
         self._open: set[asyncio.Future[None]] = set()
 
-    @contextmanager
-    def poll(self) -> Iterator[None]:
+    async def answer(self, poll: Awaitable[_Answer]) -> _Answer:
         closed = asyncio.get_running_loop().create_future()
         self._open.add(closed)
         token = _stop.set(self.stop)
         try:
-            yield
+            return await poll
         finally:
             _stop.reset(token)
             self._open.discard(closed)
