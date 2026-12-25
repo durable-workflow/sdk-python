@@ -68,7 +68,7 @@ class ScopeParentWorkflow:
     def release(self) -> None:
         self.released = True
 
-    def run(self, ctx: workflow.WorkflowContext, child_policy: str):  # type: ignore[no-untyped-def]
+    def run(self, ctx: workflow.WorkflowContext, child_policy: str | None):  # type: ignore[no-untyped-def]
         outcome: dict[str, Any] = {}
         # Made before the scope opens, so it stays a root member. A scoped
         # child can wait beside it in a selection.
@@ -136,11 +136,11 @@ def keep(name: str, history: list[dict[str, Any]], **identity: Any) -> None:
         )
 
 
-@pytest.mark.parametrize("child_policy", ["try_cancel", "wait_cancellation_completed", "abandon"])
+@pytest.mark.parametrize("child_policy", [None, "try_cancel", "wait_cancellation_completed", "abandon"])
 async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_continues(
-    server_url: str, server_token: str, child_policy: str,
+    server_url: str, server_token: str, child_policy: str | None,
 ) -> None:
-    queue = f"py-scope-{child_policy.replace('_', '-')}-{uuid.uuid4().hex[:8]}"
+    queue = f"py-scope-{str(child_policy).lower().replace('_', '-')}-{uuid.uuid4().hex[:8]}"
     async with Client(server_url, token=server_token, namespace="default") as client:
         worker = scope_worker(client, queue)
         running = asyncio.create_task(worker.run())
@@ -172,7 +172,8 @@ async def test_scope_with_activity_timer_and_child_is_cancelled_and_parent_conti
         assert kind in kinds, kind
     assert kinds.count("TimerCancelled") == 2
     prepared = next(event for event in history if event["event_type"] == "CancellationScopeDeliveryPrepared")
-    assert [member["cancellation_policy"] for member in prepared["payload"]["child_members"]] == [child_policy]
+    assert [member["cancellation_policy"] for member in prepared["payload"]["child_members"]] == [
+        child_policy or "try_cancel"]
     requested = next(event for event in history if event["event_type"] == "ChildCancellationRequested")
     expected_outcome = "abandoned" if child_policy == "abandon" else "accepted"
     assert requested["payload"]["request_outcome"] == expected_outcome

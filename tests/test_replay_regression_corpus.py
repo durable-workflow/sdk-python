@@ -74,6 +74,7 @@ from tests.now_workflows import StepsWorkflow
 from tests.overlapping_scopes_workflows import OuterScopeAfterInner
 from tests.query_task_helpers import leased_query_task
 from tests.recorded_workflows import Approval
+from tests.scoped_children_workflows import ScopeWithTwoChildren
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
 from tests.stopping_workflows import OrderWhileAWorkerStops
@@ -815,7 +816,7 @@ WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
-    OrderWhileAWorkerStops,
+    OrderWhileAWorkerStops, ScopeWithTwoChildren,
 )})
 
 

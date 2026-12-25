@@ -110,6 +110,10 @@ Without `workflow_id` the Server chooses one. An ID that another workflow has, o
 closed, is refused, and the parent's task fails until you change the code. A failed
 child raises `ChildWorkflowFailed`.
 
+If the workflow is cancelled while it waits for the child, the child is cancelled too. The same
+happens if the child's scope is cancelled, or another step of a group with `cancel_remaining`
+fails. To keep the child running, pass `cancellation_policy="abandon"`.
+
 More about this: [child workflows](https://durable-workflow.com/docs/features/child-workflows/).
 
 ## The time

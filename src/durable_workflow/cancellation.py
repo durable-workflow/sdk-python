@@ -12,7 +12,7 @@ from typing import Any
 
 
 class CancellationPolicy(str, Enum):
-    """Cancellation at an awaiting operation. Activities default to Try, children to Abandon."""
+    """What a cancellation does to an open activity or child workflow. The default is ``TRY_CANCEL``."""
 
     TRY_CANCEL = "try_cancel"
     WAIT_CANCELLATION_COMPLETED = "wait_cancellation_completed"

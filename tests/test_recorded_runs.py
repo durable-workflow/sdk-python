@@ -59,6 +59,10 @@ def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
     assert run["tasks"]
     for task in run["tasks"]:
         expected = [{key: value for key, value in command.items() if key != "queue"} for command in task["commands"]]
+        for command in expected:
+            if command["type"] == "start_child_workflow":
+                # SDK 2.64.0 sent no policy if the workflow set none (.github#1002).
+                command.setdefault("cancellation_policy", "try_cancel")
         answer = sent(cold(run, task["events"], task["started_at"]))
         assert answer == expected, task["events"]
 
