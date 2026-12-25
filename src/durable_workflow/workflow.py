@@ -44,7 +44,6 @@ from . import (
     _argument_comparison,
     _behavior_flags,
     _decided_selection,
-    _names,
     _search_attributes,
     _timeout_cleanup,
     _unyielded,
@@ -5369,63 +5368,6 @@ _ONLY_BEFORE_3_77 = {
 }
 
 
-_RUN_ENDS = frozenset({
-    "WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated", "WorkflowContinuedAsNew",
-    "WorkflowTimedOut",
-})
-
-
-def _refuse(command: Any) -> None:
-    """Raise a ValueError if no Server can record this step as the workflow wrote it (.github#989)."""
-    if isinstance(command, ScheduleActivity | RecordLocalActivity):
-        _names.without_spaces_around("activity_type", command.activity_type)
-    elif isinstance(command, StartChildWorkflow):
-        _names.without_spaces_around("workflow_type", command.workflow_type)
-        if command.task_queue:  # An empty one means the workflow's own queue, as for an activity.
-            _names.not_empty("task_queue", command.task_queue)
-    elif isinstance(command, RecordVersionMarker):
-        _names.without_spaces_around("change_id", command.change_id)
-        for option in ("min_supported", "max_supported"):
-            if type(getattr(command, option)) is not int:
-                raise ValueError(f"{option} must be an integer, not {getattr(command, option)!r}")
-        low, high = command.min_supported, command.max_supported
-        if low > high:
-            raise ValueError(f"min_supported must not be greater than max_supported: {low} > {high}")
-    elif isinstance(command, WaitCondition):
-        if command.condition_key and command.condition_key.strip(_names.REMOVED):  # An empty key is the same as none.
-            _names.without_spaces_around("key", command.condition_key)
-    elif isinstance(command, NexusServiceCall):
-        for option in ("endpoint_name", "service_name", "operation_name"):
-            _names.without_spaces_around(option, getattr(command, option))
-    elif isinstance(command, SignalExternalWorkflow):
-        for option in ("signal_name", "workflow_id", "run_id"):
-            if getattr(command, option) is not None:
-                _names.without_spaces_around(option, getattr(command, option))
-    elif isinstance(command, UpsertSearchAttributes):
-        _tagged_search_attributes(command.attributes, authored=True)
-    elif isinstance(command, RecordSideEffect) and command.workflow_stream is not None:
-        _names.stream("stream_name", command.workflow_stream["stream_name"])
-        if "error_reason" in command.workflow_stream:
-            _names.not_empty("error_reason", command.workflow_stream["error_reason"])
-
-
-def _up_to_a_refused_step(commands: list[Command]) -> list[Command] | None:
-    """The new steps before the first one that no Server can record, and the run's failure. None if there is none."""
-    def group(command: Any) -> Any:
-        path = getattr(command, "_parallel_group_path", None)
-        return path[0]["parallel_group_id"] if path else None
-
-    for end, command in enumerate(commands):
-        try:
-            _refuse(command)
-        except ValueError as error:
-            # The Server takes a group only as a whole.
-            while end and group(command) is not None and group(commands[end - 1]) == group(command):
-                end -= 1
-            return [*commands[:end], _fail_workflow_from_exception(error)]
-    return None
-
-
 def _began_before_3_77(events: Sequence[Mapping[str, Any]]) -> bool:
     """Whether an earlier Server recorded a wait or a message of this run. Other steps look the same."""
     applied = False
@@ -6746,17 +6688,6 @@ def _replay_state(
         except _GoOnInTheNextTask:
             commands, prepared_local_activity, prepared_local_activity_group = [], None, None
             cancellation_scope_opening, cancellation_intent, scope_intent = None, None, None
-        if not reconstruction_only:
-            # Only steps that are new are checked, and the workflow can't catch the error. A step that never
-            # begins, or that isn't in the history of an older run, changes nothing for a run that goes on.
-            new: list[Any] = [*commands]
-            if prepared_local_activity_group is not None:
-                new += [*prepared_local_activity_group.commands]
-            elif prepared_local_activity is not None:
-                new.append(prepared_local_activity.command)
-            if (refused := _up_to_a_refused_step(new)) is not None:
-                commands, prepared_local_activity, prepared_local_activity_group = refused, None, None
-                cancellation_scope_opening, cancellation_intent, scope_intent = None, None, None
         if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
             ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
         if prepared_local_activity is not None:
@@ -7879,30 +7810,8 @@ def _replay_state(
             result_cursor += 1
             authored_sequence = max(authored_sequence, step.workflow_sequence + 1)
 
-    def _ends_the_run(command: RecordVersionMarker) -> bool:
-        """Whether this marker is a new step that no Server can record, now or when the run failed at it."""
-        try:
-            _refuse(command)
-        except ValueError as error:
-            if _next_unconsumed_recorded_step() is not None or _delivery_ahead():
-                return False
-            end = next((event for event in reversed(events) if _history_event_type(event) in _RUN_ENDS), None)
-            return end is None or (end.get("payload") or {}).get("message") == str(error)
-        return False
-
-    def _delivery_ahead() -> bool:
-        return (cancellation.delivery is not None and not cancellation_consumed) or any(
-            sequence not in consumed_scope_deliveries for sequence in committed_scopes.deliveries
-        )
-
     def _resolve_version(command: RecordVersionMarker) -> Any:
         nonlocal result_cursor, authored_sequence
-        staged = isinstance(command.change_id, str) and command.change_id in staged_patch_ids
-        if not staged and _ends_the_run(command):
-            _set_replaying(False)
-            pending.append(command)
-            authored_sequence += 1
-            return _version_marker_result(command, command.version)
         change_id = command.change_id
         if not isinstance(change_id, str) or not change_id.strip():
             raise _version_error("Version markers require a stable non-empty change ID.")
@@ -7943,7 +7852,12 @@ def _replay_state(
             version = _recorded_version(step)
             result_cursor += 1
             authored_sequence = max(authored_sequence, step.workflow_sequence + 1)
-        elif step is not None or _delivery_ahead() or any(_history_event_type(event) in _RUN_ENDS for event in events):
+        elif step is not None or (cancellation.delivery is not None and not cancellation_consumed) or any(
+            sequence not in consumed_scope_deliveries for sequence in committed_scopes.deliveries
+        ) or any(_history_event_type(event) in {
+            "WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated",
+            "WorkflowContinuedAsNew", "WorkflowTimedOut",
+        } for event in events):
             # An unmarked recorded command proves this history passed the new
             # patch site. Leave that command available for its original call.
             version = -1
