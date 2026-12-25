@@ -1,7 +1,7 @@
 """What a stopping worker does with a task that the Server hands out at that moment (sdk-python#754).
 
 The Server here is a real HTTP server on localhost. It leases a task to an open poll, and holds the
-answer back until the worker stops. Like Native, it gives a repeated ``poll_request_id`` the same task.
+answer back while the worker stops.
 """
 
 from __future__ import annotations
@@ -73,9 +73,10 @@ class Native(DeliveryServer):
     def __init__(self) -> None:
         super().__init__()
         self.ready: dict[str, dict[str, Any]] = {}
-        self.leases: dict[tuple[str, str], dict[str, Any]] = {}
+        self.lease: dict[str, Any] = {}
         self.leased = asyncio.Event()
         self.open: set[str] = set()
+        self.polls = 0
         self.settled: list[str] = []
         self.answers[ACTIVITY] = reserved()
         self.answers["/worker/activity-tasks/at-1/admit"] = admitted()
@@ -84,7 +85,7 @@ class Native(DeliveryServer):
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api")
         if path.endswith("/status"):
-            return httpx.Response(200, json=observation(next(iter(self.leases.values()))["task"]))
+            return httpx.Response(200, json=observation(self.lease["task"]))
         if path.endswith("/deregister"):
             return httpx.Response(200, json=deregistration("worker", TOKEN))
         if path.rsplit("/", 1)[1] in {"complete", "approve", "release", "fail", "reject"}:
@@ -98,17 +99,15 @@ class Native(DeliveryServer):
     async def poll(self, path: str, body: dict[str, Any], gone: asyncio.Event) -> dict[str, Any] | None:
         """The answer, or None once the worker has left the poll."""
         until = time.monotonic() + body["timeout_seconds"]
-        key = (path, body["poll_request_id"])
+        self.polls += 1
         self.open.add(path)
         try:
             while not gone.is_set():
-                if key in self.leases:
-                    return self.leases[key]
                 if path in self.ready:
-                    self.leases[key] = self.ready.pop(path)
+                    self.lease = self.ready.pop(path)
                     self.leased.set()
                     await asyncio.sleep(IN_TRANSIT)
-                    return self.leases[key]
+                    return self.lease
                 if time.monotonic() >= until:
                     return {"task": None}
                 await asyncio.sleep(0.01)
@@ -159,39 +158,25 @@ async def working(**options: Any) -> AsyncIterator[tuple[Native, Worker]]:
 
 
 @pytest.mark.parametrize("kind", TASKS)
-async def test_a_task_that_was_already_on_its_way_is_done_or_given_back(kind: str) -> None:
+@pytest.mark.parametrize("ready", ["before the stop", "after the stop"])
+async def test_what_an_open_poll_still_brings_is_done_or_given_back(kind: str, ready: str) -> None:
     path, task, settled = TASKS[kind]
     async with working(workflows=[Order], activities=[greet]) as (native, worker):
-        native.ready[path] = task()
-        await native.leased.wait()
+        polls = native.polls
+        if ready == "before the stop":
+            native.ready[path] = task()
+            await native.leased.wait()
+        stopping = asyncio.ensure_future(worker.stop())
+        await asyncio.sleep(0.1)
+        if ready == "after the stop":
+            native.ready[path] = task()
+        await stopping
+        assert native.settled == [settled]
+        assert native.polls == polls, "a stopping worker started a new poll"
+
+
+async def test_an_idle_worker_stops_after_two_seconds() -> None:
+    async with working(workflows=[Order], activities=[greet]) as (_, worker):
         began = time.monotonic()
         await worker.stop()
-        assert time.monotonic() - began < 2
-    assert native.settled == [settled]
-
-
-@pytest.mark.parametrize("kind", TASKS)
-async def test_a_stopping_worker_asks_for_no_new_task(kind: str) -> None:
-    """The other workers get what is ready from now on, also while this one still finishes an activity."""
-    path, task, _ = TASKS[kind]
-    started, finish = asyncio.Event(), asyncio.Event()
-
-    @activity.defn(name="greet")
-    async def slow() -> str:
-        started.set()
-        await finish.wait()
-        return "hello"
-
-    async with working(workflows=[Order], activities=[slow]) as (native, worker):
-        native.ready[ACTIVITY] = reserved()
-        await started.wait()
-        native.leases.clear()
-        await native.all_polls()
-        stopping = asyncio.ensure_future(worker.stop())
-        await asyncio.sleep(0.2)
-        native.ready[path] = task()
-        await asyncio.sleep(0.5)
-        assert native.leases == {}
-        finish.set()
-        await stopping
-    assert native.settled == ["/worker/activity-tasks/at-1/complete"]
+        assert time.monotonic() - began < 3

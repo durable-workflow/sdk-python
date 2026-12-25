@@ -76,6 +76,7 @@ from tests.query_task_helpers import leased_query_task
 from tests.recorded_workflows import Approval
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
+from tests.stopping_workflows import OrderWhileAWorkerStops
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
 from tests.test_generator_lifecycle import CleanupSideEffect, PendingFinally
 from tests.test_golden_history_replay import (
@@ -814,6 +815,7 @@ WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
+    OrderWhileAWorkerStops,
 )})
 
 

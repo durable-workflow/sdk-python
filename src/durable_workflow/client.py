@@ -73,7 +73,6 @@ from ._failure_reporting import (
 )
 from ._history_export import PORTABLE_BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
 from ._metric_routes import route_for_metrics as _route_for_metrics
-from ._open_polls import send_until_stop as _send_until_stop
 from ._payload_protection import (
     PROTECTED_WORKFLOW_PAYLOADS,
     BoundaryKind,
@@ -2752,24 +2751,25 @@ class Client:
                 headers[CAPABILITIES_DIGEST_HEADER] = ServerCapabilitiesDigest.header(capabilities_digest)
             if progress_poll:
                 headers["Accept"] = _POLL_ACCEPT
-
-            async def send(body: Any, seconds: float) -> httpx.Response:
-                return await self._http.request(method, f"/api{path}", headers=headers, json=body, timeout=seconds)
-
-            async def poll(body: Any, seconds: float) -> httpx.Response:
-                try:
-                    return await asyncio.wait_for(send(body, seconds), timeout=seconds)
-                except asyncio.TimeoutError as error:
-                    raise httpx.ReadTimeout(
-                        "Worker poll exceeded its absolute HTTP attempt deadline.",
-                        request=self._http.build_request(method, f"/api{path}"),
-                    ) from error
-
+            pending = self._http.request(
+                method,
+                f"/api{path}",
+                headers=headers,
+                json=wire_json,
+                timeout=request_timeout,
+            )
             try:
                 if progress_poll:
-                    resp = _unwrap_poll_response(await _send_until_stop(poll, wire_json, request_timeout))
+                    try:
+                        resp = await asyncio.wait_for(pending, timeout=request_timeout)
+                    except asyncio.TimeoutError as error:
+                        raise httpx.ReadTimeout(
+                            "Worker poll exceeded its absolute HTTP attempt deadline.",
+                            request=self._http.build_request(method, f"/api{path}"),
+                        ) from error
+                    resp = _unwrap_poll_response(resp)
                 else:
-                    resp = await send(wire_json, request_timeout)
+                    resp = await pending
                 # Interpret negotiated late errors before the usual retry policy.
                 resp.raise_for_status()
             except (httpx.TransportError, httpx.HTTPStatusError) as error:

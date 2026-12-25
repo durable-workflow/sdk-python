@@ -1879,7 +1879,7 @@ class Worker:
         self._undelivered_reports: list[str] = []
         self._task_fault_backoff = _WorkflowTaskFaultBackoff()
         self._poller_tasks: set[asyncio.Task[Any]] = set()
-        self._polls = OpenPolls(self._stop)
+        self._polls = OpenPolls()
         self._registered = False
         self._failure_cause_bounds: CauseChainBounds | None = None
         self._registration_token: str | None = None
@@ -5790,7 +5790,8 @@ class Worker:
             self._record_task_metrics("activity", outcome, time.perf_counter() - task_start)
             self._act_semaphore.release()
 
-    async def _poll_query_tasks(self, *, client: Client | None = None, stop: asyncio.Event | None = None,
+    async def _poll_query_tasks(self, *, client: Client | None = None,
+                                stop: asyncio.Event | threading.Event | None = None,
                                 polls: OpenPolls | None = None, track_tasks: bool = True) -> None:
         failures = _PollFailureBackoff(self._server_link)
         client, stop, polls = client or self.client, stop or self._stop, polls or self._polls
@@ -6154,15 +6155,15 @@ class Worker:
     async def _query_task_thread_main(self) -> None:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
-        stop = asyncio.Event()
-        self._query_thread_polls = polls = OpenPolls(stop)
+        self._query_thread_polls = polls = OpenPolls()
         self._query_thread_task = task
         self._query_thread_loop = loop
         if self._query_thread_stop.is_set():
             return
         try:
             async with self._clone_client_for_query_tasks() as client:
-                await self._poll_query_tasks(client=client, stop=stop, polls=polls, track_tasks=False)
+                await self._poll_query_tasks(
+                    client=client, stop=self._query_thread_stop, polls=polls, track_tasks=False)
         finally:
             if self._query_thread_task is task:
                 self._query_thread_task = None
@@ -6172,7 +6173,7 @@ class Worker:
         if self._query_thread_stop.is_set():
             return
         self._query_thread_stop.set()
-        self._in_query_thread(self._leave_query_poll)
+        self._in_query_thread(self._settle_query_poll)
 
     def _in_query_thread(self, leave: Callable[[asyncio.Task[Any], OpenPolls], Coroutine[Any, Any, None]]) -> None:
         loop, task, polls = self._query_thread_loop, self._query_thread_task, self._query_thread_polls
@@ -6183,9 +6184,8 @@ class Worker:
             except RuntimeError:  # The thread has just ended.
                 leaving.close()
 
-    async def _leave_query_poll(self, task: asyncio.Task[Any], polls: OpenPolls) -> None:
-        polls.stop.set()
-        await polls.close()
+    async def _settle_query_poll(self, task: asyncio.Task[Any], polls: OpenPolls) -> None:
+        await polls.settle()
         if not self._query_running:
             task.cancel()
 
@@ -6881,7 +6881,7 @@ class Worker:
         finally:
             state["closed"] = 1
             self._stop.set()  # stop() follows.
-            await self._polls.close()
+            await self._polls.settle()
             for lane in lanes:
                 lane.cancel()
             if lanes:
@@ -7133,7 +7133,7 @@ class Worker:
         self._request_query_task_thread_stop()
         current_task = asyncio.current_task()
         pollers = [task for task in self._poller_tasks if task is not current_task]
-        await self._polls.close(self._remaining_shutdown_time(deadline))
+        await self._polls.settle(self._remaining_shutdown_time(deadline))
         for task in pollers:
             if not task.done():
                 task.cancel()
