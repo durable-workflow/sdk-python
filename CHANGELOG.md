@@ -35,6 +35,14 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
+- **A run says rightly whether its cleanup worked.** In 2.64.0, a run that reached its time limit inside a
+  cancellation scope closed with `timeout_cleanup.outcome: "failed"`, even if its cleanup finished. A cancelled run
+  counted as cleaned up even if the cleanup gave up: it cancelled a scope of its own, and the workflow ended with that
+  cancellation. Now the cleanup only counts as finished if the workflow ends with the very exception that it got for
+  the run's cancellation or time limit. **A `WorkflowCancelled` of your own counts as a failed cleanup**, also with
+  `raise … from error`. To end the run after its cleanup, use `raise`.
+- **A query answers after a run reached its time limit and its cleanup failed.** In 2.64.0, it got the error of the
+  cleanup.
 
 ## [2.64.0]
 

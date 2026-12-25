@@ -67,7 +67,7 @@ from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
 from ._condition_fingerprint import fingerprint_verdict
 from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
-from ._cooperative_cancellation import CancellationDelivery, read_cancellation_history
+from ._cooperative_cancellation import CancellationDelivery, CancellationRequest, read_cancellation_history
 from ._failure_reporting import exception_message
 from ._history_export import (
     BUNDLE_SCHEMA,
@@ -3332,12 +3332,11 @@ class WorkflowContext:
         self._delivered_cancellations.append(exception)
         return exception
 
-    def _workflow_failure(self, exception: BaseException, *, cancelled: bool) -> FailWorkflow:
+    def _workflow_failure(self, exception: BaseException, request: CancellationRequest | None) -> FailWorkflow:
         """The ``fail_workflow`` command for an exception that escaped workflow code."""
         command = _fail_workflow_from_exception(exception)
         command.interruption = _timeout_cleanup.failure_interruption(
-            exception, delivered=self._delivered_cancellations, run_id=self._run_id,
-            cancelled=cancelled,
+            exception, delivered=self._delivered_cancellations, request=request,
         )
         return command
 
@@ -4878,7 +4877,9 @@ def _is_the_end_of_the_run(
             ended = isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
             return ended and cancelled or not steps_left
         if event_type == "WorkflowTimedOut":
-            return failure.interruption == _timeout_cleanup.INTERRUPTION
+            cleanup = payload.get("timeout_cleanup")
+            failed = isinstance(cleanup, Mapping) and cleanup.get("outcome") == "failed"
+            return failed or failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
             return payload.get("message") == failure.message
     return not steps_left
@@ -10086,9 +10087,7 @@ def _replay_state(
     except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
-        request = cancellation.request
-        cancelled = request is not None and (request.context is None or not request.context.is_timeout)
-        return _state(pending + [ctx._workflow_failure(exc, cancelled=cancelled)])
+        return _state(pending + [ctx._workflow_failure(exc, cancellation.request)])
     except Exception as exc:
         if exc is refused_step:
             raise

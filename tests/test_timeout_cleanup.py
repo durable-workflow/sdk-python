@@ -16,14 +16,15 @@ import pytest
 
 from durable_workflow import (
     CancellationContext,
+    ScopedCancellationContext,
     WorkflowCancelled,
     WorkflowTimeoutCleanupRequested,
     serializer,
     workflow,
 )
+from durable_workflow._cooperative_cancellation import CancellationRequest
 from durable_workflow._failure_reporting import bound_failure_request
-from durable_workflow._timeout_cleanup import failure_interruption, manifest_entry
-from durable_workflow.errors import _cancellation_requested
+from durable_workflow._timeout_cleanup import manifest_entry
 from durable_workflow.workflow import CompleteWorkflow, FailWorkflow, WorkflowContext, replay
 from tests.test_cooperative_cancellation import observation
 from tests.test_cooperative_cancellation_worker import ClaimServer
@@ -242,46 +243,79 @@ def test_cleanup_that_returns_completes_and_replays_the_cleanup_event() -> None:
     assert outcome.commands == [CompleteWorkflow("compensated")]
 
 
-def test_offline_replay_without_the_run_identity_does_not_mark() -> None:
-    failure = _single_failure(replay(_workflow(_uncaught, "timeout-offline"), history(), []).commands)
+def scoped(*requests: tuple[str, str, str]) -> ScopedCancellationContext:
+    """A scope's context, with the request, run and scope of each step from the first cancelled run to this scope."""
+    first, run, _ = requests[0]
+    root = {"request_id": first, "workflow_instance_id": run, "workflow_run_id": run}
+    return ScopedCancellationContext.from_dict({
+        "schema": "durable-workflow.scoped-cancellation-context/v1",
+        "root_context": context_snapshot(
+            None, request_id=first, root_request_id=first, root_workflow_instance_id=run, root_workflow_run_id=run,
+            lineage=[root],
+        ),
+        "lineage": [
+            {"request_id": request, "workflow_instance_id": of, "workflow_run_id": of, "scope_id": scope,
+             "cleanup_deadline_at": "2026-09-30T12:10:00.000000Z"}
+            for request, of, scope in requests
+        ],
+    })
 
-    assert failure.exception_type == "WorkflowTimeoutCleanupRequested"
-    assert failure.interruption is None
+
+OF_THE_RUN = scoped(("request-1", "run-1", "root"), ("request-2", "run-1", "scope-1"))
+OF_THE_PARENT = scoped(
+    ("request-0", "run-0", "root"), ("request-1", "run-1", "root"), ("request-2", "run-1", "scope-1"),
+)
+OF_THE_WORKFLOW = scoped(("request-2", "run-1", "scope-1"))
+OF_A_PARENTS_SCOPE = scoped(("request-0", "run-0", "scope-0"), ("request-2", "run-1", "scope-1"))
 
 
-def test_the_rule_needs_the_runtime_delivered_root_timeout_object() -> None:
-    timeout = CancellationContext.from_dict(context_snapshot())
-    interruption = _cancellation_requested("cancelled", request_id="request-1", context=timeout)
-    assert isinstance(interruption, WorkflowTimeoutCleanupRequested)
-    assert failure_interruption(interruption, delivered=[interruption], run_id="run-1") == "timeout_cleanup"
-
-    descendant = CancellationContext.from_dict(context_snapshot(
-        request_id="request-child", parent_request_id="request-1",
-        lineage=[*context_snapshot()["lineage"], {
-            "request_id": "request-child", "workflow_instance_id": "child", "workflow_run_id": "child-run",
-        }],
-    ))
-    another_request = WorkflowTimeoutCleanupRequested(request_id="request-2", context=timeout)
-    descendant_request = WorkflowTimeoutCleanupRequested(request_id="request-child", context=descendant)
-    for case, failure, run_id in [
-        ("constructed without context", WorkflowTimeoutCleanupRequested(), "run-1"),
-        ("constructed with only a request", WorkflowTimeoutCleanupRequested(request_id="request-1"), "run-1"),
-        ("constructed copy", WorkflowTimeoutCleanupRequested(request_id="request-1", context=timeout), "run-1"),
-        ("another request", another_request, "run-1"),
-        ("descendant", descendant_request, "child-run"),
-        ("another run", interruption, "run-2"),
-        ("no run", interruption, ""),
-    ]:
-        assert failure_interruption(
-            failure, delivered=[interruption, another_request, descendant_request], run_id=run_id,
-        ) is None, case
-    ordinary = _cancellation_requested(
-        "cancelled", request_id="request-1", context=CancellationContext.from_dict(context_snapshot(None)),
+@pytest.mark.parametrize(("cause", "marker"), [
+    ("timeout", "timeout_cleanup"), ("cancellation", "cancellation"), (None, "cancellation"),
+])
+@pytest.mark.parametrize(("context", "marked"), [
+    (None, True), (OF_THE_RUN, True), (OF_THE_PARENT, True), (OF_THE_WORKFLOW, False), (OF_A_PARENTS_SCOPE, False),
+], ids=["the run", "a scope", "a scope in a child", "a scope that the workflow cancelled", "another run's scope"])
+def test_the_marker_needs_the_very_error_that_carries_the_request_of_the_run(
+    context: ScopedCancellationContext | None, marked: bool, cause: str | None, marker: str,
+) -> None:
+    own = CancellationContext.from_dict(context_snapshot(cause))
+    request = CancellationRequest("request-1", "2026-09-30T12:00:00Z", "2026-09-30T12:10:00Z", context=own)
+    ctx = WorkflowContext(run_id="run-1")
+    error = (
+        ctx._delivered_cancellation("cancelled", request_id="request-1", context=own)
+        if context is None else ctx._delivered_scope_cancellation(context)
     )
-    wrapped = RuntimeError("wrapped")
-    wrapped.__cause__ = interruption
-    for case, failure in [("ordinary", ordinary), ("wrapped", wrapped)]:
-        assert failure_interruption(failure, delivered=[ordinary, wrapped, interruption], run_id="run-1") is None, case
+    assert ctx._workflow_failure(error, request).interruption == (marker if marked else None)
+    assert ctx._workflow_failure(error, None).interruption is None
+
+    copy = type(error)(str(error), request_id=error.request_id, context=error.context)
+    copy.__cause__ = error
+    assert ctx._workflow_failure(copy, request).interruption is None
+
+
+def test_the_request_of_another_run_has_no_marker() -> None:
+    ctx = WorkflowContext(run_id="run-1")
+    error = ctx._delivered_cancellation("cancelled", request_id="request-1", context=None)
+    request = CancellationRequest("request-2", "2026-09-30T12:00:00Z", "2026-09-30T12:10:00Z")
+    assert ctx._workflow_failure(error, request).interruption is None
+
+
+@pytest.mark.parametrize("body", [_uncaught, _compensation_failure])
+def test_a_query_answers_after_the_time_limit_also_if_the_cleanup_failed(
+    body: Callable[[WorkflowContext], Any],
+) -> None:
+    class Ended:
+        def run(self, ctx: WorkflowContext) -> Any:
+            return (yield from body(ctx))
+
+        @workflow.query("stage")
+        def stage(self) -> str:
+            return "cleaned up"
+
+    outcome = "completed" if body is _uncaught else "failed"
+    end = {"event_type": "WorkflowTimedOut", "payload": {"timeout_cleanup": {"outcome": outcome}}}
+    ended = workflow.defn(name="ended")(Ended)
+    assert workflow.query_state(ended, [*history(), end], [], "stage", run_id="run-1") == "cleaned up"
 
 
 def test_failure_report_bounding_keeps_the_marker() -> None:
