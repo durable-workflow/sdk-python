@@ -413,7 +413,7 @@ class WorkflowEnvironment:
                 self._drain_inputs_into(run)
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
-                    parallel_group_policies=POLICIES,
+                    parallel_group_policies=POLICIES, record_parallel_failure_order=True,
                     task_started_at=run.timestamp,
                 )
                 terminal_outcome, continuation = self._apply_commands(state.outcome, run)
@@ -550,7 +550,9 @@ class WorkflowEnvironment:
         )
         if result is NEVER_FINISHES:
             return None
-        return _mock_terminal_event("activity", cmd.activity_type, result, failure)
+        ended = _mock_terminal_event("activity", cmd.activity_type, result, failure)
+        ended["payload"]["attempt_number"] = self._mock_calls[-1].attempt_count
+        return ended
 
     def _resolve_child_workflow(self, cmd: StartChildWorkflow) -> dict[str, Any] | None:
         if cmd.workflow_type in self._child_workflow_fns:

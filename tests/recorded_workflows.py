@@ -7,7 +7,9 @@ import time
 from typing import Any
 
 from durable_workflow import (
+    ActivityFailed,
     CancellationScopeCancelled,
+    ChildWorkflowFailed,
     WorkflowCancelled,
     activity,
     workflow,
@@ -479,8 +481,68 @@ class StepAfterAHandle(Recorded):
         return self.log
 
 
+@activity.defn(name="recorded.fail")
+def fail(message: str) -> None:
+    raise ValueError(message)
+
+
+@workflow.defn(name="recorded.answer")
+class Answer:
+    def run(self, ctx: WorkflowContext, seconds: int, answer: Any):  # type: ignore[no-untyped-def]
+        yield ctx.start_timer(seconds)
+        if answer == "refuse":
+            raise ValueError("refused")
+        return answer
+
+
+@workflow.defn(name="recorded.every-step")
+class EveryStep(Recorded):
+    """Each kind of step, alone, in a group and in a race, with each of its ends."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        def work(value: Any, seconds: float = 0) -> Any:
+            return ctx.schedule_activity("recorded.work", [seconds, value])
+
+        def broken(message: str) -> Any:
+            return ctx.schedule_activity("recorded.fail", [message], retry_policy={"max_attempts": 1})
+
+        def child(answer: Any, seconds: int = 1, **options: Any) -> Any:
+            return ctx.start_child_workflow("recorded.answer", [seconds, answer], **options)
+
+        def caught(step: Any):  # type: ignore[no-untyped-def]
+            try:
+                self.log.append((yield step))
+            except (ActivityFailed, ChildWorkflowFailed) as error:
+                self.log.append(str(error))
+
+        yield from caught(work("alone"))
+        yield from caught(broken("alone"))
+        yield from caught(ctx.schedule_activity(
+            "recorded.work", [0, "kept"], cancellation_policy="abandon", schedule_to_close_timeout=60,
+        ))
+        yield from caught(ctx.local_activity("recorded.work", [0, "local"]))
+        yield from caught(ctx.local_activity("recorded.fail", ["local"]))
+        yield from caught(ctx.start_timer(1))
+        yield from caught(child("alone"))
+        yield from caught(child("refuse"))
+        yield from caught(child("kept", parent_close_policy="request_cancellation", cancellation_policy="abandon"))
+        yield from caught(ctx.wait_condition(lambda: bool(self.items), key="item", timeout=60))
+        yield from caught(ctx.wait_condition(lambda: False, key="never", timeout=1))
+        yield from caught([work("grouped"), ctx.start_timer(1), child("grouped")])
+        yield from caught([broken("grouped"), work("beside it", 1)])
+        for steps in (
+            {"activity": work("raced"), "timer": ctx.start_timer(60)},
+            {"timer": ctx.start_timer(1), "condition": ctx.wait_condition(lambda: False, key="open")},
+            {"child": child("raced"), "condition": ctx.wait_condition(lambda: False, key="limited", timeout=60)},
+            {"timer": ctx.start_timer(60), "condition": ctx.wait_condition(lambda: False, key="short", timeout=1)},
+        ):
+            won = yield ctx.select(steps)
+            self.log.append([won.key, won.value])
+        return self.log
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, ShieldInAScope, StepAfterAHandle,
+    CancelledBefore, AfterItsCancel, HeldRace, ShieldInAScope, StepAfterAHandle, Answer, EveryStep,
 ]

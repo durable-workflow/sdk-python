@@ -98,6 +98,11 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
+- **`WorkflowEnvironment` writes the history that a Server records.** The `ActivityFailed` that a workflow gets in a test
+  now has `failure_category`, `failure_id`, `activity_attempt_id`, `code` and `activity`, as in production. If a test
+  reads `env.runs[…].history`: a wait that reaches its limit ends with `TimerFired` instead of `ConditionWaitTimedOut`,
+  a signal's values are in `arguments` instead of `value`, an activity's are in `activity["arguments"]`, and a child's
+  arguments aren't recorded.
 - **A run says rightly whether its cleanup worked.** In 2.64.0, a run that reached its time limit inside a
   cancellation scope closed with `timeout_cleanup.outcome: "failed"`, even if its cleanup finished. A cancelled run
   counted as cleaned up even if the cleanup gave up: it cancelled a scope of its own, and the workflow ended with that
