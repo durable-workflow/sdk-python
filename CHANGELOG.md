@@ -39,16 +39,19 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 - **A cleanup in a scope can take longer than the scope's cleanup time.** In 2.64.0, the run stood still if a timer of
   the cleanup ended after that time. Such a run goes on, with any supported Server.
 - **Workers can be replaced one by one, with one exception.** From Server 3.79.0 on, a replay can fail for a while if a
-  workflow cancels a scope of its own and starts a timer from the time that the cleanup has left
-  (`error.context.remaining()` or `deadline`). It happens if a worker with this release delivers the cancellation, and a
-  worker with 2.64.0 then gets the run during its cleanup: it works out another time. The run goes on once a worker with
-  this release has it again.
+  workflow cancels a scope of its own and chooses its next step by the time that the cleanup has left, as in
+  `if error.context.remaining() > 10:`. It happens if a worker with this release delivers the cancellation, and a worker
+  with 2.64.0 then gets the run: it works out another time. The run goes on once a worker with this release has it
+  again. The length of a timer may depend on that time: replay takes the recorded one.
 - **A local activity runs in the cleanup of a cancelled scope**, in `ctx.cancellation_shield()`. 2.64.0 skipped it: the
   call raised `CancellationScopeCancelled` once more, and nothing said that the activity never ran. Runs that went on
   without it stay as they are. If a scope around the cancelled one is still open, the call is refused, as in any open
   scope, and the run waits. Use `ctx.schedule_activity(...)` there.
   **Update all workers of such a workflow:** a worker with 2.64.0 can't replay a run in which the local activity ran.
   Its log has `NonDeterministicReplayError`, and the run goes on once a worker with this release has it again.
+- **A cleanup in a cancelled scope can run a timer together with other steps**, as in
+  `yield [ctx.start_timer(5), ctx.schedule_activity(...)]`. In 2.64.0, the run stood still there. It also did if another
+  scope around the cancelled one was open and the cleanup started anything but a timer. Such runs go on.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.

@@ -121,8 +121,7 @@ does. Without the shield, that step is the first one of the cleanup, and it neve
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.
   Local activities don't: use `ctx.schedule_activity(...)`.
 - In a shield, after the scope was cancelled, a local activity does run. It belongs to the nearest
-  scope that isn't cancelled, so it's refused if there is one around. A list there can't have both a
-  local activity and a timer.
+  scope that isn't cancelled, so it's refused if there is one around.
 
 **From an update.** A handler can't `yield`, so keep the context that `run` gets, and call
 `ctx.request_scope_cancellation(ctx.cancellation_scope_id(), "reason")`.

@@ -49,8 +49,8 @@ def test_without_a_shield_it_gets_the_cancellation() -> None:
     assert outcome.commands == []
 
 
-def test_a_list_with_a_timer_is_refused_with_a_way_out() -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="yield them one after the other"):
+def test_a_list_with_a_timer_needs_the_capabilities_of_any_such_list() -> None:
+    with pytest.raises(LocalActivityExecutionAborted, match="prepared_local_activity_groups"):
         go_on(shielded(lambda ctx: [ctx.start_timer(1), ctx.local_activity("refund", [])]))
 
 
