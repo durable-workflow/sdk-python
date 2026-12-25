@@ -20,6 +20,7 @@ from . import serializer
 from ._cooperative_cancellation import CancellationDelivery
 from .errors import WorkflowCancelled
 from .workflow import (
+    PARALLEL_FAILURE_ORDER_MARKER,
     CancelDurableOperation,
     CancellationScopeOpening,
     RecordLocalActivity,
@@ -149,8 +150,10 @@ class RunHistory:
         step = _Open(sequence, command, common, self._due(command))
         selected = bool(path) and path[0].get("parallel_group_mode") == "select"
         waits = isinstance(command, WaitCondition)
-        self.append(*self._beginning(step), shown=selected or waits)
-        self._time_limit("TimerScheduled", step)
+        if not isinstance(command, StartTimer):
+            self.append(*self._beginning(step), shown=selected or waits)
+        if step.due is not None and isinstance(command, StartTimer | WaitCondition):
+            self.append("TimerScheduled", self._timer(step), shown=selected and not waits)
         if selected:
             self._select(path[0])
         self._open[sequence] = step
@@ -165,7 +168,7 @@ class RunHistory:
         """Record a signal and, if the workflow takes it, that the next task applies it."""
         signal_id = f"{self.run_id}-signal-{len(self.replayed) + 1}"
         self.append("SignalReceived", {
-            "signal_id": signal_id, "signal_name": name, "value": arguments, "payload_codec": serializer.AVRO_CODEC,
+            "signal_id": signal_id, "signal_name": name, "arguments": arguments, "payload_codec": serializer.AVRO_CODEC,
         })
         if applied:
             self.append("SignalApplied", {"signal_id": signal_id, "signal_name": name})
@@ -248,7 +251,7 @@ class RunHistory:
             self.append("VersionMarkerRecorded", {
                 "sequence": self.next_sequence(), "change_id": command.change_id, "version": command.version,
                 "min_supported": command.min_supported, "max_supported": command.max_supported,
-            })
+            }, shown=command.change_id != PARALLEL_FAILURE_ORDER_MARKER)
         elif isinstance(command, CancelDurableOperation):
             self._cancel(command)
         elif isinstance(command, _ResolveConditionWait):
@@ -324,7 +327,10 @@ class RunHistory:
     def _satisfy(self, sequence: int) -> None:
         step = self._open.pop(sequence)
         _, opening = self._beginning(step)
-        self._ended(step, self.append("ConditionWaitSatisfied", {**opening, "resolved_at": _timestamp(self.time)}))
+        limited = {"timer_id": f"timer-{sequence}"} if "timeout_seconds" in opening else {}
+        self._ended(step, self.append("ConditionWaitSatisfied", {
+            **opening, **limited, "resolved_at": _timestamp(self.time),
+        }))
 
     def waiting_for(self) -> str:
         """The open steps, for the message of a test that can't go on."""
@@ -339,31 +345,39 @@ class RunHistory:
 
     def _end(self, step: _Open, run_mock: RunMock) -> bool:
         command = step.command
-        if isinstance(command, StartTimer):
-            ended: Payload | None = {"event_type": "TimerFired", "payload": {}}
-        elif isinstance(command, WaitCondition):
-            self._time_limit("TimerFired", step)
-            ended = {"event_type": "ConditionWaitTimedOut", "payload": {}}
+        if isinstance(command, StartTimer | WaitCondition):
+            # A wait that reaches its limit ends with the event of its timer.
+            event = self.append("TimerFired", {**self._timer(step), "fired_at": _timestamp(self.time)})
         else:
             ended = run_mock(command)
-        if ended is None:
-            step.due = None
-            return False
-        _, opening = self._beginning(step)
-        event = self.append(ended["event_type"], {**_identity(opening), **ended["payload"], **step.common})
+            if ended is None:
+                step.due = None
+                return False
+            _, opening = self._beginning(step)
+            payload = {**opening, **ended["payload"], **step.common}
+            if isinstance(command, StartChildWorkflow):
+                payload = {name: value for name, value in payload.items() if not name.endswith("_policy")}
+            else:
+                payload = _attempted(ended["event_type"], payload, self.timestamp)
+            event = self.append(ended["event_type"], payload)
         self._open.pop(step.sequence, None)
         self._ended(step, event)
         return True
 
-    def _time_limit(self, event_type: str, step: _Open) -> None:
-        """Record the timer of a condition's timeout, from which ``ctx.now()`` reads the time."""
-        if not isinstance(step.command, WaitCondition) or step.command.timeout_seconds is None:
-            return
-        self.append(event_type, {
-            "timer_id": f"timer-{step.sequence}", "timer_kind": "condition_timeout",
-            "delay_seconds": step.command.timeout_seconds, "condition_wait_id": f"condition-{step.sequence}",
-            **step.common,
-        }, shown=False)
+    def _timer(self, step: _Open) -> Payload:
+        """What each event of a timer says, also of the one that limits a wait for a condition."""
+        command = step.command
+        limit: Payload = {}
+        if isinstance(command, WaitCondition):
+            _, wait = self._beginning(step)
+            limit = {name: value for name, value in wait.items() if name.startswith("condition_")}
+            limit["timer_kind"] = "condition_timeout"
+        assert step.due is not None
+        return {
+            "timer_id": f"timer-{step.sequence}", **limit,
+            "delay_seconds": command.timeout_seconds if limit else command.delay_seconds,
+            "fire_at": _timestamp(self._started + timedelta(seconds=step.due)), **step.common,
+        }
 
     # -- Selections --------------------------------------------------------
 
@@ -414,36 +428,57 @@ class RunHistory:
     @staticmethod
     def _beginning(step: _Open) -> tuple[str, Payload]:
         command, sequence, common = step.command, step.sequence, step.common
-        if isinstance(command, StartTimer):
-            return "TimerScheduled", {
-                "timer_id": f"timer-{sequence}", "delay_seconds": command.delay_seconds, **common,
-            }
         if isinstance(command, WaitCondition):
             payload = {"condition_wait_id": f"condition-{sequence}", **common}
             for name in ("condition_key", "condition_definition_fingerprint", "timeout_seconds"):
                 if getattr(command, name) is not None:
                     payload[name] = getattr(command, name)
             return "ConditionWaitOpened", payload
-        arguments = {"arguments": serializer.envelope(command.arguments), "payload_codec": serializer.AVRO_CODEC}
         if isinstance(command, StartChildWorkflow):
             named = {} if command.workflow_id is None else {"requested_child_id": command.workflow_id}
             return "ChildWorkflowScheduled", {
                 "child_workflow_run_id": f"child-{sequence}", "child_workflow_type": command.workflow_type,
-                **command._policies(), **named, **arguments, **common,
+                "parent_close_policy": "abandon", **command._policies(), **named, **common,
             }
         assert isinstance(command, ScheduleActivity | RecordLocalActivity)
         local = {"local_activity": True, "execution_mode": "local"} if isinstance(command, RecordLocalActivity) else {}
-        policy = command.cancellation_policy or "try_cancel"
+        policy = command.cancellation_policy
+        named = {} if policy is None else {"cancellation_policy": str(getattr(policy, "value", policy))}
+        execution = f"activity-{sequence}"
         return "ActivityScheduled", {
-            "activity_execution_id": f"activity-{sequence}", "activity_type": command.activity_type,
-            "cancellation_policy": str(getattr(policy, "value", policy)),
-            **arguments, **local, **common,
+            "activity_execution_id": execution, "activity_type": command.activity_type, **local,
+            "activity": {
+                "id": execution, "sequence": sequence, "type": command.activity_type, "status": "pending",
+                "attempt_count": 0, "attempt_id": None, "closed_at": None, "exception": None,
+                "local_activity": bool(local), "arguments": serializer.envelope(command.arguments),
+                "payload_codec": serializer.AVRO_CODEC, **local, **named,
+            },
+            **common,
         }
 
 
-def _identity(opening: Mapping[str, Any]) -> Payload:
-    """What every event of a step repeats from its beginning."""
-    return {name: value for name, value in opening.items() if name not in ("arguments", "payload_codec")}
+def _attempted(event_type: str, payload: Payload, closed_at: str) -> Payload:
+    """An activity's end, with its last attempt and, if it failed, all that ``ActivityFailed`` tells the workflow."""
+    execution = payload["activity_execution_id"]
+    attempt, number = f"{execution}-attempt-{payload['attempt_number']}", payload["attempt_number"]
+    payload["activity_attempt_id"] = attempt
+    failed = event_type == "ActivityFailed"
+    if failed:
+        local = payload.get("local_activity") is True
+        payload.update(failure_id=f"{execution}-failure", failure_category="application" if local else "activity")
+        if local:
+            payload.pop("exception_class")
+        else:
+            payload["code"] = 0
+            payload["exception"] = {
+                "code": 0, "type": payload["exception_type"], "message": payload["message"],
+                **payload.get("exception", {}),
+            }
+    payload["activity"] = {
+        **payload["activity"], "status": "failed" if failed else "completed", "attempt_count": number,
+        "attempt_id": attempt, "closed_at": closed_at, "exception": payload.get("exception"),
+    }
+    return payload
 
 
 def _timestamp(time: datetime) -> str:
