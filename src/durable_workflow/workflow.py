@@ -1600,10 +1600,7 @@ class StartChildWorkflow:
         self.arguments = to_payload_values(list(self.arguments))
         if self.result_type is not None:
             validate_annotation(self.result_type, "result_type")
-        _canonical_child_policies({
-            "parent_close_policy": self.parent_close_policy,
-            "cancellation_policy": self.cancellation_policy,
-        })
+        self._policies()
         _validate_child_workflow_id(self.workflow_id)
         if isinstance(self.retry_policy, ActivityRetryPolicy) and self.retry_policy.max_attempts is None:
             raise ValueError("the retry policy of a child workflow needs a number for max_attempts")
@@ -1611,6 +1608,13 @@ class StartChildWorkflow:
         self.run_timeout_seconds = whole("run_timeout_seconds", self.run_timeout_seconds)
         self.retry_policy = whole_policy(self.retry_policy)
         self._validate_timeout_cleanup()
+
+    def _policies(self) -> dict[str, str]:
+        # The Server takes a child without a cancellation policy for one that nobody cancels.
+        cancellation = CancellationPolicy.TRY_CANCEL if self.cancellation_policy is None else self.cancellation_policy
+        return _canonical_child_policies({
+            "parent_close_policy": self.parent_close_policy, "cancellation_policy": cancellation,
+        })
 
     def _validate_timeout_cleanup(self) -> None:
         _timeout_cleanup.validate_allowance(
@@ -1654,10 +1658,7 @@ class StartChildWorkflow:
             cmd["queue"] = self.task_queue
         else:
             cmd["queue"] = task_queue
-        cmd.update(_canonical_child_policies({
-            "parent_close_policy": self.parent_close_policy,
-            "cancellation_policy": self.cancellation_policy,
-        }))
+        cmd.update(self._policies())
         if self.retry_policy is not None:
             cmd["retry_policy"] = (
                 self.retry_policy.to_dict()
@@ -2661,10 +2662,7 @@ def commands_to_server_commands(
                     task_queue=queue,
                 ),
             ))
-            server_command.update(_canonical_child_policies({
-                "parent_close_policy": command.parent_close_policy,
-                "cancellation_policy": command.cancellation_policy,
-            }))
+            server_command.update(command._policies())
             if command.retry_policy is not None:
                 server_command["retry_policy"] = (
                     command.retry_policy.to_dict()
@@ -3739,6 +3737,12 @@ class WorkflowContext:
         Dataclass and ``Enum`` arguments are sent as their neutral values.
         ``result_type`` opts in to decoding the child's result, with the same
         rules and failure behavior as ``schedule_activity(result_type=...)``.
+
+        If the run is cancelled while it waits for the child, the child is
+        cancelled too. The same happens if the child's scope is cancelled, or
+        another member of a group with ``cancel_remaining`` fails.
+        ``cancellation_policy="abandon"`` keeps the child running.
+        ``"wait_cancellation_completed"`` cancels it and waits until it ends.
 
         ``workflow_id`` gives the child that workflow ID instead of one the
         Server assigns, so other code can address it by a business-derived ID

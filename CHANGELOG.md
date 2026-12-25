@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Runs that began before Durable Workflow Server 3.77.1 have to end, or continue as new, with SDK
 2.64.0 before you update.** Runs that 2.64.0 began on Server 3.77.1 or later go on.
 
+**A child workflow is now cancelled with its parent.** If the workflow is cancelled while it waits for a child, the child
+is cancelled too, as activities are. The same happens if the child's scope is cancelled, or if another step of a group with
+`cancel_remaining` fails. Before, the child ran to its end. To keep it running, pass `cancellation_policy="abandon"`:
+
+```python
+yield ctx.start_child_workflow("ship", [order_id], cancellation_policy="abandon")
+```
+
+- A child that was started with 2.64.0 or earlier runs on, because its history says so.
+- A child still runs on when its parent *ends* without waiting for it. That is `parent_close_policy`, which hasn't changed.
+- **With Server 3.78.0, a run can stand still** if its scope is cancelled while somebody else is already cancelling the
+  child in it, and the child's cleanup takes longer than the scope's. Server 3.79.0 fixes it, and such a run then goes on.
+
 **Workflows that wait for months:** an open run goes on after an upgrade to the next minor version. A
 run that began two minor versions earlier may stop with an error. Before you upgrade, read
 [Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
@@ -61,7 +74,8 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   seconds by default, although other workers were free. Now a busy worker does what its open polls still bring, or
   gives an activity back. It starts no new poll.
 - **An idle worker stops at once,** also if it has activities. It took 2 seconds before.
-- **A running query is answered** when the worker stops, within the shutdown time. It was cut off before.
+- **A query is answered when the worker stops,** within the shutdown time, if it's running or the busy worker still gets
+  it. Before, the worker dropped it, and the caller waited for another worker.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.

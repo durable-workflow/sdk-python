@@ -92,15 +92,37 @@ def test_policy_enum_types_are_not_interchangeable() -> None:
         StartChildWorkflow("child", cancellation_policy=ParentClosePolicy.ABANDON)
 
 
+@pytest.mark.parametrize("policy", [None, *CancellationPolicy])
+@pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
+def test_a_child_is_cancelled_unless_its_policy_says_otherwise(mode: str, policy: CancellationPolicy | None) -> None:
+    options = {} if policy is None else {"cancellation_policy": policy}
+    commands = replay(workflow(mode, options), [], []).commands
+    expected = "try_cancel" if policy is None else policy.value
+    for wire in (commands_to_server_commands(commands, "queue"), [one.to_server_command("queue") for one in commands]):
+        assert {command["cancellation_policy"] for command in wire} == {expected}
+        # A child that nobody waits for goes on when its parent ends.
+        assert all("parent_close_policy" not in command for command in wire)
+
+
+@pytest.mark.parametrize("mode", ["sequential", "parallel", "selection"])
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_child_of_an_earlier_release_replays(mode: str, delivered: bool) -> None:
+    """2.64.0 sent no policy, and the Server recorded ``abandon``."""
+    history = scheduled(replay(workflow(mode, {}), [], []).commands)
+    for event in history:
+        event["payload"]["cancellation_policy"] = "abandon"
+    if delivered:
+        history += [request(), marker(1, "child" if mode == "sequential" else "parallel", sequence_span=len(history))]
+    outcome = replay(workflow(mode, {}), history, [], run_id="run-1")
+    assert outcome.commands == ([CompleteWorkflow("request-1")] if delivered else [])
+
+
 def test_existing_positional_constructor_and_omitted_wire_fields_are_preserved() -> None:
     child = StartChildWorkflow("child", ["argument"], "queue", "request_cancellation", None, 60, 30)
     assert child.execution_timeout_seconds == 60
     assert child.run_timeout_seconds == 30
     assert child.cancellation_policy is None
-    assert "cancellation_policy" not in child.to_server_command("queue")
-    omitted = StartChildWorkflow("child").to_server_command("queue")
-    assert "parent_close_policy" not in omitted
-    assert "cancellation_policy" not in omitted
+    assert "parent_close_policy" not in StartChildWorkflow("child").to_server_command("queue")
     result = replay(workflow("sequential", {
         "parent_close_policy": ParentClosePolicy.ABANDON, "cancellation_policy": CancellationPolicy.ABANDON,
     }), scheduled([StartChildWorkflow("child", ["argument"])]), [])
