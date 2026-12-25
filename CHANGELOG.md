@@ -43,6 +43,12 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   (`error.context.remaining()` or `deadline`). It happens if a worker with this release delivers the cancellation, and a
   worker with 2.64.0 then gets the run during its cleanup: it works out another time. The run goes on once a worker with
   this release has it again.
+- **A local activity runs in the cleanup of a cancelled scope**, in `ctx.cancellation_shield()`. 2.64.0 skipped it: the
+  call raised `CancellationScopeCancelled` once more, and nothing said that the activity never ran. Runs that went on
+  without it stay as they are. If a scope around the cancelled one is still open, the call is refused, as in any open
+  scope, and the run waits. Use `ctx.schedule_activity(...)` there.
+  **Update all workers of such a workflow:** a worker with 2.64.0 can't replay a run in which the local activity ran.
+  Its log has `NonDeterministicReplayError`, and the run goes on once a worker with this release has it again.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
