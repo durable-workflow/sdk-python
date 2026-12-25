@@ -650,7 +650,6 @@ async def test_query_thread_uses_pressure_retries(retry_sleeps: list[float]) -> 
         try:
             assert await asyncio.to_thread(completed.wait, 2)
         finally:
-            worker._request_query_task_thread_stop()
             await worker._stop_query_task_thread(deadline=asyncio.get_running_loop().time() + 2)
     assert calls == 1
     assert len(acks) == 5
