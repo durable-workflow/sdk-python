@@ -4390,10 +4390,12 @@ class TestWorkerShutdown:
             async def poll_query_task(self, **_: object) -> dict[str, object] | None:
                 events.append("query_poll_started")
                 poll_started.set()
-                await asyncio.to_thread(worker._query_thread_stop.wait, 5.0)
-                events.append("query_returned_during_shutdown")
-                self.task = leased_query_task(worker, query_task)
-                return self.task
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append("query_returned_during_shutdown")
+                    self.task = leased_query_task(worker, query_task)
+                    return self.task
 
             async def query_task_status(self, **_: object) -> dict[str, object]:
                 return query_status(self.task)

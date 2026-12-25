@@ -57,10 +57,11 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   next step that belongs to the outer scope raises `CancellationScopeCancelled` with the outer scope's `scope_id`. If
   one update cancels both scopes, each gets its own cancellation too; in 2.64.0, the run failed with a `ValueError`.
 - **A stopping worker drops no task.** After SIGTERM, a worker with 2.64.0 could still get a task of a workflow or a
-  check of an update, and did nothing with it. A query that was on its way got lost, too. The run or the query stood
-  still until the worker had ended, up to 30 seconds by default, although other workers were free. Now a stopping worker
-  starts no new poll, but does what its open polls still bring within 2 seconds. An activity goes back to its queue. A
-  query that already runs may finish within the shutdown time.
+  check of an update, and did nothing with it. If the worker was busy, the run stood still until it had ended, up to 30
+  seconds by default, although other workers were free. Now a busy worker does what its open polls still bring, or
+  gives an activity back. It starts no new poll.
+- **An idle worker stops at once,** also if it has activities. It took 2 seconds before.
+- **A running query is answered** when the worker stops, within the shutdown time. It was cut off before.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.

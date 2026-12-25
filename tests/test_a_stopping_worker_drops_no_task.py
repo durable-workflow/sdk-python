@@ -1,7 +1,8 @@
 """What a stopping worker does with a task that the Server hands out at that moment (sdk-python#754).
 
 The Server here is a real HTTP server on localhost. It leases a task to an open poll, and holds the
-answer back while the worker stops.
+answer back while the worker stops. A worker that still runs something does the task or gives it back.
+One that runs nothing signs off at once, and then the Server gives the task to another worker.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -77,6 +79,7 @@ class Native(DeliveryServer):
         self.leased = asyncio.Event()
         self.open: set[str] = set()
         self.polls = 0
+        self.admission = 0.0  #: Seconds that confirming an activity's start takes.
         self.settled: list[str] = []
         self.answers[ACTIVITY] = reserved()
         self.answers["/worker/activity-tasks/at-1/admit"] = admitted()
@@ -136,6 +139,9 @@ class Native(DeliveryServer):
                         await leaving
                     response = httpx.Response(200, json=answer)
                 else:
+                    if path.endswith("/admit"):
+                        self.leased.set()
+                        await asyncio.sleep(self.admission)
                     response = self.handle(request)
                 writer.write(f"HTTP/1.1 {response.status_code} OK\r\nContent-Type: application/json\r\n"
                              f"Content-Length: {len(response.content)}\r\n\r\n".encode() + response.content)
@@ -159,9 +165,21 @@ async def working(**options: Any) -> AsyncIterator[tuple[Native, Worker]]:
 
 @pytest.mark.parametrize("kind", TASKS)
 @pytest.mark.parametrize("ready", ["before the stop", "after the stop"])
-async def test_what_an_open_poll_still_brings_is_done_or_given_back(kind: str, ready: str) -> None:
+async def test_a_busy_worker_does_what_its_open_polls_still_bring(kind: str, ready: str) -> None:
     path, task, settled = TASKS[kind]
-    async with working(workflows=[Order], activities=[greet]) as (native, worker):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    @activity.defn(name="greet")
+    async def slow() -> str:
+        started.set()
+        await finish.wait()
+        return "hello"
+
+    async with working(workflows=[Order], activities=[slow]) as (native, worker):
+        native.ready[ACTIVITY] = reserved()
+        await started.wait()
+        await native.all_polls()
+        native.leased.clear()
         polls = native.polls
         if ready == "before the stop":
             native.ready[path] = task()
@@ -169,14 +187,56 @@ async def test_what_an_open_poll_still_brings_is_done_or_given_back(kind: str, r
         stopping = asyncio.ensure_future(worker.stop())
         await asyncio.sleep(0.1)
         if ready == "after the stop":
+            await asyncio.sleep(2.5)  # The polls stay open as long as the activity runs.
             native.ready[path] = task()
-        await stopping
+        await asyncio.sleep(IN_TRANSIT + 0.3)
         assert native.settled == [settled]
+        finish.set()
+        await stopping
+        assert native.settled == [settled, "/worker/activity-tasks/at-1/complete"]
         assert native.polls == polls, "a stopping worker started a new poll"
 
 
-async def test_an_idle_worker_stops_after_two_seconds() -> None:
-    async with working(workflows=[Order], activities=[greet]) as (_, worker):
+@pytest.mark.parametrize("kind", [None, *TASKS])
+async def test_an_idle_worker_signs_off_at_once(kind: str | None) -> None:
+    async with working(workflows=[Order], activities=[greet]) as (native, worker):
+        if kind is not None:
+            path, task, _ = TASKS[kind]
+            native.ready[path] = task()
+            await native.leased.wait()
         began = time.monotonic()
         await worker.stop()
-        assert time.monotonic() - began < 3
+        assert time.monotonic() - began < IN_TRANSIT
+        assert native.settled == []
+
+
+async def test_an_activity_whose_start_is_being_confirmed_runs() -> None:
+    """The Server has counted the attempt, and nobody else would run it."""
+    async with working(workflows=[Order], activities=[greet]) as (native, worker):
+        native.admission = 0.3
+        native.ready[ACTIVITY] = reserved()
+        await native.leased.wait()
+        native.leased.clear()
+        await native.leased.wait()
+        await worker.stop()
+        assert native.settled == ["/worker/activity-tasks/at-1/complete"]
+
+
+async def test_a_running_query_is_answered() -> None:
+    running = threading.Event()
+
+    @workflow.defn(name="slow-order")
+    class SlowQuery(Order):
+        @workflow.query("state")
+        def state(self) -> str:
+            running.set()
+            time.sleep(0.3)
+            return "open"
+
+    async with working(workflows=[SlowQuery], activities=[greet]) as (native, worker):
+        native.ready[QUERY] = {"task": query_delivery(
+            lease_owner="worker", task_queue="queue", workflow_type="slow-order", query_name="state",
+        )}
+        await asyncio.to_thread(running.wait)
+        await worker.stop()
+        assert native.settled == ["/worker/query-tasks/query-1/complete"]
