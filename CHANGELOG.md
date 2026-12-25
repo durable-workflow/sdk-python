@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.65.0]
+
 **Up to 2.64.0, a cancelled saga inside a cancellation scope undid nothing: refunds that it had to make never ran.** This
 version undoes its steps. You are affected if a workflow uses `ctx.saga()` inside `ctx.cancellation_scope()`, and the run
 or the scope was cancelled while the saga waited for a step. If the scope was cancelled while the saga was undoing its
