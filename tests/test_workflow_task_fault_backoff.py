@@ -224,7 +224,13 @@ async def test_other_runs_progress_while_a_faulting_run_is_held() -> None:
 
     worker._task_fault_backoff_sleep = sleep
     server.on_fault = lambda: server.enqueue("healthy-run", OK_WORKFLOW_TYPE, [])
-    server.on_completion = worker._stop.set
+    faults: list[int] = []
+
+    def completed() -> None:
+        faults.append(len(server.faults))
+        worker._stop.set()
+
+    server.on_completion = completed
     poller = asyncio.create_task(worker._poll_workflow_tasks())
     await asyncio.wait_for(poller, timeout=5)
     release.set()
@@ -232,9 +238,9 @@ async def test_other_runs_progress_while_a_faulting_run_is_held() -> None:
 
     assert holding.is_set() and holds == pytest.approx([1.05])
     assert server.completions == [(0.0, "healthy-run")]
-    # The stuck run was re-delivered and held, never replayed again.
+    # The stuck run was re-delivered and held, and replayed again only when the worker stopped.
     assert server.deliveries == ["stuck-run", "stuck-run", "healthy-run"]
-    assert len(server.faults) == 1
+    assert (faults, len(server.faults)) == ([1], 2)
     assert worker._task_fault_backoff.faults("healthy-run") == 0
 
 
@@ -397,7 +403,7 @@ async def test_a_refused_lease_renewal_runs_the_held_task_at_once() -> None:
     worker._task_fault_backoff_sleep = sleep
     lease = (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat()
     task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run", "lease_expires_at": lease}
-    assert await worker._hold_workflow_task_through_backoff(task, "run") is True
+    await worker._hold_workflow_task_through_backoff(task, "run")
     # A 4 s hold under a 4 s lease renews at 2 s; the refusal ends the hold.
     assert holds == pytest.approx([2.0], abs=0.1)
     client.heartbeat_workflow_task.assert_awaited_once_with(task_id="t", lease_owner="w", workflow_task_attempt=1)
@@ -429,20 +435,22 @@ async def test_the_held_lease_is_renewed_before_it_expires(
 
     worker._task_fault_backoff_sleep = sleep
     task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run", "lease_expires_at": lease}
-    assert await worker._hold_workflow_task_through_backoff(task, "run") is True
+    await worker._hold_workflow_task_through_backoff(task, "run")
     assert slept == pytest.approx(holds, abs=0.5)
     assert client.heartbeat_workflow_task.await_count == renewals
 
 
-async def test_a_held_task_is_released_on_shutdown() -> None:
+async def test_a_stopping_worker_runs_a_held_task_at_once() -> None:
     worker = Worker(AsyncMock(spec=Client), task_queue="q")
+    worker._dispatch_workflow_task = AsyncMock()  # type: ignore[method-assign]
     worker._task_fault_backoff.record_fault("run", ("payload_type_mismatch", 5))
-    hold = asyncio.create_task(
-        worker._hold_workflow_task_through_backoff({"task_id": "t", "run_id": "run"}, "run"),
-    )
+    task = {"task_id": "t", "run_id": "run"}
+    held = asyncio.create_task(worker._dispatch_held_workflow_task(task, "run"))
     await REAL_SLEEP(0)
+    worker._dispatch_workflow_task.assert_not_awaited()
     worker._stop.set()
-    assert await asyncio.wait_for(hold, timeout=1) is False
+    await asyncio.wait_for(held, timeout=1)
+    worker._dispatch_workflow_task.assert_awaited_once_with(task)
 
 
 def test_streak_is_keyed_by_run_and_fence() -> None:

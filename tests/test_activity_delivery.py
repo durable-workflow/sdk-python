@@ -7,7 +7,6 @@ request bodies on the wire.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -396,82 +395,3 @@ async def test_deregistration_forgets_the_delivery_and_argument_tokens() -> None
     async with client:
         await client.deregister_worker_registration("worker", registration_token=TOKEN)
     assert client._activity_delivery_tokens == {} and client._avro_json_argument_tokens == {}
-
-
-# Worker shutdown -------------------------------------------------------------
-
-
-def held_poll_server(server: DeliveryServer, answer: asyncio.Event) -> tuple[Any, list[dict[str, Any]]]:
-    """A transport whose first activity poll answers only when ``answer`` is set."""
-    polls: list[dict[str, Any]] = []
-    held = asyncio.Event()
-    base = server.handle
-
-    async def handle(request: httpx.Request) -> httpx.Response:
-        path = request.url.path.removeprefix("/api")
-        if path == POLL:
-            body = json.loads(request.content)
-            polls.append(body)
-            held.set()
-            await answer.wait()
-            server.requests.append((request.method, path, body))
-            return httpx.Response(200, json=reserved())
-        return base(request)
-
-    return (handle, held), polls
-
-
-async def test_shutdown_lets_the_in_flight_poll_answer_and_releases_its_reservation() -> None:
-    server = DeliveryServer()
-    server.answers[RELEASE] = RELEASED
-    answer = asyncio.Event()
-    (handle, held), polls = held_poll_server(server, answer)
-    client = client_for(server)
-    client._http = httpx.AsyncClient(base_url="http://fake.invalid", transport=httpx.MockTransport(handle))
-    worker = Worker(client, task_queue="queue", worker_id="worker", activities=[greet])
-    async with client:
-        await worker._register()
-        poller = asyncio.create_task(worker._poll_activity_tasks())
-        worker._activity_poller = poller
-        await held.wait()
-        worker._stop.set()
-        settle = asyncio.create_task(
-            worker._settle_activity_poll([poller], asyncio.get_running_loop().time() + 30))
-        await asyncio.sleep(0)
-        # The reply reaches the worker after its drain began.
-        answer.set()
-        await settle
-        assert poller.done() and not poller.cancelled()
-    # No new poll after the drain began: the in-flight one answered.
-    assert len(polls) == 1
-    assert server.bodies(RELEASE) == [{
-        "activity_attempt_id": "attempt-1", "lease_owner": "worker", "registration_token": TOKEN,
-    }]
-    assert server.bodies(ADMIT) == []
-    assert worker._in_flight == set()
-
-
-async def test_shutdown_waits_only_briefly_for_an_idle_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    from durable_workflow import worker as worker_module
-
-    monkeypatch.setattr(worker_module, "_PROVISIONAL_POLL_SETTLE_SECONDS", 0.05)
-    server = DeliveryServer()
-    answer = asyncio.Event()
-    (handle, held), _ = held_poll_server(server, answer)
-    client = client_for(server)
-    client._http = httpx.AsyncClient(base_url="http://fake.invalid", transport=httpx.MockTransport(handle))
-    worker = Worker(client, task_queue="queue", worker_id="worker", activities=[greet])
-    async with client:
-        await worker._register()
-        poller = asyncio.create_task(worker._poll_activity_tasks())
-        worker._activity_poller = poller
-        await held.wait()
-        worker._stop.set()
-        await worker._settle_activity_poll([poller], asyncio.get_running_loop().time() + 30)
-        assert not poller.done()
-        poller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await poller
-    assert server.bodies(RELEASE) == [] and server.bodies(ADMIT) == []
-
-

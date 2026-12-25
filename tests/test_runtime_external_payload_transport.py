@@ -560,7 +560,7 @@ async def test_stopped_worker_does_not_start_claim_payload_download() -> None:
     server = FakeRuntimePayloadServer()
     client = runtime_client(server)
     worker = payload_worker(client)
-    worker._stop.set()
+    worker._local_activity_shutdown.set()  # Its shutdown time is over.
     server.responses[("POST", "/api/worker/workflow-tasks/poll")] = {"task": {
         "task_id": "task-1", "lease_owner": "worker-1", "workflow_task_attempt": 3,
         "arguments": runtime_envelope(server, ["never-executed"]),

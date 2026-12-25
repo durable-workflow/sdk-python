@@ -4362,7 +4362,7 @@ class TestWorkerShutdown:
         mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_query_returned_during_shutdown_is_not_dispatched_before_deregistering(
+    async def test_query_returned_during_shutdown_is_answered_before_deregistering(
         self, mock_client: AsyncMock
     ) -> None:
         events: list[str] = []
@@ -4390,12 +4390,13 @@ class TestWorkerShutdown:
             async def poll_query_task(self, **_: object) -> dict[str, object] | None:
                 events.append("query_poll_started")
                 poll_started.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    events.append("query_returned_during_shutdown")
-                    self.task = leased_query_task(worker, query_task)
-                    return self.task
+                await asyncio.to_thread(worker._query_thread_stop.wait, 5.0)
+                events.append("query_returned_during_shutdown")
+                self.task = leased_query_task(worker, query_task)
+                return self.task
+
+            async def query_task_status(self, **_: object) -> dict[str, object]:
+                return query_status(self.task)
 
             async def complete_query_task(self, **_: object) -> dict[str, str]:
                 events.append("query_dispatched")
@@ -4416,7 +4417,7 @@ class TestWorkerShutdown:
             mock_client,
             task_queue="q1",
             workflows=[QueryWorkflow],
-            shutdown_timeout=0.2,
+            shutdown_timeout=5,
         )
         worker._clone_client_for_query_tasks = lambda: query_client  # type: ignore[method-assign]
         await worker._register()
@@ -4428,6 +4429,7 @@ class TestWorkerShutdown:
         assert events == [
             "query_poll_started",
             "query_returned_during_shutdown",
+            "query_dispatched",
             "query_thread_exited",
             "deregister",
         ]

@@ -155,7 +155,7 @@ async def test_a_worker_that_waits_to_poll_again_stops_at_once(runtime: Runtime)
         worker._retry_sleep = wait
         running = asyncio.ensure_future(worker.run())
         await until(lambda: runtime.answers["/worker/activity-tasks/poll", 200])
-        assert worker._activity_delivery_negotiated()
+        assert worker.client.activity_delivery_negotiated(worker.worker_id)
         runtime.refuse["/worker/activity-tasks/poll"] = 401
         await asyncio.wait_for(waiting.wait(), 5)
         began = time.monotonic()
