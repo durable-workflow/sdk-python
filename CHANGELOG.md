@@ -38,9 +38,11 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   delivery, and the worker's log says that the scope's cleanup time is over.
 - **A cleanup in a scope can take longer than the scope's cleanup time.** In 2.64.0, the run stood still if a timer of
   the cleanup ended after that time. Such a run goes on, with any supported Server.
-- **Update all workers of a task queue together if a workflow uses the time that a scope's cleanup has left**, for
-  example to start a timer with `error.context.remaining()`. From Server 3.79.0 on, a worker with 2.64.0 works out
-  another time for a run that this release continued, and its replay can fail.
+- **Workers can be replaced one by one, with one exception.** From Server 3.79.0 on, a replay can fail for a while if a
+  workflow cancels a scope of its own and starts a timer from the time that the cleanup has left
+  (`error.context.remaining()` or `deadline`). It happens if a worker with this release delivers the cancellation, and a
+  worker with 2.64.0 then gets the run during its cleanup: it works out another time. The run goes on once a worker with
+  this release has it again.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
