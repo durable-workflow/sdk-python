@@ -160,12 +160,15 @@ def test_a_recorded_delivery_inside_a_shield_is_replayed() -> None:
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-def test_a_scope_that_the_workflow_cancels_is_not_held_back_by_a_shield(prepared: bool) -> None:
-    # server#2054: its cleanup time is short. The run's cancellation waits: tests/fixtures/recorded_runs.
+def test_a_shield_holds_back_the_cancellation_of_its_scope(prepared: bool) -> None:
+    # sdk-python#756. A delivery that SDK 2.64.0 prepared in the shield still takes place there.
     value = fixture("populated-scope-groups.json", "nested")
     value["history"] = [row for row in value["history"] if row["event_type"] != "CancellationScopeDelivered"
                         and (prepared or row["event_type"] != "CancellationScopeDeliveryPrepared")]
     outcome = run(probe(value, [], change="shield"), value)
+    if not prepared:
+        assert outcome.cancellation_scope_delivery is None
+        return
     assert outcome.cancellation_scope_delivery is not None
     assert "root" not in [entry.scope_id for entry in outcome.cancellation_scope_delivery.context.lineage]
 

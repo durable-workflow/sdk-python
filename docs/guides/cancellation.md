@@ -105,17 +105,17 @@ If the whole run is cancelled, the scope gets that first, and then the next step
 does. Without the shield, that step is the first one of the cleanup, and it never starts.
 
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
-  `CancellationScopeCancelled`, also in a shield that is open then.
-- If the whole run is cancelled while a shield in the scope is open, the steps in the shield
-  finish first. The next step after the shield raises the error.
+  `CancellationScopeCancelled`.
+- If the scope or the whole run is cancelled while a shield in the scope is open, the steps in
+  the shield finish first. The next step after the shield raises the error. With a Server before
+  3.79.0, a run whose shield outlasts the scope's cleanup time waits until you update the Server.
 - After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.
 - The scope's cleanup time is 30 seconds, or what you set with
   `scope.cancel(cleanup_timeout_seconds=60)`. `error.context.remaining()` says how many seconds are
   left. The steps in the shield go on after that time, too.
-- `ctx.saga()` has a shield of its own. If the run is cancelled while the saga undoes steps, it
-  undoes the rest too. If the workflow cancels the scope around it, the saga stops there with
-  `SagaCompensationFailed`.
+- `ctx.saga()` has a shield of its own. If the run or the scope around it is cancelled while the
+  saga undoes steps, it undoes the rest too.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
   with `shield_parent=True`. A scope inside that was cancelled before keeps its own cancellation,
   and its cleanup goes on. The next step that belongs to the outer scope raises the outer one.
