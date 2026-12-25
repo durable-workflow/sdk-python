@@ -2335,6 +2335,7 @@ class Client:
         # provisional activity delivery (activity_delivery_release_v1). A
         # reserved delivery is admitted or released with this token.
         self._activity_delivery_tokens: dict[str, str] = {}
+        self._refused_starts: dict[tuple[str, str], float] = {}
         # Registration tokens, by worker id, of registrations the server
         # confirmed for Avro JSON activity arguments; activity polls carry it.
         self._avro_json_argument_tokens: dict[str, str] = {}
@@ -8448,8 +8449,11 @@ class Client:
                     continue
                 # 409: the reservation expired, was replaced, or the activity's
                 # deadline or cancellation won. Nothing ran.
-                log.info("activity delivery %s was not %s: %s", delivery.task_id, outcome,
-                         error.reason() or error.status)
+                reason = error.reason() or f"HTTP {error.status}"
+                if release:
+                    log.info("activity delivery %s was not released: %s", delivery.task_id, reason)
+                else:
+                    self._warn_refused_start(answer["task"], reason)
                 return None
             except (httpx.TransportError, asyncio.TimeoutError) as error:
                 if await again():
@@ -8475,6 +8479,17 @@ class Client:
         if reference is None:
             return {**answer, "task": task}
         return {**answer, "task": task, "server_time": reference}
+
+    def _warn_refused_start(self, task: dict[str, Any], reason: str) -> None:
+        """Say why an activity didn't run. The Server may offer it again and again: say it once a minute."""
+        now = time.monotonic()
+        self._refused_starts = {key: said for key, said in self._refused_starts.items() if now - said < 60}
+        key = (str(task.get("activity_execution_id") or task.get("task_id")), reason)
+        if key not in self._refused_starts:
+            self._refused_starts[key] = now
+            log.warning("the Server refused to start activity %s (workflow %s, run %s, attempt %s): %s. It didn't run",
+                        task.get("activity_type"), task.get("workflow_id"), task.get("run_id"),
+                        task.get("attempt_number"), reason)
 
     async def complete_activity_task(
         self,
