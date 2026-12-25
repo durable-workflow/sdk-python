@@ -159,6 +159,14 @@ def _authored_shieldable_scope() -> str:
     return context._cancellation_scope_id
 
 
+def _authored_left_scope() -> str | None:
+    """The cancelled scope that a step in a shield is written in, but doesn't belong to."""
+    context = _ACTIVE_WORKFLOW_REPLAY.get()
+    if context is None or _authored_shieldable_scope() == context._cancellation_scope_id:
+        return None
+    return context._cancellation_scope_id
+
+
 def _without_scope_reason(
     context: CancellationContext | ScopedCancellationContext,
 ) -> CancellationContext | ScopedCancellationContext:
@@ -949,8 +957,9 @@ class RecordLocalActivity:
     heartbeat_timeout: int | None = None
     cancellation_policy: str | CancellationPolicy | None = None
     _cancellation_scope_id: str = field(
-        default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
+        default_factory=_authored_shieldable_scope, init=False, repr=False, compare=False,
     )
+    _left_scope_id: str | None = field(default_factory=_authored_left_scope, init=False, repr=False, compare=False)
     outcome: dict[str, Any] | None = field(default=None, init=False, repr=False)
     arguments_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     result_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
@@ -3372,8 +3381,8 @@ class WorkflowContext:
         reached by it either. A cancellation that the workflow itself asks for,
         of a scope inside or *around* the shield, arrives at once. A step that
         starts in a shield after that belongs to the nearest scope that isn't
-        cancelled, or to the run. Timers and prepared local activities stay in
-        the cancelled scope as its cleanup.
+        cancelled, or to the run. Only timers stay in the cancelled scope, as
+        its cleanup.
 
         If the run itself is cancelled, the Server still enforces the end of
         its cleanup time. A shield doesn't extend that, nor the task's lease.
@@ -8573,6 +8582,43 @@ def _replay_state(
         """
         return None if _left_nothing(operation) else _cancelled_scope(operation)
 
+    def _skipped_cleanup(operation: Any) -> ScopedCancellationContext | None:
+        """The cancellation that SDK 2.64.0 raised for a local activity in the shield of a cancelled scope.
+
+        It never ran the activity there (sdk-python#749). A run that has gone on without it still does:
+        history has another step in its place, or none before the run's end.
+        """
+        if not ctx._scope_cancellation_states:
+            return None
+        members = [member for _, member in operation.operations] if isinstance(operation, SelectGroup) else [operation]
+        leaves = [leaf for member in members
+                  for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
+        left = next((leaf._left_scope_id for leaf in leaves
+                     if isinstance(leaf, RecordLocalActivity) and leaf._left_scope_id is not None), None)
+        last = max(first_command_index_by_sequence, default=0)
+        if left is None or authored_sequence > last and authored_close_index is None:
+            return None
+        recorded = {step.workflow_sequence: step for step in _unconsumed_recorded_steps()}
+        check = _argument_comparison.ArgumentCheck(
+            lambda change: None, accepted=argument_check.accepted if argument_check else frozenset(),
+            external_storage=external_storage, external_storage_cache=external_storage_cache,
+            payload_protection=payload_protection,
+        )
+        for sequence, leaf in enumerate(leaves, authored_sequence):
+            step = recorded.get(sequence)
+            if step is None:
+                if sequence > authored_sequence and sequence > last and authored_close_index is None:
+                    break  # The rest of the list hasn't run yet.
+                return ctx._scope_cancellation_states[left]
+            if step.shape != _command_history_shape(leaf) or _recorded_detail_mismatch(leaf, step) is not None:
+                return ctx._scope_cancellation_states[left]
+            if isinstance(leaf, RecordLocalActivity):
+                check.activity("local activity", leaf.activity_type, sequence, leaf.arguments,
+                               _recorded_activity_arguments)
+                if check.changed:
+                    return ctx._scope_cancellation_states[left]
+        return None
+
     def _scope_member_refusal(operation: Any) -> CancellationScopeNotSupported | None:
         """Refuse what can't be part of a scope, at the call that starts it."""
         if isinstance(operation, _OpenCancellationScope):
@@ -8591,8 +8637,8 @@ def _replay_state(
             elif isinstance(member, RecordLocalActivity) and member._cancellation_scope_id != "root":
                 return CancellationScopeNotSupported(
                     "cancellation_scope_member_not_supported",
-                    "a local activity cannot join a cancellation scope; use a remote activity or call it "
-                    "outside the scope",
+                    "a local activity can't run in a cancellation scope. Use an ordinary activity there, with "
+                    "ctx.schedule_activity(...), or call ctx.local_activity(...) outside the scope",
                 )
         return None
 
@@ -8824,6 +8870,11 @@ def _replay_state(
             return "root"
         if not leaves or any(not isinstance(leaf, ScheduleActivity | StartTimer | StartChildWorkflow | WaitCondition)
                              for leaf in leaves):
+            if any(isinstance(leaf, RecordLocalActivity) for leaf in leaves):
+                raise LocalActivityExecutionAborted(
+                    "the cleanup in a cancelled scope can't run a list with a local activity and a timer; "
+                    "yield them one after the other",
+                )
             raise LocalActivityExecutionAborted(
                 "cancellation_scope_execution_not_supported: group contains an unqualified member",
             )
@@ -9303,7 +9354,7 @@ def _replay_state(
                         "requires a capable server and worker",
                     )
                 cmd = list(cmd.operations)
-            cancelled_scope = _cancelled_scope_step(cmd)
+            cancelled_scope = _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
             if cancelled_scope is not None:
                 if cancelled_scope_steps_at != authored_sequence:
                     cancelled_scope_steps, cancelled_scope_steps_at = 0, authored_sequence
