@@ -16,6 +16,7 @@ lists of workflow classes and activity callables registered via
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -573,10 +574,6 @@ def _transient_discovery_error(error: BaseException) -> bool:
 # Poll retries use the same full jitter with a 10 s cap, so a poller recovers
 # quickly after an outage. A long outage escalates from warnings to errors.
 _POLL_RETRY_MAX_SECONDS = 10.0
-# With provisional activity delivery, shutdown lets the in-flight activity
-# poll answer for this long before cancelling it, so a reservation already on
-# its way is released rather than left to fenced deregistration or expiry.
-_PROVISIONAL_POLL_SETTLE_SECONDS = 2.0
 _POLL_OUTAGE_ERROR_AFTER_SECONDS = 60.0
 _POLL_OUTAGE_ERROR_EVERY_SECONDS = 300.0
 
@@ -1771,7 +1768,6 @@ class Worker:
         self._may_poll = asyncio.Event()
         self._may_poll.set()
         self._worker_id_taken = False
-        self._activity_poll_open = False
         self._heartbeat_due = asyncio.Event()
         self._registration_refused = False
         self._said_started = False
@@ -1883,7 +1879,8 @@ class Worker:
         self._undelivered_reports: list[str] = []
         self._task_fault_backoff = _WorkflowTaskFaultBackoff()
         self._poller_tasks: set[asyncio.Task[Any]] = set()
-        self._activity_poller: asyncio.Task[Any] | None = None
+        # Set while an activity that a poll brought is confirmed or given back.
+        self._activity_arrival: asyncio.Future[None] | None = None
         self._registered = False
         self._failure_cause_bounds: CauseChainBounds | None = None
         self._registration_token: str | None = None
@@ -1897,6 +1894,7 @@ class Worker:
         self._query_thread: threading.Thread | None = None
         self._query_thread_loop: asyncio.AbstractEventLoop | None = None
         self._query_thread_task: asyncio.Task[None] | None = None
+        self._query_running: concurrent.futures.Future[None] | None = None
         self._status = _WorkerStatusTracker()
         self._status_tick_task: asyncio.Task[None] | None = None
         # In-flight slot accounting feeds the periodic heartbeat so operators
@@ -2316,14 +2314,14 @@ class Worker:
         return await handler(context)
 
     async def _renew_workflow_payload_lease(self, task: dict[str, Any]) -> None:
-        if self._stop.is_set() or self._local_activity_shutdown.is_set():
+        if self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
         response = await self._while_leased(task, "lease renewal", functools.partial(
             self.client.heartbeat_workflow_task,
             task_id=task["task_id"], lease_owner=self.worker_id,
             workflow_task_attempt=task["workflow_task_attempt"],
         ))
-        if self._stop.is_set() or self._local_activity_shutdown.is_set():
+        if self._local_activity_shutdown.is_set():
             raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
         if not isinstance(response, Mapping) or any((
             response.get("task_id") != task["task_id"],
@@ -5434,23 +5432,22 @@ class Worker:
     async def _dispatch_held_workflow_task(
         self, task: dict[str, Any], run_id: str,
     ) -> list[dict[str, Any]] | None:
-        if not await self._hold_workflow_task_through_backoff(task, run_id):
-            return None
+        await self._hold_workflow_task_through_backoff(task, run_id)
         return await self._dispatch_workflow_task(task)
 
-    async def _hold_workflow_task_through_backoff(self, task: dict[str, Any], run_id: str) -> bool:
-        """Keep the leased task until the run's capped backoff ends; ``False`` on shutdown.
+    async def _hold_workflow_task_through_backoff(self, task: dict[str, Any], run_id: str) -> None:
+        """Keep the leased task until the run's capped backoff ends.
 
         The caller's slot reservation covers the hold, so the task is
-        dispatched as soon as it returns ``True``. The lease is renewed until
-        then, so the Server neither re-delivers the task nor records a lost
-        lease. If renewal fails or a cancellation is observed, the task runs at
-        once instead.
+        dispatched as soon as it returns. The lease is renewed until then, so
+        the Server neither re-delivers the task nor records a lost lease. If
+        renewal fails, a cancellation is observed or the worker stops, the
+        task runs at once instead.
         """
         while True:
             remaining = self._task_fault_backoff.remaining(run_id)
             if remaining <= 0:
-                return True
+                return
             # Renew at least every 20 s, earlier for a shorter lease, but never
             # more often than once a second, even when clocks disagree.
             renew_in = _TASK_FAULT_BACKOFF_RENEW_SECONDS
@@ -5460,12 +5457,10 @@ class Worker:
                 renew_in = min(renew_in, max(1.0, lease_left - margin))
             if remaining <= renew_in:
                 if not await self._sleep_task_fault_backoff(remaining):
-                    return False
+                    return
                 continue
-            if not await self._sleep_task_fault_backoff(renew_in):
-                return False
-            if not await self._renew_held_workflow_task(task):
-                return True
+            if not await self._sleep_task_fault_backoff(renew_in) or not await self._renew_held_workflow_task(task):
+                return
 
     async def _sleep_task_fault_backoff(self, delay: float) -> bool:
         """Sleep, ending early on shutdown; ``False`` when the worker is stopping."""
@@ -5622,9 +5617,6 @@ class Worker:
                     return
                 await asyncio.sleep(0)
                 continue
-            if self._stop.is_set():
-                self._release_workflow_capacity()
-                return
             try:
                 task_kind = self._polled_workflow_task_kind(task)
             except Exception:
@@ -5698,6 +5690,26 @@ class Worker:
                 report_error,
             )
 
+    async def _poll_activity_task(self) -> dict[str, Any] | None:
+        def arrived() -> bool:
+            if self._activity_arrival is None:
+                self._activity_arrival = asyncio.get_running_loop().create_future()
+            return self._stop.is_set()
+
+        try:
+            task: dict[str, Any] | None = await self.client.poll_activity_task(
+                worker_id=self.worker_id,
+                task_queue=self.task_queue,
+                timeout=self._poll_timeout,
+                build_id=self.build_id,
+                release_provisional=arrived,
+            )
+            return task
+        finally:
+            arrival, self._activity_arrival = self._activity_arrival, None
+            if arrival is not None:
+                arrival.set_result(None)
+
     async def _poll_activity_tasks(self) -> None:
         failures = _PollFailureBackoff(self._server_link)
         while not self._stop.is_set():
@@ -5714,17 +5726,7 @@ class Worker:
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("activity_poll")
-                self._activity_poll_open = True
-                try:
-                    task = await self.client.poll_activity_task(
-                        worker_id=self.worker_id,
-                        task_queue=self.task_queue,
-                        timeout=self._poll_timeout,
-                        build_id=self.build_id,
-                        release_provisional=self._stop.is_set,
-                    )
-                finally:
-                    self._activity_poll_open = False
+                task = await self._poll_activity_task()
             except asyncio.CancelledError:
                 self._status.request_abandoned("activity_poll")
                 self._act_semaphore.release()
@@ -5769,34 +5771,8 @@ class Worker:
                 await asyncio.sleep(0)
                 continue
             self._record_poll_metrics("activity", "task", time.perf_counter() - poll_start)
-            if self._stop.is_set() and not self._activity_delivery_negotiated():
-                self._act_semaphore.release()
-                return
-            # A delivery admitted before the drain began has started its
-            # attempt (ActivityStarted is recorded), so the drain runs it.
+            # Its attempt has started (ActivityStarted is recorded), so a stopping worker runs it too.
             self._track(self._dispatch_activity_task(task))
-
-    async def _settle_activity_poll(self, pollers: list[asyncio.Task[Any]], deadline: float) -> None:
-        """Let the in-flight activity poll answer before shutdown cancels it.
-
-        With provisional delivery, a draining worker releases a reserved
-        activity instead of admitting it, but only if it reads the poll reply
-        that carries it. Stop is already set, so the poller makes no new poll:
-        it ends when its current one answers. After a short wait it is
-        cancelled as before; an unread reservation is then returned to the
-        queue by fenced deregistration or when it expires.
-        """
-        poller = self._activity_poller
-        if (not self._activity_poll_open or poller is None or poller not in pollers or poller.done()
-                or not self._activity_delivery_negotiated()):
-            return
-        settle = min(_PROVISIONAL_POLL_SETTLE_SECONDS, self._remaining_shutdown_time(deadline))
-        if settle > 0:
-            await asyncio.wait({poller}, timeout=settle)
-
-    def _activity_delivery_negotiated(self) -> bool:
-        tokens = getattr(self.client, "_activity_delivery_tokens", None)
-        return isinstance(tokens, dict) and self.worker_id in tokens
 
     async def _dispatch_activity_task(self, task: dict[str, Any]) -> None:
         claim = _current_activity_claim.set(task)
@@ -5828,13 +5804,12 @@ class Worker:
             self._record_task_metrics("activity", outcome, time.perf_counter() - task_start)
             self._act_semaphore.release()
 
-    async def _poll_query_tasks(self, *, client: Client | None = None, track_tasks: bool = True) -> None:
+    async def _poll_query_tasks(self, *, client: Client | None = None,
+                                stop: asyncio.Event | threading.Event | None = None,
+                                track_tasks: bool = True) -> None:
         failures = _PollFailureBackoff(self._server_link)
-        query_thread_stop = self._query_thread_stop if client is not None else None
-        client = client or self.client
-        while not self._stop.is_set() and (
-            query_thread_stop is None or not query_thread_stop.is_set()
-        ):
+        client, stop = client or self.client, stop or self._stop
+        while not stop.is_set():
             try:
                 poll_start = time.perf_counter()
                 self._status.request_started("query_poll")
@@ -5848,9 +5823,7 @@ class Worker:
                 self._status.request_abandoned("query_poll")
                 raise
             except Exception as e:
-                if self._stop.is_set() or (
-                    query_thread_stop is not None and query_thread_stop.is_set()
-                ):
+                if stop.is_set():
                     self._status.request_abandoned("query_poll")
                     return
                 delay = _poll_capacity_delay(e, "query_task", self.task_queue)
@@ -5875,21 +5848,21 @@ class Worker:
             self._status.request_succeeded("query_poll")
             if task is None:
                 self._record_poll_metrics("query", "empty", time.perf_counter() - poll_start)
-                if self._stop.is_set() or (
-                    query_thread_stop is not None and query_thread_stop.is_set()
-                ):
+                if stop.is_set():
                     return
                 await asyncio.sleep(0)
                 continue
             self._record_poll_metrics("query", "task", time.perf_counter() - poll_start)
-            if self._stop.is_set() or (
-                query_thread_stop is not None and query_thread_stop.is_set()
-            ):
-                return
             if track_tasks:
                 self._track(self._dispatch_query_task(task, client=client))
             else:
-                await self._dispatch_query_task(task, client=client)
+                running: concurrent.futures.Future[None] = concurrent.futures.Future()
+                self._query_running = running
+                try:
+                    await self._dispatch_query_task(task, client=client)
+                finally:
+                    self._query_running = None
+                    running.set_result(None)
 
     @_protected_diagnostics_scope
     async def _dispatch_query_task(self, task: dict[str, Any], *, client: Client | None = None) -> None:
@@ -6200,34 +6173,42 @@ class Worker:
     async def _query_task_thread_main(self) -> None:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
-        self._query_thread_loop = loop
         self._query_thread_task = task
+        self._query_thread_loop = loop
+        if self._query_thread_stop.is_set():
+            return
         try:
             async with self._clone_client_for_query_tasks() as client:
-                await self._poll_query_tasks(client=client, track_tasks=False)
+                await self._poll_query_tasks(client=client, stop=self._query_thread_stop, track_tasks=False)
         finally:
             if self._query_thread_task is task:
                 self._query_thread_task = None
                 self._query_thread_loop = None
 
-    def _request_query_task_thread_stop(self) -> None:
-        if self._query_thread_stop.is_set():
-            return
-        self._query_thread_stop.set()
-        loop = self._query_thread_loop
-        task = self._query_thread_task
+    def _cancel_query_task_thread(self, *, running: bool) -> None:
+        """End the open query poll, or with ``running`` the query that runs."""
+        loop, task = self._query_thread_loop, self._query_thread_task
+
+        def cancel(task: asyncio.Task[None]) -> None:
+            if running == (self._query_running is not None):
+                task.cancel()
+
         if loop is not None and task is not None and not task.done():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(task.cancel)
+            with contextlib.suppress(RuntimeError):  # The thread has just ended.
+                loop.call_soon_threadsafe(cancel, task)
 
     async def _stop_query_task_thread(self, *, deadline: float) -> None:
-        self._request_query_task_thread_stop()
+        self._query_thread_stop.set()
         thread = self._query_thread
 
         if thread is None or not thread.is_alive():
             return
 
+        self._cancel_query_task_thread(running=False)
         await asyncio.to_thread(thread.join, self._remaining_shutdown_time(deadline))
+        if thread.is_alive():
+            self._cancel_query_task_thread(running=True)
+            await asyncio.to_thread(thread.join, 1.0)
         if thread.is_alive():
             raise RuntimeError(
                 "worker shutdown timed out while stopping the query poller thread; "
@@ -6489,8 +6470,6 @@ class Worker:
         for role, loop in roles:
             if loop is not None:
                 loops.append(self._start_status_role(role, loop))
-                if role == "activity_poll":
-                    self._activity_poller = loops[-1]
         if query_thread:
             self._start_query_task_thread()
         return loops
@@ -6804,9 +6783,6 @@ class Worker:
                         continue
                     raise
                 failures["workflow"].reset()
-                if self._stop.is_set():
-                    self._release_workflow_capacity()
-                    raise asyncio.CancelledError
                 if task is None:
                     self._release_workflow_capacity()
                     self._record_poll_metrics(
@@ -6841,13 +6817,7 @@ class Worker:
                     continue
                 poll_start = time.perf_counter()
                 try:
-                    task = await self.client.poll_activity_task(
-                        worker_id=self.worker_id,
-                        task_queue=self.task_queue,
-                        timeout=self._poll_timeout,
-                        build_id=self.build_id,
-                        release_provisional=self._stop.is_set,
-                    )
+                    task = await self._poll_activity_task()
                 except Exception as error:
                     if await self._retry_run_until_poll_refusal(
                         error, "activity", poll_start, deadline, failures["activity"],
@@ -6856,8 +6826,6 @@ class Worker:
                         continue
                     raise
                 failures["activity"].reset()
-                if self._stop.is_set():
-                    raise asyncio.CancelledError
                 self._record_poll_metrics(
                     "activity",
                     "task" if task is not None else "empty",
@@ -6911,6 +6879,8 @@ class Worker:
             raise asyncio.CancelledError
         finally:
             state["closed"] = 1
+            self._stop.set()  # stop() follows.
+            await self._finish_running_work(asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout))
             for lane in lanes:
                 lane.cancel()
             if lanes:
@@ -7154,15 +7124,35 @@ class Worker:
         if tick is not None and not tick.done():
             tick.cancel()
 
+    async def _finish_running_work(self, deadline: float) -> None:
+        """Wait until a stopping worker runs nothing any more. Its open polls stay open until then.
+
+        The Server may give an open poll a task, and only learns that nobody does it when the worker
+        signs off. So a worker that still runs something also does what its open polls bring, or gives
+        it back. One that runs nothing signs off at once, and the Server gives the task to another worker.
+        """
+        if self._in_flight:
+            log.info("draining %d in-flight task(s)…", len(self._in_flight))
+        while (remaining := self._remaining_shutdown_time(deadline)) > 0:
+            running: set[asyncio.Future[Any]] = set(self._in_flight)
+            if self._activity_arrival is not None:
+                running.add(self._activity_arrival)
+            query = self._query_running
+            if query is not None:
+                running.add(asyncio.wrap_future(query))
+            if not running:
+                return
+            await asyncio.wait(running, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+
     async def _shutdown(self) -> None:
         if self._run_started and not self._registration_done.is_set():
             await self._registration_done.wait()
 
         deadline = asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout)
-        self._request_query_task_thread_stop()
+        self._query_thread_stop.set()
         current_task = asyncio.current_task()
         pollers = [task for task in self._poller_tasks if task is not current_task]
-        await self._settle_activity_poll(pollers, deadline)
+        await self._finish_running_work(deadline)
         for task in pollers:
             if not task.done():
                 task.cancel()
@@ -7170,7 +7160,7 @@ class Worker:
             await asyncio.sleep(0)
             _, pending_pollers = await asyncio.wait(
                 pollers,
-                timeout=self._remaining_shutdown_time(deadline),
+                timeout=max(1.0, self._remaining_shutdown_time(deadline)),
             )
             if pending_pollers:
                 raise RuntimeError(
@@ -7182,7 +7172,6 @@ class Worker:
 
         await self._stop_query_task_thread(deadline=deadline)
         if self._in_flight:
-            log.info("draining %d in-flight task(s)…", len(self._in_flight))
             in_flight = set(self._in_flight)
             _, pending = await asyncio.wait(
                 in_flight,
