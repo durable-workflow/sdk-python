@@ -2756,16 +2756,21 @@ class Worker:
         self, task: dict[str, Any], intent: CancellationScopeDeliveryIntent,
         prepared: CancellationScopeDeliveryReceipt | None,
     ) -> CancellationScopeDeliveryReceipt:
-        budget = CancellationScopeBudget.start()
-        budget.restrict(intent.context.deadline if prepared is None else prepared.preparation.authority_deadline)
         try:
             return await self.client.cancellation_scope_boundary_on_claim(
                 task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
                 lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
                 scope_id=intent.context.scope_id, boundary=intent.boundary,
                 phase="prepare" if prepared is None else "deliver", preparation=prepared,
-                budget=budget, enforce_authority_deadline=True,
+                budget=CancellationScopeBudget.start(),
             )
+        except ServerError as error:
+            if error.status != 409 or error.reason() != "cancellation_scope_authority_expired":
+                raise
+            raise _WorkflowClaimRequestFailed(
+                f"the cancellation of scope {intent.context.scope_id} can't be delivered any more: the scope's "
+                "cleanup time is over. The run goes on with Durable Workflow Server 3.79.0 or later",
+            ) from error
         except (TimeoutError, asyncio.TimeoutError) as error:
             # An activity in the scope hasn't stopped yet. Another task asks again.
             raise CancellationScopeBudgetExceeded("the scope's delivery got no answer in time") from error

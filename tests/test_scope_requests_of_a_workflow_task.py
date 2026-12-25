@@ -127,9 +127,7 @@ async def test_a_refused_request_before_the_scope_retries_the_task(request_name:
 
 @pytest.mark.parametrize("lost", [*LOST, CancellationScopeBudgetExceeded("over")], ids=lambda e: type(e).__name__)
 @pytest.mark.parametrize("phase", ["prepare", "deliver"])
-async def test_an_unanswered_delivery_retries_the_task(
-    phase: str, lost: Exception, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_an_unanswered_delivery_retries_the_task(phase: str, lost: Exception) -> None:
     value = recorded("open")
     history = value["history"]
     prepared = next(index for index, item in enumerate(history)
@@ -143,9 +141,6 @@ async def test_an_unanswered_delivery_retries_the_task(
         assert intent is not None and intent.preparation is not None
         answers.insert(0, CancellationScopeDeliveryReceipt(intent.preparation, None, tuple(after)))
     client.cancellation_scope_boundary_on_claim.side_effect = answers
-    # The recorded cleanup time is over by now.
-    monkeypatch.setattr("durable_workflow._cancellation_scope_history.CancellationScopeBudget.restrict",
-                        lambda self, authority_deadline: None)
     run = value["workflow"]
     await worker._run_workflow_task({
         **task(history[:prepared]), "workflow_type": run["type"], "workflow_id": run["workflow_id"],

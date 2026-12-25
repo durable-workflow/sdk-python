@@ -273,6 +273,7 @@ class ScopedCancellationContext:
     lineage: tuple[ScopedCancellationLineage, ...]
     _replay_clock: Callable[[], datetime] | None = field(default=None, repr=False, compare=False)
     _authority_deadline: datetime | None = field(default=None, repr=False, compare=False)
+    _cleanup_ends_at: datetime | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "lineage", tuple(self.lineage))
@@ -335,25 +336,35 @@ class ScopedCancellationContext:
 
     @property
     def root_deadline(self) -> datetime:
-        return self.root_context.deadline
+        """The end of the cleanup time of the cancellation that this one comes from."""
+        own = self.root_scope_id != "root" and self.root_workflow_run_id == self.workflow_run_id
+        return (self._cleanup_ends_at if own else None) or self.root_context.deadline
 
     @property
     def deadline(self) -> datetime:
-        return self.lineage[-1].cleanup_deadline_at
+        """The end of the scope's cleanup time.
+
+        ``lineage`` and ``to_dict()`` have the date in the request. From Server 3.79.0 on, that
+        one is far away: until then, the Server takes the delivery.
+        """
+        return self._cleanup_ends_at or self.lineage[-1].cleanup_deadline_at
 
     def remaining(self) -> float:
-        """Seconds left at the consumed replay boundary within original authority."""
+        """Seconds left of the scope's cleanup time at this point of the workflow, at least zero."""
         if self._replay_clock is None:
             raise RuntimeError("cancellation remaining time requires active workflow replay")
-        ceiling = self._authority_deadline or self.deadline
+        ceiling = self._cleanup_ends_at or self._authority_deadline or self.deadline
         return max(0.0, (ceiling - self._replay_clock()).total_seconds())
 
     def _with_replay_clock(
         self, clock: Callable[[], datetime], authority_deadline: datetime | None = None,
+        cleanup_ends_at: datetime | None = None,
     ) -> ScopedCancellationContext:
         if authority_deadline is not None and not self.requested_at <= authority_deadline <= self.deadline:
             raise ValueError("scope replay cannot extend its original authority ceiling")
-        return replace(self, _replay_clock=clock, _authority_deadline=authority_deadline)
+        return replace(
+            self, _replay_clock=clock, _authority_deadline=authority_deadline, _cleanup_ends_at=cleanup_ends_at,
+        )
 
     @classmethod
     def from_dict(cls, snapshot: Mapping[str, Any]) -> ScopedCancellationContext:

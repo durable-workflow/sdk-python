@@ -66,6 +66,7 @@ from tests.integration.test_cancellation_scopes import ScopeParentWorkflow
 from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
 from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
+from tests.late_scope_workflows import CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup
 from tests.names_workflows import NameOfSpaces, PatchWithASpace, SpaceAroundAName
 from tests.now_workflows import StepsWorkflow
 from tests.query_task_helpers import leased_query_task
@@ -807,7 +808,9 @@ WORKFLOW_TYPES[SCOPE_PARENT] = ScopeParentWorkflow
 WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
 WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
-WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (NameOfSpaces, PatchWithASpace, SpaceAroundAName)})
+WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
+    NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
+)})
 
 
 def _execute_live_worker_claim(fixture: dict[str, Any]) -> list[dict[str, Any]]:
