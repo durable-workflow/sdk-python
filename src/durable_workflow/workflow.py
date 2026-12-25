@@ -8588,6 +8588,8 @@ def _replay_state(
         It never ran the activity there (sdk-python#749). A run that has gone on without it still does:
         history has another step in its place, or none before the run's end.
         """
+        if not ctx._scope_cancellation_states:
+            return None
         members = [member for _, member in operation.operations] if isinstance(operation, SelectGroup) else [operation]
         leaves = [leaf for member in members
                   for leaf in (_parallel_leaves(member) if isinstance(member, list) else [member])]
