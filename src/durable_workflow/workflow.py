@@ -218,10 +218,20 @@ def _authored_scope_cleanup() -> dict[str, str] | None:
     cancellation = context._cancellation_context
     if not isinstance(cancellation, ScopedCancellationContext):
         return None
-    proof = context._scope_cleanup_proofs.get(cancellation.scope_id)
+    if (context._cancellation_scope_id in context._scope_cancellation_states
+            and context._cancellation_scope_id not in context._scope_cleanup_proofs):
+        return None
+    # A scope around this one can have been cancelled later, by a delivery of its own.
+    proof = context._scope_cleanup_proofs.get(
+        context._cancellation_scope_id, context._scope_cleanup_proofs.get(cancellation.scope_id))
     if proof is None:
         raise LocalActivityExecutionAborted("scoped cleanup requires its consumed original delivery")
     return dict(proof)
+
+
+def _authored_timer_scope() -> str:
+    """A timer of a cleanup stays in the cancelled scope if the scope's delivery allows it."""
+    return _authored_shieldable_scope() if _authored_scope_cleanup() is None else _authored_cancellation_scope()
 
 
 _REGISTRY: dict[str, type] = {}
@@ -1141,7 +1151,7 @@ class StartTimer:
 
     delay_seconds: int
     _cancellation_scope_id: str = field(
-        default_factory=_authored_cancellation_scope, init=False, repr=False, compare=False,
+        default_factory=_authored_timer_scope, init=False, repr=False, compare=False,
     )
     _cancellation_cleanup: dict[str, str] | None = field(
         default_factory=_authored_scope_cleanup, init=False, repr=False, compare=False,
@@ -8993,11 +9003,14 @@ def _replay_state(
     def _pending_scope_delivery(cmd: Any, boundary: CancellationDelivery) -> bool:
         """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
         nonlocal scope_intent
-        request = committed_scopes.pending_request_for_scope(
-            _scope_call_membership(cmd), scope_history,
-        )
+        membership = _scope_call_membership(cmd)
+        request = committed_scopes.pending_request_for_scope(membership, scope_history)
         if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
             preparation = committed_scopes.preparations.get(request.context.scope_id)
+            if (membership in ctx._scope_cancellation_states
+                    and (preparation is None or not _same_call(preparation.boundary, boundary))):
+                # The cleanup of a cancelled scope goes on when a scope around it is cancelled (sdk-python#733).
+                return False
             if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
                     and any(entry.scope_id == "root" for entry in request.context.lineage)
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
@@ -9068,7 +9081,14 @@ def _replay_state(
             ctx._cancellation_scope_id in ctx._scope_cancellation_states
             and membership == ctx._uncancelled_scope(ctx._cancellation_scope_id)
         )
-        if membership not in states or membership != ctx._cancellation_scope_id and not shielded_from_inner:
+        # SDK 2.64.0 prepared it also at a timer in the cleanup of a scope inside, which was cancelled before.
+        at_cleanup = (
+            membership == ctx._cancellation_scope_id and membership in ctx._scope_cancellation_states
+            and ctx._uncancelled_scope(membership) in states
+        )
+        if not at_cleanup and (
+            membership not in states or membership != ctx._cancellation_scope_id and not shielded_from_inner
+        ):
             raise NonDeterministicReplayError(
                 boundary.sequence, "original scoped operation", ["CancellationScopeDelivered"],
                 detail="scoped cancellation changed its original operation membership",
@@ -9086,16 +9106,18 @@ def _replay_state(
         delivery_index = next(index for index, event in enumerate(events) if event.get("id") == delivery_id)
         for scope_id, (original_context, authority_deadline) in states.items():
             scope_delivery_indexes[scope_id] = delivery_index
-            ctx._scope_cleanup_proofs[scope_id] = {
-                "scope_id": delivery.context.scope_id, "request_id": delivery.context.request_id,
-                "delivery_history_event_id": delivery_id,
-            }
+            if original_context.root_context == delivery.context.root_context:
+                # The Server takes no other proof for a timer of the cleanup.
+                ctx._scope_cleanup_proofs[scope_id] = {
+                    "scope_id": delivery.context.scope_id, "request_id": delivery.context.request_id,
+                    "delivery_history_event_id": delivery_id,
+                }
             bound_context = ctx._bind_cancellation_context(
                 original_context, authority_deadline=authority_deadline, cleanup_ends_at=delivery.cleanup_ends_at,
             )
             assert isinstance(bound_context, ScopedCancellationContext)
             ctx._scope_cancellation_states[scope_id] = bound_context
-        active_context = ctx._scope_cancellation_states.get(membership)
+        active_context = ctx._scope_cancellation_states.get(delivery.context.scope_id if at_cleanup else membership)
         if active_context is None:
             raise LocalActivityExecutionAborted("scope delivery lacks its original active descendant context")
         ctx._cancel_requested = True

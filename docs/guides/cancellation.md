@@ -117,7 +117,8 @@ does. Without the shield, that step is the first one of the cleanup, and it neve
   undoes the rest too. If the workflow cancels the scope around it, the saga stops there with
   `SagaCompensationFailed`.
 - Scopes nest. Cancelling a scope also reaches the scopes inside it, except those opened
-  with `shield_parent=True`.
+  with `shield_parent=True`. A scope inside that was cancelled before keeps its own cancellation,
+  and its cleanup goes on. The next step that belongs to the outer scope raises the outer one.
 - Lists, activities, child workflows, timers, conditions and `ctx.select` work in a scope.
   Local activities don't: use `ctx.schedule_activity(...)`.
 - In a shield, after the scope was cancelled, a local activity does run. It belongs to the nearest

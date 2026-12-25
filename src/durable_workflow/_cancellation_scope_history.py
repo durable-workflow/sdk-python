@@ -58,14 +58,20 @@ def _canonical_time(value: datetime) -> str:
 
 
 def _boundary_scope_states(
-    context: ScopedCancellationContext, preparation: dict[str, Any],
+    context: ScopedCancellationContext, preparation: dict[str, Any], earlier: Sequence[ScopedCancellationContext],
 ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
-    """Each scope that the preparation reaches, with the date until which the Server takes its delivery."""
+    """Each scope that the preparation reaches, with the date until which the Server takes its delivery.
+
+    A scope inside keeps a cancellation of its own (sdk-python#733). If one of the ``earlier`` deliveries
+    brought that, this one doesn't reach the scope.
+    """
     states = {context.scope_id: (context, scope_timestamp(preparation["authority_deadline_at"]))}
     for member in preparation["descendant_members"]:
         descendant = ScopedCancellationContext.from_dict(member["cancellation"])
-        if (descendant.root_context != context.root_context
-            or descendant.lineage[:len(context.lineage)] != context.lineage
+        own = descendant.root_context != context.root_context
+        if own and any(descendant.lineage[:len(delivered.lineage)] == delivered.lineage for delivered in earlier):
+            continue
+        if (not own and descendant.lineage[:len(context.lineage)] != context.lineage
             or descendant.scope_id in states):
             raise _invalid("scope descendant changes its original root or accepted lineage")
         states[descendant.scope_id] = (descendant, scope_timestamp(member["authority_deadline_at"]))
@@ -81,7 +87,10 @@ def _delivery_scope_states(
     if len(preparations) != 1 or preparations[0]["sequence"] >= delivery["sequence"]:
         raise _invalid("cleanup operation lacks its original canonical preparation")
     context = ScopedCancellationContext.from_dict(recorded["cancellation"])
-    return _boundary_scope_states(context, preparations[0]["payload"])
+    return _boundary_scope_states(context, preparations[0]["payload"], [
+        ScopedCancellationContext.from_dict(row["payload"]["cancellation"]) for row in prefix
+        if _kind(row) == "CancellationScopeDelivered" and row["sequence"] < delivery["sequence"]
+    ])
 
 
 def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], *, local: bool = False) -> bool:
@@ -872,7 +881,11 @@ class CommittedCancellationScopeHistory:
     def scope_states_for_boundary(
         self, boundary: ScopeBoundary,
     ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
-        return _boundary_scope_states(boundary.context, self.preparations[boundary.context.scope_id].event["payload"])
+        preparation = self.preparations[boundary.context.scope_id].event
+        return _boundary_scope_states(boundary.context, preparation["payload"], [
+            delivery.context for delivery in self.deliveries.values()
+            if delivery.event["sequence"] < preparation["sequence"]
+        ])
 
     def pending_request_for_scope(self, scope_id: str, scopes: CancellationScopeHistory) -> ScopeRequest | None:
         addresses = {opening["scope_id"]: opening for opening in scopes.openings.values()}
@@ -882,9 +895,11 @@ class CommittedCancellationScopeHistory:
             ancestor = self.pending_requests.get(scope_id)
             if ancestor is None:
                 continue
-            if request is not None and (
-                ancestor.context.root_context != request.context.root_context
-                or request.context.lineage[:len(ancestor.context.lineage)] != ancestor.context.lineage
+            if request is not None and request.context.scope_id in self.preparations:
+                return request
+            # Of two cancellations of their own, the outer one is delivered and brings the inner one along.
+            if request is not None and ancestor.context.root_context == request.context.root_context and (
+                request.context.lineage[:len(ancestor.context.lineage)] != ancestor.context.lineage
             ):
                 raise _invalid("pending scope selection changes its original ancestor lineage")
             request = ancestor

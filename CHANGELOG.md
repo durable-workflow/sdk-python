@@ -52,6 +52,10 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 - **A cleanup in a cancelled scope can run a timer together with other steps**, as in
   `yield [ctx.start_timer(5), ctx.schedule_activity(...)]`. In 2.64.0, the run stood still there. It also did if another
   scope around the cancelled one was open and the cleanup started anything but a timer. Such runs go on.
+- **A scope can be cancelled after a scope inside it was cancelled**, by the workflow or with the whole run. In 2.64.0,
+  the run stood still then. Such runs go on. The inner scope keeps its own cancellation, and its cleanup goes on. The
+  next step that belongs to the outer scope raises `CancellationScopeCancelled` with the outer scope's `scope_id`. If
+  one update cancels both scopes, each gets its own cancellation too; in 2.64.0, the run failed with a `ValueError`.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
