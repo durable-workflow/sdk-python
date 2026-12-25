@@ -8832,58 +8832,70 @@ def _replay_state(
                         )
 
     def _scope_call_membership(command: Any) -> str:
+        """The scope whose cancellation can end the wait for this step."""
+        def scopes_of(leaves: list[Any]) -> set[str]:
+            return {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves}
+
+        def in_cleanup(leaves: list[Any]) -> bool:
+            """Whether timers of a cancelled scope's cleanup are in it, maybe with steps of another scope.
+
+            The Server cancels such a list or selection for no scope, so it ends first.
+            """
+            return any(getattr(leaf, "_cancellation_cleanup", None) is not None for leaf in leaves) and (
+                scopes_of(leaves) <= {*active, "root"})
+
+        # In the cleanup of a cancelled scope, new steps join the nearest one that isn't cancelled.
+        active = {ctx._cancellation_scope_id, ctx._uncancelled_scope(ctx._cancellation_scope_id)}
         if isinstance(command, DurableOperationHandle):
             # A handle belongs where its member's operations do. A member
             # made before the scope opened stays a root member.
-            leaves = _parallel_leaves(command.operation) if isinstance(command.operation, list) else [
+            memberships = scopes_of(_parallel_leaves(command.operation) if isinstance(command.operation, list) else [
                 command.operation,
-            ]
-            memberships = {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves}
+            ])
             return next(iter(memberships)) if len(memberships) == 1 else "root"
         if isinstance(command, SelectGroup):
             leaves = [leaf for _, operation in command.operations
                       for leaf in (_parallel_leaves(operation) if isinstance(operation, list) else [operation])]
-            if all(getattr(leaf, "_cancellation_scope_id", "root") == "root" for leaf in leaves):
-                return "root"
+            if in_cleanup(leaves):
+                return ctx._cancellation_scope_id
             # Native freezes and fences a selection's scoped members one by
             # one, like a parallel group's (server#1800). A member made
             # before the scope opened stays a root member: it is how a
             # scoped child or group waits beside a signal or condition.
-            scoped = {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves} - {"root"}
-            if scoped != {ctx._cancellation_scope_id}:
+            scoped = scopes_of(leaves) - {"root"}
+            if not scoped:
+                return "root"
+            if len(scoped) != 1 or not scoped <= active:
                 raise NonDeterministicReplayError(
                     current_call_sequence, "original active scoped selection", ["CancellationScopeDelivered"],
                     detail="scoped selection changed its original member address or active scope",
                 )
-            return ctx._cancellation_scope_id
+            return scoped.pop()
         if not isinstance(command, list):
             membership = getattr(command, "_cancellation_scope_id", "root")
-            if membership != "root" and membership != ctx._cancellation_scope_id:
+            if membership != "root" and membership not in active:
                 raise NonDeterministicReplayError(
                     current_call_sequence, "original active scope", ["CancellationScopeDelivered"],
                     detail="scoped operation changed its original active scope",
                 )
             return membership
         leaves = _parallel_leaves(command)
-        memberships = {getattr(leaf, "_cancellation_scope_id", "root") for leaf in leaves}
+        memberships = scopes_of(leaves)
         if memberships == {"root"}:
             return "root"
+        if in_cleanup(leaves):
+            return ctx._cancellation_scope_id
         if not leaves or any(not isinstance(leaf, ScheduleActivity | StartTimer | StartChildWorkflow | WaitCondition)
                              for leaf in leaves):
-            if any(isinstance(leaf, RecordLocalActivity) for leaf in leaves):
-                raise LocalActivityExecutionAborted(
-                    "the cleanup in a cancelled scope can't run a list with a local activity and a timer; "
-                    "yield them one after the other",
-                )
             raise LocalActivityExecutionAborted(
                 "cancellation_scope_execution_not_supported: group contains an unqualified member",
             )
-        if len(memberships) != 1 or next(iter(memberships)) != ctx._cancellation_scope_id:
+        if len(memberships) != 1 or not memberships <= active:
             raise NonDeterministicReplayError(
                 current_call_sequence, "original active scoped group", ["CancellationScopeDelivered"],
                 detail="scoped group changed its original member address or active scope",
             )
-        return next(iter(memberships))
+        return memberships.pop()
 
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
         _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
