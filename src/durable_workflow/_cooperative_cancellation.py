@@ -135,6 +135,17 @@ class CancellationDelivery:
         return base <= sequence < base + span
 
 
+def _settled_members(events: Sequence[Mapping[str, Any]]) -> frozenset[int]:
+    """Members of groups with the policy ``settle``. Such a group waits for its other members when one has failed."""
+    payloads = (event.get("payload") for event in events)
+    return frozenset(
+        payload["sequence"] for payload in payloads
+        if isinstance(payload, Mapping) and type(payload.get("sequence")) is int
+        # Every frame of a path has the same policy, and the member repeats it.
+        and payload.get("parallel_group_policy") == "settle"
+    )
+
+
 @dataclass(frozen=True)
 class PassedSteps:
     """What ended inside a workflow task: conditions, the races they won, and local activities.
@@ -166,7 +177,7 @@ class PassedSteps:
                     failed.add(payload["sequence"])
             elif kind == "SelectionResolved" and payload.get("resolution_event_type") == "ConditionWaitSatisfied":
                 races.add((payload["selection_group_base_sequence"], payload["selection_group_size"]))
-        return cls(frozenset(sequences), frozenset(failed), frozenset(races))
+        return cls(frozenset(sequences), frozenset(failed) - _settled_members(events), frozenset(races))
 
 
 @dataclass(frozen=True)
@@ -312,6 +323,7 @@ def read_cancellation_history(
                 "ServiceCallCancelled",
             }:
                 failed.add(sequence)
+    failed -= _settled_members(events)
     state = CancellationHistory(
         request, delivery, request_index, delivery_index, frozenset(resolved), frozenset(failed), frozenset(selected),
         PassedSteps.read(events),

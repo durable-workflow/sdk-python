@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from durable_workflow import serializer, workflow
+from durable_workflow._cooperative_cancellation import read_cancellation_history
 from durable_workflow.errors import (
     ActivityFailed,
     ChildWorkflowFailed,
@@ -15,11 +16,13 @@ from durable_workflow.errors import (
     QueryFailed,
     TypedValueError,
     UpdateValidationFailed,
+    WorkflowCancelled,
 )
 from durable_workflow.workflow import (
     CompleteWorkflow,
     LocalActivityExecutionAborted,
     RecordSideEffect,
+    ScheduleActivity,
     WorkflowContext,
     _read_parallel_group_policies,
     _replay_state,
@@ -30,6 +33,7 @@ from durable_workflow.workflow import (
 )
 from tests.applied_messages import applied
 from tests.business_clock_workflows import clock_text
+from tests.test_cooperative_cancellation import marker, observation, request
 from tests.test_parallel_completion_order_replay import ParallelCompletionOrderMixed, _terminal_event
 
 FIXTURE = Path(__file__).parent / "fixtures/replay_regressions/absent-policy-failure-raises-with-open-sibling.json"
@@ -507,3 +511,43 @@ def test_explicit_authoring_refuses_a_policy_change_on_replay() -> None:
     with pytest.raises(NonDeterministicReplayError, match="the recorded group uses cancel_remaining"):
         replay(SettlesParallelGroup, explicit_history("cancel_remaining"), [],
                parallel_group_policies=("cancel_remaining", "settle"))
+
+
+@workflow.defn(name="tests.parallel-settle-cancelled")
+class CancelledSettledGroup:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            yield ctx.parallel([
+                ctx.schedule_activity("slow-first", []), ctx.schedule_activity("fast-second", []),
+            ], on_failure="settle")
+        except WorkflowCancelled:
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("cleanup", [])
+            raise
+
+
+def test_a_settled_group_takes_the_cancellation_after_a_member_has_failed() -> None:
+    """The group waits on for its open member (server#2252)."""
+    history = [*explicit_history("settle"), request()]
+    options = {"run_id": "run-1", "payload_codec": "avro", "parallel_group_policies": ("settle",)}
+    pending = _replay_state(
+        CancelledSettledGroup, history, [], cancellation_request=observation(),
+        stop_at_uncommitted_cancellation=True, **options,
+    )
+    assert pending.outcome.commands == []
+    delivery = pending.outcome.cancellation_delivery
+    assert delivery is not None
+    assert (delivery.sequence, delivery.call_kind, delivery.sequence_span) == (1, "parallel", 2)
+
+    history.append(marker(1, "parallel", sequence_span=2))
+    delivered = _replay_state(CancelledSettledGroup, history, [], cancellation_request=observation(), **options)
+    assert [type(command) for command in delivered.outcome.commands] == [ScheduleActivity]
+    assert delivered.outcome.commands[0].activity_type == "cleanup"
+
+
+@pytest.mark.parametrize("policy", ["propagate", "cancel_remaining"])
+def test_another_group_has_passed_the_cancellation_after_a_failure(policy: str) -> None:
+    history = [*explicit_history(policy), request()]
+    assert not read_cancellation_history(history).eligible(1, 2)
+    with pytest.raises(NonDeterministicReplayError, match="earlier committed result"):
+        read_cancellation_history([*history, marker(1, "parallel", sequence_span=2)])

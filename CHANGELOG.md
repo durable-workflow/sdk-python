@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A cancelled run no longer stands still at a group that waits for all its members after one has failed.** That is
+  `ctx.parallel(..., on_failure="settle")` with a failed member and another one that is still open. The worker didn't
+  deliver the run's cancellation there, and it didn't accept a delivery that history already had. The Server has to allow
+  it as well ([server#2252](https://github.com/durable-workflow/server/issues/2252)).
+
 ## [2.65.0]
 
 **Up to 2.64.0, a cancelled saga inside a cancellation scope undid nothing: refunds that it had to make never ran.** This
