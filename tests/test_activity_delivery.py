@@ -183,15 +183,22 @@ async def test_a_draining_worker_releases_the_delivery_instead() -> None:
     httpx.Response(409, json={"reason": "activity_delivery_cancelled"}),
     httpx.Response(404, json={"reason": "task_not_found"}),
 ])
-async def test_a_refused_admission_runs_nothing(refusal: httpx.Response) -> None:
+async def test_a_refused_admission_runs_nothing_and_says_why(
+    refusal: httpx.Response, caplog: pytest.LogCaptureFixture,
+) -> None:
     server = DeliveryServer()
     server.answers[POLL] = reserved()
     server.refuse = lambda path, body: refusal if path == ADMIT else None
     client, _ = await registered(server)
     async with client:
-        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1)
-    assert answer is None
-    assert len(server.bodies(ADMIT)) == 1
+        for _ in range(2):  # The Server offers it again.
+            assert await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1) is None
+    assert len(server.bodies(ADMIT)) == 2
+    (warning,) = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert warning.getMessage() == (
+        "the Server refused to start activity greet (workflow wf, run run-1, attempt 1): "
+        f"{refusal.json()['reason']}. It didn't run"
+    )
 
 
 async def test_an_ambiguous_admission_is_resent_once_with_the_same_fence() -> None:

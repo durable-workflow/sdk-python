@@ -92,6 +92,9 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 - **An idle worker stops at once,** also if it has activities. It took 2 seconds before.
 - **A query is answered when the worker stops,** within the shutdown time, if it's running or the busy worker still gets
   it. Before, the worker dropped it, and the caller waited for another worker.
+- **The log says why an activity didn't run.** If the Server refuses its start, the worker logs a warning with the
+  activity, its run and the Server's reason, for example `activity_delivery_cancelled`. 2.64.0 logged it only at the
+  level INFO, without the activity and its run.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.
