@@ -56,6 +56,11 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
   `if error.context.remaining() > 10:`. It happens if a worker with this release delivers the cancellation, and a worker
   with 2.64.0 then gets the run: it works out another time. The run goes on once a worker with this release has it
   again. The length of a timer may depend on that time: replay takes the recorded one.
+- **A shield also holds back the cancellation of its scope.** If the workflow cancels a scope while a
+  `ctx.cancellation_shield()` or a `ctx.saga()` in it is open, the shield's steps finish first, and the next step after
+  it raises `CancellationScopeCancelled`. Before, the step in the shield was cancelled, so a refund could get lost.
+  **Update the Server to 3.79.0 first.** With Server 3.78.0, a run whose shield outlasts the scope's cleanup time, 30
+  seconds by default, waits until you update the Server. The worker's log says so. Nothing is lost.
 - **A local activity runs in the cleanup of a cancelled scope**, in `ctx.cancellation_shield()`. 2.64.0 skipped it: the
   call raised `CancellationScopeCancelled` once more, and nothing said that the activity never ran. Runs that went on
   without it stay as they are. If a scope around the cancelled one is still open, the call is refused, as in any open

@@ -3382,12 +3382,12 @@ class WorkflowContext:
 
     @contextlib.contextmanager
     def cancellation_shield(self) -> Generator[None, None, None]:
-        """Hold back the run's cancellation while its body runs, for cleanup work.
+        """Hold back a cancellation while its body runs, for cleanup work.
 
-        The cancellation arrives at the first call after the shield, also if
-        the shield is inside a scope. A scope opened inside the shield isn't
-        reached by it either. A cancellation that the workflow itself asks for,
-        of a scope inside or *around* the shield, arrives at once. A step that
+        The cancellation of the run, or of a scope around the shield, arrives
+        at the first call after the shield. A scope opened inside the shield
+        isn't reached by it either. If the workflow cancels a scope *inside*
+        the shield, that arrives at once. A step that
         starts in a shield after that belongs to the nearest scope that isn't
         cancelled, or to the run. Only timers stay in the cancelled scope, as
         its cleanup.
@@ -9016,10 +9016,8 @@ def _replay_state(
                 # The cleanup of a cancelled scope goes on when a scope around it is cancelled (sdk-python#733).
                 return False
             if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
-                    and any(entry.scope_id == "root" for entry in request.context.lineage)
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
-                # The run's cancellation waits until the shield ends. One that the workflow asked for
-                # doesn't: its cleanup time is short, and the run would stay open (server#2054).
+                # A cancellation from outside the shield waits until the shield ends (sdk-python#756).
                 return False
             # A selection resolves with its first winner; its losers
             # stay open in the scope and are fenced at a later call.
