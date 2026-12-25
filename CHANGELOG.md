@@ -32,6 +32,17 @@ A run that stops isn't lost. It stays open, and goes on where it was when its wo
 
 - **History exports** of a Server before 3.77.1 fail the check with `integrity.checksum_mismatch` if they
   hold an empty map or a map with the keys 0, 1 and so on. Check them with SDK 2.64.0.
+- **A run goes on if the cancellation of its own scope comes late.** The workflow cancels a scope, and the Server or
+  the workers are away until the scope's cleanup time is over, 30 seconds by default. In 2.64.0, the run then stood
+  still. With Server 3.79.0 or later it goes on, also if it stands still now. An earlier Server refuses the late
+  delivery, and the worker's log says that the scope's cleanup time is over.
+- **A cleanup in a scope can take longer than the scope's cleanup time.** In 2.64.0, the run stood still if a timer of
+  the cleanup ended after that time. Such a run goes on, with any supported Server.
+- **Workers can be replaced one by one, with one exception.** From Server 3.79.0 on, a replay can fail for a while if a
+  workflow cancels a scope of its own and starts a timer from the time that the cleanup has left
+  (`error.context.remaining()` or `deadline`). It happens if a worker with this release delivers the cancellation, and a
+  worker with 2.64.0 then gets the run during its cleanup: it works out another time. The run goes on once a worker with
+  this release has it again.
 - **`durable_workflow.errors.ACTIVITY_LEASE_EXPIRED_EXCEPTION_CLASS` is gone.** `ActivityFailed.failure_reason` says
   why a worker was lost.
 - **`WorkflowEnvironment` records the type of a search attribute**, as the Server does.

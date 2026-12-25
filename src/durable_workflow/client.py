@@ -59,7 +59,6 @@ from ._cancellation_scope import CancellationScopeOpenReceipt, scope_identity
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
     CancellationScopeDeliveryReceipt,
-    scope_timestamp,
 )
 from ._capabilities_digest import HEADER as CAPABILITIES_DIGEST_HEADER
 from ._capabilities_digest import ServerCapabilitiesDigest, well_formed_digest
@@ -7917,7 +7916,7 @@ class Client:
         self, *, task_id: str, run_id: str, workflow_id: str, lease_owner: str,
         workflow_task_attempt: int, scope_id: str, boundary: CancellationDelivery, phase: str,
         preparation: CancellationScopeDeliveryReceipt | None = None,
-        budget: CancellationScopeBudget | None = None, enforce_authority_deadline: bool = False,
+        budget: CancellationScopeBudget | None = None,
     ) -> CancellationScopeDeliveryReceipt:
         """Prove preparation or delivery on the original candidate worker claim.
 
@@ -7975,7 +7974,7 @@ class Client:
         async def prove_reply() -> tuple[CancellationScopeDeliveryReceipt, bool]:
             receipt = await self._request(
                 "POST", path + "/cancellation-scopes/" + phase, worker=True,
-                timeout=budget.remaining(), json={**authority, **body},
+                timeout=budget.remaining(), json={**authority, **body, "accepts_cleanup_ends_at": True},
             )
             try:
                 pending = (delivering and isinstance(receipt, dict)
@@ -7991,8 +7990,6 @@ class Client:
                 token: str | None = CancellationScopeDeliveryReceipt.acknowledge(
                     receipt, expected, delivering=committed,
                 )
-                if enforce_authority_deadline:
-                    budget.restrict(scope_timestamp(receipt["authority_deadline_at"]))
                 history: list[dict[str, Any]] = []
                 seen: set[str] = set()
                 while token is not None:

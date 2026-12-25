@@ -60,6 +60,7 @@ def _canonical_time(value: datetime) -> str:
 def _boundary_scope_states(
     context: ScopedCancellationContext, preparation: dict[str, Any],
 ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
+    """Each scope that the preparation reaches, with the date until which the Server takes its delivery."""
     states = {context.scope_id: (context, scope_timestamp(preparation["authority_deadline_at"]))}
     for member in preparation["descendant_members"]:
         descendant = ScopedCancellationContext.from_dict(member["cancellation"])
@@ -127,15 +128,14 @@ def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], 
     span = 1 if recorded.get("sequence_span") is None else recorded["sequence_span"]
     if not _positive(span) or not _positive(recorded.get("sequence")):
         raise _invalid(operation + " follows a delivery without a canonical sequence span")
-    deadline = scope_timestamp(expected["authority_deadline_at"])
     timestamp = scope_timestamp(event.get("timestamp", event.get("recorded_at")))
     if (snapshot != expected or scope_id != context.scope_id
         or not _positive(sequence) or sequence < recorded["sequence"] + span
         or not _positive(event.get("sequence")) or delivery["sequence"] >= event["sequence"]
         or timestamp < scope_timestamp(delivery.get("timestamp", delivery.get("recorded_at")))
-        or timestamp >= deadline or not local and (
-            not timestamp <= scope_timestamp(payload.get("fire_at")) < deadline
-            or payload.get("timer_kind") is not None
+        or not local and (
+            # The Server also takes a step that begins or ends after the cleanup time (server#2054).
+            timestamp > scope_timestamp(payload.get("fire_at")) or payload.get("timer_kind") is not None
         )):
         raise _invalid(operation + " changes its original delivery or authority ceiling")
     return True
@@ -570,6 +570,8 @@ class ScopeBoundary:
     boundary: CancellationDelivery
     authority_deadline: datetime
     event: dict[str, Any]
+    cleanup_ends_at: datetime | None = None
+    """The end of the cleanup time. Only a delivery on Server 3.79.0 or later has it."""
 
 
 @dataclass(frozen=True)
@@ -580,7 +582,7 @@ class CancellationScopeDeliveryIntent:
 
 
 class CancellationScopeBudgetExceeded(TimeoutError):
-    """The time for a scope's delivery has run out: a slow Server, or the scope's cleanup time is over."""
+    """No answer in time: a slow Server, or an activity in the scope that hasn't stopped yet."""
 
 
 @dataclass
@@ -598,11 +600,6 @@ class CancellationScopeBudget:
         if remaining <= 0:
             raise CancellationScopeBudgetExceeded("scope boundary exceeded its original request budget")
         return remaining
-
-    def restrict(self, authority_deadline: datetime) -> None:
-        wall_remaining = (authority_deadline - datetime.now(timezone.utc)).total_seconds()
-        self.expires_at = min(self.expires_at, asyncio.get_running_loop().time() + wall_remaining)
-        self.remaining()
 
 
 @dataclass(frozen=True)
@@ -788,7 +785,7 @@ class CommittedCancellationScopeHistory:
             boundary = CancellationDelivery.from_payload({**payload, "workflow_command_id": context.request_id})
             deadline = scope_timestamp(payload.get("authority_deadline_at"))
             if (boundary.sequence <= address["sequence"] or deadline < context.requested_at
-                or deadline > context.deadline or timestamp > deadline):
+                or deadline > context.deadline):
                 raise _invalid("scope boundary changes or exceeds its original authority ceiling")
             if kind == "CancellationScopeDeliveryPrepared":
                 if (payload.get("schema") != "durable-workflow.cancellation-scope-preparation/v5"
@@ -857,7 +854,11 @@ class CommittedCancellationScopeHistory:
                     "timestamp", preparation.event.get("recorded_at"),
                 ))):
                 raise _invalid("scope delivery changes its original prepared boundary")
-            deliveries[boundary.sequence] = ScopeBoundary(context, boundary, deadline, event)
+            # The prepared event can have the field too, but doesn't always (server#2054).
+            ends = payload.get("cleanup_ends_at")
+            deliveries[boundary.sequence] = ScopeBoundary(
+                context, boundary, deadline, event, None if ends is None else scope_timestamp(ends),
+            )
             delivered_scopes.add(identity)
         covered = {delivery.context.scope_id for delivery in deliveries.values()}
         for delivery in deliveries.values():

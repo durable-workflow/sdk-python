@@ -3347,6 +3347,7 @@ class WorkflowContext:
 
     def _bind_cancellation_context(
         self, context: CancellationContext | ScopedCancellationContext, *, authority_deadline: datetime | None = None,
+        cleanup_ends_at: datetime | None = None,
     ) -> CancellationContext | ScopedCancellationContext:
         if self._protected_payloads:
             context = _without_scope_reason(context)
@@ -3359,7 +3360,7 @@ class WorkflowContext:
             return active.now()
 
         if isinstance(context, ScopedCancellationContext):
-            return context._with_replay_clock(replay_time, authority_deadline)
+            return context._with_replay_clock(replay_time, authority_deadline, cleanup_ends_at)
         return context._with_replay_clock(replay_time)
 
     @contextlib.contextmanager
@@ -3374,8 +3375,8 @@ class WorkflowContext:
         cancelled, or to the run. Timers and prepared local activities stay in
         the cancelled scope as its cleanup.
 
-        The Server still enforces the original cleanup deadline, task lease
-        and termination fence. This scope does not extend any of them.
+        If the run itself is cancelled, the Server still enforces the end of
+        its cleanup time. A shield doesn't extend that, nor the task's lease.
         """
         self._cancellation_shield_depth += 1
         try:
@@ -9026,7 +9027,9 @@ def _replay_state(
                 "scope_id": delivery.context.scope_id, "request_id": delivery.context.request_id,
                 "delivery_history_event_id": delivery_id,
             }
-            bound_context = ctx._bind_cancellation_context(original_context, authority_deadline=authority_deadline)
+            bound_context = ctx._bind_cancellation_context(
+                original_context, authority_deadline=authority_deadline, cleanup_ends_at=delivery.cleanup_ends_at,
+            )
             assert isinstance(bound_context, ScopedCancellationContext)
             ctx._scope_cancellation_states[scope_id] = bound_context
         active_context = ctx._scope_cancellation_states.get(membership)

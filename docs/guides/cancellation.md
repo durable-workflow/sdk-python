@@ -110,6 +110,9 @@ does. Without the shield, that step is the first one of the cleanup, and it neve
   finish first. The next step after the shield raises the error.
 - After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.
+- The scope's cleanup time is 30 seconds, or what you set with
+  `scope.cancel(cleanup_timeout_seconds=60)`. `error.context.remaining()` says how many seconds are
+  left. The steps in the shield go on after that time, too.
 - `ctx.saga()` has a shield of its own. If the run is cancelled while the saga undoes steps, it
   undoes the rest too. If the workflow cancels the scope around it, the saga stops there with
   `SagaCompensationFailed`.
