@@ -7,6 +7,7 @@ request bodies on the wire.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -245,6 +246,26 @@ async def test_ambiguous_admissions_end_with_the_reservation_or_the_worker(stopp
     assert len(server.bodies(ADMIT)) == 2 if stopping else len(server.bodies(ADMIT)) > 2
 
 
+async def test_a_poll_that_waited_for_longer_than_the_reservation_lasts_is_admitted() -> None:
+    """In a cleanup the reservation lasts 10 seconds at most, and a poll stays open for about 30."""
+    server = DeliveryServer()
+    server.answers[POLL] = reserved(lease=0.5)
+    server.answers[ADMIT] = admitted()
+    client, _ = await registered(server)
+    send = client._http.request
+
+    async def after_a_wait(method: str, url: str, **options: Any) -> httpx.Response:
+        if url.endswith(POLL):
+            await asyncio.sleep(0.8)
+        return await send(method, url, **options)
+
+    client._http.request = after_a_wait  # type: ignore[method-assign]
+    async with client:
+        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=5)
+    assert answer is not None and answer["lease_expires_at"] == at(301)
+    assert len(server.bodies(ADMIT)) == 1
+
+
 async def test_an_expired_reservation_is_abandoned_without_a_request() -> None:
     server = DeliveryServer()
     server.answers[POLL] = reserved(lease=0)
@@ -304,8 +325,8 @@ def test_the_admitted_lease_is_measured_from_a_server_time_no_later_than_admissi
     # With one: the admission instant, the heartbeat deadline less its interval.
     task = {"retry_policy": {"heartbeat_timeout": 30}}
     assert delivery.lease_reference(task, {"heartbeat": at(30.25)}) == at(0.25)
-    # The reservation is charged from the moment the poll was sent.
-    assert delivery.seconds_left(requested=10.0, now=12.0) == pytest.approx(298.0)
+    # The reservation is counted from the arrival of the answer.
+    assert delivery.seconds_left(answered=10.0, now=12.0) == pytest.approx(298.0)
 
 
 async def test_an_admitted_heartbeat_activity_confirms_its_lease_from_the_admission_instant() -> None:

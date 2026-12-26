@@ -2733,12 +2733,12 @@ class Client:
         plane = "worker" if worker or discovery_uses_worker_token else "control"
         status_code = "none"
         outcome = "pending"
-        request_started = time.monotonic()
+        request_started = answered = time.monotonic()
         # The digest pair this request is sent with; its answer resolves against it.
         capabilities_digest = self._capabilities_digest.capture() if worker else None
 
         async def _do_request() -> httpx.Response:
-            nonlocal request_started
+            nonlocal request_started, answered
             if expected_namespace is not None and self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
             request_started = time.monotonic()
@@ -2771,6 +2771,7 @@ class Client:
                     resp = _unwrap_poll_response(resp)
                 else:
                     resp = await pending
+                answered = time.monotonic()
                 # Interpret negotiated late errors before the usual retry policy.
                 resp.raise_for_status()
             except (httpx.TransportError, httpx.HTTPStatusError) as error:
@@ -2872,7 +2873,7 @@ class Client:
                     and result.get("heartbeat_recorded") is True):
                 activity_authority.acknowledge_progress(result, request_started)
             if activity_poll and _activity_delivery.required(result):
-                result = await self._settle_activity_delivery(result, request_json["worker_id"], request_started)
+                result = await self._settle_activity_delivery(result, request_json["worker_id"], answered)
                 if result is None:
                     outcome = "ok"
                     return None
@@ -8387,7 +8388,7 @@ class Client:
         return None
 
     async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str,
-                                        requested: float) -> dict[str, Any] | None:
+                                        answered: float) -> dict[str, Any] | None:
         """Admit, or while draining release, a reserved activity delivery.
 
         Returns the answer with the admitted lease and deadlines in place of
@@ -8424,12 +8425,12 @@ class Client:
             stopping = release_provisional is not None and release_provisional()
             if tries > 1 and stopping:
                 return False
-            left = delivery.seconds_left(requested, time.monotonic())
+            left = delivery.seconds_left(answered, time.monotonic())
             await asyncio.sleep(max(0.0, min(left, 4.0, 0.25 * 2 ** min(tries - 1, 4))))
             return True
 
         while True:
-            remaining = delivery.seconds_left(requested, time.monotonic())
+            remaining = delivery.seconds_left(answered, time.monotonic())
             if remaining <= 0:
                 log.info("activity delivery %s reservation ended before it could be %s",
                          delivery.task_id, outcome)

@@ -111,17 +111,19 @@ class Delivery:
             server_time=_instant(server_time) if server_time is not None else None,
         )
 
-    def seconds_left(self, requested: float, now: float) -> float:
+    def seconds_left(self, answered: float, now: float) -> float:
         """Seconds left on the reservation, on the local monotonic clock.
 
-        With the poll's ``server_time`` (stamped after the request was sent),
-        the reservation's length is charged from the moment the poll was sent,
-        which never overstates it. Without it, the wall clock is compared to
+        With the poll's ``server_time``, which the Server stamps as it answers,
+        the reservation is counted from the arrival of the answer. A poll can
+        have waited for longer than a reservation lasts, so the time it was
+        sent says nothing. The Server refuses an admission that comes too late.
+        Without ``server_time``, the wall clock is compared to
         ``lease_expires_at`` directly.
         """
         if self.server_time is not None:
             length = (self.reserved_until - self.server_time).total_seconds()
-            return length - (now - requested)
+            return length - (now - answered)
         return (self.reserved_until - datetime.now(timezone.utc)).total_seconds()
 
     def body(self, token: str) -> dict[str, str]:

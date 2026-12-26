@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A worker takes the activities of a cleanup also if its poll had been open for a while.** The Server reserves an
+  activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
+  from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it
+  for expired and never ran the activity. Now it counts from when the answer arrives.
+
 ## [2.65.1]
 
 ### Fixed
