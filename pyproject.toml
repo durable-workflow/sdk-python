@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "durable-workflow"
-version = "2.65.0"
+version = "2.65.1"
 description = "Write long-running processes as ordinary Python code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -84,8 +84,8 @@ durable-workflow-replay-verify = "durable_workflow.replay_verify:main"
 durable-workflow-history-bundle-verify = "durable_workflow.history_bundle_verify:main"
 
 [tool.durable-workflow]
-product-train = "2.65.0"
-registry-version = "2.65.0"
+product-train = "2.65.1"
+registry-version = "2.65.1"
 worker-protocol-version = "1.20"
 control-plane-version = "2"
 durable-selection = true
