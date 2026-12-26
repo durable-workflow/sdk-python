@@ -64,7 +64,7 @@ def test_the_members_of_a_prepared_group_may_end_in_any_order() -> None:
     assert step(run, position(run, "ActivityCompleted", 2), False).commands[0] == effect
 
 
-def test_a_cleanup_after_a_cancelled_scope_runs_its_group_with_the_task() -> None:
+def test_a_cleanup_in_a_cancelled_scope_runs_its_group_with_the_task() -> None:
     # Until the run's own delivery, the Server refuses a prepared one (sdk-python#655).
     run = recorded("scope")
     ran: list[Any] = []
@@ -139,16 +139,16 @@ def test_a_mixed_group_that_no_worker_can_run_ends_the_run(caplog: pytest.LogCap
     class Mixed(RefundTwo):
         def run(self, ctx, in_scope):  # type: ignore[no-untyped-def]
             def wait(_scope: Any) -> Any:
-                yield ctx.start_timer(600)
+                try:
+                    yield ctx.start_timer(600)
+                except CancellationScopeCancelled:
+                    with ctx.cancellation_shield():
+                        try:
+                            yield [ctx.local_activity("refund", ["first", 1]), ctx.start_timer(1)]
+                        except Exception:
+                            yield ctx.side_effect(lambda: "the workflow's code got the error")
 
-            try:
-                yield from ctx.cancellation_scope(wait)
-            except CancellationScopeCancelled:
-                with ctx.cancellation_shield():
-                    try:
-                        yield [ctx.local_activity("refund", ["first", 1]), ctx.start_timer(1)]
-                    except Exception:
-                        yield ctx.side_effect(lambda: "the workflow's code got the error")
+            yield from ctx.cancellation_scope(wait)
 
     run = recorded("scope")
     (command,) = replay(

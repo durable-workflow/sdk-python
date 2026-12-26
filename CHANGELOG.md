@@ -4,10 +4,25 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.66.0]
+
+**This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
+workers. Older workers can miss activities of a cleanup on Server 3.81.0, and this version needs that Server to clean up
+after a cancellation scope.
+
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  scope's `CancellationScopeCancelled` leaves the outermost scope. Before, it interrupted the next step, so the first step
+  of the cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested` first. A run that was cancelled in a scope before the
+  upgrade may fail its replay as non-deterministic.
 
 ### Fixed
 
+- **A run no longer stands still if it's cancelled while the workflow waits for a member of a race after the race's scope
+  has ended**, for example `yield race.handles["late"]` outside the scope. It gets the cancellation there.
 - **A worker takes the activities of a cleanup also if its poll had been open for a while.** The Server reserves an
   activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
   from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it

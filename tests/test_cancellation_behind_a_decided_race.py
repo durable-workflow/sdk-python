@@ -91,7 +91,6 @@ def test_the_cancellation_goes_to_the_timer(name: str) -> None:
 
 @pytest.mark.parametrize("name", RUNS)
 def test_the_cleanup_runs(name: str) -> None:
-    delivered = "CancellationScopeDelivered" if "scope" in name else "CooperativeCancellationDelivered"
-    [command] = cold(name, delivered).commands
+    [command] = cold(name, "CooperativeCancellationDelivered").commands
     assert isinstance(command, ScheduleActivity)
     assert isinstance(cold(name).commands[-1], FailWorkflow)

@@ -21,20 +21,17 @@ def refund(payment: str, seconds: float) -> str:
 @workflow.defn(name="refund-two")
 class RefundTwo:
     def run(self, ctx, in_scope):  # type: ignore[no-untyped-def]
-        def wait(_scope):  # type: ignore[no-untyped-def]
-            yield ctx.start_timer(600)
-
-        try:
-            if in_scope:
-                yield from ctx.cancellation_scope(wait)
-            else:
+        def wait(_scope=None):  # type: ignore[no-untyped-def]
+            try:
                 yield ctx.start_timer(600)
-        except (WorkflowCancelled, CancellationScopeCancelled):
-            with ctx.cancellation_shield():
-                refunds = yield [
-                    ctx.local_activity("refund", ["first", 1]),
-                    ctx.local_activity("refund", ["second", 0]),
-                ]
-                yield ctx.side_effect(lambda: refunds)
-                yield ctx.start_timer(1)
-            raise
+            except (WorkflowCancelled, CancellationScopeCancelled):
+                with ctx.cancellation_shield():
+                    refunds = yield [
+                        ctx.local_activity("refund", ["first", 1]),
+                        ctx.local_activity("refund", ["second", 0]),
+                    ]
+                    yield ctx.side_effect(lambda: refunds)
+                    yield ctx.start_timer(1)
+                raise
+
+        yield from ctx.cancellation_scope(wait) if in_scope else wait()

@@ -74,6 +74,24 @@ def manifest_entry() -> dict[str, Any]:
     return {"supported": True, "minimum_protocol_version": MINIMUM_PROTOCOL_VERSION, "version": VERSION}
 
 
+def run_requests(context: ScopedCancellationContext) -> tuple[str, ...]:
+    """The requests of runs that led to a scope's cancellation. The lineage has them with the scope ``root``."""
+    return tuple(entry.request_id for entry in context.lineage if entry.scope_id == "root")
+
+
+def run_requests_behind(failure: BaseException, *, delivered: Sequence[BaseException]) -> tuple[str, ...]:
+    """The same for the scope's cancellation that ``failure`` is, or names as its cause with ``raise … from``."""
+    seen: set[int] = set()
+    error: BaseException | None = failure
+    while error is not None and id(error) not in seen:
+        if (isinstance(error, WorkflowCancelled) and isinstance(error.context, ScopedCancellationContext)
+                and any(error is one for one in delivered)):
+            return run_requests(error.context)
+        seen.add(id(error))
+        error = error.__cause__
+    return ()
+
+
 def failure_interruption(
     failure: BaseException, *, delivered: Sequence[BaseException], request: CancellationRequest | None,
 ) -> str | None:
@@ -90,10 +108,7 @@ def failure_interruption(
     if request is None or not isinstance(failure, WorkflowCancelled) or not any(failure is one for one in delivered):
         return None
     context = failure.context
-    requests = (
-        [entry.request_id for entry in context.lineage if entry.scope_id == "root"]
-        if isinstance(context, ScopedCancellationContext) else [failure.request_id]
-    )
+    requests = run_requests(context) if isinstance(context, ScopedCancellationContext) else (failure.request_id,)
     if request.request_id not in requests:
         return None
     return INTERRUPTION if request.context is not None and request.context.is_timeout else CANCELLATION

@@ -35,7 +35,7 @@ SERVER_IMAGE = "ghcr.io/durable-workflow/server@"
 SERVER = ("3.80.0", "sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37")
 PREVIOUS_SERVER = ("3.79.0", "sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f")
 # The commit of durable-workflow/.github that holds the predecessor's set.
-CORPUS_REVISION = "3e880c06192d85733829ffefa709284ae74734f6"
+CORPUS_REVISION = "63cb22734c1188233913f41d4a7a6b0b700f155e"
 CORPUS = f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS_REVISION}/conformance/cross-release-replay"
 # Raise it when the workflow of a shared case changes.
 FIXTURE_VERSION = 2

@@ -47,7 +47,7 @@ def test_a_run_that_stood_still_delivers_the_outer_cancellation_where_it_was_pre
 @pytest.mark.parametrize("name", [
     "outer-scope-in-the-inner-cleanup",
     "inner-and-outer-scope-cancelled-together",
-    "run-cancelled-in-the-inner-cleanup-to-its-end",
+    "run-cancelled-in-the-inner-cleanup-with-one-delivery",
 ])
 def test_the_run_replays_from_every_workflow_task(name: str) -> None:
     """A worker without the run in memory can get it after each step that ended or was cancelled."""

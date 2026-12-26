@@ -1,5 +1,5 @@
 {
-  "description": "Live history from a build of Server 3.77.0. The cancellation of the run reached the workflow in a scope.",
+  "description": "Live history from a build of Server 3.77.0. The cancellation of the run reached the workflow in a scope. The delivery at the exit of the scope was added later (.github#904).",
   "history": [
     {
       "id": "01MAK26DGT0V7G04VZ7VR26EG4",
@@ -565,8 +565,47 @@
       "event_type": "CancellationScopeDelivered"
     },
     {
-      "id": "01MAK26FTSEV2MFBCMW05EHP9E",
+      "id": "01MAK26FRP7MJP3V8X1PMXB700",
       "sequence": 10,
+      "event_type": "CooperativeCancellationDelivered",
+      "workflow_task_id": "01MAK26FFSD7FRD0XXDWD0FMGM",
+      "workflow_command_id": "01MAK26FFQKM425ZH31T42AMNR",
+      "recorded_at": "2026-12-24T03:40:57.494000Z",
+      "payload": {
+        "workflow_command_id": "01MAK26FFQKM425ZH31T42AMNR",
+        "workflow_run_id": "01MAK26DGT0V7G04VZ7VR26EG2",
+        "sequence": 3,
+        "sequence_span": 1,
+        "call_kind": "cancellation_scope",
+        "cancellation": {
+          "schema": "durable-workflow.cancellation-context/v1",
+          "request_id": "01MAK26FFQKM425ZH31T42AMNR",
+          "root_request_id": "01MAK26FFQKM425ZH31T42AMNR",
+          "root_workflow_instance_id": "cancelled-in-a-scope",
+          "root_workflow_run_id": "01MAK26DGT0V7G04VZ7VR26EG2",
+          "parent_request_id": null,
+          "reason": "withdrawn",
+          "requester": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "source": "control_plane",
+          "requested_at": "2026-12-24T03:40:57.207000Z",
+          "cleanup_deadline_at": "2026-12-24T03:50:57.207000Z",
+          "lineage": [
+            {
+              "request_id": "01MAK26FFQKM425ZH31T42AMNR",
+              "workflow_instance_id": "cancelled-in-a-scope",
+              "workflow_run_id": "01MAK26DGT0V7G04VZ7VR26EG2"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "01MAK26FTSEV2MFBCMW05EHP9E",
+      "sequence": 11,
       "workflow_task_id": "01MAK26FFSD7FRD0XXDWD0FMGM",
       "workflow_command_id": "01MAK26FFQKM425ZH31T42AMNR",
       "recorded_at": "2026-12-24T03:40:57.561000Z",
