@@ -478,32 +478,45 @@ async def test_thread_that_will_not_stop_is_left_to_lease_expiry(monkeypatch: py
     assert server.publications() == []
 
 
-async def test_unconfirmed_grant_is_measured_from_the_poll_start(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_unconfirmed_grant_is_measured_from_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=1.0)
-    server.delay_poll = 0.2
-    server.renewal_faults = ["timeout"]
+    server.delay_before_claim = 0.5
+    server.renewal_faults = ["503"]
     async with Client("http://lease.invalid", namespace="17", worker_token="synthetic-worker-token") as client:
         await client._http.aclose()
         client._http = httpx.AsyncClient(base_url="http://lease.invalid", transport=httpx.MockTransport(server.respond))
         client._cluster_info = {"worker_protocol": {"server_capabilities": {"activity_lease_renewal": True}}}
-        poll_started = time.monotonic()
         await client.poll_activity_task(worker_id="worker-1", task_queue="queue-1")
         authority = current_activity_authority.get()
         assert authority is not None and authority.renewal_failures == 1
-        # Charged from the poll's start, not from the response's arrival 0.2 s later.
-        assert poll_started + 0.9 < authority.lease_until < poll_started + 1.1
+        # The Server measured the lease when it answered, 0.5 s after the poll arrived.
+        assert server.monotonic_started + 1.0 <= authority.lease_until < server.monotonic_started + 1.2
         current_activity_authority.set(None)
 
 
-async def test_unstarted_claim_with_a_spent_conservative_grant_is_released(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("limits", [{"lease": 0.6}, {"lease": 5.0, "deadline": 0.6}])
+async def test_a_poll_open_for_longer_than_the_lease_costs_no_attempt(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, float],
 ) -> None:
-    # The long poll waited longer than the lease, then confirmation failed.
-    # Nothing ran, so the claim is released rather than dropped.
+    # The lease and the activity's own timeout are both shorter than the time that the poll waited.
     fast_retries(monkeypatch)
+    server = LeaseServer(**limits)
+    server.delay_before_claim = 0.8
+    server.renewal_faults = ["503"]
+
+    @activity.defn(name="maintained")
+    async def handler() -> str:
+        return "ran"
+
+    assert await execute(server, handler) == "completed"
+    assert server.publications() == ["/api/worker/activity-tasks/task/17/complete"]
+
+
+async def test_unstarted_claim_with_a_spent_lease_is_released() -> None:
+    # The confirmation got no answer until the lease was nearly over.
+    # Nothing ran, so the claim is released rather than dropped.
     server = LeaseServer(lease=0.25)
-    server.delay_before_claim = 0.3
     server.renewal_faults = ["timeout"]
     called = False
 

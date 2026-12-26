@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
   from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it
   for expired and never ran the activity. Now it counts from when the answer arrives.
+- **A short interruption at the start of an activity no longer costs an attempt.** If the worker's first renewal of the
+  lease failed, the worker went on with the lease from the poll's answer. It counted that from when it had sent the poll
+  too, so a poll that had been open for long left no time. The worker then failed the attempt without running the
+  activity. With one attempt, the step was lost, for example a refund in a cleanup. Now this lease and the activity's own
+  timeouts count from when the answer arrives.
 
 ## [2.65.1]
 
