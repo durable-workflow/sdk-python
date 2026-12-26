@@ -7,7 +7,7 @@ and check it with that commit's `check_receipts.py`:
 | Part | Artifact |
 | --- | --- |
 | SDK | a wheel built from this checkout (`--sdk-wheel`), or the wheel of a published release (`--sdk-version`) with the digest from `.github/release-candidates/<version>.json`. Both use the locked dependencies of the [cross-release replay](../../release/cross_release_replay/requirements.txt) |
-| Runtime | Server 3.77.1, by the digest in [`run.py`](run.py), SQLite |
+| Runtime | Server 3.80.0, by the digest in [`run.py`](run.py), SQLite |
 | Contract | `durable-workflow/.github` at `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` |
 | Harness image | `python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df` (3.12.16) |
 
