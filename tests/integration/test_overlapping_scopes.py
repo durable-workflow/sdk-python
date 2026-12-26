@@ -16,10 +16,10 @@ OUTER = ["outer cleanup: ok", "left outer: outer"]
 RUNS = [
     ("after", "timer", "update", [*LEFT, "wait: outer", *OUTER, "after: ok"], ("TimerScheduled", 3)),
     ("after", "activity", "update", [*LEFT, "wait: outer", *OUTER, "after: ok"], ("ActivityStarted", 1)),
-    ("after", "timer", "run", [*LEFT, "wait: outer", *OUTER, "after: run"], ("TimerScheduled", 3)),
-    ("after", "activity", "run", [*LEFT, "wait: outer", *OUTER, "after: run"], ("ActivityStarted", 1)),
+    ("after", "timer", "run", [*LEFT, "wait: outer", *OUTER, "after: ok"], ("TimerScheduled", 3)),
+    ("after", "activity", "run", [*LEFT, "wait: outer", *OUTER, "after: ok"], ("ActivityStarted", 1)),
     # The shield of the cleanup holds back the cancellation of the run and of the outer scope (sdk-python#756).
-    ("cleanup", "timer", "run", [CLEANED[0], "wait: ok", *CLEANED[1:], "outer: outer", *OUTER, "after: run"],
+    ("cleanup", "timer", "run", [CLEANED[0], "wait: ok", *CLEANED[1:], "outer: outer", *OUTER, "after: ok"],
      ("TimerScheduled", 2)),
     ("cleanup", "activity", "update", [CLEANED[0], "wait: ok", *CLEANED[1:], "outer: outer", *OUTER, "after: ok"],
      ("ActivityStarted", 1)),

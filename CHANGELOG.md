@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  scope's `CancellationScopeCancelled` leaves the outermost scope. Before, it interrupted the next step, so the first step
+  of the cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested` first. This needs the Server version that accepts the new place. A run that was
+  cancelled in a scope before the upgrade may fail its replay as non-deterministic.
+
+### Fixed
+
+- **A run no longer stands still if it's cancelled while the workflow waits for a member of a race after the race's scope
+  has ended**, for example `yield race.handles["late"]` outside the scope. It gets the cancellation there.
+
 ## [2.65.1]
 
 ### Fixed

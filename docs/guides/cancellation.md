@@ -24,9 +24,9 @@ class ReserveStock:
             raise
 ```
 
-Run the cleanup in `ctx.cancellation_shield()`, and raise the error again. Without the
-shield, a step in the cleanup is cancelled too. `WorkflowCancelled` isn't an `Exception`,
-so `except Exception` doesn't swallow it by accident.
+Raise the error again after the cleanup. In a cancellation scope, the cleanup needs
+`ctx.cancellation_shield()`, and elsewhere the shield does no harm. `WorkflowCancelled` isn't an
+`Exception`, so `except Exception` doesn't swallow it by accident.
 
 A local activity runs to its end first, and the next step raises the error.
 
@@ -89,20 +89,24 @@ class Ship:
         return outcome
 ```
 
-**Clean up after a scope in a shield too:**
+**Clean up after a scope:**
 
 ```python
 def ship_or_release(ctx, body, order_id):
     try:
         return (yield from ctx.cancellation_scope(body))
     except CancellationScopeCancelled:
-        with ctx.cancellation_shield():
-            yield ctx.schedule_activity("release", [order_id])
-        raise
+        yield ctx.schedule_activity("release", [order_id])
+        if ctx.is_cancellation_requested:
+            raise  # The whole run was cancelled, not only the scope.
+        return "released"
 ```
 
-If the whole run is cancelled, the scope gets that first, and then the next step outside it
-does. Without the shield, that step is the first one of the cleanup, and it never starts.
+If the whole run is cancelled, the workflow gets the same error, once, where it leaves the
+outermost scope. All its next steps are cleanup and need no shield. So check
+`ctx.is_cancellation_requested` before you go on with other work: no later step tells you. An error
+raised with `raise ... from error` counts too. If the code in the scope handles the error, the
+next step outside raises `WorkflowCancelled`.
 
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
   `CancellationScopeCancelled`.

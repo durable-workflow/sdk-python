@@ -27,7 +27,7 @@ def cold(name: str, change: str = "") -> ReplayOutcome:
     run = recorded(name)
     history = run["history"]
     # Up to the task that takes the cancellation, which is the one that stood still.
-    end = next(index for index, event in enumerate(history)
+    end = max(index for index, event in enumerate(history)
                if event["event_type"] in {"CooperativeCancellationDelivered", "CancellationScopeDelivered"}) + 1
 
     class Changed(Recorded):
