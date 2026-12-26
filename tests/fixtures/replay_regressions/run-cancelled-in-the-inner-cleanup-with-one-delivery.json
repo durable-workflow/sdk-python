@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "run-cancelled-in-the-inner-cleanup-to-its-end",
+  "id": "run-cancelled-in-the-inner-cleanup-with-one-delivery",
   "protocol_version": "1.20",
   "bindings": [
     "python"
