@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "shielded-scope-outer-stuck",
+  "id": "shielded-scope-outer-stuck-one-delivery",
   "protocol_version": "1.20",
   "bindings": [
     "python"
