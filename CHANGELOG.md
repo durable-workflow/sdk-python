@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Queries on a run that failed with a long error message now answer, and long query failures return an error instead
+  of timing out.** Replay now matches a recorded `WorkflowFailed` message truncated by failure reporting against the
+  workflow's exception, and `/worker/query-tasks/{id}/fail` reports are bounded to the Server's 32 KB failure object
+  limit.
 - **Awaiting the handle of a timer whose scope was cancelled ends at once instead of waiting forever.** Re-awaiting a
   selection timer handle after its cancellation scope was cancelled now raises `CancellationScopeCancelled` immediately
   (matching cancelled waits and abandoned activities), and replaying past it allows a subsequent run cancellation to be
