@@ -22,6 +22,30 @@ def _envelope(value: Any) -> dict[str, Any]:
     return {"codec": "avro", "blob": encode(value)}
 
 
+class ReawaitCancelledTimerHandle:
+    __workflow_name__ = "tests.replay.reawait-cancelled-timer-handle"
+
+    def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+        def body(scope):  # type: ignore[no-untyped-def]
+            race = yield ctx.select({
+                "deadline": ctx.start_timer(600),
+                "work": ctx.schedule_activity("work", []),
+            })
+            yield scope.cancel("done")
+            try:
+                yield race.handles["deadline"]
+            except CancellationScopeCancelled:
+                return race.handles["deadline"]
+            return None
+
+        deadline = yield from ctx.cancellation_scope(body)
+        try:
+            yield deadline
+        except CancellationScopeCancelled:
+            return "ended-at-once"
+        return "did-not-raise"
+
+
 def _base_scoped_timer_history(*, deliver_at_handle: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Build a canonical history where a selection's losing timer is cancelled by its scope."""
     source = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -89,10 +113,13 @@ def _base_scoped_timer_history(*, deliver_at_handle: bool = True) -> tuple[dict[
         "activity_execution_id": act_id,
         "activity_type": "work",
         "sequence": 3,
+        "arguments": _envelope([]),
         "cancellation_scope_id": scope_id,
         **work_sel,
         "parallel_group_path": [dict(work_sel)],
     })
+    if isinstance(act_scheduled["payload"].get("activity"), dict):
+        act_scheduled["payload"]["activity"]["arguments"] = _envelope([])
     act_scheduled["payload"].pop("cancellation_policy", None)
 
     act_completed = {
