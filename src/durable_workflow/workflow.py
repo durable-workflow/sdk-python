@@ -8209,11 +8209,19 @@ def _replay_state(
         return True, _parallel_result_shape(shape, values), None
 
     def _scope_cancelled_member(handle: DurableOperationHandle) -> int | None:
-        """The sequence of a member's wait that its scope cancelled."""
+        """The sequence of a member's wait or timer that its scope cancelled."""
         for event in events:
-            sequence = _workflow_sequence(event.get("payload") or {})
-            if (sequence is not None and handle.base_sequence <= sequence < handle.base_sequence + handle.size
-                    and scoped_wait_cancellation(event)):
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            sequence = _workflow_sequence(payload)
+            if sequence is None or not (handle.base_sequence <= sequence < handle.base_sequence + handle.size):
+                continue
+            if scoped_wait_cancellation(event) or (
+                _history_event_type(event) == "TimerCancelled"
+                and _internal_timeout_timer_kind(payload) is None
+                and "cancellation_scope" in payload
+            ):
                 return sequence
         return None
 
@@ -9472,6 +9480,10 @@ def _replay_state(
                         for member in range(cmd.base_sequence, cmd.base_sequence + cmd.size))
                     or _selection_cancellation_for_handle(cmd) is not None
                     or _abandoned_activity_cancellation_for_handle(cmd) is not None
+                    or (
+                        (cancelled_seq := _scope_cancelled_member(cmd)) is not None
+                        and scope_history.memberships.get(cancelled_seq, "root") in ctx._scope_cancellation_states
+                    )
                 )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence

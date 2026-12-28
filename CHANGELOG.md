@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Awaiting the handle of a timer whose scope was cancelled ends at once instead of waiting forever.** Re-awaiting a
+  selection timer handle after its cancellation scope was cancelled now raises `CancellationScopeCancelled` immediately
+  (matching cancelled waits and abandoned activities), and replaying past it allows a subsequent run cancellation to be
+  delivered cleanly.
 - **A worker takes the activities of a cleanup also if its poll had been open for a while.** The Server reserves an
   activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
   from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it
