@@ -4301,11 +4301,13 @@ class Replayer:
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
         portable_arguments = None
+        exported_metadata: Any = None
         if isinstance(history, Mapping) and (
             history.get("schema") == PORTABLE_BUNDLE_SCHEMA or "replay_body" in history
         ):
             body = _verified_portable_replay_body(history, signing_key)
             metadata, payloads = body["workflow"], body["payloads"]
+            exported_metadata = metadata
             if start_input is not None or any(
                 supplied is not None and supplied != recorded
                 for supplied, recorded in (
@@ -4325,6 +4327,7 @@ class Replayer:
             events = _history_events_from_export(history)
             exported_run = history.get("workflow") if isinstance(history, Mapping) else None
             if isinstance(exported_run, Mapping):
+                exported_metadata = exported_run
                 workflow_id = workflow_id or exported_run.get("instance_id")
                 run_id = run_id or exported_run.get("run_id") or ""
         selected_workflow_type = workflow_type or _workflow_type_from_history(events)
@@ -4376,6 +4379,7 @@ class Replayer:
             parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
+            run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
         outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
         return outcome
@@ -4881,6 +4885,7 @@ def replay(
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
+    run_started_at: datetime | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
@@ -4926,6 +4931,7 @@ def replay(
         parallel_group_policies=parallel_group_policies,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
+        run_started_at=run_started_at,
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
         history_budget_task=history_budget_task,
@@ -4996,6 +5002,7 @@ def _prepare_query_state(
     parallel_group_policies: tuple[str, ...] = (),
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    run_started_at: datetime | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     history_events = list(history_events)
@@ -5018,6 +5025,7 @@ def _prepare_query_state(
             parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
+            run_started_at=run_started_at,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -5078,6 +5086,7 @@ def query_state(
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
+    run_started_at: datetime | None = None,
 ) -> Any:
     """Replay workflow state and invoke a query, normalizing handler failures.
 
@@ -5092,6 +5101,7 @@ def query_state(
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
         parallel_group_policies=parallel_group_policies,
+        run_started_at=run_started_at,
     )()
     try:
         registry: dict[str, str] = getattr(workflow_cls, "__workflow_queries__", {}) or {}
@@ -5114,6 +5124,7 @@ class _UpdateValidationReplayOptions:
     parallel_group_policies: tuple[str, ...] = ()
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
+    run_started_at: datetime | None = None
 
 
 def validate_update(
@@ -5190,6 +5201,7 @@ def _prepare_update_validation(
             parallel_group_policies=replay_options.parallel_group_policies,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
+            run_started_at=replay_options.run_started_at,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -6394,6 +6406,7 @@ def _replay_state(
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
+    run_started_at: datetime | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
@@ -6677,31 +6690,34 @@ def _replay_state(
     history_time = max(
         (time for time in (_history_event_time(ev) for ev in events) if time is not None), default=None,
     )
-    workflow_start_time: datetime | None = None
+    workflow_start_time: datetime | None = run_started_at
     replay_clock_error = "Workflow replay clock unavailable: missing WorkflowStarted persisted start time"
-    for ev in events:
-        etype = _history_event_type(ev)
-        if etype == "WorkflowStarted":
-            start_payload = ev.get("payload")
-            if not isinstance(start_payload, Mapping):
-                start_payload = {}
-            if "timestamp" in start_payload:
-                ts, clock_source = start_payload["timestamp"], "payload.timestamp"
-            else:
-                # History pages expose the recorded event time as timestamp.
-                clock_source = "timestamp" if "recorded_at" not in ev and "timestamp" in ev else "recorded_at"
-                ts = ev.get(clock_source)
-            # A redriven run replays from the failed run's start time, as Core does.
-            if start_payload.get("recovery_kind") == "redrive" and "replayed_started_at" in start_payload:
-                ts = start_payload.get("replayed_started_at")
-                clock_source = "payload.replayed_started_at"
-            replay_clock_error = f"Workflow replay clock unavailable: invalid or missing WorkflowStarted.{clock_source}"
-            if isinstance(ts, str):
-                with contextlib.suppress(ValueError):
-                    parsed_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    if parsed_time.tzinfo is not None and parsed_time.utcoffset() is not None:
-                        workflow_start_time = parsed_time
-            break
+    if workflow_start_time is None:
+        for ev in events:
+            etype = _history_event_type(ev)
+            if etype == "WorkflowStarted":
+                start_payload = ev.get("payload")
+                if not isinstance(start_payload, Mapping):
+                    start_payload = {}
+                if "timestamp" in start_payload:
+                    ts, clock_source = start_payload["timestamp"], "payload.timestamp"
+                else:
+                    # History pages expose the recorded event time as timestamp.
+                    clock_source = "timestamp" if "recorded_at" not in ev and "timestamp" in ev else "recorded_at"
+                    ts = ev.get(clock_source)
+                # A redriven run replays from the failed run's start time, as Core does.
+                if start_payload.get("recovery_kind") == "redrive" and "replayed_started_at" in start_payload:
+                    ts = start_payload.get("replayed_started_at")
+                    clock_source = "payload.replayed_started_at"
+                replay_clock_error = (
+                    f"Workflow replay clock unavailable: invalid or missing WorkflowStarted.{clock_source}"
+                )
+                if isinstance(ts, str):
+                    with contextlib.suppress(ValueError):
+                        parsed_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        if parsed_time.tzinfo is not None and parsed_time.utcoffset() is not None:
+                            workflow_start_time = parsed_time
+                break
 
     # When a condition becomes true that this replay finds true.
     task_time = _recorded_time(task_started_at) or history_time

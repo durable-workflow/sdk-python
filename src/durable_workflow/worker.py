@@ -66,6 +66,7 @@ from . import (
     _refused_token,
     _server_version,
     _timeout_cleanup,
+    replay_clock,
     serializer,
 )
 from ._activity_lease import (
@@ -2602,6 +2603,7 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
+                    run_started_at=replay_clock.entry(task),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
                     history_budget_task=task,
@@ -5164,6 +5166,7 @@ class Worker:
                 parallel_group_policies=self._parallel_group_policies,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
+                run_started_at=replay_clock.entry(task),
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -5963,6 +5966,7 @@ class Worker:
                         parallel_group_policies=self._parallel_group_policies,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
+                        run_started_at=replay_clock.entry(task),
                     ),
                 )
                 result = invoke()

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ctx.now()` now returns the same time in a failed run and its redrive.** Workflow, query, and update-validation
+  tasks now read the Server's `replay_clock` (`durable-workflow.worker-replay-clock/v1`) entry instant, and offline
+  export replay reads `workflow.started_at` for ordinary runs, so entry time uses the canonical run `started_at` rather
+  than `WorkflowStarted.recorded_at`.
 - **Replaying long message streams now scales linearly with message count.** `WorkflowContext._accept_message_stream`
   and `MessageStream.receive` now use an indexed `deque`-backed queue with O(1) deduplication, in-order append, cursor
   advancement, and batch pop instead of linear queue scans, repeated sorting, and front-slice deletion.
