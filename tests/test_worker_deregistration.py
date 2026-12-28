@@ -305,6 +305,68 @@ async def test_lost_fenced_response_retries_same_generation_without_legacy_delet
     assert all(call.kwargs["registration_token"] == TOKEN for call in calls)
 
 
+@pytest.mark.asyncio
+async def test_lost_fenced_response_accepts_own_token_not_found_on_retry() -> None:
+    client = worker_client()
+    lost = httpx.RemoteProtocolError("lost response", request=httpx.Request("POST", "http://runtime"))
+    not_found = ServerError(404, {
+        "reason": "worker_registration_token_not_found",
+        "worker_id": "worker / one",
+        "registration_token": TOKEN,
+        "retryable": False,
+    })
+    client.deregister_worker_registration.side_effect = [lost, not_found]
+    worker = Worker(client, task_queue="orders", worker_id="worker / one", shutdown_timeout=1)
+
+    async def stop_once_running() -> None:
+        worker._stop.set()
+
+    worker._heartbeat_loop = stop_once_running  # type: ignore[method-assign]
+    await worker.run()
+    calls = client.deregister_worker_registration.call_args_list
+    assert len(calls) == 2
+    assert all(call.kwargs["registration_token"] == TOKEN for call in calls)
+    assert not worker._registered
+
+
+@pytest.mark.parametrize("body", [
+    {"reason": "worker_registration_token_not_found", "worker_id": "other-worker", "registration_token": TOKEN},
+    {"reason": "worker_registration_token_not_found", "worker_id": "worker / one", "registration_token": "b" * 32},
+    {"reason": "worker_registration_token_not_found"},
+])
+@pytest.mark.asyncio
+async def test_lost_fenced_response_rejects_token_not_found_for_other_identity(body: dict[str, Any]) -> None:
+    client = worker_client()
+    lost = httpx.RemoteProtocolError("lost response", request=httpx.Request("POST", "http://runtime"))
+    failure = ServerError(404, body)
+    client.deregister_worker_registration.side_effect = [lost, failure]
+    worker = Worker(client, task_queue="orders", worker_id="worker / one", shutdown_timeout=1)
+    await worker._register()
+    with pytest.raises(ServerError) as error:
+        await worker.stop()
+    assert error.value is failure
+    assert worker._registered
+
+
+@pytest.mark.asyncio
+async def test_first_attempt_own_token_not_found_stays_an_error() -> None:
+    client = worker_client()
+    failure = ServerError(404, {
+        "reason": "worker_registration_token_not_found",
+        "worker_id": "worker / one",
+        "registration_token": TOKEN,
+        "retryable": False,
+    })
+    client.deregister_worker_registration.side_effect = failure
+    worker = Worker(client, task_queue="orders", worker_id="worker / one")
+    await worker._register()
+    with pytest.raises(ServerError) as error:
+        await worker.stop()
+    assert error.value is failure
+    assert worker._registered
+    client.deregister_worker_registration.assert_awaited_once()
+
+
 @pytest.mark.parametrize("status,reason", [
     (403, "worker_registration_forbidden"), (404, "worker_registration_token_not_found"),
     (409, "worker_registration_lost_authority"), (410, "worker_registration_receipt_expired"),

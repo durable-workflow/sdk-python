@@ -7266,7 +7266,9 @@ class Worker:
         ):
             raise RuntimeError("worker registration identity changed; registration removal is unconfirmed")
 
-    async def _deregistration_attempt(self, remaining: float) -> tuple[float | None, Exception] | None:
+    async def _deregistration_attempt(
+        self, remaining: float, *, after_unanswered: bool = False,
+    ) -> tuple[float | None, Exception] | None:
         kwargs: dict[str, Any] = {"registration_token": self._registration_token, "timeout": remaining}
         if isinstance(self._registration_namespace, str):
             kwargs["expected_namespace"] = self._registration_namespace
@@ -7280,6 +7282,12 @@ class Worker:
                 "worker shutdown timed out during deregistration; registration removal is unconfirmed"
             ) from error
         except ServerError as error:
+            if (
+                after_unanswered
+                and self._registration_token is not None
+                and error.is_worker_deregistration_token_not_found(self.worker_id, self._registration_token)
+            ):
+                return None
             retry_delay = (
                 error.worker_deregistration_retry_delay(self.worker_id, self._registration_token)
                 if self._registration_token is not None else None
@@ -7293,15 +7301,18 @@ class Worker:
 
     async def _deregister_before_deadline(self, deadline: float) -> None:
         attempt = 0
+        unanswered = False
         while True:
             self._check_deregistration_identity()
             remaining = self._remaining_shutdown_time(deadline)
             if remaining <= 0:
                 raise RuntimeError("worker shutdown deadline exhausted; registration removal is unconfirmed")
-            retry = await self._deregistration_attempt(remaining)
+            retry = await self._deregistration_attempt(remaining, after_unanswered=unanswered)
             if retry is None:
                 return
             retry_delay, failure = retry
+            if retry_delay is None:
+                unanswered = True
             delay = min(1.0, 0.1 * 2 ** min(attempt, 4)) if retry_delay is None else retry_delay
             if delay >= self._remaining_shutdown_time(deadline):
                 raise RuntimeError(
