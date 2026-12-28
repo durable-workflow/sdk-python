@@ -108,7 +108,7 @@ from tests.test_patch_history import (
 )
 from tests.test_pending_operation_replay import PendingOperation
 from tests.test_poll_failure_backoff import RecoveredWorkflow
-from tests.test_query_after_the_end import LongFailureWorkflow
+from tests.test_query_after_the_end import LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow
 from tests.test_redriven_runs import (
     RedriveSuccessorCancellationClockWorkflow,
     RedriveSuccessorMarkersWorkflow,
@@ -821,7 +821,7 @@ WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,
-    ReawaitCancelledTimerHandle, LongFailureWorkflow,
+    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow,
 )})
 
 

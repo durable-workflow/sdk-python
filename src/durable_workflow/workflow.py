@@ -4888,6 +4888,21 @@ def replay(
     ).outcome
 
 
+def _ended_by_workflow_code(event: Mapping[str, Any]) -> bool:
+    """Whether a history event shows the workflow's own code closed the run."""
+    kind = _history_event_type(event)
+    if kind in {"WorkflowCompleted", "WorkflowFailed", "WorkflowContinuedAsNew"}:
+        return True
+    payload = event.get("payload")
+    if kind == "WorkflowCancelled" and isinstance(payload, Mapping):
+        cleanup = payload.get("cancellation_cleanup")
+        return isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
+    if kind == "WorkflowTimedOut" and isinstance(payload, Mapping):
+        cleanup = payload.get("timeout_cleanup")
+        return isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
+    return False
+
+
 def _is_the_end_of_the_run(
     failure: FailWorkflow, events: list[dict[str, Any]], *, cancelled: bool, steps_left: bool,
 ) -> bool:
@@ -9500,14 +9515,16 @@ def _replay_state(
                     result_cursor += 1
                     continue
                 next_step = _next_unconsumed_recorded_step()
-                if next_step is not None or any(_history_event_type(event) in {
-                    "WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated",
-                    "WorkflowContinuedAsNew",
-                } for event in events):
+                if next_step is not None or any(_ended_by_workflow_code(event) for event in events):
                     raise NonDeterministicReplayError(
                         current_call_sequence, "cancellation scope", next_step.event_types if next_step else [],
                         detail="cancellation_scope_opening_changed: authored scope has no original canonical opening",
                     )
+                if any(_history_event_type(event) in {
+                    "WorkflowCancelled", "WorkflowTerminated", "WorkflowTimedOut",
+                } for event in events):
+                    _set_replaying(False)
+                    return _state(pending)
                 _set_replaying(False)
                 return _state(pending, cancellation_scope_opening=CancellationScopeOpening(
                     current_call_sequence, cmd.parent_scope_id, cmd.shield_parent,

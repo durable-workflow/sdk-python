@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "ended-before-first-task-scope",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "A query on a run terminated before its first task still answers when the workflow starts with a cancellation scope (sdk-python#735).",
+  "workflow": {
+    "type": "tests.replay.scope-before-first-task",
+    "input": [],
+    "payload_codec": "avro",
+    "workflow_id": "ended-before-first-task-scope-1",
+    "run_id": "01MAYK00000000000000000011",
+    "query": {
+      "name": "status",
+      "arguments": []
+    }
+  },
+  "history": [
+    {
+      "id": "01MAYK00000000000000000012",
+      "sequence": 1,
+      "event_type": "WorkflowStarted",
+      "recorded_at": "2026-12-28T17:20:00.000000Z",
+      "payload": {}
+    },
+    {
+      "id": "01MAYK00000000000000000013",
+      "sequence": 2,
+      "event_type": "WorkflowTerminated",
+      "recorded_at": "2026-12-28T17:20:01.000000Z",
+      "payload": {
+        "reason": "not needed"
+      }
+    }
+  ],
+  "expected": {
+    "query_result": "ok"
+  }
+}

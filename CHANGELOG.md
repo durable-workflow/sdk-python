@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Queries and offline replay now succeed on a run closed before its first task when the workflow begins with a
+  cancellation scope.** A run terminated, cancelled before delivery, or timed out before a worker ran its first task
+  never reached the opening scope, so replay no longer treats that external closure as a non-deterministic scope change.
+  Runs whose own workflow code completed, failed, continued as new, or finished cleanup without opening the scope are
+  still refused.
 - **Queries on a run that failed with a long error message now answer, and long query failures return an error instead
   of timing out.** Replay now matches a recorded `WorkflowFailed` message truncated by failure reporting against the
   workflow's exception, and `/worker/query-tasks/{id}/fail` reports are bounded to the Server's 32 KB failure object

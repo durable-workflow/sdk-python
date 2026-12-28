@@ -301,14 +301,20 @@ async def test_worker_commits_prefix_before_opening_and_does_not_fabricate_body_
     client.open_cancellation_scope_on_claim.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated"])
-def test_closed_history_cannot_admit_an_unrecorded_scope(kind: str) -> None:
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("WorkflowCompleted", {}),
+    ("WorkflowFailed", {}),
+    ("WorkflowContinuedAsNew", {}),
+    ("WorkflowCancelled", {"cancellation_cleanup": {"outcome": "completed"}}),
+    ("WorkflowCancelled", {"cancellation_cleanup": {"outcome": "failed"}}),
+])
+def test_closed_history_cannot_admit_an_unrecorded_scope(kind: str, payload: dict[str, Any]) -> None:
     class Probe:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             return (yield from ctx.cancellation_scope(lambda: pytest.fail("no original opening")))
 
     with pytest.raises(NonDeterministicReplayError, match="cancellation_scope_opening_changed"):
-        run(Probe, [started(), event(kind, {}, 2)])
+        run(Probe, [started(), event(kind, payload, 2)])
 
 
 @pytest.mark.parametrize("root_command,sequence", [(True, 2), (False, 3)])
