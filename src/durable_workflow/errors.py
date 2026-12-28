@@ -395,6 +395,17 @@ class ServerError(DurableWorkflowError):
             return None
         return int(body["retry_after_seconds"])
 
+    def is_worker_deregistration_token_not_found(self, worker_id: str, registration_token: str) -> bool:
+        """Whether the Server reports that this worker's own registration token is already gone."""
+        body = self.body
+        return (
+            self.status == 404
+            and isinstance(body, dict)
+            and body.get("reason") == "worker_registration_token_not_found"
+            and body.get("worker_id") == worker_id
+            and body.get("registration_token") == registration_token
+        )
+
     def poll_capacity_backpressure_delay(self, task_kind: str, task_queue: str) -> int | None:
         """Return the advertised wait only for a complete poll-capacity refusal."""
         body = self.body
