@@ -68,7 +68,7 @@ from ._condition_fingerprint import fingerprint_verdict
 from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
 from ._cooperative_cancellation import CancellationDelivery, CancellationRequest, read_cancellation_history
-from ._failure_reporting import exception_message
+from ._failure_reporting import exception_message, matches_recorded_failure_message
 from ._history_export import (
     BUNDLE_SCHEMA,
     PORTABLE_BUNDLE_SCHEMA,
@@ -4913,7 +4913,7 @@ def _is_the_end_of_the_run(
             failed = isinstance(cleanup, Mapping) and cleanup.get("outcome") == "failed"
             return failed or failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
-            return payload.get("message") == failure.message
+            return matches_recorded_failure_message(payload.get("message"), failure.message)
     return not steps_left
 
 
