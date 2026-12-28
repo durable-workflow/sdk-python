@@ -6470,6 +6470,8 @@ def _replay_state(
             authored_close_index = event_index
 
     for event in events:
+        if tracked_turns is not None and tracked_turns.defers_observation(event):
+            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
@@ -6613,6 +6615,8 @@ def _replay_state(
             }
 
     for event in events:
+        if tracked_turns is not None and tracked_turns.defers_observation(event):
+            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):

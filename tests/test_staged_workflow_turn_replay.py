@@ -191,3 +191,177 @@ def test_query_observes_a_timer_outcome_only_after_its_committed_application(app
     history = read_observation_history(snapshot, task_id="query", attempt=1, events=events)
     turns = WorkflowTurnReplay(history, None, ("rate",))
     assert _prepare_query_state(ObservationWorkflow, events, [], "status", tracked_turns=turns)() == expected
+
+
+@workflow.defn(name="tests.staged.after-group")
+class PatchAfterGroupWorkflow:
+    def __init__(self) -> None:
+        self.stage = "before-group"
+
+    @workflow.query("status")
+    def status(self) -> str:
+        return self.stage
+
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, str]:
+        self.stage = "waiting-group"
+        yield [ctx.schedule_activity("work", []), ctx.schedule_activity("work", [])]
+        self.stage = "after-group"
+        enabled = yield ctx.patched("orders.fraud-check")
+        self.stage = "patched" if enabled else "legacy"
+        return self.stage
+
+
+@workflow.defn(name="tests.staged.after-local")
+class PatchAfterLocalActivityWorkflow:
+    def __init__(self) -> None:
+        self.stage = "before-local"
+
+    @workflow.query("status")
+    def status(self) -> str:
+        return self.stage
+
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, str]:
+        yield ctx.local_activity("work", [])
+        self.stage = "after-local"
+        enabled = yield ctx.patched("orders.fraud-check")
+        self.stage = "patched" if enabled else "legacy"
+        return self.stage
+
+
+def _ok_result(value: Any = "done") -> dict[str, Any]:
+    return serializer.envelope(value, codec="avro")
+
+
+def _empty_args() -> dict[str, Any]:
+    return serializer.envelope([], codec="avro")
+
+
+def _group_member(index: int, size: int = 2) -> dict[str, Any]:
+    entry = {
+        "parallel_group_id": f"parallel-activities:1:{size}",
+        "parallel_group_kind": "activity",
+        "parallel_group_base_sequence": 1,
+        "parallel_group_size": size,
+        "parallel_group_index": index,
+    }
+    return {**entry, "parallel_group_path": [entry]}
+
+
+def test_query_and_replay_with_staged_patch_after_group_without_turn_inputs() -> None:
+    """sdk-python#729: group outcomes have no workflow_task_turn_inputs entry."""
+    events = [
+        event(1, "WorkflowStarted"),
+        event(2, "ActivityScheduled", {
+            "sequence": 1, "activity_execution_id": "act-1", "activity_type": "work",
+            "arguments": _empty_args(), **_group_member(0),
+        }),
+        event(3, "ActivityScheduled", {
+            "sequence": 2, "activity_execution_id": "act-2", "activity_type": "work",
+            "arguments": _empty_args(), **_group_member(1),
+        }),
+        event(4, "ActivityCompleted", {
+            "sequence": 1, "activity_execution_id": "act-1", "activity_type": "work",
+            "result": _ok_result("a"), **_group_member(0),
+        }),
+        event(5, "ActivityCompleted", {
+            "sequence": 2, "activity_execution_id": "act-2", "activity_type": "work",
+            "result": _ok_result("b"), **_group_member(1),
+        }),
+        event(6, "VersionMarkerRecorded", {
+            "change_id": "orders.fraud-check", "version": 1, "sequence": 3,
+            "min_supported": -1, "max_supported": 1, "staged_workflow_patch": True,
+        }),
+        event(7, "WorkflowCompleted", {"output": _ok_result("patched")}),
+    ]
+    snapshot = {
+        "task_id": "query",
+        "workflow_task_attempt": 1,
+        "last_history_sequence": 7,
+        "workflow_task_turns": [
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 3},
+            {"turn_sequence": 2, "history_start_sequence": 5, "history_end_sequence": 7},
+        ],
+        "workflow_task_turn_inputs": [],
+    }
+    history = read_observation_history(snapshot, task_id="query", attempt=1, events=events)
+    turns = WorkflowTurnReplay(history, None, ("orders.fraud-check",))
+    assert _prepare_query_state(
+        PatchAfterGroupWorkflow, events, [], "status", payload_codec="avro", tracked_turns=turns,
+    )() == "patched"
+    outcome = replay(
+        PatchAfterGroupWorkflow, events, [], payload_codec="avro", tracked_turns=turns,
+    )
+    assert outcome.commands == [CompleteWorkflow("patched")]
+
+
+def test_query_on_half_done_group_and_unstarted_outcome_waits_cleanly() -> None:
+    """sdk-python#729: half-done group stays waiting, and an outcome after the last turn stays deferred."""
+    half_done = [
+        event(1, "WorkflowStarted"),
+        event(2, "ActivityScheduled", {
+            "sequence": 1, "activity_execution_id": "act-1", "activity_type": "work",
+            "arguments": _empty_args(), **_group_member(0),
+        }),
+        event(3, "ActivityScheduled", {
+            "sequence": 2, "activity_execution_id": "act-2", "activity_type": "work",
+            "arguments": _empty_args(), **_group_member(1),
+        }),
+        event(4, "ActivityCompleted", {
+            "sequence": 1, "activity_execution_id": "act-1", "activity_type": "work",
+            "result": _ok_result("a"), **_group_member(0),
+        }),
+    ]
+    snapshot = {
+        "task_id": "query",
+        "workflow_task_attempt": 1,
+        "last_history_sequence": 4,
+        "workflow_task_turns": [
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 3},
+        ],
+        "workflow_task_turn_inputs": [],
+    }
+    history = read_observation_history(snapshot, task_id="query", attempt=1, events=half_done)
+    turns = WorkflowTurnReplay(history, None, ("orders.fraud-check",))
+    assert turns.defers_observation(half_done[3]) is True
+    assert _prepare_query_state(
+        PatchAfterGroupWorkflow, half_done, [], "status", payload_codec="avro", tracked_turns=turns,
+    )() == "waiting-group"
+
+
+def test_query_and_replay_with_staged_patch_after_local_activity() -> None:
+    """sdk-python#729: a local activity completes inside its own turn with no turn input."""
+    events = [
+        event(1, "WorkflowStarted"),
+        event(2, "ActivityScheduled", {
+            "sequence": 1, "activity_execution_id": "local-1", "activity_type": "work",
+            "arguments": _empty_args(), "execution_mode": "local", "local_activity": True,
+        }),
+        event(3, "ActivityCompleted", {
+            "sequence": 1, "activity_execution_id": "local-1", "activity_type": "work",
+            "execution_mode": "local", "local_activity": True, "result": _ok_result("ok"),
+        }),
+        event(4, "VersionMarkerRecorded", {
+            "change_id": "orders.fraud-check", "version": 1, "sequence": 2,
+            "min_supported": -1, "max_supported": 1, "staged_workflow_patch": True,
+        }),
+        event(5, "WorkflowCompleted", {"output": _ok_result("patched")}),
+    ]
+    snapshot = {
+        "task_id": "query",
+        "workflow_task_attempt": 1,
+        "last_history_sequence": 5,
+        "workflow_task_turns": [
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 5},
+        ],
+        "workflow_task_turn_inputs": [],
+    }
+    history = read_observation_history(snapshot, task_id="query", attempt=1, events=events)
+    turns = WorkflowTurnReplay(history, None, ("orders.fraud-check",))
+    assert turns.defers_observation(events[2]) is False
+    assert _prepare_query_state(
+        PatchAfterLocalActivityWorkflow, events, [], "status", payload_codec="avro", tracked_turns=turns,
+    )() == "patched"
+    outcome = replay(
+        PatchAfterLocalActivityWorkflow, events, [], payload_codec="avro", tracked_turns=turns,
+    )
+    assert outcome.commands == [CompleteWorkflow("patched")]
