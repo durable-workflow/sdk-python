@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "replay-clock-entry-export",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Offline export replay uses workflow.started_at rather than WorkflowStarted.recorded_at so ctx.now() matches a redrive (sdk-python#621).",
+  "workflow": {
+    "type": "tests.replay.persisted-clock",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 2,
+    "workflow": {
+      "instance_id": "replay-clock-entry-1",
+      "run_id": "01MAYK00000000000000000062",
+      "workflow_type": "tests.replay.persisted-clock",
+      "started_at": "2026-06-01T10:00:00.123000Z"
+    }
+  },
+  "history": [
+    {
+      "id": "01MAYK00000000000000000063",
+      "sequence": 1,
+      "event_type": "WorkflowStarted",
+      "recorded_at": "2026-06-01T10:00:00.125000Z",
+      "payload": {}
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": "2026-06-01T10:00:00.123000+00:00"
+      }
+    ]
+  }
+}
