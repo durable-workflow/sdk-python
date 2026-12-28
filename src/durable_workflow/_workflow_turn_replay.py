@@ -185,9 +185,15 @@ class WorkflowTurnReplay:
 
     def defers_observation(self, event: Mapping[str, Any]) -> bool:
         """Whether no turn has gone on with this outcome yet, so a query doesn't show it."""
-        return (
-            self._read_only and event.get("event_type") in _OUTCOMES and event["sequence"] not in self._inputs
-        )
+        if (
+            not self._read_only
+            or event.get("event_type") not in _OUTCOMES
+            or event["sequence"] in self._inputs
+        ):
+            return False
+        payload = event.get("payload")
+        local = isinstance(payload, Mapping) and payload.get("execution_mode") == "local"
+        return not local and event["sequence"] > self._starts[-1]
 
     def enter(self, event: Mapping[str, Any] | None, *, recorded_by_turn: bool = False) -> None:
         """The workflow goes on with this recorded event, or with something that the open turn found."""

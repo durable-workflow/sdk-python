@@ -124,7 +124,7 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import TurnTailWorkflow, claim_replay
+from tests.test_staged_workflow_turn_replay import PatchAfterGroupWorkflow, TurnTailWorkflow, claim_replay
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedTerminalResult
 from tests.test_worker import compatible_cluster_info
@@ -821,7 +821,7 @@ WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,
-    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow,
+    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow, PatchAfterGroupWorkflow,
 )})
 
 
@@ -1374,6 +1374,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
             parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
+            staged_patch_ids=tuple(workflow.get("staged_patch_ids", [])),
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors

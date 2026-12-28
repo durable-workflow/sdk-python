@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Queries and offline replay with an active staged patch now succeed after a group, a race, or a local activity.**
+  `WorkflowTurnReplay.defers_observation` previously required a `workflow_task_turn_inputs` entry for every outcome,
+  which hid group outcomes, race winners, and local activities indefinitely. It now defers only non-local outcomes that
+  arrived after the last workflow turn started.
 - **Queries and offline replay now succeed on a run closed before its first task when the workflow begins with a
   cancellation scope.** A run terminated, cancelled before delivery, or timed out before a worker ran its first task
   never reached the opening scope, so replay no longer treats that external closure as a non-deterministic scope change.
