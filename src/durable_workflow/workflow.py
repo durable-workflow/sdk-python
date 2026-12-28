@@ -31,6 +31,7 @@ import re
 import uuid
 import weakref
 from bisect import bisect_right
+from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -2830,9 +2831,8 @@ class MessageStream:
             )
 
         self._context._message_stream_waits.pop(self.name, None)
-        queue = self._context._message_stream_messages.setdefault(self.name, [])
-        batch = queue[:max_items]
-        del queue[: len(batch)]
+        queue = self._context._message_stream_messages.get(self.name)
+        batch = queue.pop_batch(max_items) if queue is not None else []
         if batch:
             self._context._message_stream_cursors[self.name] = batch[-1].position
         return batch
@@ -2841,6 +2841,52 @@ class MessageStream:
         """Wait for and return the next message."""
         batch = yield from self.receive(1)
         return batch[0]
+
+
+class _MessageStreamQueue:
+    """Position-ordered queue of pending message-stream items with O(1) dedupe and pop."""
+
+    __slots__ = ("_messages", "_positions", "_ids")
+
+    def __init__(self) -> None:
+        self._messages: deque[MessageStreamMessage] = deque()
+        self._positions: set[int] = set()
+        self._ids: set[str] = set()
+
+    def __bool__(self) -> bool:
+        return bool(self._messages)
+
+    def add(self, message: MessageStreamMessage) -> None:
+        if message.position in self._positions or message.message_id in self._ids:
+            return
+        self._positions.add(message.position)
+        self._ids.add(message.message_id)
+        if not self._messages or message.position > self._messages[-1].position:
+            self._messages.append(message)
+            return
+        if message.position < self._messages[0].position:
+            self._messages.appendleft(message)
+            return
+        ordered = list(self._messages)
+        index = bisect_right([item.position for item in ordered], message.position)
+        ordered.insert(index, message)
+        self._messages = deque(ordered)
+
+    def advance_cursor(self, through_position: int) -> None:
+        while self._messages and self._messages[0].position <= through_position:
+            removed = self._messages.popleft()
+            self._positions.discard(removed.position)
+            self._ids.discard(removed.message_id)
+
+    def pop_batch(self, max_items: int) -> list[MessageStreamMessage]:
+        count = min(max_items, len(self._messages))
+        batch: list[MessageStreamMessage] = []
+        for _ in range(count):
+            message = self._messages.popleft()
+            self._positions.discard(message.position)
+            self._ids.discard(message.message_id)
+            batch.append(message)
+        return batch
 
 
 @dataclass(frozen=True)
@@ -3079,7 +3125,7 @@ class WorkflowContext:
         self._condition_wait_counter = 0
         # Set by replay over recorded logical turns (sdk-python#516).
         self._behavior_flag: Callable[[str], bool] = _no_behavior_flag
-        self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
+        self._message_stream_messages: dict[str, _MessageStreamQueue] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
         #: The streams whose names stand in the run's history.
@@ -3287,10 +3333,9 @@ class WorkflowContext:
                 through_position,
                 self._message_stream_cursor(stream_name),
             )
-            queue = self._message_stream_messages.setdefault(stream_name, [])
-            self._message_stream_messages[stream_name] = [
-                message for message in queue if message.position > through_position
-            ]
+            queue = self._message_stream_messages.get(stream_name)
+            if queue is not None:
+                queue.advance_cursor(through_position)
             return
 
         message_id = envelope.get("message_id")
@@ -3318,11 +3363,11 @@ class WorkflowContext:
             return
         if position <= self._message_stream_cursor(stream_name):
             return
-        queue = self._message_stream_messages.setdefault(stream_name, [])
-        if any(message.position == position or message.message_id == message_id for message in queue):
-            return
-        queue.append(MessageStreamMessage(stream_name, message_id, position, list(values)))
-        queue.sort(key=lambda message: message.position)
+        queue = self._message_stream_messages.get(stream_name)
+        if queue is None:
+            queue = _MessageStreamQueue()
+            self._message_stream_messages[stream_name] = queue
+        queue.add(MessageStreamMessage(stream_name, message_id, position, list(values)))
 
     @property
     def is_cancellation_requested(self) -> bool:
@@ -6580,11 +6625,11 @@ def _replay_state(
                     detail=f"invalid_child_workflow_policy_history: {error}",
                 ) from error
             previous_policies = child_policies_by_sequence.get(sequence)
-            for field, value in incoming_policies.items():
-                if previous_policies is not None and previous_policies[field] != value:
+            for policy_name, value in incoming_policies.items():
+                if previous_policies is not None and previous_policies[policy_name] != value:
                     raise NonDeterministicReplayError(
                         sequence, "child workflow", [event_type],
-                        detail=f"child_workflow_policy_history_conflict: {field} changed between history events.",
+                        detail=f"child_workflow_policy_history_conflict: {policy_name} changed between history events.",
                     )
             child_policies_by_sequence[sequence] = {
                 "cancellation_policy": "abandon",
