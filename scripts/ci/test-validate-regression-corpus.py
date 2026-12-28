@@ -1473,6 +1473,101 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed or removed"):
             self._validate()
 
+    def test_module_level_change_alongside_ignored_symbol_still_requires_replay_case(self) -> None:
+        real_policy = json.loads(POLICY.read_text(encoding="utf-8"))
+        workflow_guard = next(
+            guard
+            for guard in real_policy["categories"]["replay"]["guards"]
+            if guard["glob"] == "src/durable_workflow/workflow.py"
+        )
+        self.policy["categories"]["replay"] = {
+            "fixtures": [{"glob": "tests/fixtures/replay_regressions/*.json", "format": "replay-regression-v1"}],
+            "guards": [workflow_guard],
+        }
+        self._write_json("regression-corpus-policy.json", self.policy)
+        self._write_json("tests/fixtures/replay_regressions/replay-base.json", _replay_fixture("replay-base"))
+        self._write_text(
+            "src/durable_workflow/workflow.py",
+            "replay_limit = 10\n\n"
+            "def apply_update(value):\n"
+            "    return value\n",
+        )
+        self._git("add", ".")
+        self._git(
+            "-c", "user.name=Regression Corpus Test", "-c", "user.email=regression-corpus@example.invalid",
+            "commit", "--quiet", "--message=workflow-guard-baseline",
+        )
+
+        # Changing only the exempt symbol does not require a new case.
+        self._write_text(
+            "src/durable_workflow/workflow.py",
+            "replay_limit = 10\n\n"
+            "def apply_update(value):\n"
+            "    return value + 1\n",
+        )
+        self.assertEqual(self._validate()["status"], "pass")
+
+        # Changing the exempt symbol together with a module-level constant matching
+        # the guard pattern must still require a new replay case (sdk-python#728).
+        self._write_text(
+            "src/durable_workflow/workflow.py",
+            "replay_limit = 20\n\n"
+            "def apply_update(value):\n"
+            "    return value + 1\n",
+        )
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
+            self._validate()
+
+    def _recorded_run_fixture(self, workflow_id: str, run_id: str) -> dict[str, Any]:
+        return {
+            "recorded_by": {"sdk": "2.64.0", "server": "3.77.0"},
+            "workflow": "recorded.sample",
+            "arguments": [1],
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "status": "completed",
+            "tasks": [{"events": 1, "started_at": "2026-12-23T17:42:52.416000Z", "commands": []}],
+            "history": [{"sequence": 1, "event_type": "WorkflowStarted", "payload": {}}],
+        }
+
+    def _add_recorded_run_to_base(self) -> Path:
+        recorded_path = "tests/fixtures/recorded_runs/sample.json"
+        self.policy["categories"]["replay"] = {
+            "fixtures": [
+                {"glob": "tests/fixtures/replay_regressions/*.json", "format": "replay-regression-v1"},
+                {"glob": "tests/fixtures/recorded_runs/*.json", "format": "recorded-run-v1"},
+            ],
+            "guards": [{"glob": "src/durable_workflow/replay.py"}],
+        }
+        self._write_json("regression-corpus-policy.json", self.policy)
+        self._write_json("tests/fixtures/replay_regressions/kept.json", _replay_fixture("kept", "golden.other"))
+        self._write_json(recorded_path, self._recorded_run_fixture("sample", "run-1"))
+        self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'base'\n")
+        self._git("add", ".")
+        self._git(
+            "-c", "user.name=Regression Corpus Test", "-c", "user.email=regression-corpus@example.invalid",
+            "commit", "--quiet", "--message=recorded-run-baseline",
+        )
+        return self.root / recorded_path
+
+    def test_recorded_run_can_be_retired_whole_but_cannot_be_changed(self) -> None:
+        recorded_file = self._add_recorded_run_to_base()
+        mutated = self._recorded_run_fixture("sample", "run-1")
+        mutated["status"] = "cancelled"
+        recorded_file.write_text(json.dumps(mutated), encoding="utf-8")
+
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was changed"):
+            self._validate()
+
+        # Retiring the whole file is allowed.
+        recorded_file.unlink()
+        self.assertEqual(self._validate()["status"], "pass")
+
+        # Renaming + mutating the retired file is still refused.
+        self._write_json("tests/fixtures/recorded_runs/renamed.json", mutated)
+        with self.assertRaisesRegex(VALIDATOR.CorpusError, "was moved or changed"):
+            self._validate()
+
 
 if __name__ == "__main__":
     unittest.main()
