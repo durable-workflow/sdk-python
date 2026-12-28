@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Replaying long message streams now scales linearly with message count.** `WorkflowContext._accept_message_stream`
+  and `MessageStream.receive` now use an indexed `deque`-backed queue with O(1) deduplication, in-order append, cursor
+  advancement, and batch pop instead of linear queue scans, repeated sorting, and front-slice deletion.
 - **Queries and offline replay with an active staged patch now succeed after a group, a race, or a local activity.**
   `WorkflowTurnReplay.defers_observation` previously required a `workflow_task_turn_inputs` entry for every outcome,
   which hid group outcomes, race winners, and local activities indefinitely. It now defers only non-local outcomes that

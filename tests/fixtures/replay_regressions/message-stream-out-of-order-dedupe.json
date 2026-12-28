@@ -1,0 +1,140 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "message-stream-out-of-order-dedupe",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Message stream queue orders out-of-order deliveries and deduplicates by position and message_id in O(1) (sdk-python#736).",
+  "workflow": {
+    "type": "message-stream-workflow",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgoMc2NoZW1hClRkdXJhYmxlLXdvcmtmbG93LnYyLm1lc3NhZ2Utc3RyZWFtLm1lc3NhZ2UWc3RyZWFtX25hbWUKDG9yZGVycxRtZXNzYWdlX2lkCgZtLTIQcG9zaXRpb24EBCBwYXlsb2FkX2VudmVsb3BlDgQKY29kZWMKCGF2cm8IYmxvYgowd3dIaW96My9WWUFpTnd3Q0NnWjBkMjhBAAAA"
+        },
+        "payload_codec": "avro",
+        "signal_id": "signal-0"
+      },
+      "sequence": 1,
+      "recorded_at": "2026-12-28T17:35:01Z"
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "signal_id": "signal-0"
+      },
+      "sequence": 2,
+      "recorded_at": "2026-12-28T17:35:02Z"
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgoMc2NoZW1hClRkdXJhYmxlLXdvcmtmbG93LnYyLm1lc3NhZ2Utc3RyZWFtLm1lc3NhZ2UWc3RyZWFtX25hbWUKDG9yZGVycxRtZXNzYWdlX2lkCgZtLTEQcG9zaXRpb24EAiBwYXlsb2FkX2VudmVsb3BlDgQKY29kZWMKCGF2cm8IYmxvYgowd3dIaW96My9WWUFpTnd3Q0NnWnZibVVBAAAA"
+        },
+        "payload_codec": "avro",
+        "signal_id": "signal-1"
+      },
+      "sequence": 3,
+      "recorded_at": "2026-12-28T17:35:03Z"
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "signal_id": "signal-1"
+      },
+      "sequence": 4,
+      "recorded_at": "2026-12-28T17:35:04Z"
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgoMc2NoZW1hClRkdXJhYmxlLXdvcmtmbG93LnYyLm1lc3NhZ2Utc3RyZWFtLm1lc3NhZ2UWc3RyZWFtX25hbWUKDG9yZGVycxRtZXNzYWdlX2lkCgZtLTEQcG9zaXRpb24EBiBwYXlsb2FkX2VudmVsb3BlDgQKY29kZWMKCGF2cm8IYmxvYgo4d3dIaW96My9WWUFpTnd3Q0NneGtkWEF0YVdRQQAAAA=="
+        },
+        "payload_codec": "avro",
+        "signal_id": "signal-2"
+      },
+      "sequence": 5,
+      "recorded_at": "2026-12-28T17:35:05Z"
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "signal_id": "signal-2"
+      },
+      "sequence": 6,
+      "recorded_at": "2026-12-28T17:35:06Z"
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgoMc2NoZW1hClRkdXJhYmxlLXdvcmtmbG93LnYyLm1lc3NhZ2Utc3RyZWFtLm1lc3NhZ2UWc3RyZWFtX25hbWUKDG9yZGVycxRtZXNzYWdlX2lkChJtLWR1cC1wb3MQcG9zaXRpb24EBCBwYXlsb2FkX2VudmVsb3BlDgQKY29kZWMKCGF2cm8IYmxvYgpAd3dIaW96My9WWUFpTnd3Q0NnNWtkWEF0Y0c5ekFBPT0AAAA="
+        },
+        "payload_codec": "avro",
+        "signal_id": "signal-3"
+      },
+      "sequence": 7,
+      "recorded_at": "2026-12-28T17:35:07Z"
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_name": "__durable_workflow_message_stream",
+        "signal_id": "signal-3"
+      },
+      "sequence": 8,
+      "recorded_at": "2026-12-28T17:35:08Z"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "open_condition_wait",
+        "condition_key": "message-stream:orders:0"
+      },
+      {
+        "type": "resolve_condition_wait",
+        "sequence": 1
+      },
+      {
+        "type": "complete_workflow",
+        "result": [
+          [
+            "m-1",
+            1,
+            [
+              "one"
+            ]
+          ],
+          [
+            "m-2",
+            2,
+            [
+              "two"
+            ]
+          ]
+        ]
+      }
+    ]
+  }
+}
