@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 import httpx
 
-SERVER_VERSION = "3.77.0"
+SERVER_VERSION = "3.77.1"
 REGISTRATION_TOKEN = "a" * 32
 
 
