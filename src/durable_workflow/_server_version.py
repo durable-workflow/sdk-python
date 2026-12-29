@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-MINIMUM = "3.77.0"
+MINIMUM = "3.77.1"
 
 _RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+].*)?")
 
