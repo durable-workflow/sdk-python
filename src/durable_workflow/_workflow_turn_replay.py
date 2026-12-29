@@ -71,6 +71,8 @@ class WorkflowTurnReplay:
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
         self._inputs = {item.history_sequence: item.turn_sequence for item in history.applications}
+        if history.pending_input is not None:
+            self._inputs[history.pending_input.history_sequence] = history.pending_input.turn_sequence
         self._markers: dict[int, int] = {}
         self._validate_history()
         self._flags = self._validate_behavior_flags(claim)

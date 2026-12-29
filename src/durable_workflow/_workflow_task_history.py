@@ -7,7 +7,15 @@ from dataclasses import dataclass
 from typing import Any
 
 TURN_PROTOCOL = "1.24"
-TURN_CAPABILITIES = ("workflow_task_turns", "staged_workflow_patches")
+TURN_CAPABILITIES = ("workflow_task_turns", "staged_workflow_patches", "command_outcome_turn_inputs")
+COMMAND_OUTCOME_EVENTS = frozenset({
+    "ServiceCallStarted",
+    "ServiceCallCompleted",
+    "ServiceCallFailed",
+    "ServiceCallCancelled",
+    "ExternalSignalDelivered",
+    "ExternalSignalFailed",
+})
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,7 @@ class TrackedWorkflowTaskHistory:
     events: tuple[dict[str, Any], ...]
     turns: tuple[WorkflowTaskTurn, ...]
     applications: tuple[WorkflowTaskInput, ...]
+    pending_input: WorkflowTaskInput | None = None
 
 
 def _sequence(value: Any, field: str, minimum: int) -> int:
@@ -79,6 +88,48 @@ def _rows(page: Mapping[str, Any], field: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _event_type(event: Mapping[str, Any]) -> str | None:
+    kind = event.get("event_type")
+    if not isinstance(kind, str) or not kind:
+        kind = event.get("type")
+    return kind if isinstance(kind, str) and kind else None
+
+
+def _resolves_command_outcome(event: Mapping[str, Any]) -> bool:
+    kind = _event_type(event)
+    if kind not in COMMAND_OUTCOME_EVENTS:
+        return False
+    if kind == "ServiceCallStarted":
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            return False
+        nested = payload.get("service_call")
+        nested_map = nested if isinstance(nested, Mapping) else {}
+        mode = payload.get("operation_mode", nested_map.get("operation_mode", "sync"))
+        wait_for = payload.get("wait_for", nested_map.get("wait_for", "completed"))
+        return not (mode == "sync" and wait_for == "completed")
+    return True
+
+
+def accepts_command_outcome_input(
+    event: Mapping[str, Any],
+    history_sequence: int,
+    turns: Sequence[WorkflowTaskTurn],
+    turn_index: int,
+) -> bool:
+    """Native 3.65.0+ (server#1906/#1907) window check for command outcome turn inputs."""
+    if not _resolves_command_outcome(event):
+        return False
+    if turn_index < 1 or turn_index >= len(turns):
+        return False
+    previous_start = turns[turn_index - 1].history_start_sequence
+    turn_start = turns[turn_index].history_start_sequence
+    if not (previous_start < history_sequence <= turn_start):
+        return False
+    payload = event.get("payload")
+    return isinstance(payload, Mapping) and type(payload.get("sequence")) is int and payload["sequence"] >= 1
+
+
 def _check_snapshot(
     events: Sequence[dict[str, Any]], turns: Sequence[WorkflowTaskTurn], applications: Sequence[WorkflowTaskInput],
     *, head: int, current: WorkflowTaskTurn, read_only: bool = False,
@@ -105,9 +156,15 @@ def _check_snapshot(
     for application in applications:
         if application.turn_sequence > len(turns):
             raise ValueError("Tracked workflow history input names an absent turn")
-        end = turns[application.turn_sequence - 1].history_end_sequence
+        turn_index = application.turn_sequence - 1
+        end = turns[turn_index].history_end_sequence
         if not previous_event < application.history_sequence <= (head if end is None else end):
             raise ValueError("Tracked workflow history input is out of order or beyond its applying turn")
+        event = events[application.history_sequence - 1]
+        if event.get("event_type") in COMMAND_OUTCOME_EVENTS and not accepts_command_outcome_input(
+            event, application.history_sequence, turns, turn_index,
+        ):
+            raise ValueError("Tracked workflow history command outcome input lies outside its turn window")
         previous_event = application.history_sequence
 
 
@@ -177,7 +234,29 @@ async def read_tracked_history(
         if len(events) > head or len(turns) > current.turn_sequence or len(applications) > head:
             raise ValueError("Tracked workflow history page exceeded the claim snapshot")
 
+    pending_raw = claim.get("workflow_task_pending_input")
+    pending_input = _application(pending_raw) if pending_raw is not None else None
+    if pending_input is not None and (
+        pending_input.turn_sequence != current.turn_sequence or pending_input.history_sequence > head
+    ):
+        raise ValueError("Tracked workflow history pending input does not belong to the open turn")
     _check_snapshot(events, turns, applications, head=head, current=current)
+    if pending_input is not None:
+        pending_event = events[pending_input.history_sequence - 1]
+        if pending_event.get("event_type") in COMMAND_OUTCOME_EVENTS and not accepts_command_outcome_input(
+            pending_event, pending_input.history_sequence, turns, len(turns) - 1,
+        ):
+            raise ValueError("Tracked workflow history pending command outcome input lies outside its turn window")
+        matching = [item for item in applications if item.history_sequence == pending_input.history_sequence]
+        if matching:
+            if (
+                refresh_page_token is not None
+                and len(matching) == 1
+                and matching[0].turn_sequence == current.turn_sequence
+            ):
+                pending_input = None
+            else:
+                raise ValueError("Tracked workflow history pending input conflicts with a recorded application")
     return TrackedWorkflowTaskHistory(
-        task_id, attempt, head, current, tuple(events), tuple(turns), tuple(applications),
+        task_id, attempt, head, current, tuple(events), tuple(turns), tuple(applications), pending_input,
     )
