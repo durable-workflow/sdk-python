@@ -112,8 +112,12 @@ next step outside raises `WorkflowCancelled`.
   `CancellationScopeCancelled`.
 - A child workflow that lost a race in the scope is cancelled with it only if you await its handle
   after `scope.cancel()`. Without that, it runs on, even after your workflow has ended.
-- If the scope or the whole run is cancelled while a shield in the scope is open, the steps in
-  the shield finish first. The next step after the shield raises the error. With a Server before
+- While the workflow is in a shield, the cancellation of the run and of the scopes around the
+  shield waits. If the workflow has left a scope, that scope's own `cancel()` reaches its steps,
+  also when you await them in a shield, and also when the run was cancelled before.
+- After the shield, a waiting cancellation arrives at the next wait and stops all open steps that
+  it covers, including those that were started in the shield. A step that must go on belongs in a
+  scope that you open with `shield_parent=True`. With a Server before
   3.79.0, a run whose shield outlasts the scope's cleanup time waits until you update the Server.
 - After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.

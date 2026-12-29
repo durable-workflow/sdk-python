@@ -27,6 +27,9 @@ A child workflow that lost a race in a cancellation scope isn't cancelled with t
 - **A run goes on if a local activity is followed by a scope or by a wait for a step of a cancelled scope.** The task ended
   with the local activity alone, and nothing woke the run again. Now the local activity is recorded first, and the same
   task opens the scope or delivers the cancellation.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left, also if it awaits them in a shield.** Before,
+  the shield held the cancellation back until the step ended by itself. If the run had been cancelled too, its cleanup
+  time ran out meanwhile, and the cleanup never ran.
 - **A signal, query or update reaches a handler that takes its arguments with `*args` in place of `self`**, such as a
   decorator's wrapper without `functools.wraps`, a `lambda *args` or a callable object. Before, the worker declared it as a
   handler without arguments, so the Server refused every argument.

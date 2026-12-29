@@ -10,8 +10,8 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -62,15 +62,15 @@ def _boundary_scope_states(
 ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
     """Each scope that the preparation reaches, with the date until which the Server takes its delivery.
 
-    A scope inside keeps a cancellation of its own (sdk-python#733). If one of the ``earlier`` deliveries
-    brought that, this one doesn't reach the scope.
+    If one of the ``earlier`` deliveries reached a scope inside, this one doesn't: the scope had a cancellation
+    of its own (sdk-python#733), or the workflow cancelled it while a shield held this one back.
     """
     states = {context.scope_id: (context, scope_timestamp(preparation["authority_deadline_at"]))}
     for member in preparation["descendant_members"]:
         descendant = ScopedCancellationContext.from_dict(member["cancellation"])
-        own = descendant.root_context != context.root_context
-        if own and any(descendant.lineage[:len(delivered.lineage)] == delivered.lineage for delivered in earlier):
+        if any(descendant.lineage[:len(delivered.lineage)] == delivered.lineage for delivered in earlier):
             continue
+        own = descendant.root_context != context.root_context
         if (not own and descendant.lineage[:len(context.lineage)] != context.lineage
             or descendant.scope_id in states):
             raise _invalid("scope descendant changes its original root or accepted lineage")
@@ -886,6 +886,29 @@ class CommittedCancellationScopeHistory:
             delivery.context for delivery in self.deliveries.values()
             if delivery.event["sequence"] < preparation["sequence"]
         ])
+
+    def pending_request_of_the_workflow(
+        self, scope_id: str, scopes: CancellationScopeHistory, asked: Mapping[str, int], current: str,
+    ) -> ScopeRequest | None:
+        """The pending request for the outermost scope around this one that the workflow has left and cancelled itself.
+
+        ``current`` is the scope that the workflow is in, and ``asked`` has the place in history of each such cancel().
+        The run can have been cancelled before: then the scope already had a request, and it counts from the workflow's
+        own on.
+        """
+        addresses = {opening["scope_id"]: opening for opening in scopes.openings.values()}
+        inside = {current}
+        while current in addresses:
+            current = addresses[current]["parent_scope_id"]
+            inside.add(current)
+        found = None
+        while scope_id in addresses and scope_id not in inside:
+            if scope_id in asked and scope_id in self.pending_requests:
+                found = replace(self.pending_requests[scope_id], history_index=asked[scope_id])
+            if addresses[scope_id]["shield_parent"]:
+                break
+            scope_id = addresses[scope_id]["parent_scope_id"]
+        return found
 
     def pending_request_for_scope(self, scope_id: str, scopes: CancellationScopeHistory) -> ScopeRequest | None:
         addresses = {opening["scope_id"]: opening for opening in scopes.openings.values()}

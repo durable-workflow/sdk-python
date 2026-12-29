@@ -3476,7 +3476,7 @@ class WorkflowContext:
         The cancellation of the run, or of a scope around the shield, arrives
         at the first call after the shield. A scope opened inside the shield
         isn't reached by it either. If the workflow cancels a scope *inside*
-        the shield, that arrives at once. A step that
+        the shield, or one that it has left, that arrives at once. A step that
         starts in a shield after that belongs to the nearest scope that isn't
         cancelled, or to the run. Only timers stay in the cancelled scope, as
         its cleanup.
@@ -6511,6 +6511,11 @@ def _replay_state(
     cancellation_intent: CancellationDelivery | None = None
     scope_intent: CancellationScopeDeliveryIntent | None = None
     consumed_scope_deliveries: set[int] = set()
+    # Where the workflow cancelled a scope itself, by scope.
+    asked_scopes: dict[str, int] = {}
+    for place, event in enumerate(events):
+        if _history_event_type(event) == "ScopeCancellationRequested":
+            asked_scopes.setdefault(event["payload"]["scope_id"], place)
     # Each scope a consumed delivery reached, with that delivery's history index.
     scope_delivery_indexes: dict[str, int] = {}
     workflow_id = workflow_id or _workflow_id_from_history(events)
@@ -9200,8 +9205,14 @@ def _replay_state(
                 return False
             if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
-                # A cancellation from outside the shield waits until the shield ends (sdk-python#756).
-                return False
+                # A cancellation from outside the shield waits until the shield ends (sdk-python#756). But if the
+                # workflow has left a scope and cancels it, that reaches its steps in a shield, too.
+                request = committed_scopes.pending_request_of_the_workflow(
+                    membership, scope_history, asked_scopes, ctx._cancellation_scope_id,
+                )
+                if request is None or request.context.scope_id in ctx._scope_cancellation_states:
+                    return False
+                preparation = committed_scopes.preparations.get(request.context.scope_id)
             # A selection resolves with its first winner; its losers
             # stay open in the scope and are fenced at a later call.
             settled = any if isinstance(cmd, SelectGroup) else all
