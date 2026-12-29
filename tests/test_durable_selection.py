@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any, ClassVar
 
+import pytest
+
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError
 from durable_workflow.workflow import (
@@ -290,8 +292,12 @@ class DurableSelectionChildIdentityWorkflow:
                 "deadline": ctx.start_timer(5),
             }
         )
-        yield selected.handles["child"].cancel()
-        return selected.identity
+        for _ in range(2):
+            try:
+                yield selected.handles["child"].cancel()
+            except ValueError as error:
+                refused = str(error)
+        return [selected.handles["child"].identity, refused]
 
 
 @workflow.defn(name="durable-selection-nested-failure")
@@ -306,7 +312,8 @@ class DurableSelectionNestedFailureWorkflow:
                 "deadline": ctx.start_timer(0),
             }
         )
-        yield selected.handles["nested"].cancel()
+        with pytest.raises(ValueError, match="can't cancel the group 'nested' of a race"):
+            selected.handles["nested"].cancel()
         try:
             yield selected.handles["nested"].await_result()
         except ActivityFailed as failure:
@@ -896,11 +903,10 @@ def test_child_handle_uses_run_identity_when_instance_and_run_are_present() -> N
         },
     ]
 
-    outcome = replay(DurableSelectionChildIdentityWorkflow, history, [])
-    wire = commands_to_server_commands(outcome.commands, "default")
-
-    assert wire[0]["type"] == "cancel_selection_operation"
-    assert wire[0]["operation_identity"] == "child-run"
+    # The Server refuses to cancel a child like that, so nothing is sent.
+    (done,) = replay(DurableSelectionChildIdentityWorkflow, history, []).commands
+    assert isinstance(done, CompleteWorkflow) and done.result[0] == "child-run"
+    assert "start the race in ctx.cancellation_scope()" in done.result[1]
 
 
 def test_activity_selection_identity_requires_canonical_execution_id() -> None:

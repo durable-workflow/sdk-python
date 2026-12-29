@@ -2287,7 +2287,17 @@ class DurableOperationHandle:
 
         Only ``SelectionOperationCancelled`` history proves cancellation won;
         awaiting a member that completed first still returns that completion.
+
+        Only an activity and a timer can be cancelled like this. For a child
+        or a group this raises ``ValueError``, also when it has ended: start
+        the race in a cancellation scope, cancel the scope and await the
+        member's handle. A condition has no wait left to cancel.
         """
+        if self.kind not in ("activity", "timer", "condition"):
+            raise ValueError(
+                f"cancel() can't cancel the {self.kind} {self.key!r} of a race, only an activity or a timer. To cancel "
+                "child workflows, start the race in ctx.cancellation_scope(), cancel the scope and await this handle."
+            )
         return CancelDurableOperation(self)
 
 
