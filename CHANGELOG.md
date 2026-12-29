@@ -21,6 +21,9 @@ after a cancellation scope.
 
 ### Fixed
 
+- **A run goes on if a local activity is followed by a scope or by a wait for a step of a cancelled scope.** The task ended
+  with the local activity alone, and nothing woke the run again. Now the local activity is recorded first, and the same
+  task opens the scope or delivers the cancellation.
 - **A signal, query or update reaches a handler that takes its arguments with `*args` in place of `self`**, such as a
   decorator's wrapper without `functools.wraps`, a `lambda *args` or a callable object. Before, the worker declared it as a
   handler without arguments, so the Server refused every argument.

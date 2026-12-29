@@ -501,8 +501,8 @@ _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = context
 )
 # Commands that only a workflow task's completion can carry.
 _COMPLETION_ONLY_COMMANDS = frozenset({
-    "record_local_activity", "complete_workflow", "fail_workflow", "continue_as_new",
-    "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
+    "complete_workflow", "fail_workflow", "continue_as_new", "cancel_selection_operation",
+    "signal_external_workflow", "request_scope_cancellation",
 })
 # The steps that a claim can record before a prepared local activity.
 _PREPARED_PREFIX_COMMANDS = (

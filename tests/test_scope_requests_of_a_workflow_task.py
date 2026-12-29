@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from durable_workflow import serializer, workflow
+from durable_workflow import activity, serializer, workflow
 from durable_workflow._cancellation_scope_history import (
     CancellationScopeBudgetExceeded,
     CancellationScopeDeliveryReceipt,
@@ -29,6 +29,22 @@ LOST = [TimeoutError(), httpx.ReadTimeout("late"), httpx.ConnectError("refused")
 class ScopeAfterASideEffect:
     def run(self, ctx: Any) -> Any:
         yield ctx.side_effect(lambda: 7)
+
+        def body() -> Any:
+            return (yield ctx.start_timer(60))
+
+        return (yield from ctx.cancellation_scope(body))
+
+
+@activity.defn(name="tests.local")
+async def local() -> str:
+    return "ran"
+
+
+@workflow.defn(name="tests.scope-after-a-local-activity")
+class ScopeAfterALocalActivity:
+    def run(self, ctx: Any) -> Any:
+        yield ctx.local_activity("tests.local", [])
 
         def body() -> Any:
             return (yield ctx.start_timer(60))
@@ -77,6 +93,19 @@ async def test_the_steps_before_a_scope_are_committed_on_the_same_task(monkeypat
     assert checkpoint["start_sequence"] == 1
     assert [command["type"] for command in checkpoint["commands"]] == ["record_side_effect"]
     assert client.open_cancellation_scope_on_claim.call_args.kwargs["sequence"] == 2
+
+
+async def test_a_local_activity_before_a_scope_is_committed_on_the_same_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, client = scope_worker(ScopeAfterALocalActivity)
+    worker.activities["tests.local"] = local
+    monkeypatch.setattr(worker, "_renew_local_workflow_lease", AsyncMock(return_value=False))
+    histories(worker, monkeypatch, [started()], [started()])
+    client.checkpoint_cancellation_scope_prefix_on_claim.return_value = {}
+    await worker._run_workflow_task({**task([started()]), "workflow_type": "tests.scope-after-a-local-activity"})
+    # A completion with only the local activity would bring the run no next task.
+    client.complete_workflow_task.assert_not_called()
+    checkpoint = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+    assert [command["type"] for command in checkpoint["commands"]] == ["record_local_activity"]
 
 
 async def test_a_checkpoint_that_its_history_does_not_show_goes_no_further(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7887,6 +7887,7 @@ class Client:
                 json={
                     "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
                     "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
+                    "checkpoint_local_activities": True,
                     "commands": [
                         self._with_observability_context(command)
                         if command.get("type") == "start_child_workflow" else command
