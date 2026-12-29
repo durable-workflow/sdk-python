@@ -14,7 +14,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import serializer
 from .errors import ChangedArgumentsError
@@ -185,7 +185,13 @@ class ArgumentCheck:
         self._compare_envelope("child workflow", name, sequence, arguments, envelope, "workflow_input")
 
     def _compare_envelope(
-        self, kind: str, name: str, sequence: int, arguments: Any, envelope: Any, protection_boundary: str,
+        self,
+        kind: str,
+        name: str,
+        sequence: int,
+        arguments: Any,
+        envelope: Any,
+        protection_boundary: Literal["activity_input", "workflow_input"],
     ) -> None:
         try:
             old = serializer.decode_envelope(
