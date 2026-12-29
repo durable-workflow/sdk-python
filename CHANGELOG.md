@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 workers. Older workers can miss activities of a cleanup on Server 3.81.0, and this version needs that Server to clean up
 after a cancellation scope.
 
+A child workflow that lost a race in a cancellation scope isn't cancelled with the scope unless the workflow awaits it
+([#785](https://github.com/durable-workflow/sdk-python/issues/785)): after `scope.cancel()`, await its handle.
+
 ### Changed
 
 - **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**

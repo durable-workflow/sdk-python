@@ -110,6 +110,8 @@ next step outside raises `WorkflowCancelled`.
 
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
   `CancellationScopeCancelled`.
+- A child workflow that lost a race in the scope is cancelled with it only if you await its handle
+  after `scope.cancel()`. Without that, it runs on, even after your workflow has ended.
 - If the scope or the whole run is cancelled while a shield in the scope is open, the steps in
   the shield finish first. The next step after the shield raises the error. With a Server before
   3.79.0, a run whose shield outlasts the scope's cleanup time waits until you update the Server.
