@@ -23,6 +23,8 @@ FORMS: dict[str, tuple[str, list[str], int]] = {
     "handled inside": ("activity", ["handled", "run, run cancelled", "released", "told"], 1),
     "replaced inside": ("activity", ["another error", "run, run cancelled", "released", "told"], 1),
     "a shield around the scope": ("activity", ["whole scope", "run, run cancelled", "released", "told"], 1),
+    "a step from before the scope": ("selection_handle", ["run, run cancelled", "released", "told"], 2),
+    "a step from before a shielded scope": ("activity", ["whole scope", "run, run cancelled", "released", "told"], 2),
     "cancelled by the workflow first": (
         "activity", ["inside", "scope, run not cancelled", "run, run cancelled", "released", "told"], 2,
     ),
@@ -31,8 +33,8 @@ FORMS: dict[str, tuple[str, list[str], int]] = {
 
 @workflow.defn(name="tests.waits")
 class Waits:
-    def run(self, ctx: Any) -> Any:
-        yield ctx.start_timer(600)
+    def run(self, ctx: Any, seconds: int = 600) -> Any:
+        yield ctx.start_timer(seconds)
 
 
 @workflow.defn(name="tests.around-scope")
@@ -82,6 +84,9 @@ class AroundScope:
 
     def race(self) -> Generator[Any, Any, Any]:
         return (yield self.ctx.select({"soon": self.ctx.start_timer(1), "late": self.never()}))
+
+    def awaiting(self, handle: Any) -> Generator[Any, Any, Any]:
+        return (yield handle)
 
     def body(self, form: str) -> Generator[Any, Any, None]:
         ctx, scope = self.ctx, self.ctx.cancellation_scope
@@ -153,6 +158,14 @@ class AroundScope:
             yield from scope(waits)
         elif form == "a step of an ended scope":
             yield from left()
+        elif form == "a step from before the scope":
+            late = (yield from self.race()).handles["late"]
+            yield from scope(lambda: self.awaiting(late))
+        elif form == "a step from before a shielded scope":
+            child = ctx.start_child_workflow("tests.waits", [5])
+            race = yield ctx.select({"soon": ctx.start_timer(1), "late": child})
+            yield from scope(lambda: self.awaiting(race.handles["late"]), shield_parent=True)
+            self.seen.append("whole scope")
         elif form == "replaced inside":
             try:
                 yield from scope(replaced)

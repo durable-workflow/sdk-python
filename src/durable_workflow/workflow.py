@@ -3138,6 +3138,10 @@ class WorkflowContext:
         # The depth at which the current scope opened. Shields above it are the scope's own.
         self._cancellation_scope_shield_depth = 0
         self._cancellation_scope_id = "root"
+        # The run's cancellation, once the code of a scope got it at a step from outside every scope.
+        self._run_cancelled_in_scope: tuple[bool, str | None, CancellationContext | None] | None = None
+        # Whether a scope with shield_parent=True around the code holds back the run's cancellation.
+        self._in_shielded_scope = False
         # Set while an update or query handler runs (sdk-python#548).
         self._handler_scope_access: _HandlerScopeAccess | None = None
         seed = int(hashlib.sha256(run_id.encode()).hexdigest()[:16], 16)
@@ -3249,7 +3253,8 @@ class WorkflowContext:
         if not scope_identity(scope_id) or scope_id == "root":
             raise LocalActivityExecutionAborted("scope body requires its original canonical opening identity")
         self._cancellation_scope_parents[scope_id] = opening_parent
-        outer_shield_depth = self._cancellation_scope_shield_depth
+        outer_shield_depth, outer_shielded = self._cancellation_scope_shield_depth, self._in_shielded_scope
+        self._in_shielded_scope = outer_shielded or shield_parent
         self._cancellation_scope_shield_depth = self._cancellation_shield_depth
         self._cancellation_scope_id = scope_id
         scoped_context = self._scope_cancellation_states.get(scope_id)
@@ -3263,11 +3268,12 @@ class WorkflowContext:
                     return (yield from result)
                 return result
             finally:
-                self._cancellation_scope_shield_depth = outer_shield_depth
+                self._cancellation_scope_shield_depth, self._in_shielded_scope = outer_shield_depth, outer_shielded
                 self._cancellation_scope_id = parent
                 parent_context = self._scope_cancellation_states.get(parent)
                 if parent_context is None:
-                    self._cancel_requested, self._cancellation_request_id, self._cancellation_context = prior
+                    self._cancel_requested, self._cancellation_request_id, self._cancellation_context = (
+                        self._run_cancelled_in_scope if parent == "root" and self._run_cancelled_in_scope else prior)
                 else:
                     self._cancel_requested = True
                     self._cancellation_request_id = parent_context.request_id
@@ -7217,7 +7223,7 @@ def _replay_state(
             return False
         if cancellation.delivery is not None:
             return _same_call(cancellation.delivery, boundary)
-        return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
+        return (_takes_run_cancellation(cmd)
                 and cancellation.eligible(boundary.sequence, boundary.sequence_span)
                 # A race that a condition won at once: history holds that condition alone.
                 and (boundary.sequence in selection_opening_payloads or boundary.sequence
@@ -9084,6 +9090,17 @@ def _replay_state(
             )
         return memberships.pop()
 
+    def _takes_run_cancellation(command: Any) -> bool:
+        """Whether the run's cancellation can end the wait for this step, outside of a shield.
+
+        That is a step outside every scope. The workflow can also await it inside one: the scope's cancellation
+        doesn't end that wait, so the run's has to.
+        """
+        if _scope_call_membership(command) != "root":
+            return False
+        return ctx._cancellation_scope_id == "root" or (
+            isinstance(command, DurableOperationHandle) and not ctx._in_shielded_scope)
+
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
         _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
         _validate_workflow_result(value, workflow_cls)
@@ -9111,7 +9128,7 @@ def _replay_state(
 
     def _consume_cancellation(command: Any, boundary: CancellationDelivery) -> _ReplayState | None:
         nonlocal authored_sequence, wait_yield_count, advanced_cmd
-        if ctx._cancellation_scope_id != "root" or _scope_call_membership(command) != "root":
+        if not _takes_run_cancellation(command):
             raise NonDeterministicReplayError(
                 boundary.sequence, "original root operation", ["CooperativeCancellationDelivered"],
                 detail="root cancellation cannot replace a scoped operation",
@@ -9146,6 +9163,8 @@ def _replay_state(
             if cancellation.delivery_index is not None:
                 ctx._clock.advance(_history_event_time(events[cancellation.delivery_index]))
             ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
+        if ctx._cancellation_scope_id != "root":
+            ctx._run_cancelled_in_scope = (True, boundary.request_id, metadata)
         resumed_by = cancellation.delivery_index
 
     def _receive_at_scope_exit(request_ids: tuple[str, ...]) -> _ReplayState | None:
@@ -9686,8 +9705,7 @@ def _replay_state(
                 )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
-                and (isinstance(cmd, _OpenCancellationScope) or ctx._cancellation_scope_id != "root"
-                     or _scope_call_membership(cmd) != "root")):
+                and (isinstance(cmd, _OpenCancellationScope) or not _takes_run_cancellation(cmd))):
                 raise NonDeterministicReplayError(
                     current_call_sequence, "original root operation", ["CooperativeCancellationDelivered"],
                     detail="root cancellation cannot replace a scoped operation",
@@ -9751,7 +9769,7 @@ def _replay_state(
                         return terminal
                     continue
             elif (boundary is not None and not cancellation_consumed and ctx._cancellation_shield_depth == 0
-                  and ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"):
+                  and _takes_run_cancellation(cmd)):
                 eligible_sequence = boundary.operation_sequence or boundary.sequence
                 eligible_span = (
                     boundary.operation_sequence_span

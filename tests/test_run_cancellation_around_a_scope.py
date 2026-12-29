@@ -65,6 +65,14 @@ def test_a_history_without_the_delivery_or_with_another_one_is_refused(form: str
         cold(form, history)
 
 
+def test_a_shielded_scope_holds_the_cancellation_back_at_a_step_from_before() -> None:
+    history, at = recorded("a step from before a shielded scope")
+    ended = [event["type"] for event in history].index("ChildRunCompleted")
+    assert [event["type"] for event in history[:ended]].count("CooperativeCancellationRequested") == 1 and ended < at
+    outcome = cold("a step from before a shielded scope", history[:ended])
+    assert outcome.cancellation_delivery is None and outcome.commands == []
+
+
 def test_a_delivery_at_an_exit_is_refused_where_the_error_was_handled_inside() -> None:
     history, at = recorded("handled inside")
     history[at]["payload"]["call_kind"] = EXIT

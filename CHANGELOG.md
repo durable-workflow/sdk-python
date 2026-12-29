@@ -24,6 +24,8 @@ A child workflow that lost a race in a cancellation scope isn't cancelled with t
 
 ### Fixed
 
+- **A cancelled run also gets its cancellation if it waits in a scope for a step that started before the scope.** Before, the
+  cancellation waited until the step ended. If that took longer than the cleanup time, the run ended without its cleanup.
 - **`cancel()` on a child workflow or a group of a race raises `ValueError`.** Before, the Server refused the request, and the
   run stood still. The error comes also if the member has ended. Only activities and timers can be cancelled like this. To
   cancel child workflows, start the race in `ctx.cancellation_scope()`, cancel the scope and await the member's handle.
