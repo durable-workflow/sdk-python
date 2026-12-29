@@ -6515,7 +6515,7 @@ def _replay_state(
     asked_scopes: dict[str, int] = {}
     for place, event in enumerate(events):
         if _history_event_type(event) == "ScopeCancellationRequested":
-            asked_scopes.setdefault(event["payload"]["scope_id"], place)
+            asked_scopes.setdefault(event["payload"].get("scope_id"), place)
     # Each scope a consumed delivery reached, with that delivery's history index.
     scope_delivery_indexes: dict[str, int] = {}
     workflow_id = workflow_id or _workflow_id_from_history(events)
