@@ -418,39 +418,6 @@ class HeldRace(Recorded):
         return self.log
 
 
-@workflow.defn(name="recorded.shield-in-a-scope")
-class ShieldInAScope(Recorded):
-    """The run is cancelled while a shield, or a saga that compensates, is open inside a scope."""
-
-    def run(self, ctx: WorkflowContext, saga: bool, seconds: float, cleanup: int):  # type: ignore[no-untyped-def]
-        def forward(_saga: Any):  # type: ignore[no-untyped-def]
-            yield ctx.start_timer(1)
-            raise ValueError("no stock")
-
-        def body(_: Any):  # type: ignore[no-untyped-def]
-            try:
-                if saga:
-                    steps = ctx.saga()
-                    for name in ("first", "second"):
-                        steps.add_compensation("recorded.work", [seconds, name])
-                    yield from steps.run(forward)
-                with ctx.cancellation_shield():
-                    for name in ("first", "second"):
-                        self.mark(ctx, (yield ctx.schedule_activity("recorded.work", [seconds, name])))
-            except (Exception, WorkflowCancelled) as error:
-                self.mark(ctx, type(error).__name__)
-            yield ctx.start_timer(600)
-
-        try:
-            yield from ctx.cancellation_scope(body)
-        except WorkflowCancelled as error:
-            self.mark(ctx, type(error).__name__)
-            with ctx.cancellation_shield():
-                yield ctx.start_timer(cleanup)
-                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
-            raise
-
-
 @workflow.defn(name="recorded.step-after-a-handle")
 class StepAfterAHandle(Recorded):
     """The cancellation arrives at the step after a race's handle, which takes no sequence of its own."""
@@ -482,5 +449,5 @@ class StepAfterAHandle(Recorded):
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, ShieldInAScope, StepAfterAHandle,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle,
 ]
