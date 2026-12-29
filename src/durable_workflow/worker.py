@@ -1475,21 +1475,18 @@ def _command_handler_contract(
     attribute_name: str,
 ) -> dict[str, Any]:
     descriptor = inspect.getattr_static(workflow_cls, attribute_name)
-    is_static = isinstance(descriptor, staticmethod)
-    if isinstance(descriptor, staticmethod | classmethod):
-        handler = descriptor.__func__
-    else:
-        handler = getattr(workflow_cls, attribute_name)
-
-    signature = inspect.signature(handler)
+    # Bind the handler as an instance does. So `self` is gone, but not the
+    # `*args` that a decorator's wrapper takes it with.
+    handler = descriptor.__get__(object(), workflow_cls) if hasattr(descriptor, "__get__") else descriptor
+    try:
+        signature_parameters = list(inspect.signature(handler).parameters.values())
+    except (TypeError, ValueError):
+        # Without a signature to read, the handler takes any arguments.
+        signature_parameters = [inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL)]
     try:
         type_hints = get_type_hints(handler)
     except (NameError, TypeError):
         type_hints = {}
-
-    signature_parameters = list(signature.parameters.values())
-    if not is_static and signature_parameters:
-        signature_parameters = signature_parameters[1:]
 
     parameters: list[dict[str, Any]] = []
     for position, parameter in enumerate(signature_parameters):

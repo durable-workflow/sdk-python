@@ -8,6 +8,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -39,6 +40,7 @@ from durable_workflow.worker import (
     UPDATE_VALIDATION_TASKS_CAPABILITY,
     WORKFLOW_UPDATES_CAPABILITY,
     Worker,
+    _command_handler_contract,
     _query_history_with_export_signal_arguments,
     _should_fail_workflow_task_after_completion_error,
 )
@@ -474,6 +476,34 @@ class TestWorkerRegistration:
 
         assert worker._registered is False
         mock_client.deregister_worker_registration.assert_awaited_once()
+
+    def test_a_handler_without_a_readable_signature_takes_any_arguments(self) -> None:
+        def through(handler: Any) -> Any:
+            def inner(*args: Any) -> Any:
+                return handler(*args)
+
+            return inner
+
+        class Callable_:
+            def __call__(self, *args: Any) -> None:
+                return None
+
+        class Unreadable(Callable_):
+            __signature__ = "none"
+
+        class Handlers:
+            decorated = workflow.signal("decorated")(through(lambda self, by: None))
+            called = workflow.signal("called")(Callable_())
+            unreadable = workflow.signal("unreadable")(Unreadable())
+            plain = workflow.signal("plain")(lambda self, by: None)
+
+        def parameters(name: str) -> list[tuple[str, bool, bool]]:
+            contract = _command_handler_contract(Handlers, name, name)
+            return [(p["name"], p["variadic"], p["required"]) for p in contract["parameters"]]
+
+        for name in ("decorated", "called", "unreadable"):
+            assert parameters(name) == [("args", True, False)], name
+        assert parameters("plain") == [("by", False, True)]
 
     @pytest.mark.asyncio
     async def test_register_advertises_typed_workflow_command_contracts(

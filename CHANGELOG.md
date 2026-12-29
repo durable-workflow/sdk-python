@@ -21,6 +21,9 @@ after a cancellation scope.
 
 ### Fixed
 
+- **A signal, query or update reaches a handler that takes its arguments with `*args` in place of `self`**, such as a
+  decorator's wrapper without `functools.wraps`, a `lambda *args` or a callable object. Before, the worker declared it as a
+  handler without arguments, so the Server refused every argument.
 - **A run no longer stands still if it's cancelled while the workflow waits for a member of a race after the race's scope
   has ended**, for example `yield race.handles["late"]` outside the scope. It gets the cancellation there.
 - **`ctx.now()` now returns the same time in a failed run and its redrive.** Workflow, query, and update-validation
