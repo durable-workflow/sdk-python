@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, TypeGuard
 
 from . import _behavior_flags
 from ._workflow_task_history import TrackedWorkflowTaskHistory, WorkflowTaskTurn, _page_identity, _turn
-from .errors import DurableWorkflowError, NonDeterministicReplayError
+from .errors import DurableWorkflowError, NonDeterministicReplayError, ServerError
 
 #: The Server records these before the turn that goes on with them.
 _OUTCOMES = frozenset({"TimerFired", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut"})
@@ -28,6 +28,48 @@ class UnsupportedStagedWorkflowPatch(DurableWorkflowError):
         super().__init__("Worker lacks support for this patch.")
         self.change_id = change_id
         self.recorded_version = recorded_version
+
+
+class UndeclaredStagedWorkflowPatch(DurableWorkflowError):
+    """Workflow code reached a patch staged on the task queue that this worker doesn't declare (.github#989)."""
+
+    reason = "staged_patch_undeclared"
+
+    def __init__(self, change_ids: Sequence[str], *, patched: bool = True) -> None:
+        ids = tuple(dict.fromkeys(change_ids))
+        names = ", ".join(f'"{change_id}"' for change_id in ids)
+        single = len(ids) == 1
+        subject = f"patch {names}" if single else f"one of the patches {names}"
+        use_patched = "" if patched else "Use ctx.patched() instead of ctx.get_version() for it. "
+        target = names if single else "the staged one"
+        super().__init__(
+            f"{subject} is staged on the task queue, and the worker's supported_patch_ids doesn't list it. "
+            f"{use_patched}Add {target} to supported_patch_ids and deploy the worker again; "
+            "the run waits, and goes on then",
+        )
+        self.change_ids = ids
+        self.patched = patched
+
+
+def undeclared_staged_patch_behind(
+    error: BaseException,
+    commands: Sequence[Mapping[str, Any]],
+    supported_patch_ids: Collection[str],
+) -> UndeclaredStagedWorkflowPatch | None:
+    """Turn a Server ``staged_workflow_patch_unready`` refusal into an actionable refusal naming the patch ID(s)."""
+    if not isinstance(error, ServerError) or error.reason() != "staged_workflow_patch_unready":
+        return None
+    markers = [
+        command for command in commands
+        if command.get("type") == "record_version_marker"
+        and isinstance(command.get("change_id"), str)
+        and command["change_id"] not in supported_patch_ids
+    ]
+    if not markers:
+        return None
+    ids = [str(marker["change_id"]) for marker in markers]
+    patched = all(marker.get("min_supported") == -1 and marker.get("max_supported") == 1 for marker in markers)
+    return UndeclaredStagedWorkflowPatch(ids, patched=patched)
 
 
 def _valid_patch_id(value: Any) -> TypeGuard[str]:
@@ -170,6 +212,15 @@ class WorkflowTurnReplay:
 
     def staged(self, change_id: str) -> bool:
         return change_id in self._declared
+
+    def undeclared_staged_now(self, change_id: str) -> bool:
+        """Whether this open turn is making a new decision for a staged patch this worker didn't declare."""
+        return (
+            not self._read_only
+            and self.current.history_end_sequence is None
+            and change_id in self._states
+            and change_id not in self._declared
+        )
 
     def recorded_marker_in_current_turn(self, event: Mapping[str, Any]) -> bool:
         sequence = event["sequence"]

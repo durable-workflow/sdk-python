@@ -128,7 +128,13 @@ from ._workflow_task_history import (
     TrackedWorkflowTaskHistory,
     read_observation_history,
 )
-from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
+from ._workflow_turn_replay import (
+    UndeclaredStagedWorkflowPatch,
+    UnsupportedStagedWorkflowPatch,
+    WorkflowTurnReplay,
+    undeclared_staged_patch_behind,
+    validated_patch_ids,
+)
 from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context, heartbeat_details
 from .cancellation import CancellationContext
 from .client import (
@@ -1736,7 +1742,11 @@ class Worker:
         author explicit groups.
 
         Supply staged patch IDs through ``supported_patch_ids`` to register
-        support for those decisions.
+        support for those decisions. If workflow code reaches a patch that is
+        staged on the task queue and ``supported_patch_ids`` does not list it,
+        the workflow task fails with a refusal naming the patch ID and
+        ``supported_patch_ids``, and the run waits until a declaring worker
+        handles it.
 
         ``refused_token_timeout`` is how many seconds the running worker keeps
         trying while the Server refuses one kind of its requests with 401 or
@@ -2901,14 +2911,19 @@ class Worker:
             for command in wire
         ):
             return None
-        receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
-            self.client.checkpoint_cancellation_scope_prefix_on_claim,
-            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-            workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
-            _protected_completion=(
-                _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
-            ),
-        )))
+        try:
+            receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
+                self.client.checkpoint_cancellation_scope_prefix_on_claim,
+                task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
+                _protected_completion=(
+                    _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+                ),
+            )))
+        except ServerError as error:
+            if (undeclared := undeclared_staged_patch_behind(error, wire, self._staged_patch_ids)) is not None:
+                raise undeclared from error
+            raise
         token = receipt.get("history_refresh_page_token")
         history = await _claim_request(self._load_workflow_claim_history(
             task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
@@ -2936,11 +2951,16 @@ class Worker:
         checkpoint = hashlib.sha256(json.dumps(
             [task_id, self.worker_id, epoch, start, commands], sort_keys=True, allow_nan=False,
         ).encode()).hexdigest()
-        receipt = await self.client.prepared_local_activity_operation(
-            task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
-            operation="checkpoint-group" if group else "checkpoint",
-            body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
-        )
+        try:
+            receipt = await self.client.prepared_local_activity_operation(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
+                operation="checkpoint-group" if group else "checkpoint",
+                body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
+            )
+        except ServerError as error:
+            if (undeclared := undeclared_staged_patch_behind(error, commands, self._staged_patch_ids)) is not None:
+                raise undeclared from error
+            raise
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -3714,7 +3734,13 @@ class Worker:
             except Exception as fe:
                 log.warning("failed to report an unanswered workflow task request: %s", fe)
             return None
-        except (CancellationScopeNotSupported, CancelledScopeLoop, RunOfAnEarlierRelease, StepNeverYielded) as e:
+        except (
+            CancellationScopeNotSupported,
+            CancelledScopeLoop,
+            RunOfAnEarlierRelease,
+            StepNeverYielded,
+            UndeclaredStagedWorkflowPatch,
+        ) as e:
             await self._fail_refused_step(task_id, attempt, e)
             return None
         except AvroNotInstalledError as e:
@@ -3868,6 +3894,9 @@ class Worker:
         except Exception as e:
             if _registration_unknown(e):
                 raise
+            if (undeclared := undeclared_staged_patch_behind(e, commands, self._staged_patch_ids)) is not None:
+                await self._fail_refused_step(task_id, attempt, undeclared)
+                return None
             if (
                 isinstance(e, ServerError)
                 and e.status == 409
@@ -5371,9 +5400,13 @@ class Worker:
         log.error("workflow task %s will be retried: this worker can't run the workflow's next step: %s",
                   task_id, error)
         try:
+            extra: dict[str, Any] = {}
+            if isinstance(error, UndeclaredStagedWorkflowPatch):
+                extra["failure_reason"] = error.reason
             await self._fail_workflow_task(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                 message=str(error), failure_type=type(error).__name__,
+                **extra,
             )
         except Exception as failure:
             log.warning("failed to report a refused workflow step: %s", failure)

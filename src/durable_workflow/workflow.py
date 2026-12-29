@@ -88,7 +88,7 @@ from ._payload_protection import (
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from ._whole_numbers import whole, whole_policy
 from ._workflow_task_history import read_observation_history
-from ._workflow_turn_replay import WorkflowTurnReplay, validated_patch_ids
+from ._workflow_turn_replay import UndeclaredStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -7988,6 +7988,11 @@ def _replay_state(
             # patch site. Leave that command available for its original call.
             version = -1
         else:
+            if tracked_turns is not None and tracked_turns.undeclared_staged_now(change_id):
+                raise UndeclaredStagedWorkflowPatch(
+                    (change_id,),
+                    patched=command.result_kind in ("patched", "deprecate_patch"),
+                )
             version = command.version
             if type(version) is not int:
                 raise _version_error(f"Invalid version for change ID {change_id!r}.")
@@ -10275,7 +10280,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
             if exc is refused_step or isinstance(exc, (
-                NonDeterministicReplayError, InvalidWorkflowDefinition,
+                NonDeterministicReplayError, InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
@@ -10295,7 +10300,7 @@ def _replay_state(
         if matching_yield and exc.workflow_source is None:
             exc.workflow_source = _authored_source(gen)
         raise
-    except InvalidWorkflowDefinition:
+    except (InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch):
         raise
     except LocalActivityExecutionAborted:
         raise
