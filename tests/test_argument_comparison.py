@@ -93,6 +93,60 @@ def test_a_history_without_arguments_replays() -> None:
     assert Replayer(workflows=[charge(0)]).replay(history(None), []).arguments_not_compared == ()
 
 
+def test_a_changed_child_workflow_argument_ends_the_replay_unless_accepted() -> None:
+    def parent(amount: Any) -> type:
+        @workflow.defn(name="billing")
+        class Billing:
+            def run(self, ctx: workflow.WorkflowContext) -> Any:
+                return (yield ctx.start_child_workflow("invoice", [{"order": "o-1", "amount": amount}]))
+
+        return Billing
+
+    def child_history(arguments: Any) -> list[dict[str, Any]]:
+        scheduled: dict[str, Any] = {
+            "sequence": 1,
+            "child_workflow_type": "invoice",
+            "child_workflow_instance_id": "child-1",
+            "child_workflow_run_id": "run-child-1",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+        }
+        if arguments is not None:
+            scheduled["arguments"] = arguments
+            scheduled["payload_codec"] = "avro"
+        return [
+            {"event_type": "WorkflowStarted", "sequence": 1, "payload": {}},
+            {"event_type": "ChildWorkflowScheduled", "sequence": 2, "payload": scheduled},
+            {"event_type": "ChildRunStarted", "sequence": 3, "payload": {
+                "sequence": 1, "child_workflow_type": "invoice",
+                "child_workflow_instance_id": "child-1", "child_workflow_run_id": "run-child-1",
+            }},
+            {"event_type": "ChildRunCompleted", "sequence": 4, "payload": {
+                "sequence": 1, "result": serializer.envelope("inv-1"),
+            }},
+        ]
+
+    Replayer(workflows=[parent(4200)]).replay(child_history(RECORDED), [])
+    Replayer(workflows=[parent(4200.0)]).replay(child_history(RECORDED), [])
+    with pytest.raises(ChangedArgumentsError) as changed:
+        Replayer(workflows=[parent(0)]).replay(child_history(RECORDED), [])
+    assert changed.value.workflow_sequence == 1
+    assert str(changed.value).startswith(
+        'The arguments of child workflow "invoice" (step 1) differ from the recorded ones (recorded -> now):\n'
+        "  [0].amount: 4200 -> 0\n"
+    )
+    assert "accept_changed_arguments=['invoice']" in str(changed.value)
+    assert Replayer(
+        workflows=[parent(0)], accept_changed_arguments=["invoice"],
+    ).replay(child_history(RECORDED), []).arguments_not_compared == ()
+
+    # Older Server histories without ChildWorkflowScheduled.arguments stay valid
+    # and report the child step as not compared (server#2042).
+    legacy = Replayer(workflows=[parent(0)]).replay(child_history(None), [])
+    assert len(legacy.arguments_not_compared) == 1
+    assert legacy.arguments_not_compared[0].startswith('child workflow "invoice" (step 1): ')
+
+
 def test_a_changed_signal_ends_the_replay_unless_it_is_accepted() -> None:
     def signal(amount: int) -> type:
         @workflow.defn(name="order")

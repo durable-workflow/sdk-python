@@ -7084,6 +7084,10 @@ def _replay_state(
                 "activity" if isinstance(command, ScheduleActivity) else "local activity",
                 command.activity_type, step.workflow_sequence, command.arguments, _recorded_activity_arguments,
             )
+        elif argument_check is not None and isinstance(command, StartChildWorkflow):
+            argument_check.child(
+                command.workflow_type, step.workflow_sequence, command.arguments, _recorded_child_arguments,
+            )
 
     def _recorded_activity_arguments() -> Iterator[tuple[int, Any]]:
         for event in events:
@@ -7093,6 +7097,15 @@ def _replay_state(
             sequence, activity = _workflow_sequence(payload), payload.get("activity")
             if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
                 yield sequence, activity["arguments"]
+
+    def _recorded_child_arguments() -> Iterator[tuple[int, Any]]:
+        for event in events:
+            payload = event.get("payload")
+            if _history_event_type(event) != "ChildWorkflowScheduled" or not isinstance(payload, Mapping):
+                continue
+            sequence = _workflow_sequence(payload)
+            if sequence is not None and payload.get("arguments") is not None:
+                yield sequence, payload["arguments"]
 
     def _decided_member(group: SelectGroup) -> int | None:
         """The first member that is decided when this selection begins, or None if its members were or will be opened.
@@ -8729,6 +8742,10 @@ def _replay_state(
                 return ctx._scope_cancellation_states[left]
             if isinstance(leaf, RecordLocalActivity | ScheduleActivity):
                 check.activity("activity", leaf.activity_type, sequence, leaf.arguments, _recorded_activity_arguments)
+                if check.changed:
+                    return ctx._scope_cancellation_states[left]
+            elif isinstance(leaf, StartChildWorkflow):
+                check.child(leaf.workflow_type, sequence, leaf.arguments, _recorded_child_arguments)
                 if check.changed:
                     return ctx._scope_cancellation_states[left]
         return None
