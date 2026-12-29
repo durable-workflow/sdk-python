@@ -23,10 +23,43 @@ after a cancellation scope.
 
 - **A run no longer stands still if it's cancelled while the workflow waits for a member of a race after the race's scope
   has ended**, for example `yield race.handles["late"]` outside the scope. It gets the cancellation there.
+- **`ctx.now()` now returns the same time in a failed run and its redrive.** Workflow, query, and update-validation
+  tasks now read the Server's `replay_clock` (`durable-workflow.worker-replay-clock/v1`) entry instant, and offline
+  export replay reads `workflow.started_at` for ordinary runs, so entry time uses the canonical run `started_at` rather
+  than `WorkflowStarted.recorded_at`. That can be up to a few milliseconds earlier. With
+  `changed_arguments="block"`, a run that passed such a time to a step has to end before you update.
+- **Replaying long message streams now scales linearly with message count.** `WorkflowContext._accept_message_stream`
+  and `MessageStream.receive` now use an indexed `deque`-backed queue with O(1) deduplication, in-order append, cursor
+  advancement, and batch pop instead of linear queue scans, repeated sorting, and front-slice deletion.
+- **Queries and offline replay with an active staged patch now succeed after a group, a race, or a local activity.**
+  `WorkflowTurnReplay.defers_observation` previously required a `workflow_task_turn_inputs` entry for every outcome,
+  which hid group outcomes, race winners, and local activities indefinitely. It now defers only non-local outcomes that
+  arrived after the last workflow turn started.
+- **Queries and offline replay now succeed on a run closed before its first task when the workflow begins with a
+  cancellation scope.** A run terminated, cancelled before delivery, or timed out before a worker ran its first task
+  never reached the opening scope, so replay no longer treats that external closure as a non-deterministic scope change.
+  Runs whose own workflow code completed, failed, continued as new, or finished cleanup without opening the scope are
+  still refused.
+- **Queries on a run that failed with a long error message now answer, and long query failures return an error instead
+  of timing out.** Replay now matches a recorded `WorkflowFailed` message truncated by failure reporting against the
+  workflow's exception, and `/worker/query-tasks/{id}/fail` reports are bounded to the Server's 32 KB failure object
+  limit.
+- **Awaiting the handle of a timer whose scope was cancelled ends at once instead of waiting forever.** Re-awaiting a
+  selection timer handle after its cancellation scope was cancelled now raises `CancellationScopeCancelled` immediately
+  (matching cancelled waits and abandoned activities), and replaying past it allows a subsequent run cancellation to be
+  delivered cleanly.
+- **A workflow that reaches a staged patch its worker doesn't declare says so.** The Server refused such a task before too,
+  without the patch's name. The task's failure now names it, and the run goes on once a worker lists it in
+  `supported_patch_ids`.
 - **A worker takes the activities of a cleanup also if its poll had been open for a while.** The Server reserves an
   activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
   from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it
   for expired and never ran the activity. Now it counts from when the answer arrives.
+- **A short interruption at the start of an activity no longer costs an attempt.** If the worker's first renewal of the
+  lease failed, the worker went on with the lease from the poll's answer. It counted that from when it had sent the poll
+  too, so a poll that had been open for long left no time. The worker then failed the attempt without running the
+  activity. With one attempt, the step was lost, for example a refund in a cleanup. Now this lease and the activity's own
+  timeouts count from when the answer arrives.
 
 ## [2.65.1]
 

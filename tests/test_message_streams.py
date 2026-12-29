@@ -207,3 +207,65 @@ async def test_worker_completion_sends_cursor_and_wait_metadata() -> None:
     assert body["message_stream_waits"] == [{"stream_name": "approval", "after_position": 0}]
 
 
+@workflow.defn(name="tests.message-stream.receive-all")
+class ReceiveAllStreamWorkflow:
+    def run(self, ctx: workflow.WorkflowContext, count: int):  # type: ignore[no-untyped-def]
+        stream = ctx.message_stream("orders")
+        total = 0
+        for _ in range(count):
+            message = yield from stream.receive_one()
+            total += message.arguments[0]
+        return total
+
+
+def test_message_stream_queue_handles_out_of_order_dedupe_cursor_and_constant_work() -> None:
+    """sdk-python#736: stream enqueue, dedupe, cursor advance, and batch pop avoid quadratic scans."""
+    queue = workflow._MessageStreamQueue()
+    queue.add(workflow.MessageStreamMessage("orders", "m-3", 3, ["three"]))
+    queue.add(workflow.MessageStreamMessage("orders", "m-1", 1, ["one"]))
+    queue.add(workflow.MessageStreamMessage("orders", "m-2", 2, ["two"]))
+    # Duplicates by position or message_id are ignored in O(1).
+    queue.add(workflow.MessageStreamMessage("orders", "m-dup-pos", 2, ["ignored"]))
+    queue.add(workflow.MessageStreamMessage("orders", "m-1", 4, ["ignored"]))
+    assert [m.position for m in queue.pop_batch(2)] == [1, 2]
+    queue.advance_cursor(3)
+    assert not queue
+
+    # Verify per-message work does not grow with queue length: a tracked position compares
+    # only against queue endpoints on in-order inserts, never scanning all prior messages.
+    comparisons = 0
+
+    class CountedInt(int):
+        def __gt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    large = workflow._MessageStreamQueue()
+    for pos in range(1, 2001):
+        large.add(workflow.MessageStreamMessage("orders", f"m-{pos}", CountedInt(pos), [pos]))
+    # Duplicate check must not scan the 2000-item queue.
+    large.add(workflow.MessageStreamMessage("orders", "m-1", CountedInt(2001), [0]))
+    large.add(workflow.MessageStreamMessage("orders", "m-new", CountedInt(1), [0]))
+    # Strictly O(1) comparisons per in-order message (1 comparison against the tail each).
+    assert comparisons <= 2000
+    popped = [large.pop_batch(1)[0].position for _ in range(2000)]
+    assert popped == list(range(1, 2001))
+    assert not large
+
+
+def test_large_message_stream_replay_consumes_every_message_in_order() -> None:
+    """sdk-python#736: replaying 1,000 buffered stream messages one at a time stays linear."""
+    payload = serializer.envelope([1])
+    raw = [_message(f"m-{i}", i, [], payload_envelope=payload) for i in range(1, 1001)]
+    outcome = replay(ReceiveAllStreamWorkflow, applied(raw), [1000])
+    assert isinstance(outcome.commands[-1], CompleteWorkflow)
+    assert outcome.commands[-1].result == 1000
+    assert outcome.message_stream_cursors == [{"stream_name": "orders", "through_position": 1000}]
+
+

@@ -135,3 +135,125 @@ def test_a_cleanup_whose_time_is_over_still_waits_for_its_activity(outcome: str)
     history[-1]["payload"]["cancellation_cleanup"]["outcome"] = outcome
     assert workflow.query_state(SlowCleanup, history, [], "steps", payload_codec="avro") == ["started", "cleaning up"]
     assert Replayer(workflows=[SlowCleanup]).replay(history, []).commands == []
+
+
+@workflow.defn(name="tests.replay.long-failure-query")
+class LongFailureWorkflow:
+    def __init__(self) -> None:
+        self.reached = False
+
+    @workflow.query("status")
+    def status(self) -> str:
+        return "reached" if self.reached else "not-reached"
+
+    def run(self, ctx: Any, letter: str = "x") -> Any:
+        self.reached = True
+        raise ValueError(letter * 71_680)
+
+
+def test_a_query_answers_when_a_run_failed_with_a_long_message() -> None:
+    """sdk-python#746: a recorded message truncated to 62 KB still matches replay."""
+    from durable_workflow._failure_reporting import bound_failure_request
+
+    long_message = "x" * 71_680
+    bounded = bound_failure_request(
+        "/worker/workflow-tasks/t-1/complete",
+        {"commands": [{"type": "fail_workflow", "message": long_message}]},
+    )["commands"][0]["message"]
+    assert len(bounded.encode("utf-8")) <= 62 * 1024
+    assert bounded != long_message
+
+    history = [
+        {"id": "ev-1", "sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+        {
+            "id": "ev-2",
+            "sequence": 2,
+            "event_type": "WorkflowFailed",
+            "payload": {"message": bounded, "failure_type": "ValueError"},
+        },
+    ]
+    assert workflow.query_state(LongFailureWorkflow, history, ["x"], "status", payload_codec="avro") == "reached"
+    with pytest.raises(QueryFailed, match="workflow replay failed before query"):
+        workflow.query_state(LongFailureWorkflow, history, ["y"], "status", payload_codec="avro")
+
+
+def test_a_failed_query_with_a_long_message_fits_the_server_budget() -> None:
+    """sdk-python#746: /worker/query-tasks/{id}/fail must fit the Server's 32 KB failure object limit."""
+    from durable_workflow._failure_reporting import bound_failure_request
+
+    body = {
+        "lease_owner": "worker-1",
+        "query_task_attempt": 1,
+        "failure": {
+            "message": "x" * 71_680,
+            "reason": "query_rejected",
+            "type": "ValueError",
+            "stack_trace": "Traceback (most recent call last):\n" + ("  frame\n" * 10_000),
+        },
+    }
+    bounded = bound_failure_request("/worker/query-tasks/q-1/fail", body)
+    encoded = json.dumps(bounded["failure"], separators=(",", ":")).encode("utf-8")
+    assert len(encoded) <= 32 * 1024
+    assert bounded["failure"]["reason"] == "query_rejected"
+    assert bounded["failure"]["type"] == "ValueError"
+    assert "\n[truncated {" in bounded["failure"]["message"]
+
+
+@workflow.defn(name="tests.replay.scope-before-first-task")
+class ScopeBeforeFirstTaskWorkflow:
+    @workflow.query("status")
+    def status(self) -> str:
+        return "ok"
+
+    def run(self, ctx: Any) -> Any:
+        def body(_scope: Any) -> Any:
+            yield ctx.start_timer(600)
+
+        yield from ctx.cancellation_scope(body)
+
+
+@pytest.mark.parametrize(("event_type", "payload"), [
+    ("WorkflowTerminated", {"reason": "not needed"}),
+    ("WorkflowCancelled", {"reason": "withdrawn", "cancellation_cleanup": {"outcome": "not_delivered"}}),
+    ("WorkflowCancelled", {"reason": "withdrawn"}),
+    ("WorkflowTimedOut", {"timeout_kind": "execution_timeout"}),
+])
+def test_a_query_and_offline_replay_succeed_when_closed_from_outside_before_first_scope(
+    event_type: str, payload: dict[str, Any],
+) -> None:
+    """sdk-python#735: a run closed before its first task never got to open its scope."""
+    history = [
+        {"id": "ev-1", "sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+        {"id": "ev-2", "sequence": 2, "event_type": event_type, "payload": payload},
+    ]
+    assert workflow.query_state(
+        ScopeBeforeFirstTaskWorkflow, history, [], "status", run_id="run-1", payload_codec="avro",
+    ) == "ok"
+    outcome = Replayer(workflows=[ScopeBeforeFirstTaskWorkflow]).replay(
+        history, [], workflow_type="tests.replay.scope-before-first-task", run_id="run-1", payload_codec="avro",
+    )
+    assert outcome.commands == []
+    assert outcome.cancellation_scope_opening is None
+
+
+@pytest.mark.parametrize(("event_type", "payload"), [
+    ("WorkflowCompleted", {"output": None}),
+    ("WorkflowFailed", {"message": "boom"}),
+    ("WorkflowContinuedAsNew", {}),
+    ("WorkflowCancelled", {"cancellation_cleanup": {"outcome": "completed"}}),
+    ("WorkflowCancelled", {"cancellation_cleanup": {"outcome": "failed"}}),
+    ("WorkflowTimedOut", {"timeout_cleanup": {"outcome": "completed"}}),
+    ("WorkflowTimedOut", {"timeout_cleanup": {"outcome": "failed"}}),
+])
+def test_a_run_ended_by_workflow_code_without_opening_the_scope_is_still_refused(
+    event_type: str, payload: dict[str, Any],
+) -> None:
+    """sdk-python#735: if workflow code itself closed the run without opening the scope, replay still refuses it."""
+    history = [
+        {"id": "ev-1", "sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+        {"id": "ev-2", "sequence": 2, "event_type": event_type, "payload": payload},
+    ]
+    with pytest.raises(QueryFailed, match="cancellation_scope_opening_changed"):
+        workflow.query_state(
+            ScopeBeforeFirstTaskWorkflow, history, [], "status", run_id="run-1", payload_codec="avro",
+        )

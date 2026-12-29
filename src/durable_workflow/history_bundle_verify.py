@@ -42,6 +42,11 @@ from ._history_export import (
     SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
     TRACKED_BUNDLE_SCHEMA_VERSION,
 )
+from ._workflow_task_history import (
+    COMMAND_OUTCOME_EVENTS,
+    WorkflowTaskTurn,
+    accepts_command_outcome_input,
+)
 
 REPORT_SCHEMA = "durable-workflow.v2.history-bundle-verification"
 REPORT_SCHEMA_VERSION = 1
@@ -529,6 +534,7 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
         ))
         return
 
+    parsed_turns: list[WorkflowTaskTurn] = []
     ends: list[int | None] = []
     previous_end = 0
     for index, turn in enumerate(turns):
@@ -546,6 +552,7 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
                 "The turn does not follow the recorded history order.", path=f"workflow_task_turns.{index}",
             ))
             return
+        parsed_turns.append(WorkflowTaskTurn(index + 1, start, end))
         ends.append(end)
         if end is not None:
             previous_end = end
@@ -564,11 +571,13 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
 
     events = bundle.get("history_events")
     complete = bundle.get("history_complete") is True
-    sequences = {
-        _int_or_none(event.get("sequence"))
-        for event in events
-        if isinstance(event, Mapping)
-    } if complete and isinstance(events, list) else set()
+    events_by_sequence: dict[int, Mapping[str, Any]] = {}
+    if complete and isinstance(events, list):
+        for event in events:
+            if isinstance(event, Mapping):
+                seq = _int_or_none(event.get("sequence"))
+                if seq is not None:
+                    events_by_sequence[seq] = event
     previous_input = 0
     for index, application in enumerate(inputs):
         history = _int_or_none(application.get("history_sequence")) if isinstance(application, Mapping) else None
@@ -578,7 +587,23 @@ def _check_turn_projection(bundle: Mapping[str, Any], findings: list[dict[str, A
         else:
             end = ends[ordinal - 1]
             limit = head if end is None else end
-        if history is None or not previous_input < history <= limit or (complete and history not in sequences):
+        event = events_by_sequence.get(history) if (complete and history is not None) else None
+        event_kind = (event.get("type") or event.get("event_type")) if event is not None else None
+        invalid_command_outcome = (
+            event is not None
+            and event_kind in COMMAND_OUTCOME_EVENTS
+            and (
+                history is None
+                or ordinal is None
+                or not accepts_command_outcome_input(event, history, parsed_turns, ordinal - 1)
+            )
+        )
+        if (
+            history is None
+            or not previous_input < history <= limit
+            or (complete and event is None)
+            or invalid_command_outcome
+        ):
             findings.append(_finding(
                 "bundle.turn_application_invalid", SEVERITY_ERROR,
                 "The input must reference its applying turn and an earlier or current history event.",

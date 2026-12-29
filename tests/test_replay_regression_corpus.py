@@ -23,6 +23,7 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._history_export import PORTABLE_BUNDLE_SCHEMA
+from durable_workflow._workflow_turn_replay import UndeclaredStagedWorkflowPatch
 from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution, WorkflowStreamAppendItem
 from durable_workflow.errors import (
     DurableWorkflowError,
@@ -80,6 +81,7 @@ from tests.shielded_refund_workflows import RefundsInAShield
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
 from tests.stopping_workflows import OrderWhileAWorkerStops
+from tests.test_cancelled_timer_handle import ReawaitCancelledTimerHandle
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
 from tests.test_generator_lifecycle import CleanupSideEffect, PendingFinally
 from tests.test_golden_history_replay import (
@@ -89,6 +91,7 @@ from tests.test_golden_history_replay import (
     GoldenTimeoutWaitWorkflow,
     GoldenVersionMarkerWorkflow,
 )
+from tests.test_message_streams import MessageStreamWorkflow
 from tests.test_native_export_replay import Continued as NativeExportContinued
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
@@ -107,6 +110,7 @@ from tests.test_patch_history import (
 )
 from tests.test_pending_operation_replay import PendingOperation
 from tests.test_poll_failure_backoff import RecoveredWorkflow
+from tests.test_query_after_the_end import LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow
 from tests.test_redriven_runs import (
     RedriveSuccessorCancellationClockWorkflow,
     RedriveSuccessorMarkersWorkflow,
@@ -122,7 +126,12 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import TurnTailWorkflow, claim_replay
+from tests.test_staged_workflow_turn_replay import (
+    DecisionWorkflow,
+    PatchAfterGroupWorkflow,
+    TurnTailWorkflow,
+    claim_replay,
+)
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedTerminalResult
 from tests.test_worker import compatible_cluster_info
@@ -559,6 +568,7 @@ WORKFLOWS = [
     PatchInsertionWorkflow,
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
+    DecisionWorkflow,
     TurnTailWorkflow,
     PendingOperation,
     RecoveredWorkflow,
@@ -819,6 +829,8 @@ WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,
+    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow, PatchAfterGroupWorkflow,
+    MessageStreamWorkflow,
 )})
 
 
@@ -1371,6 +1383,7 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
             parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
+            staged_patch_ids=tuple(workflow.get("staged_patch_ids", [])),
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors
@@ -1509,6 +1522,12 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         if expected_replay_error.get("type") == "LocalActivityExecutionAborted":
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
+            return
+        if expected_replay_error.get("type") == "UndeclaredStagedWorkflowPatch":
+            with pytest.raises(UndeclaredStagedWorkflowPatch, match=message) as undeclared:
+                _execute_fixture(fixture)
+            assert undeclared.value.reason == expected_replay_error["reason"]
+            assert list(undeclared.value.change_ids) == expected_replay_error["change_ids"]
             return
         if expected_replay_error.get("type") == "UnsupportedSdkBehaviorFlag":
             # Refused before any workflow code runs (sdk-python#516).

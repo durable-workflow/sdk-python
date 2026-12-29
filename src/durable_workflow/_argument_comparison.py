@@ -14,7 +14,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import serializer
 from .errors import ChangedArgumentsError
@@ -97,9 +97,9 @@ def _shown(value: Any) -> str:
 class ChangedArguments:
     """One step whose arguments differ from the recorded ones."""
 
-    #: ``"activity"``, ``"local activity"`` or ``"signal"``.
+    #: ``"activity"``, ``"local activity"``, ``"child workflow"`` or ``"signal"``.
     kind: str
-    #: The activity type or the signal name.
+    #: The activity type, child workflow type, or signal name.
     name: str
     workflow_sequence: int
     #: Each path that differs, with the recorded and the current value.
@@ -111,7 +111,11 @@ class ChangedArguments:
 
     @property
     def recorded_event(self) -> str:
-        return "ExternalSignalRequested" if self.kind == "signal" else "ActivityScheduled"
+        if self.kind == "signal":
+            return "ExternalSignalRequested"
+        if self.kind == "child workflow":
+            return "ChildWorkflowScheduled"
+        return "ActivityScheduled"
 
     def paths(self) -> str:
         """The places that differ, without any value."""
@@ -145,12 +149,14 @@ class ArgumentCheck:
     #: The steps whose recorded arguments can't be read, by step, with the reason.
     not_compared: dict[int, str] = field(default_factory=dict)
     _recorded: dict[int, Any] | None = None
+    _recorded_children: dict[int, Any] | None = None
 
     def start(self) -> None:
         """Forget an earlier attempt to replay the same history."""
         self.changed.clear()
         self.not_compared.clear()
         self._recorded = None
+        self._recorded_children = None
 
     def activity(
         self, kind: str, name: str, sequence: int, arguments: Any, recorded: Callable[[], Iterable[tuple[int, Any]]],
@@ -162,11 +168,36 @@ class ArgumentCheck:
             self._recorded = dict(recorded())
         if sequence not in self._recorded:
             return
+        self._compare_envelope(kind, name, sequence, arguments, self._recorded[sequence], "activity_input")
+
+    def child(
+        self, name: str, sequence: int, arguments: Any, recorded: Callable[[], Iterable[tuple[int, Any]]],
+    ) -> None:
+        """Compare a child workflow's arguments with its recorded ones (server#2042)."""
+        if sequence in self.changed or name in self.accepted:
+            return
+        if self._recorded_children is None:
+            self._recorded_children = dict(recorded())
+        envelope = self._recorded_children.get(sequence)
+        if envelope is None:
+            self.not_compared[sequence] = f'child workflow "{name}" (step {sequence}): not recorded in history'
+            return
+        self._compare_envelope("child workflow", name, sequence, arguments, envelope, "workflow_input")
+
+    def _compare_envelope(
+        self,
+        kind: str,
+        name: str,
+        sequence: int,
+        arguments: Any,
+        envelope: Any,
+        protection_boundary: Literal["activity_input", "workflow_input"],
+    ) -> None:
         try:
             old = serializer.decode_envelope(
-                self._recorded[sequence], codec=serializer.AVRO_CODEC, external_storage=self.external_storage,
+                envelope, codec=serializer.AVRO_CODEC, external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
-                protection=self.payload_protection.bind("activity_input") if self.payload_protection else None,
+                protection=self.payload_protection.bind(protection_boundary) if self.payload_protection else None,
             )
             new = as_recorded(arguments)
         except Exception as error:

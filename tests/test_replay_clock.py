@@ -337,3 +337,114 @@ def test_reused_upserts_do_not_move_the_cancellation_budget() -> None:
     for event_type in REUSED_UPSERT_EVENTS:
         retimed = _retime_both(history, event_type)
         assert replay_cleanup(RedriveVisibilityCleanupWorkflow, retimed, fixture) == expected, event_type
+
+
+def test_task_replay_clock_keeps_original_and_redriven_runs_on_the_same_instant() -> None:
+    """sdk-python#621: original run uses task replay_clock.started_at, matching its redrive."""
+    from durable_workflow import Replayer, replay_clock
+
+    canonical_start = "2026-06-01T10:00:00.123000Z"
+    # Native writes WorkflowStarted ~2 ms after workflow_runs.started_at.
+    original_history = [
+        {"event_type": "WorkflowStarted", "recorded_at": "2026-06-01T10:00:00.125000Z", "payload": {}},
+    ]
+    original_task = {
+        "run_id": "run-original",
+        "replay_clock": {
+            "schema": replay_clock.ENTRY_SCHEMA,
+            "workflow_run_id": "run-original",
+            "started_at": canonical_start,
+            "source": "run_started_at",
+        },
+    }
+    redriven_run_history = [
+        {
+            "event_type": "WorkflowStarted",
+            "recorded_at": "2026-06-01T10:05:00.002000Z",
+            "payload": {"recovery_kind": "redrive", "replayed_started_at": canonical_start},
+        },
+    ]
+    redriven_task = {
+        "run_id": "run-redrive",
+        "replay_clock": {
+            "schema": replay_clock.ENTRY_SCHEMA,
+            "workflow_run_id": "run-redrive",
+            "started_at": canonical_start,
+            "source": "redrive_replayed_started_at",
+        },
+    }
+
+    original_outcome = replay(
+        PersistedClockWorkflow, original_history, [],
+        run_id="run-original", payload_codec="avro", run_started_at=replay_clock.entry(original_task),
+    )
+    redriven_outcome = replay(
+        PersistedClockWorkflow, redriven_run_history, [],
+        run_id="run-redrive", payload_codec="avro", run_started_at=replay_clock.entry(redriven_task),
+    )
+    assert original_outcome.commands[0].result == "2026-06-01T10:00:00.123000+00:00"  # type: ignore[union-attr]
+    assert original_outcome.commands[0].result == redriven_outcome.commands[0].result  # type: ignore[union-attr]
+
+    # Query tasks and update validation carry the same replay_clock carrier.
+    @workflow.defn(name="tests.replay.clock-query")
+    class ClockQueryWorkflow:
+        def __init__(self) -> None:
+            self.started: str = ""
+
+        @workflow.query("started")
+        def read_started(self) -> str:
+            return self.started
+
+        def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+            self.started = ctx.now().isoformat(timespec="microseconds")
+            yield ctx.start_timer(60)
+
+    assert query_state(
+        ClockQueryWorkflow, original_history, [], "started",
+        run_id="run-original", payload_codec="avro", run_started_at=replay_clock.entry(original_task),
+    ) == "2026-06-01T10:00:00.123000+00:00"
+
+    # Mismatched workflow_run_id or wrong schema is ignored.
+    wrong_run = {**original_task, "run_id": "other-run"}
+    assert replay_clock.entry(wrong_run) is None
+    wrong_schema = {
+        "run_id": "run-original",
+        "replay_clock": {**original_task["replay_clock"], "schema": "wrong/v1"},
+    }
+    assert replay_clock.entry(wrong_schema) is None
+
+    # Offline export replay uses workflow.started_at for ordinary runs, and keeps
+    # replayed_started_at for redrive exports.
+    ordinary_export = {
+        "schema": "durable-workflow.v2.history-export",
+        "schema_version": 2,
+        "workflow": {
+            "instance_id": "order-1",
+            "run_id": "run-original",
+            "workflow_type": "tests.replay.persisted-clock",
+            "started_at": canonical_start,
+        },
+        "payloads": {
+            "codec": "avro",
+            "arguments": {"available": True, "data": serializer.envelope([], codec="avro")},
+        },
+        "history_events": original_history,
+    }
+    export_outcome = Replayer(workflows=[PersistedClockWorkflow]).replay(
+        ordinary_export, [], workflow_type="tests.replay.persisted-clock", payload_codec="avro",
+    )
+    assert export_outcome.commands[0].result == "2026-06-01T10:00:00.123000+00:00"  # type: ignore[union-attr]
+
+    redrive_export = {
+        **ordinary_export,
+        "workflow": {
+            **ordinary_export["workflow"],
+            "run_id": "run-redrive",
+            "started_at": "2026-06-01T10:05:00.000000Z",
+        },
+        "history_events": redriven_run_history,
+    }
+    redrive_export_outcome = Replayer(workflows=[PersistedClockWorkflow]).replay(
+        redrive_export, [], workflow_type="tests.replay.persisted-clock", payload_codec="avro",
+    )
+    assert redrive_export_outcome.commands[0].result == "2026-06-01T10:00:00.123000+00:00"  # type: ignore[union-attr]

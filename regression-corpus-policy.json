@@ -48,6 +48,10 @@
         {
           "glob": "tests/fixtures/replay_regressions/*.json",
           "format": "replay-regression-v1"
+        },
+        {
+          "glob": "tests/fixtures/recorded_runs/*.json",
+          "format": "recorded-run-v1"
         }
       ],
       "guards": [

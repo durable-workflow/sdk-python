@@ -28,6 +28,7 @@ from .errors import (
 MESSAGE_BYTES = 62 * 1024
 STACK_BYTES = 128 * 1024
 DETAIL_BYTES = 64 * 1024
+QUERY_FAILURE_BYTES = 32 * 1024
 REQUEST_BYTES = 1024 * 1024
 UNENCODABLE_DETAILS = object()
 _STACK_MARKER = "\n[truncated]"
@@ -518,16 +519,36 @@ def bound_failure_request(path: str, body: Any, limit: int = REQUEST_BYTES) -> A
     reports = _reports(path, body)
     if not reports:
         return body
+    query_failure = "/query-tasks/" in path and path.endswith("/fail")
     limit = min(limit, REQUEST_BYTES)
-    budget = STACK_BYTES
+    budget = min(STACK_BYTES, QUERY_FAILURE_BYTES) if query_failure else STACK_BYTES
     while True:
         result = _render_reports(body, reports, budget, limit)
         size = _size(result)
-        if size is not None and size <= limit:
+        failure_size = _size(result.get("failure")) if query_failure else 0
+        if (
+            size is not None and size <= limit
+            and (not query_failure or (failure_size is not None and failure_size <= QUERY_FAILURE_BYTES))
+        ):
             return result
         if budget == 0:
             raise FailureReportTooLarge(limit)
         budget //= 2
+
+
+def matches_recorded_failure_message(recorded: Any, message: str) -> bool:
+    """Whether ``recorded`` equals ``message`` or a bounded rendering of it."""
+    if recorded == message:
+        return True
+    if not isinstance(recorded, str):
+        return False
+    bounded = _Report({"type": "fail_workflow", "message": message}, terminal=True, structured=True).render(
+        STACK_BYTES,
+    ).get("message")
+    if recorded == bounded:
+        return True
+    cut = recorded.rfind("\n[truncated {")
+    return cut >= 0 and recorded.endswith("]") and message.startswith(recorded[:cut])
 
 
 def normalize_local_failure(

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "staged-patch-undeclared-refusal",
+  "protocol_version": "1.24",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "tests.staged.decision",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "recorded_at": "2026-12-05T00:00:01Z",
+      "payload": {}
+    }
+  ],
+  "tracked_claim": {
+    "claim": {
+      "task_id": "synthetic-workflow-task",
+      "workflow_task_attempt": 1,
+      "last_history_sequence": 1,
+      "workflow_task_turn": {
+        "turn_sequence": 1,
+        "history_start_sequence": 1,
+        "history_end_sequence": null
+      },
+      "workflow_task_turns": [
+        {
+          "turn_sequence": 1,
+          "history_start_sequence": 1,
+          "history_end_sequence": null
+        }
+      ],
+      "workflow_task_turn_inputs": [],
+      "workflow_task_pending_input": null,
+      "staged_workflow_patch_state": {
+        "states": {
+          "rate": "unready"
+        },
+        "turn_sequence": 1
+      }
+    },
+    "supported_patch_ids": []
+  },
+  "expected": {
+    "command_sequence": []
+  },
+  "expected_replay_error": {
+    "type": "UndeclaredStagedWorkflowPatch",
+    "reason": "staged_patch_undeclared",
+    "change_ids": [
+      "rate"
+    ],
+    "message_contains": "patch \"rate\" is staged on the task queue, and the worker's supported_patch_ids doesn't list it"
+  }
+}

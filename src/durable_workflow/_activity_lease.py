@@ -185,8 +185,7 @@ class ActivityLeaseAuthority:
 
     @classmethod
     async def confirm_delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
-                               task_queue: str, server_time: Any,
-                               poll_started: float | None = None) -> ActivityLeaseAuthority:
+                               task_queue: str, server_time: Any) -> ActivityLeaseAuthority:
         # A long poll may wait before a task or its lease exists. Establish the
         # first execution budget with a separate, original-claim confirmation;
         # its entire round trip is charged and it cannot revive an expired lease.
@@ -207,12 +206,11 @@ class ActivityLeaseAuthority:
         except Exception as error:
             if _transient(error):
                 # A slow or flaky link is not a lost claim (sdk-php#445). Keep
-                # the claim under the poll's grant and let maintenance retry
-                # the confirmation with backoff.
-                return await cls._unconfirmed_delivery(
-                    client, namespace, task, owner=owner, task_queue=task_queue, server_time=server_time,
-                    poll_started=started if poll_started is None else poll_started, error=error,
-                )
+                # the claim under the delivered grant and let maintenance retry
+                # the confirmation with backoff. That grant counts from the
+                # answer: its server_time is from then, and the poll can have
+                # been open for longer than the whole lease.
+                return await cls._unconfirmed_delivery(provisional, client, owner, error)
             reason = error.reason() if isinstance(error, ServerError) else None
             raise ActivityWorkerLost(
                 provisional.task_id, reason or "activity_initial_lease_unavailable",
@@ -226,28 +224,19 @@ class ActivityLeaseAuthority:
         return cls.delivery(client, namespace, observed, owner=owner, task_queue=task_queue,
                             server_time=reply["server_time"], request_started=started)
 
-    @classmethod
-    async def _unconfirmed_delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
-                                    task_queue: str, server_time: Any, poll_started: float,
+    @staticmethod
+    async def _unconfirmed_delivery(grant: ActivityLeaseAuthority, client: Any, owner: str,
                                     error: BaseException) -> ActivityLeaseAuthority:
-        # The Server stamps the lease after it receives the poll, so charging
-        # the grant from the poll's start is the conservative bound.
-        try:
-            grant = cls.delivery(client, namespace, task, owner=owner, task_queue=task_queue,
-                                 server_time=server_time, request_started=poll_started)
-        except ActivityWorkerLost:
-            grant = None
-        if grant is None or grant.lease_until - time.monotonic() <= grant.report_reserve():
+        if grant.lease_until - time.monotonic() <= grant.report_reserve():
             # Nothing has run, so releasing cannot cause a second concurrent
             # execution; a stale release is refused by the Server.
-            task_id = str(task.get("task_id") or "")
-            log.warning("activity task %s initial lease confirmation failed (%r) and the conservative grant is "
-                        "spent; releasing the unstarted claim", task_id, error)
+            log.warning("activity task %s initial lease confirmation failed (%r) and its lease is nearly over; "
+                        "releasing the unstarted claim", grant.task_id, error)
             await release_worker_lost(
-                client, task_id=task_id, activity_attempt_id=str(task.get("activity_attempt_id") or ""),
+                client, task_id=grant.task_id, activity_attempt_id=grant.identity["activity_attempt_id"],
                 lease_owner=owner, cause=ACTIVITY_LEASE_RENEWAL_EXHAUSTED, timeout=_RENEWAL_TIMEOUT_SECONDS,
             )
-            raise ActivityWorkerLost(task_id, ACTIVITY_LEASE_RENEWAL_EXHAUSTED) from error
+            raise ActivityWorkerLost(grant.task_id, ACTIVITY_LEASE_RENEWAL_EXHAUSTED) from error
         grant.renewal_failures = 1
         log.warning("activity task %s initial lease confirmation failed (%r); continuing under the claimed "
                     "lease and retrying", grant.task_id, error)

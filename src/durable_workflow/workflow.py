@@ -31,6 +31,7 @@ import re
 import uuid
 import weakref
 from bisect import bisect_right
+from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -73,7 +74,7 @@ from ._cooperative_cancellation import (
     CancellationRequest,
     read_cancellation_history,
 )
-from ._failure_reporting import exception_message
+from ._failure_reporting import exception_message, matches_recorded_failure_message
 from ._history_export import (
     BUNDLE_SCHEMA,
     PORTABLE_BUNDLE_SCHEMA,
@@ -92,7 +93,7 @@ from ._payload_protection import (
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from ._whole_numbers import whole, whole_policy
 from ._workflow_task_history import read_observation_history
-from ._workflow_turn_replay import WorkflowTurnReplay, validated_patch_ids
+from ._workflow_turn_replay import UndeclaredStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -2835,9 +2836,8 @@ class MessageStream:
             )
 
         self._context._message_stream_waits.pop(self.name, None)
-        queue = self._context._message_stream_messages.setdefault(self.name, [])
-        batch = queue[:max_items]
-        del queue[: len(batch)]
+        queue = self._context._message_stream_messages.get(self.name)
+        batch = queue.pop_batch(max_items) if queue is not None else []
         if batch:
             self._context._message_stream_cursors[self.name] = batch[-1].position
         return batch
@@ -2846,6 +2846,52 @@ class MessageStream:
         """Wait for and return the next message."""
         batch = yield from self.receive(1)
         return batch[0]
+
+
+class _MessageStreamQueue:
+    """Position-ordered queue of pending message-stream items with O(1) dedupe and pop."""
+
+    __slots__ = ("_messages", "_positions", "_ids")
+
+    def __init__(self) -> None:
+        self._messages: deque[MessageStreamMessage] = deque()
+        self._positions: set[int] = set()
+        self._ids: set[str] = set()
+
+    def __bool__(self) -> bool:
+        return bool(self._messages)
+
+    def add(self, message: MessageStreamMessage) -> None:
+        if message.position in self._positions or message.message_id in self._ids:
+            return
+        self._positions.add(message.position)
+        self._ids.add(message.message_id)
+        if not self._messages or message.position > self._messages[-1].position:
+            self._messages.append(message)
+            return
+        if message.position < self._messages[0].position:
+            self._messages.appendleft(message)
+            return
+        ordered = list(self._messages)
+        index = bisect_right([item.position for item in ordered], message.position)
+        ordered.insert(index, message)
+        self._messages = deque(ordered)
+
+    def advance_cursor(self, through_position: int) -> None:
+        while self._messages and self._messages[0].position <= through_position:
+            removed = self._messages.popleft()
+            self._positions.discard(removed.position)
+            self._ids.discard(removed.message_id)
+
+    def pop_batch(self, max_items: int) -> list[MessageStreamMessage]:
+        count = min(max_items, len(self._messages))
+        batch: list[MessageStreamMessage] = []
+        for _ in range(count):
+            message = self._messages.popleft()
+            self._positions.discard(message.position)
+            self._ids.discard(message.message_id)
+            batch.append(message)
+        return batch
 
 
 @dataclass(frozen=True)
@@ -3091,7 +3137,7 @@ class WorkflowContext:
         self._condition_wait_counter = 0
         # Set by replay over recorded logical turns (sdk-python#516).
         self._behavior_flag: Callable[[str], bool] = _no_behavior_flag
-        self._message_stream_messages: dict[str, list[MessageStreamMessage]] = {}
+        self._message_stream_messages: dict[str, _MessageStreamQueue] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
         #: The streams whose names stand in the run's history.
@@ -3323,10 +3369,9 @@ class WorkflowContext:
                 through_position,
                 self._message_stream_cursor(stream_name),
             )
-            queue = self._message_stream_messages.setdefault(stream_name, [])
-            self._message_stream_messages[stream_name] = [
-                message for message in queue if message.position > through_position
-            ]
+            queue = self._message_stream_messages.get(stream_name)
+            if queue is not None:
+                queue.advance_cursor(through_position)
             return
 
         message_id = envelope.get("message_id")
@@ -3354,11 +3399,11 @@ class WorkflowContext:
             return
         if position <= self._message_stream_cursor(stream_name):
             return
-        queue = self._message_stream_messages.setdefault(stream_name, [])
-        if any(message.position == position or message.message_id == message_id for message in queue):
-            return
-        queue.append(MessageStreamMessage(stream_name, message_id, position, list(values)))
-        queue.sort(key=lambda message: message.position)
+        queue = self._message_stream_messages.get(stream_name)
+        if queue is None:
+            queue = _MessageStreamQueue()
+            self._message_stream_messages[stream_name] = queue
+        queue.add(MessageStreamMessage(stream_name, message_id, position, list(values)))
 
     @property
     def is_cancellation_requested(self) -> bool:
@@ -4292,11 +4337,13 @@ class Replayer:
         tracked_turns: WorkflowTurnReplay | None = None
         patch_ids: tuple[str, ...] = ()
         portable_arguments = None
+        exported_metadata: Any = None
         if isinstance(history, Mapping) and (
             history.get("schema") == PORTABLE_BUNDLE_SCHEMA or "replay_body" in history
         ):
             body = _verified_portable_replay_body(history, signing_key)
             metadata, payloads = body["workflow"], body["payloads"]
+            exported_metadata = metadata
             if start_input is not None or any(
                 supplied is not None and supplied != recorded
                 for supplied, recorded in (
@@ -4316,6 +4363,7 @@ class Replayer:
             events = _history_events_from_export(history)
             exported_run = history.get("workflow") if isinstance(history, Mapping) else None
             if isinstance(exported_run, Mapping):
+                exported_metadata = exported_run
                 workflow_id = workflow_id or exported_run.get("instance_id")
                 run_id = run_id or exported_run.get("run_id") or ""
         selected_workflow_type = workflow_type or _workflow_type_from_history(events)
@@ -4367,6 +4415,7 @@ class Replayer:
             parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
+            run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
         outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
         return outcome
@@ -4872,6 +4921,7 @@ def replay(
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
+    run_started_at: datetime | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
@@ -4917,11 +4967,27 @@ def replay(
         parallel_group_policies=parallel_group_policies,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
+        run_started_at=run_started_at,
         tracked_turns=tracked_turns,
         staged_patch_ids=staged_patch_ids,
         history_budget_task=history_budget_task,
         argument_check=argument_check,
     ).outcome
+
+
+def _ended_by_workflow_code(event: Mapping[str, Any]) -> bool:
+    """Whether a history event shows the workflow's own code closed the run."""
+    kind = _history_event_type(event)
+    if kind in {"WorkflowCompleted", "WorkflowFailed", "WorkflowContinuedAsNew"}:
+        return True
+    payload = event.get("payload")
+    if kind == "WorkflowCancelled" and isinstance(payload, Mapping):
+        cleanup = payload.get("cancellation_cleanup")
+        return isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
+    if kind == "WorkflowTimedOut" and isinstance(payload, Mapping):
+        cleanup = payload.get("timeout_cleanup")
+        return isinstance(cleanup, Mapping) and cleanup.get("outcome") in ("completed", "failed")
+    return False
 
 
 def _is_the_end_of_the_run(
@@ -4949,7 +5015,7 @@ def _is_the_end_of_the_run(
             failed = isinstance(cleanup, Mapping) and cleanup.get("outcome") == "failed"
             return failed or failure.interruption == _timeout_cleanup.INTERRUPTION
         if event_type == "WorkflowFailed":
-            return payload.get("message") == failure.message
+            return matches_recorded_failure_message(payload.get("message"), failure.message)
     return not steps_left
 
 
@@ -4972,6 +5038,7 @@ def _prepare_query_state(
     parallel_group_policies: tuple[str, ...] = (),
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
+    run_started_at: datetime | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
     history_events = list(history_events)
@@ -4994,6 +5061,7 @@ def _prepare_query_state(
             parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
+            run_started_at=run_started_at,
         )
     except Exception as exc:
         raise QueryFailed(f"workflow replay failed before query: {exc}") from exc
@@ -5054,6 +5122,7 @@ def query_state(
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
     parallel_group_policies: tuple[str, ...] = (),
+    run_started_at: datetime | None = None,
 ) -> Any:
     """Replay workflow state and invoke a query, normalizing handler failures.
 
@@ -5068,6 +5137,7 @@ def query_state(
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
         parallel_group_policies=parallel_group_policies,
+        run_started_at=run_started_at,
     )()
     try:
         registry: dict[str, str] = getattr(workflow_cls, "__workflow_queries__", {}) or {}
@@ -5090,6 +5160,7 @@ class _UpdateValidationReplayOptions:
     parallel_group_policies: tuple[str, ...] = ()
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
+    run_started_at: datetime | None = None
 
 
 def validate_update(
@@ -5166,6 +5237,7 @@ def _prepare_update_validation(
             parallel_group_policies=replay_options.parallel_group_policies,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
+            run_started_at=replay_options.run_started_at,
         )
     except Exception as exc:
         raise UpdateValidationFailed(
@@ -6370,6 +6442,7 @@ def _replay_state(
     parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
+    run_started_at: datetime | None = None,
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
@@ -6491,6 +6564,8 @@ def _replay_state(
             authored_close_index = event_index
 
     for event in events:
+        if tracked_turns is not None and tracked_turns.defers_observation(event):
+            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
@@ -6599,11 +6674,11 @@ def _replay_state(
                     detail=f"invalid_child_workflow_policy_history: {error}",
                 ) from error
             previous_policies = child_policies_by_sequence.get(sequence)
-            for field, value in incoming_policies.items():
-                if previous_policies is not None and previous_policies[field] != value:
+            for policy_name, value in incoming_policies.items():
+                if previous_policies is not None and previous_policies[policy_name] != value:
                     raise NonDeterministicReplayError(
                         sequence, "child workflow", [event_type],
-                        detail=f"child_workflow_policy_history_conflict: {field} changed between history events.",
+                        detail=f"child_workflow_policy_history_conflict: {policy_name} changed between history events.",
                     )
             child_policies_by_sequence[sequence] = {
                 "cancellation_policy": "abandon",
@@ -6634,6 +6709,8 @@ def _replay_state(
             }
 
     for event in events:
+        if tracked_turns is not None and tracked_turns.defers_observation(event):
+            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
@@ -6649,31 +6726,34 @@ def _replay_state(
     history_time = max(
         (time for time in (_history_event_time(ev) for ev in events) if time is not None), default=None,
     )
-    workflow_start_time: datetime | None = None
+    workflow_start_time: datetime | None = run_started_at
     replay_clock_error = "Workflow replay clock unavailable: missing WorkflowStarted persisted start time"
-    for ev in events:
-        etype = _history_event_type(ev)
-        if etype == "WorkflowStarted":
-            start_payload = ev.get("payload")
-            if not isinstance(start_payload, Mapping):
-                start_payload = {}
-            if "timestamp" in start_payload:
-                ts, clock_source = start_payload["timestamp"], "payload.timestamp"
-            else:
-                # History pages expose the recorded event time as timestamp.
-                clock_source = "timestamp" if "recorded_at" not in ev and "timestamp" in ev else "recorded_at"
-                ts = ev.get(clock_source)
-            # A redriven run replays from the failed run's start time, as Core does.
-            if start_payload.get("recovery_kind") == "redrive" and "replayed_started_at" in start_payload:
-                ts = start_payload.get("replayed_started_at")
-                clock_source = "payload.replayed_started_at"
-            replay_clock_error = f"Workflow replay clock unavailable: invalid or missing WorkflowStarted.{clock_source}"
-            if isinstance(ts, str):
-                with contextlib.suppress(ValueError):
-                    parsed_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    if parsed_time.tzinfo is not None and parsed_time.utcoffset() is not None:
-                        workflow_start_time = parsed_time
-            break
+    if workflow_start_time is None:
+        for ev in events:
+            etype = _history_event_type(ev)
+            if etype == "WorkflowStarted":
+                start_payload = ev.get("payload")
+                if not isinstance(start_payload, Mapping):
+                    start_payload = {}
+                if "timestamp" in start_payload:
+                    ts, clock_source = start_payload["timestamp"], "payload.timestamp"
+                else:
+                    # History pages expose the recorded event time as timestamp.
+                    clock_source = "timestamp" if "recorded_at" not in ev and "timestamp" in ev else "recorded_at"
+                    ts = ev.get(clock_source)
+                # A redriven run replays from the failed run's start time, as Core does.
+                if start_payload.get("recovery_kind") == "redrive" and "replayed_started_at" in start_payload:
+                    ts = start_payload.get("replayed_started_at")
+                    clock_source = "payload.replayed_started_at"
+                replay_clock_error = (
+                    f"Workflow replay clock unavailable: invalid or missing WorkflowStarted.{clock_source}"
+                )
+                if isinstance(ts, str):
+                    with contextlib.suppress(ValueError):
+                        parsed_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        if parsed_time.tzinfo is not None and parsed_time.utcoffset() is not None:
+                            workflow_start_time = parsed_time
+                break
 
     # When a condition becomes true that this replay finds true.
     task_time = _recorded_time(task_started_at) or history_time
@@ -7040,6 +7120,10 @@ def _replay_state(
                 "activity" if isinstance(command, ScheduleActivity) else "local activity",
                 command.activity_type, step.workflow_sequence, command.arguments, _recorded_activity_arguments,
             )
+        elif argument_check is not None and isinstance(command, StartChildWorkflow):
+            argument_check.child(
+                command.workflow_type, step.workflow_sequence, command.arguments, _recorded_child_arguments,
+            )
 
     def _recorded_activity_arguments() -> Iterator[tuple[int, Any]]:
         for event in events:
@@ -7049,6 +7133,15 @@ def _replay_state(
             sequence, activity = _workflow_sequence(payload), payload.get("activity")
             if sequence is not None and isinstance(activity, Mapping) and activity.get("arguments") is not None:
                 yield sequence, activity["arguments"]
+
+    def _recorded_child_arguments() -> Iterator[tuple[int, Any]]:
+        for event in events:
+            payload = event.get("payload")
+            if _history_event_type(event) != "ChildWorkflowScheduled" or not isinstance(payload, Mapping):
+                continue
+            sequence = _workflow_sequence(payload)
+            if sequence is not None and payload.get("arguments") is not None:
+                yield sequence, payload["arguments"]
 
     def _decided_member(group: SelectGroup) -> int | None:
         """The first member that is decided when this selection begins, or None if its members were or will be opened.
@@ -7931,6 +8024,11 @@ def _replay_state(
             # patch site. Leave that command available for its original call.
             version = -1
         else:
+            if tracked_turns is not None and tracked_turns.undeclared_staged_now(change_id):
+                raise UndeclaredStagedWorkflowPatch(
+                    (change_id,),
+                    patched=command.result_kind in ("patched", "deprecate_patch"),
+                )
             version = command.version
             if type(version) is not int:
                 raise _version_error(f"Invalid version for change ID {change_id!r}.")
@@ -8245,11 +8343,19 @@ def _replay_state(
         return True, _parallel_result_shape(shape, values), None
 
     def _scope_cancelled_member(handle: DurableOperationHandle) -> int | None:
-        """The sequence of a member's wait that its scope cancelled."""
+        """The sequence of a member's wait or timer that its scope cancelled."""
         for event in events:
-            sequence = _workflow_sequence(event.get("payload") or {})
-            if (sequence is not None and handle.base_sequence <= sequence < handle.base_sequence + handle.size
-                    and scoped_wait_cancellation(event)):
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            sequence = _workflow_sequence(payload)
+            if sequence is None or not (handle.base_sequence <= sequence < handle.base_sequence + handle.size):
+                continue
+            if scoped_wait_cancellation(event) or (
+                _history_event_type(event) == "TimerCancelled"
+                and _internal_timeout_timer_kind(payload) is None
+                and "cancellation_scope" in payload
+            ):
                 return sequence
         return None
 
@@ -8677,6 +8783,10 @@ def _replay_state(
                 return ctx._scope_cancellation_states[left]
             if isinstance(leaf, RecordLocalActivity | ScheduleActivity):
                 check.activity("activity", leaf.activity_type, sequence, leaf.arguments, _recorded_activity_arguments)
+                if check.changed:
+                    return ctx._scope_cancellation_states[left]
+            elif isinstance(leaf, StartChildWorkflow):
+                check.child(leaf.workflow_type, sequence, leaf.arguments, _recorded_child_arguments)
                 if check.changed:
                     return ctx._scope_cancellation_states[left]
         return None
@@ -9548,6 +9658,10 @@ def _replay_state(
                         for member in range(cmd.base_sequence, cmd.base_sequence + cmd.size))
                     or _selection_cancellation_for_handle(cmd) is not None
                     or _abandoned_activity_cancellation_for_handle(cmd) is not None
+                    or (
+                        (cancelled_seq := _scope_cancelled_member(cmd)) is not None
+                        and scope_history.memberships.get(cancelled_seq, "root") in ctx._scope_cancellation_states
+                    )
                 )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
@@ -9564,14 +9678,16 @@ def _replay_state(
                     result_cursor += 1
                     continue
                 next_step = _next_unconsumed_recorded_step()
-                if next_step is not None or any(_history_event_type(event) in {
-                    "WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated",
-                    "WorkflowContinuedAsNew",
-                } for event in events):
+                if next_step is not None or any(_ended_by_workflow_code(event) for event in events):
                     raise NonDeterministicReplayError(
                         current_call_sequence, "cancellation scope", next_step.event_types if next_step else [],
                         detail="cancellation_scope_opening_changed: authored scope has no original canonical opening",
                     )
+                if any(_history_event_type(event) in {
+                    "WorkflowCancelled", "WorkflowTerminated", "WorkflowTimedOut",
+                } for event in events):
+                    _set_replaying(False)
+                    return _state(pending)
                 _set_replaying(False)
                 return _state(pending, cancellation_scope_opening=CancellationScopeOpening(
                     current_call_sequence, cmd.parent_scope_id, cmd.shield_parent,
@@ -10240,7 +10356,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
             if exc is refused_step or isinstance(exc, (
-                NonDeterministicReplayError, InvalidWorkflowDefinition,
+                NonDeterministicReplayError, InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
@@ -10260,7 +10376,7 @@ def _replay_state(
         if matching_yield and exc.workflow_source is None:
             exc.workflow_source = _authored_source(gen)
         raise
-    except InvalidWorkflowDefinition:
+    except (InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch):
         raise
     except LocalActivityExecutionAborted:
         raise

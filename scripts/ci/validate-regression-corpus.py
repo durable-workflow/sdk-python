@@ -30,6 +30,7 @@ SUPPORTED_FORMATS = {
     "avro-value-golden-v1",
     "codec-regression-v1",
     "golden-history-v1",
+    "recorded-run-v1",
     "replay-regression-v1",
 }
 SUPPORTED_CATEGORIES = {"codec", "replay"}
@@ -961,7 +962,9 @@ def _policy(document: Mapping[str, Any], path: str) -> Mapping[str, Any]:
                 raise CorpusError(f"{path}.categories.{name}.fixtures[{index}].format is unsupported")
             if not fixture_format.startswith(name) and not (
                 name == "codec" and fixture_format == "avro-value-golden-v1"
-            ) and not (name == "replay" and fixture_format == "golden-history-v1"):
+            ) and not (
+                name == "replay" and fixture_format in {"golden-history-v1", "recorded-run-v1"}
+            ):
                 raise CorpusError(f"{path}.categories.{name} contains a fixture for another category")
         guards = _list(category.get("guards"), f"{path}.categories.{name}.guards", nonempty=True)
         for index, raw_guard in enumerate(guards):
@@ -1138,6 +1141,31 @@ def _matches(path: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(path, pattern)
 
 
+def _recorded_run_fixture(document: Any, path: str) -> list[Evidence]:
+    data = _object(document, path)
+    recorded_by = _object(data.get("recorded_by"), f"{path}.recorded_by")
+    _string(recorded_by.get("sdk"), f"{path}.recorded_by.sdk")
+    server = _string(recorded_by.get("server"), f"{path}.recorded_by.server")
+    _string(data.get("workflow"), f"{path}.workflow")
+    _list(data.get("arguments"), f"{path}.arguments")
+    workflow_id = _string(data.get("workflow_id"), f"{path}.workflow_id")
+    run_id = _string(data.get("run_id"), f"{path}.run_id")
+    _string(data.get("status"), f"{path}.status")
+    _list(data.get("tasks"), f"{path}.tasks", nonempty=True)
+    _list(data.get("history"), f"{path}.history", nonempty=True)
+    digest = _canonical_digest(data)
+    return [
+        Evidence(
+            category="replay",
+            identity=f"recorded-run:{workflow_id}:{run_id}",
+            path=path,
+            protocol_version=server,
+            semantic_digest=digest,
+            duplicate_digests=(digest,),
+        )
+    ]
+
+
 def _inventory(
     policy: Mapping[str, Any],
     files: Mapping[str, bytes],
@@ -1164,6 +1192,8 @@ def _inventory(
                     parsed = _replay_fixture(document, path, binding if isinstance(binding, str) else None)
                 elif fixture_format == "avro-value-golden-v1":
                     parsed = _avro_golden_fixture(document, path)
+                elif fixture_format == "recorded-run-v1":
+                    parsed = _recorded_run_fixture(document, path)
                 else:
                     parsed = _golden_history_fixture(
                         document,
@@ -1252,14 +1282,27 @@ def _smallest_changed_python_symbols(
     source: str,
     changed_lines: set[int],
 ) -> list[tuple[str, str]]:
+    symbols, _ = _changed_python_contexts(source, changed_lines)
+    return symbols
+
+
+def _changed_python_contexts(
+    source: str,
+    changed_lines: set[int],
+) -> tuple[list[tuple[str, str]], list[str]]:
     if not changed_lines:
-        return []
+        return [], []
+    source_lines = source.splitlines()
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return []
+        outside = [
+            source_lines[line - 1]
+            for line in sorted(changed_lines)
+            if 1 <= line <= len(source_lines)
+        ]
+        return [], outside
 
-    source_lines = source.splitlines()
     spans: list[tuple[int, int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -1273,15 +1316,19 @@ def _smallest_changed_python_symbols(
         spans.append((start, end, node.name))
 
     selected: set[tuple[int, int, str]] = set()
-    for line in changed_lines:
+    outside_lines: list[str] = []
+    for line in sorted(changed_lines):
         containing = [span for span in spans if span[0] <= line <= span[1]]
         if containing:
             selected.add(min(containing, key=lambda span: span[1] - span[0]))
+        elif 1 <= line <= len(source_lines):
+            outside_lines.append(source_lines[line - 1])
 
-    return [
+    symbols = [
         (name, "\n".join(source_lines[start - 1 : end]))
         for start, end, name in sorted(selected)
     ]
+    return symbols, outside_lines
 
 
 def _strip_python_docstrings(tree: ast.AST) -> None:
@@ -1355,7 +1402,7 @@ def _changed_content(
     root: Path,
     base_ref: str,
     path: str,
-) -> tuple[list[str], list[tuple[str, str]]]:
+) -> tuple[list[str], list[tuple[str, str]], list[str]]:
     diff = _run(
         [
             "git",
@@ -1400,21 +1447,26 @@ def _changed_content(
             new_line += 1
 
     changed_python_symbols: list[tuple[str, str]] = []
+    outside_python_lines: list[str] = []
     if path.endswith(".py"):
         base_source = _run(["git", "show", f"{base_ref}:{path}"], root, check=False)
         if base_source:
-            for name, content in _smallest_changed_python_symbols(base_source, old_lines):
+            symbols, outside = _changed_python_contexts(base_source, old_lines)
+            for name, content in symbols:
                 changed_python_symbols.append((name, content))
                 changed.append(content)
+            outside_python_lines.extend(outside)
         current_path = root / path
         if current_path.is_file():
-            for name, content in _smallest_changed_python_symbols(
+            symbols, outside = _changed_python_contexts(
                 current_path.read_text(encoding="utf-8", errors="replace"),
                 new_lines,
-            ):
+            )
+            for name, content in symbols:
                 changed_python_symbols.append((name, content))
                 changed.append(content)
-    return changed, changed_python_symbols
+            outside_python_lines.extend(outside)
+    return changed, changed_python_symbols, outside_python_lines
 
 
 def _guard_matches(
@@ -1442,24 +1494,28 @@ def _guard_matches(
     for path in matching:
         if path in untracked and (root / path).is_file():
             content = (root / path).read_text(encoding="utf-8", errors="replace")
-            context_lines.append(content)
             if path.endswith(".py"):
-                symbol_contexts = _smallest_changed_python_symbols(
+                symbol_contexts, outside_lines = _changed_python_contexts(
                     content,
                     set(range(1, len(content.splitlines()) + 1)),
                 )
                 changed_python_symbols.update(name for name, _ in symbol_contexts)
                 if ignored_python_symbols:
-                    context_lines.pop()
+                    context_lines.extend(outside_lines)
                     context_lines.extend(
                         symbol_content
                         for name, symbol_content in symbol_contexts
                         if name not in ignored_python_symbols
                     )
+                else:
+                    context_lines.append(content)
+            else:
+                context_lines.append(content)
         else:
-            content, symbol_contexts = _changed_content(root, base_ref, path)
+            content, symbol_contexts, outside_lines = _changed_content(root, base_ref, path)
             changed_python_symbols.update(name for name, _ in symbol_contexts)
             if ignored_python_symbols and symbol_contexts:
+                context_lines.extend(outside_lines)
                 context_lines.extend(
                     symbol_content
                     for name, symbol_content in symbol_contexts

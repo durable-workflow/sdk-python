@@ -66,6 +66,7 @@ from . import (
     _refused_token,
     _server_version,
     _timeout_cleanup,
+    replay_clock,
     serializer,
 )
 from ._activity_lease import (
@@ -127,7 +128,13 @@ from ._workflow_task_history import (
     TrackedWorkflowTaskHistory,
     read_observation_history,
 )
-from ._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
+from ._workflow_turn_replay import (
+    UndeclaredStagedWorkflowPatch,
+    UnsupportedStagedWorkflowPatch,
+    WorkflowTurnReplay,
+    undeclared_staged_patch_behind,
+    validated_patch_ids,
+)
 from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context, heartbeat_details
 from .cancellation import CancellationContext
 from .client import (
@@ -1735,7 +1742,11 @@ class Worker:
         author explicit groups.
 
         Supply staged patch IDs through ``supported_patch_ids`` to register
-        support for those decisions.
+        support for those decisions. If workflow code reaches a patch that is
+        staged on the task queue and ``supported_patch_ids`` does not list it,
+        the workflow task fails with a refusal naming the patch ID and
+        ``supported_patch_ids``, and the run waits until a declaring worker
+        handles it.
 
         ``refused_token_timeout`` is how many seconds the running worker keeps
         trying while the Server refuses one kind of its requests with 401 or
@@ -2602,6 +2613,7 @@ class Worker:
                     parallel_group_policies=self._parallel_group_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
+                    run_started_at=replay_clock.entry(task),
                     tracked_turns=tracked_turns,
                     staged_patch_ids=self._staged_patch_ids,
                     history_budget_task=task,
@@ -2899,14 +2911,19 @@ class Worker:
             for command in wire
         ):
             return None
-        receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
-            self.client.checkpoint_cancellation_scope_prefix_on_claim,
-            task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-            workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
-            _protected_completion=(
-                _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
-            ),
-        )))
+        try:
+            receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
+                self.client.checkpoint_cancellation_scope_prefix_on_claim,
+                task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
+                _protected_completion=(
+                    _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+                ),
+            )))
+        except ServerError as error:
+            if (undeclared := undeclared_staged_patch_behind(error, wire, self._staged_patch_ids)) is not None:
+                raise undeclared from error
+            raise
         token = receipt.get("history_refresh_page_token")
         history = await _claim_request(self._load_workflow_claim_history(
             task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
@@ -2934,11 +2951,16 @@ class Worker:
         checkpoint = hashlib.sha256(json.dumps(
             [task_id, self.worker_id, epoch, start, commands], sort_keys=True, allow_nan=False,
         ).encode()).hexdigest()
-        receipt = await self.client.prepared_local_activity_operation(
-            task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
-            operation="checkpoint-group" if group else "checkpoint",
-            body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
-        )
+        try:
+            receipt = await self.client.prepared_local_activity_operation(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
+                operation="checkpoint-group" if group else "checkpoint",
+                body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
+            )
+        except ServerError as error:
+            if (undeclared := undeclared_staged_patch_behind(error, commands, self._staged_patch_ids)) is not None:
+                raise undeclared from error
+            raise
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -3712,7 +3734,13 @@ class Worker:
             except Exception as fe:
                 log.warning("failed to report an unanswered workflow task request: %s", fe)
             return None
-        except (CancellationScopeNotSupported, CancelledScopeLoop, RunOfAnEarlierRelease, StepNeverYielded) as e:
+        except (
+            CancellationScopeNotSupported,
+            CancelledScopeLoop,
+            RunOfAnEarlierRelease,
+            StepNeverYielded,
+            UndeclaredStagedWorkflowPatch,
+        ) as e:
             await self._fail_refused_step(task_id, attempt, e)
             return None
         except AvroNotInstalledError as e:
@@ -3866,6 +3894,9 @@ class Worker:
         except Exception as e:
             if _registration_unknown(e):
                 raise
+            if (undeclared := undeclared_staged_patch_behind(e, commands, self._staged_patch_ids)) is not None:
+                await self._fail_refused_step(task_id, attempt, undeclared)
+                return None
             if (
                 isinstance(e, ServerError)
                 and e.status == 409
@@ -5164,6 +5195,7 @@ class Worker:
                 parallel_group_policies=self._parallel_group_policies,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
+                run_started_at=replay_clock.entry(task),
             )
             await authority.confirm()
             async def execute() -> Any:
@@ -5368,9 +5400,13 @@ class Worker:
         log.error("workflow task %s will be retried: this worker can't run the workflow's next step: %s",
                   task_id, error)
         try:
+            extra: dict[str, Any] = {}
+            if isinstance(error, UndeclaredStagedWorkflowPatch):
+                extra["failure_reason"] = error.reason
             await self._fail_workflow_task(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                 message=str(error), failure_type=type(error).__name__,
+                **extra,
             )
         except Exception as failure:
             log.warning("failed to report a refused workflow step: %s", failure)
@@ -5963,6 +5999,7 @@ class Worker:
                         parallel_group_policies=self._parallel_group_policies,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
+                        run_started_at=replay_clock.entry(task),
                     ),
                 )
                 result = invoke()
@@ -7266,7 +7303,9 @@ class Worker:
         ):
             raise RuntimeError("worker registration identity changed; registration removal is unconfirmed")
 
-    async def _deregistration_attempt(self, remaining: float) -> tuple[float | None, Exception] | None:
+    async def _deregistration_attempt(
+        self, remaining: float, *, after_unanswered: bool = False,
+    ) -> tuple[float | None, Exception] | None:
         kwargs: dict[str, Any] = {"registration_token": self._registration_token, "timeout": remaining}
         if isinstance(self._registration_namespace, str):
             kwargs["expected_namespace"] = self._registration_namespace
@@ -7280,6 +7319,12 @@ class Worker:
                 "worker shutdown timed out during deregistration; registration removal is unconfirmed"
             ) from error
         except ServerError as error:
+            if (
+                after_unanswered
+                and self._registration_token is not None
+                and error.is_worker_deregistration_token_not_found(self.worker_id, self._registration_token)
+            ):
+                return None
             retry_delay = (
                 error.worker_deregistration_retry_delay(self.worker_id, self._registration_token)
                 if self._registration_token is not None else None
@@ -7293,15 +7338,18 @@ class Worker:
 
     async def _deregister_before_deadline(self, deadline: float) -> None:
         attempt = 0
+        unanswered = False
         while True:
             self._check_deregistration_identity()
             remaining = self._remaining_shutdown_time(deadline)
             if remaining <= 0:
                 raise RuntimeError("worker shutdown deadline exhausted; registration removal is unconfirmed")
-            retry = await self._deregistration_attempt(remaining)
+            retry = await self._deregistration_attempt(remaining, after_unanswered=unanswered)
             if retry is None:
                 return
             retry_delay, failure = retry
+            if retry_delay is None:
+                unanswered = True
             delay = min(1.0, 0.1 * 2 ** min(attempt, 4)) if retry_delay is None else retry_delay
             if delay >= self._remaining_shutdown_time(deadline):
                 raise RuntimeError(
