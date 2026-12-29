@@ -23,6 +23,7 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._history_export import PORTABLE_BUNDLE_SCHEMA
+from durable_workflow._workflow_turn_replay import UndeclaredStagedWorkflowPatch
 from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution, WorkflowStreamAppendItem
 from durable_workflow.errors import (
     DurableWorkflowError,
@@ -125,7 +126,12 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import PatchAfterGroupWorkflow, TurnTailWorkflow, claim_replay
+from tests.test_staged_workflow_turn_replay import (
+    DecisionWorkflow,
+    PatchAfterGroupWorkflow,
+    TurnTailWorkflow,
+    claim_replay,
+)
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedTerminalResult
 from tests.test_worker import compatible_cluster_info
@@ -562,6 +568,7 @@ WORKFLOWS = [
     PatchInsertionWorkflow,
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
+    DecisionWorkflow,
     TurnTailWorkflow,
     PendingOperation,
     RecoveredWorkflow,
@@ -1515,6 +1522,12 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         if expected_replay_error.get("type") == "LocalActivityExecutionAborted":
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
+            return
+        if expected_replay_error.get("type") == "UndeclaredStagedWorkflowPatch":
+            with pytest.raises(UndeclaredStagedWorkflowPatch, match=message) as undeclared:
+                _execute_fixture(fixture)
+            assert undeclared.value.reason == expected_replay_error["reason"]
+            assert list(undeclared.value.change_ids) == expected_replay_error["change_ids"]
             return
         if expected_replay_error.get("type") == "UnsupportedSdkBehaviorFlag":
             # Refused before any workflow code runs (sdk-python#516).

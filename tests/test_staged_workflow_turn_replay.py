@@ -7,8 +7,13 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._workflow_task_history import read_observation_history, read_tracked_history
-from durable_workflow._workflow_turn_replay import UnsupportedStagedWorkflowPatch, WorkflowTurnReplay
-from durable_workflow.errors import NonDeterministicReplayError
+from durable_workflow._workflow_turn_replay import (
+    UndeclaredStagedWorkflowPatch,
+    UnsupportedStagedWorkflowPatch,
+    WorkflowTurnReplay,
+    undeclared_staged_patch_behind,
+)
+from durable_workflow.errors import NonDeterministicReplayError, ServerError
 from durable_workflow.workflow import (
     CompleteWorkflow,
     RecordVersionMarker,
@@ -365,3 +370,97 @@ def test_query_and_replay_with_staged_patch_after_local_activity() -> None:
         PatchAfterLocalActivityWorkflow, events, [], payload_codec="avro", tracked_turns=turns,
     )
     assert outcome.commands == [CompleteWorkflow("patched")]
+
+
+@workflow.defn(name="tests.staged.get-version")
+class GetVersionWorkflow:
+    def run(self, ctx: WorkflowContext) -> Generator[Any, Any, int]:
+        return (yield ctx.get_version("rate", 1, 2))
+
+
+@pytest.mark.asyncio
+async def test_undeclared_staged_patch_in_claim_fails_task_before_completion() -> None:
+    events = [event(1, "WorkflowStarted")]
+    fixture = claim_with_turns(events, states={"rate": "unready"})
+    turns = await claim_replay(fixture, ())
+    with pytest.raises(UndeclaredStagedWorkflowPatch) as exc_info:
+        replay(DecisionWorkflow, events, [], tracked_turns=turns)
+    err = exc_info.value
+    assert err.reason == "staged_patch_undeclared"
+    assert err.change_ids == ("rate",)
+    assert '"rate"' in str(err)
+    assert "supported_patch_ids" in str(err)
+    assert "ctx.get_version()" not in str(err)
+
+
+@pytest.mark.asyncio
+async def test_undeclared_staged_patch_with_get_version_recommends_patched() -> None:
+    events = [event(1, "WorkflowStarted")]
+    fixture = claim_with_turns(events, states={"rate": "unready"})
+    turns = await claim_replay(fixture, ())
+    with pytest.raises(UndeclaredStagedWorkflowPatch) as exc_info:
+        replay(GetVersionWorkflow, events, [], tracked_turns=turns)
+    err = exc_info.value
+    assert err.reason == "staged_patch_undeclared"
+    assert '"rate"' in str(err)
+    assert "ctx.patched()" in str(err)
+    assert "supported_patch_ids" in str(err)
+
+
+@pytest.mark.asyncio
+async def test_undeclared_staged_patch_allows_already_recorded_decision() -> None:
+    events = [
+        event(1, "WorkflowStarted"),
+        event(2, "VersionMarkerRecorded", {
+            "change_id": "rate", "version": 1, "sequence": 1, "min_supported": -1, "max_supported": 1,
+        }),
+    ]
+    fixture = claim_with_turns(events, closed_cut=2, states={"rate": "unready"})
+    turns = await claim_replay(fixture, ())
+    outcome = replay(DecisionWorkflow, events, [], tracked_turns=turns)
+    assert outcome.commands == [CompleteWorkflow([True, True])]
+
+
+@pytest.mark.asyncio
+async def test_unstaged_patch_keeps_ordinary_marker_when_other_patch_is_staged() -> None:
+    events = [event(1, "WorkflowStarted")]
+    fixture = claim_with_turns(events, states={"other": "unready"})
+    turns = await claim_replay(fixture, ())
+    outcome = replay(DecisionWorkflow, events, [], tracked_turns=turns)
+    assert outcome.commands[0] == RecordVersionMarker("rate", 1, -1, 1, result_kind="patched")
+    assert outcome.commands[-1] == CompleteWorkflow([True, True])
+
+
+def test_undeclared_staged_patch_behind_server_409_names_single_and_multiple_ids() -> None:
+    server_err = ServerError(409, {"reason": "staged_workflow_patch_unready"})
+    single = undeclared_staged_patch_behind(
+        server_err,
+        [{"type": "record_version_marker", "change_id": "change", "min_supported": -1, "max_supported": 1}],
+        frozenset(),
+    )
+    assert single is not None
+    assert single.reason == "staged_patch_undeclared"
+    assert 'patch "change"' in str(single)
+    assert "supported_patch_ids" in str(single)
+    assert "ctx.patched()" not in str(single)
+
+    multi = undeclared_staged_patch_behind(
+        server_err,
+        [
+            {"type": "record_version_marker", "change_id": "declared", "min_supported": -1, "max_supported": 1},
+            {"type": "record_version_marker", "change_id": "a", "min_supported": -1, "max_supported": 1},
+            {"type": "record_version_marker", "change_id": "b", "min_supported": 1, "max_supported": 2},
+        ],
+        frozenset({"declared"}),
+    )
+    assert multi is not None
+    assert multi.change_ids == ("a", "b")
+    assert 'one of the patches "a", "b"' in str(multi)
+    assert "ctx.patched()" in str(multi)
+    assert "supported_patch_ids" in str(multi)
+
+    other_err = ServerError(409, {"reason": "task_not_leased"})
+    assert undeclared_staged_patch_behind(
+        other_err, [{"type": "record_version_marker", "change_id": "a"}], frozenset(),
+    ) is None
+
