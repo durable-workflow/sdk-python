@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
+from tests.left_open_workflows import LeavesAStepOpen
 from tests.shielded_await_workflow import ShieldedAwait
 
 
@@ -113,3 +114,15 @@ def test_the_outer_scopes_delivery_leaves_the_inner_one_out() -> None:
     """Both have the run's cancellation, but the inner one arrived first."""
     commands = shielded_await("twice", "outer_shield")[0].commands
     assert [type(command) for command in commands] == [workflow.ScheduleActivity]
+
+
+def test_a_shield_holds_the_runs_cancellation_back_from_a_step_left_open() -> None:
+    path = Path(__file__).parent / "fixtures/replay_regressions/a-shield-holds-the-runs-cancellation.json"
+    recorded = json.loads(path.read_text())
+    history = recorded["history"]
+    asked = next(place for place, event in enumerate(history) if event["type"] == "CancellationScopeRequested")
+    outcome = workflow.replay(
+        LeavesAStepOpen, history[:asked + 1], recorded["workflow"]["input"], run_id=recorded["workflow"]["run_id"],
+        workflow_id=recorded["workflow"]["workflow_id"], payload_codec="avro",
+    )
+    assert outcome.cancellation_scope_delivery is None

@@ -6926,6 +6926,11 @@ def _replay_state(
             if scope_id in inside or scope_id in ctx._scope_cancellation_states or (
                     scope_id in committed_scopes.preparations):
                 continue
+            origin = request.context
+            if (ctx._cancellation_shield_depth > 0 or ctx._in_shielded_scope) and not (
+                    origin.source == "workflow" and origin.root_workflow_run_id == run_id):
+                # The scope is cancelled because the run is, and a shield holds that back.
+                continue
             if scope_id not in asked_scopes and any(
                 member in shielded_members and member not in ended_steps and scope_id in _cancelled_with(other)
                 for member, (other, _) in left_open.items()
