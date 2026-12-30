@@ -63,7 +63,7 @@ _unpack_double = struct.Struct("<d").unpack_from
 
 @dataclass(frozen=True)
 class AvroDecodeLimits:
-    """Limits the binary Avro decoder enforces on every payload.
+    """Limits the binary Avro decoder enforces on every payload, and the encoder too.
 
     ``max_values`` caps the decoded values in one payload: the top-level
     value, each array item, and each map entry's key and value count as one
@@ -160,14 +160,28 @@ def encode_many(values: list[Any]) -> list[str]:
         ) from exc
 
     schema = _load_avro_schema()
+    limits = get_decode_limits()
     encoded: list[str] = []
     for value in values:
         buffer = io.BytesIO()
         buffer.write(SINGLE_OBJECT_MAGIC)
         buffer.write(VALUE_SCHEMA_FINGERPRINT)
         schemaless_writer(buffer, schema, _to_datum(value))
-        encoded.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+        raw = buffer.getvalue()
+        _check_readable(raw, limits)
+        encoded.append(base64.b64encode(raw).decode("ascii"))
     return encoded
+
+
+def _check_readable(raw: bytes, limits: AvroDecodeLimits) -> None:
+    """Refuse a payload that a decoder with *limits* refuses: in a run's history, it would stop the run.
+
+    Every value and map key takes at least one byte, and every array or map three,
+    so most payloads needn't be read.
+    """
+    size = len(raw) - 10
+    if size > limits.max_values or limits.max_depth < DEFAULT_MAX_DEPTH and size > 3 * limits.max_depth:
+        _read_datum(raw, 10, limits.max_values, limits.max_depth)
 
 
 def decode(blob: str, *, limits: AvroDecodeLimits | None = None) -> Any:
@@ -333,7 +347,7 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
                 if values > max_values:
                     raise AvroDecodeLimitExceeded(
                         "avro_value_limit_exceeded",
-                        f"the Avro payload declares more than {max_values} values.",
+                        f"the Avro payload holds more than {max_values} values.",
                         limit=max_values,
                     )
                 frame[2] = count

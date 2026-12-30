@@ -242,6 +242,31 @@ class TestDepth:
             _avro.decode(_avro.encode([[1]]), limits=limits)
 
 
+class TestEncoder:
+    """The encoder writes nothing that its own limits don't let the decoder read (.github#1058)."""
+
+    @pytest.mark.parametrize("value", [[None] * 9, {f"k{i}": None for i in range(5)}, [[None] * 4] * 2])
+    def test_one_value_too_many_is_refused(self, value: Any) -> None:
+        count = 11 if isinstance(value, dict) or isinstance(value[0], list) else 10
+        with serializer.avro_decode_limits(AvroDecodeLimits(max_values=count)):
+            assert _avro.decode(_avro.encode(value)) == value
+        with (
+            serializer.avro_decode_limits(AvroDecodeLimits(max_values=count - 1)),
+            pytest.raises(AvroDecodeLimitExceeded, match=f"holds more than {count - 1} values"),
+        ):
+            _avro.encode(value)
+
+    def test_the_default_limit(self) -> None:
+        with pytest.raises(AvroDecodeLimitExceeded, match="holds more than 1048576 values"):
+            _avro.encode([None] * 1_048_576)
+
+    def test_a_lowered_depth(self) -> None:
+        with serializer.avro_decode_limits(AvroDecodeLimits(max_depth=2)):
+            assert _avro.decode(_avro.encode([[1]])) == [[1]]
+            with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 2 levels"):
+                _avro.encode([[[]]])
+
+
 class TestOptions:
     @pytest.mark.parametrize(
         "kwargs",

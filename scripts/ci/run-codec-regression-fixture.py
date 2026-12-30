@@ -212,6 +212,8 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
     )
 
     value = _tagged_value(fixture["value"])
+    if "repeat" in fixture:  # a list too long to be written out
+        value = [value] * fixture["repeat"]
     wire = fixture["framing"]["wire_base64"]
     operation = fixture["failure_policy"]["operation"]
     error = fixture["failure_policy"]["error"]

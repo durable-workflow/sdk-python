@@ -425,3 +425,24 @@ async def test_the_log_shows_why_the_server_refused_the_registration(caplog: pyt
             await worker._register_for_run()
     (line,) = [record.getMessage() for record in caplog.records]
     assert line.endswith(f"reason='worker_sdk_too_old': {sentence}")
+
+
+@pytest.mark.parametrize("value", [object(), float("nan"), 2**63, [None] * 9])
+async def test_a_result_that_no_payload_can_hold_fails_the_activity(
+    monkeypatch: pytest.MonkeyPatch, value: Any,
+) -> None:
+    """Without a report, the Server would start the activity again when the lease ends."""
+    from durable_workflow import serializer
+
+    client, worker, _ = outcome_worker(monkeypatch)
+
+    async def complete(**request: Any) -> Any:
+        return serializer.encode(request["result"], codec=request["codec"])
+
+    client.complete_activity_task.side_effect = complete
+    worker.activities["transient.echo"] = lambda _: value
+    task = activity_task()
+    with serializer.avro_decode_limits(serializer.AvroDecodeLimits(max_values=9)):
+        assert await run_activity(worker, task) == "failed_non_retryable"
+    report = client.fail_activity_task.await_args.kwargs
+    assert report["failure_type"] == "ActivityCodecError" and report["non_retryable"] is True

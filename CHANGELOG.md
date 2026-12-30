@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A payload with too many values no longer stops a run for good**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
+  map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
+  limits, those of `set_avro_decode_limits()` included. A value of the workflow's code fails the workflow task, and the run
+  goes on with corrected code. A client's call raises `AvroDecodeLimitExceeded`.
+- **An activity whose result can't be encoded fails with `ActivityCodecError`.** The worker only logged a warning, so the
+  Server started the activity again when its lease had ended.
 - **A value that is nested too deeply, or can't be in a memo, no longer ends a run**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). With such a value in a step's arguments, in a
   memo or in the workflow's own result, the run failed for good. A workflow that handled the error went on without the
