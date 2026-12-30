@@ -78,6 +78,7 @@ from tests.mixed_cleanup_workflows import StepsInACleanup
 from tests.names_workflows import NameOfSpaces, PatchWithASpace, SpaceAroundAName
 from tests.now_workflows import StepsWorkflow
 from tests.overlapping_scopes_workflows import OuterScopeAfterInner
+from tests.own_scope_workflow import CancelsItsScope
 from tests.query_task_helpers import leased_query_task
 from tests.recorded_workflows import Approval
 from tests.saga_workflows import SagaInAScope
@@ -631,6 +632,7 @@ WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
 WORKFLOW_TYPES["leaves-a-step-open"] = LeavesAStepOpen
+WORKFLOW_TYPES["cancels-its-scope"] = CancelsItsScope
 WORKFLOW_TYPES["tests.failed-task"] = FailedTask
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 

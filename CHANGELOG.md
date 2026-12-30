@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them
   first, with everything before them, and the next try fails at the same place without running them.
 
+- **A run no longer stands still after the workflow cancels its own scope in a task that answers an update**
+  ([#805](https://github.com/durable-workflow/sdk-python/issues/805)). If another scope opened in the same task, the
+  worker took the workflow's request for one of the update's handler, and every replay failed. Now history says whose
+  request it was. This needs Server 3.83.0.
+
 ### Changed
 
 - **A value that can't be encoded after a local activity fails the workflow task, not the run.** It's the same without a

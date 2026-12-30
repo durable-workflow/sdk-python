@@ -1,12 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "awaited-loser-update",
+  "id": "awaited-loser-update-3-83",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.81.0 (sdk-python#790). The workflow leaves a scope and awaits the condition that lost a race in it. An update then cancels the scope. 2.66.0 opened the condition's new wait outside of the scope, whose cancellation never reached it, and the run stood still.",
+  "supersedes": [
+    "awaited-loser-update"
+  ],
+  "description": "Live history from Server 3.81.0 (sdk-python#790). The workflow leaves a scope and awaits the condition that lost a race in it. An update then cancels the scope. 2.66.0 opened the condition's new wait outside of the scope, whose cancellation never reached it, and the run stood still. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.awaited-loser",
     "input": [
@@ -617,7 +621,8 @@
           "last_dispatch_attempt_at": "2026-12-30T07:26:13.143000Z",
           "last_dispatched_at": "2026-12-30T07:26:13.143000Z",
           "lease_owner": "py-worker-43e00e9c002f"
-        }
+        },
+        "update_id": "01MB2XF8MPE2J9D1VR68K8DGDB"
       }
     },
     {

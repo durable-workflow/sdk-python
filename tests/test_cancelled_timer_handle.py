@@ -14,7 +14,7 @@ from durable_workflow.serializer import encode
 
 FIXTURE = Path(__file__).parent / "fixtures" / "scope_abandon" / "handle-3-77.json"
 TIMER_CANCEL_FIXTURE = (
-    Path(__file__).parent / "fixtures" / "replay_regressions" / "outer-scope-in-the-inner-cleanup.json"
+    Path(__file__).parent / "fixtures" / "replay_regressions" / "outer-scope-in-the-inner-cleanup-3-83.json"
 )
 
 
