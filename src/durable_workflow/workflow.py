@@ -9071,6 +9071,11 @@ def _replay_state(
                             detail="scoped group changed its original condition",
                         )
 
+    def _awaits_member(command: Any) -> bool:
+        """Whether the workflow awaits a member of an earlier race. It can do that outside of the race's scope."""
+        return isinstance(command, DurableOperationHandle) or awaited_member is not None or (
+            waiting_alone is not None and any(command is wait for wait in waiting_alone.waits))
+
     def _scope_call_membership(command: Any) -> str:
         """The scope whose cancellation can end the wait for this step."""
         def scopes_of(leaves: list[Any]) -> set[str]:
@@ -9113,7 +9118,7 @@ def _replay_state(
             return scoped.pop()
         if not isinstance(command, list):
             membership = getattr(command, "_cancellation_scope_id", "root")
-            if membership != "root" and membership not in active:
+            if membership != "root" and membership not in active and not _awaits_member(command):
                 raise NonDeterministicReplayError(
                     current_call_sequence, "original active scope", ["CancellationScopeDelivered"],
                     detail="scoped operation changed its original active scope",
@@ -9130,7 +9135,7 @@ def _replay_state(
             raise LocalActivityExecutionAborted(
                 "cancellation_scope_execution_not_supported: group contains an unqualified member",
             )
-        if len(memberships) != 1 or not memberships <= active:
+        if len(memberships) != 1 or not memberships <= active and not _awaits_member(command):
             raise NonDeterministicReplayError(
                 current_call_sequence, "original active scoped group", ["CancellationScopeDelivered"],
                 detail="scoped group changed its original member address or active scope",
@@ -9146,7 +9151,7 @@ def _replay_state(
         if _scope_call_membership(command) != "root":
             return False
         return ctx._cancellation_scope_id == "root" or (
-            isinstance(command, DurableOperationHandle) and not ctx._in_shielded_scope)
+            _awaits_member(command) and not ctx._in_shielded_scope)
 
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
         _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
@@ -9359,7 +9364,7 @@ def _replay_state(
             and ctx._uncancelled_scope(membership) in states
         )
         # The workflow waits elsewhere for a member that was started in a scope which has ended.
-        from_outside = (isinstance(command, DurableOperationHandle) and membership != ctx._cancellation_scope_id
+        from_outside = (_awaits_member(command) and membership != ctx._cancellation_scope_id
                         and not shielded_from_inner)
         if not at_cleanup and (
             membership not in states
@@ -9596,6 +9601,7 @@ def _replay_state(
             if not isinstance(leaf, WaitCondition):
                 return None
             waits[sequence] = replace(leaf)
+            waits[sequence]._cancellation_scope_id = leaf._cancellation_scope_id
         if not waits:
             return None
 

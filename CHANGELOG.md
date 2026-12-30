@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A run no longer stands still if it cancels the loser of a race right before a local activity or side effect.** This
   happened if a condition with a time limit, or one in another race, had come true in the same task. The Server refused
   the task each time with `cancellation_scope_checkpoint_sequence_mismatch`.
+- **A run no longer stands still when a workflow awaits a race's loser outside of the race's cancellation scope**
+  ([#790](https://github.com/durable-workflow/sdk-python/issues/790)). If the loser was a condition, the scope's
+  cancellation didn't reach the wait for it, whether the workflow or an update cancelled the scope. If a condition had
+  decided the race at once, every attempt of the task failed as non-deterministic.
 
 ## [2.66.0]
 
