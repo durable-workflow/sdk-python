@@ -64,6 +64,7 @@ from ._cancellation_scope_history import (
     ScopeBoundary,
     scoped_wait_cancellation,
 )
+from ._command_contract import CommandArgumentsError, command_arguments, command_handler_contract
 from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
 from ._condition_fingerprint import fingerprint_verdict
 from ._continue_as_new import ContinueAsNewTargetBuild
@@ -114,6 +115,7 @@ from .errors import (
     ChildWorkflowTerminated,
     DuplicateRegistrationError,
     DurableOperationCancelled,
+    ExternalPayloadError,
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
@@ -125,6 +127,7 @@ from .errors import (
     SignalHandlerFailed,
     SignalHandlerUnavailable,
     TypedValueError,
+    UnfitSignal,
     UpdateHandlerUnavailable,
     WorkflowCancelled,
     WorkflowEntryArgumentsMismatchError,
@@ -132,6 +135,7 @@ from .errors import (
     WorkflowSourceLocation,
     _cancellation_requested,
     _unprotected_step,
+    payload_codec_error,
     validate_signal_name,
 )
 from .external_storage import ExternalPayloadCache, ExternalStorageDriver
@@ -4850,6 +4854,17 @@ def _start_input_from_history(
     return []
 
 
+def _waits_for_the_worker(error: BaseException | None, has_keys: bool) -> bool:
+    """Whether a signal can't be read because this worker lacks its key, or a stored object is missing or damaged."""
+    if payload_codec_error(error) == "payload_key_unavailable":
+        return True
+    # Without any keys, only an encrypted value raises a PayloadProtectionError.
+    waits = ExternalPayloadError if has_keys else (ExternalPayloadError, PayloadProtectionError)
+    while error is not None and not isinstance(error, waits):
+        error = error.__cause__ or error.__context__
+    return error is not None
+
+
 def _decode_receiver_args(
     event: Mapping[str, Any],
     *,
@@ -4861,6 +4876,7 @@ def _decode_receiver_args(
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
+    log: bool = True,
 ) -> list[Any]:
     payload = event.get("payload") or {}
     if not isinstance(payload, Mapping):
@@ -4897,11 +4913,12 @@ def _decode_receiver_args(
             "exception_type": type(exc).__name__,
         }
         clean_context = {key: value for key, value in context.items() if value is not None}
-        _REPLAY_LOGGER.exception(
-            "workflow %s payload decode failed during replay",
-            receiver_kind,
-            extra={"durable_workflow_payload_decode": clean_context},
-        )
+        if log:
+            _REPLAY_LOGGER.exception(
+                "workflow %s payload decode failed during replay",
+                receiver_kind,
+                extra={"durable_workflow_payload_decode": clean_context},
+            )
         raise WorkflowPayloadDecodeError(
             f"{receiver_kind} {receiver_name!r} payload decode failed: {exc}",
             workflow_id=workflow_id,
@@ -6496,7 +6513,7 @@ def _replay_state(
 
     # Retained metadata still requires a qualified consumer when its event is
     # excluded from semantic outcomes, including run-close settlements.
-    retained_events = list(history_events)
+    retained_events = _applied_messages.without_withdrawn(list(history_events))
     for event in retained_events:
         if _history_event_type(event) in ("ActivityFailed", "ActivityRetryScheduled"):
             payload = event.get("payload")
@@ -6826,7 +6843,7 @@ def _replay_state(
     def _set_replaying(replaying: bool) -> None:
         ctx.logger._set_replaying(replaying or reconstruction_only)
 
-    def _decode_received_signal_args(event: Mapping[str, Any], signal_name: str) -> list[Any]:
+    def _decode_received_signal_args(event: Mapping[str, Any], signal_name: str, log: bool = True) -> list[Any]:
         """Decode a ``SignalReceived`` row's arguments, or fault the workflow task.
 
         Recorded signal arguments that this worker cannot read, including a
@@ -6845,6 +6862,7 @@ def _replay_state(
                 external_storage=external_storage,
                 external_storage_cache=external_storage_cache,
                 payload_protection=payload_protection,
+                log=log,
             )
         except WorkflowPayloadDecodeError as error:
             raise PayloadTypeMismatch(0, _history_row_sequence(event), error, recorded="signal_arguments") from error
@@ -7788,12 +7806,15 @@ def _replay_state(
             elif message.name == MESSAGE_STREAM_SIGNAL:
                 ctx._accept_message_stream(_decode_received_signal_args(message.event, message.name))
             else:
-                _run_signal(message)
+                _run_signal(message, new=end is None and not reconstruction_only)
         if scope_requested:
             raise _GoOnInTheNextTask
 
-    def _run_signal(message: _applied_messages.Message) -> None:
+    def _run_signal(message: _applied_messages.Message, new: bool) -> None:
         """Run an applied signal's handler, or fault the workflow task.
+
+        If no recorded step follows, the signal is new to the workflow, and one
+        that doesn't fit its handler goes back to the Server (:class:`UnfitSignal`).
 
         Arguments that do not bind to the handler are a payload mismatch. A
         signal that the run declared needs its handler: a missing one is a
@@ -7801,7 +7822,6 @@ def _replay_state(
         fixed worker can resume the run. None of these reaches workflow code
         or fails the run.
         """
-        arguments = _decode_received_signal_args(message.event, message.name)
         history_sequence = _history_row_sequence(message.event)
         method_name = signal_registry.get(message.name)
         handler = getattr(instance, method_name, None) if method_name is not None else None
@@ -7811,8 +7831,18 @@ def _replay_state(
             # The Server also applies a signal that no handler takes, if a condition is open.
             return
         try:
+            # The worker logs a signal that goes back, without anything of its value.
+            arguments = _decode_received_signal_args(message.event, message.name, log=not new)
+            if new:
+                command_arguments(arguments, *[command_handler_contract(workflow_cls, message.name, method_name)] * 2)
             bound, args = _bind_handler_arguments(handler, arguments)
-        except TypedValueError as error:
+        except (PayloadTypeMismatch, TypedValueError, CommandArgumentsError) as error:
+            cause = error.__cause__ if isinstance(error, PayloadTypeMismatch) and error.__cause__ else error
+            if new and not _waits_for_the_worker(cause, payload_protection is not None):
+                signal_id = str((message.event.get("payload") or {}).get("signal_id") or "")
+                raise UnfitSignal(message.name, signal_id, history_sequence, cause) from cause
+            if isinstance(error, PayloadTypeMismatch):
+                raise
             raise PayloadTypeMismatch(0, history_sequence, error, recorded="signal_arguments") from error
         _set_replaying(True)
         try:

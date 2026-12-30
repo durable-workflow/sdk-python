@@ -53,6 +53,8 @@ NAMESPACE = "payload-decode-recovery"
 PROTECTION = PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1")
 SEALING = NamespacePayloadProtection(PROTECTION, NAMESPACE)
 CASE_IDS = ("activity_result", "signal_input", "update_input", "child_result", "external_payload")
+#: The Server withdraws a signal that doesn't fit (server#2331), so its case is in test_an_unfit_signal.py.
+RECOVERED = tuple(case_id for case_id in CASE_IDS if case_id != "signal_input")
 _WORKER_IDS = itertools.count()
 
 #: The fixed, value-free workflow-task failure messages per recorded boundary.
@@ -415,7 +417,7 @@ def test_the_vendored_corpus_is_the_pinned_five_case_baseline() -> None:
         assert (hashlib.sha256(stored).hexdigest() == reference["sha256"]) is matches
 
 
-@pytest.mark.parametrize("case_id", CASE_IDS)
+@pytest.mark.parametrize("case_id", RECOVERED)
 async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_run(case_id: str) -> None:
     entry = case(case_id)
     expected = entry["expected_fault"]
@@ -477,7 +479,7 @@ async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_ru
     assert CAUGHT[repaired.__workflow_name__] == []
 
 
-@pytest.mark.parametrize("case_id", ["activity_result", "signal_input", "update_input", "child_result"])
+@pytest.mark.parametrize("case_id", ["activity_result", "update_input", "child_result"])
 async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str) -> None:
     pytest.importorskip("nacl.bindings")
     entry = case(case_id)
@@ -496,7 +498,7 @@ async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str)
     assert_progress(resumed, "task-p")
 
 
-@pytest.mark.parametrize("case_id", CASE_IDS)
+@pytest.mark.parametrize("case_id", RECOVERED)
 def test_replay_raises_the_fault_with_its_codec_error(case_id: str) -> None:
     entry = case(case_id)
     recorded = delivered(entry, adapter_history(entry))

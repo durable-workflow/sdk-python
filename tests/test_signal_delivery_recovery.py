@@ -3,10 +3,10 @@
 Python signal handlers change workflow state, and every workflow task runs each
 signal that history records as applied through its handler. The worker distinguishes:
 
-* Recorded signal arguments that this worker cannot decode, or that do not
-  bind to its handler, fault the workflow task with ``payload_type_mismatch``
-  at the ``SignalReceived`` history sequence. The run stays open for a
-  compatible worker.
+* Arguments of a new signal that this worker cannot decode, or that do not
+  bind to its handler, are reported with ``invalid_signal_arguments`` at the
+  ``SignalReceived`` history sequence. The Server then withdraws the signal,
+  unless an earlier task has applied it (server#2331).
 * A signal that history records as applied (``SignalApplied``) and that this
   worker registers no handler for faults the task with
   ``signal_handler_unavailable``. The run stays open.
@@ -36,7 +36,7 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._payload_protection import NamespacePayloadProtection
-from durable_workflow.errors import PayloadTypeMismatch, WorkflowPayloadDecodeError
+from durable_workflow.errors import UnfitSignal
 from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, replay
 from tests.test_activity_result_decode_recovery import NATIVE_REPLAY_BLOCK_MARKERS
 
@@ -165,10 +165,6 @@ async def fault_of(workflow_cls: type, events: list[dict[str, Any]], *, attempt:
     return failure
 
 
-ARGUMENT_MESSAGE = (
-    "The recorded arguments of a received signal cannot be decoded for the signal handler of this worker. "
-    "A worker whose signal handler accepts the recorded arguments can resume the run."
-)
 UNAVAILABLE_MESSAGE = (
     "The recorded signal application has no handler registered on this worker. A worker that registers "
     "the signal handler can resume the run."
@@ -189,14 +185,10 @@ async def test_arguments_that_do_not_bind_fault_at_the_received_sequence(protect
     failure = await fault_of(make_workflow("map"), history(protected=protected),
                              protected=protected)
     assert (failure["type"], failure["reason"], failure["sequence"]) == (
-        "PayloadTypeMismatch", "payload_type_mismatch", RECEIVED,
+        "InvalidSignalArguments", "invalid_signal_arguments", RECEIVED,
     )
-    assert failure["message"] == ARGUMENT_MESSAGE
-    if protected:
-        assert failure["stack_trace"] == (
-            f"PayloadTypeMismatch (history sequence {RECEIVED}): request.Value: expected dict[str, int]; "
-            "the protected value is not shown"
-        )
+    assert failure["message"].startswith("Signal record: ")
+    assert str(VALUE) not in json.dumps(failure) and "stack_trace" not in failure
 
 
 @pytest.mark.parametrize("protected", [False, True], ids=["plain", "protected"])
@@ -206,31 +198,24 @@ async def test_an_envelope_that_does_not_decode_faults_at_the_received_sequence(
     broken = {"codec": "avro", "blob": serializer.envelope([SECRET])["blob"] if protected else "bm90IGF2cm8="}
     failure = await fault_of(make_workflow("long"), history(arguments=broken), protected=protected)
     assert (failure["type"], failure["reason"], failure["sequence"]) == (
-        "PayloadTypeMismatch", "payload_type_mismatch", RECEIVED,
+        "InvalidSignalArguments", "invalid_signal_arguments", RECEIVED,
     )
-    assert failure["message"] == ARGUMENT_MESSAGE
-    if protected:
-        assert failure["stack_trace"] == (
-            f"PayloadTypeMismatch (history sequence {RECEIVED}): WorkflowPayloadDecodeError; "
-            "the protected value is not shown"
-        )
+    assert failure["message"].startswith("Signal record: ")
+    assert SECRET not in json.dumps(failure) and "stack_trace" not in failure
 
 
-async def test_an_unsupported_codec_is_a_non_blocking_payload_type_mismatch() -> None:
+async def test_a_signal_with_an_unsupported_codec_does_not_fit() -> None:
     unsupported = {"codec": "workflow-serializer-y", "blob": "e30="}
     failure = await fault_of(make_workflow("long"), history(arguments=unsupported))
-    assert (failure["reason"], failure["sequence"]) == ("payload_type_mismatch", RECEIVED)
-    # The codec diagnostic stays in the unscanned stack trace.
-    assert "unsupported_payload_codec" not in scanned_text(failure)
-    assert "unsupported_payload_codec" in failure["stack_trace"]
+    assert (failure["reason"], failure["sequence"]) == ("invalid_signal_arguments", RECEIVED)
+    assert failure["message"] == "Signal record: unsupported_payload_codec"
 
 
-def test_replay_raises_payload_type_mismatch_with_the_decode_error_as_its_cause() -> None:
-    with pytest.raises(PayloadTypeMismatch) as raised:
+def test_replay_raises_unfit_signal() -> None:
+    with pytest.raises(UnfitSignal) as raised:
         replay(make_workflow("long"), history(arguments={"codec": "avro", "blob": "bm90IGF2cm8="}), [],
                payload_codec="avro")
     assert (raised.value.recorded, raised.value.history_sequence) == ("signal_arguments", RECEIVED)
-    assert isinstance(raised.value.__cause__, WorkflowPayloadDecodeError)
 
 
 # -- signal_handler_unavailable ----------------------------------------------
@@ -308,9 +293,10 @@ async def test_incompatible_workers_fault_and_a_compatible_worker_completes_the_
     assert request.url.path.endswith("/fail")
     assert body(request)["failure"]["type"] == "WorkflowTaskWaitingForHistory"
 
-    # 2. An incompatible replacement claims the timer resume: payload_type_mismatch.
+    # 2. An incompatible replacement claims the timer resume. The Server doesn't
+    # withdraw a signal that an earlier task has applied, and the run waits.
     failure = await fault_of(make_workflow("map"), full, attempt=1, owner="incompatible", protected=protected)
-    assert (failure["reason"], failure["sequence"]) == ("payload_type_mismatch", RECEIVED)
+    assert (failure["reason"], failure["sequence"]) == ("invalid_signal_arguments", RECEIVED)
 
     # 3. A replacement without the handler: signal_handler_unavailable, same sequence.
     failure = await fault_of(make_workflow(None), full, attempt=2, owner="missing", protected=protected)
@@ -345,7 +331,7 @@ async def test_a_fixed_worker_resumes_a_run_whose_handler_raised() -> None:
 
 
 @pytest.mark.parametrize(("workflow_args", "reason", "failure_type"), [
-    (("map",), "payload_type_mismatch", "PayloadTypeMismatch"),
+    (("map",), "invalid_signal_arguments", "InvalidSignalArguments"),
     ((None,), "signal_handler_unavailable", "SignalHandlerUnavailable"),
 ])
 async def test_an_update_task_faults_on_a_signal_it_cannot_replay(

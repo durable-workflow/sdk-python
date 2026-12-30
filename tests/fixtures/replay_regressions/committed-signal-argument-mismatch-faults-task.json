@@ -19,8 +19,8 @@
         "type": "signal_delivery_recovery",
         "reported": {
           "endpoint": "fail",
-          "type": "PayloadTypeMismatch",
-          "reason": "payload_type_mismatch",
+          "type": "InvalidSignalArguments",
+          "reason": "invalid_signal_arguments",
           "sequence": 4,
           "fail_workflow_sent": false
         }
@@ -32,8 +32,8 @@
       "type": "signal_delivery_recovery",
       "reported": {
         "endpoint": "fail",
-        "type": "PayloadTypeMismatch",
-        "reason": "payload_type_mismatch",
+        "type": "InvalidSignalArguments",
+        "reason": "invalid_signal_arguments",
         "sequence": 4,
         "fail_workflow_sent": false
       }
@@ -41,6 +41,6 @@
   ],
   "provenance": {
     "issue": "durable-workflow/sdk-python#439",
-    "observation": "Recorded signal arguments that a replacement worker cannot bind to its handler must fault the workflow task with payload_type_mismatch and the history sequence of the SignalReceived row, leaving the run open. Python 2.37.0 failed the workflow run with the handler's TypedValueError instead."
+    "observation": "Recorded signal arguments that a replacement worker cannot bind to its handler must fault the workflow task with invalid_signal_arguments and the history sequence of the SignalReceived row, leaving the run open. Python 2.37.0 failed the workflow run with the handler's TypedValueError instead."
   }
 }

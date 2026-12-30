@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them
   first, with everything before them, and the next try fails at the same place without running them.
 
+- **A signal that doesn't fit no longer blocks its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  If a signal's arguments have the wrong number or type, or they can't be opened although the worker has the keys, every try
+  of the task failed, and the right signal afterwards didn't help. Now the Server withdraws the signal, and the run goes on
+  as if it hadn't come. The signature of the handler decides. The worker logs a warning with the signal's name and ID and
+  the reason, never the value. If a key or a stored object is missing, the run waits, as before.
+
 ### Changed
 
 - **A value that can't be encoded after a local activity fails the workflow task, not the run.** It's the same without a

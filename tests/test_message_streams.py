@@ -7,9 +7,10 @@ import httpx
 import pytest
 
 from durable_workflow import serializer, workflow
+from durable_workflow._command_contract import workflow_command_contract
 from durable_workflow.client import Client
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
-from durable_workflow.worker import MESSAGE_STREAMS_CAPABILITY, _workflow_command_contract
+from durable_workflow.worker import MESSAGE_STREAMS_CAPABILITY
 from durable_workflow.workflow import (
     MESSAGE_STREAM_CURSOR_SCHEMA,
     MESSAGE_STREAM_SCHEMA,
@@ -121,7 +122,7 @@ def test_continue_as_new_cursor_checkpoint_preserves_the_global_pending_position
 
 
 def test_worker_contract_does_not_advertise_runtime_transport_as_a_user_signal() -> None:
-    contract = _workflow_command_contract(MessageStreamWorkflow)
+    contract = workflow_command_contract(MessageStreamWorkflow)
 
     assert MESSAGE_STREAM_SIGNAL not in contract["signals"]
     assert all(item["name"] != MESSAGE_STREAM_SIGNAL for item in contract["signal_contracts"])

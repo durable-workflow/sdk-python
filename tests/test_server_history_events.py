@@ -26,7 +26,6 @@ PASSED_OVER = {
     "ParentClosePolicyApplied": "recorded after the outcome",
     "ParentClosePolicyFailed": "recorded after the outcome",
     "ParentCloseCancellationRequested": "recorded after the outcome",
-    "SignalRejected": "recorded after the outcome",
     "ArchiveRequested": "recorded after the outcome",
     "WorkflowArchived": "recorded after the outcome",
     # Recorded only for something that this SDK doesn't author.
