@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`scope.cancel()` reaches every step that was started in the scope**
+  ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
+  [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that had lost a
+  race, or whose group had failed, ran on unless the workflow awaited it, even after the workflow had ended. Now it's
+  cancelled when the workflow waits for its next step, or before the run ends. An awaited handle of such a step raises
+  `CancellationScopeCancelled`.
 - **A local activity doesn't run again when its workflow task fails**
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a step that was never yielded, or any
   other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them

@@ -110,10 +110,9 @@ next step outside raises `WorkflowCancelled`.
 
 - `scope.cancel()` raises nothing. The next step that you wait for in the scope raises
   `CancellationScopeCancelled`.
-- A child workflow that lost a race in the scope is cancelled with it only if you await its handle
-  after `scope.cancel()`. Without that, it runs on, even after your workflow has ended.
-- If a group has failed, cancel the scope inside its body. After the workflow has left the scope,
-  the group's open activities and child workflows run on.
+- `scope.cancel()` reaches every open activity and child workflow that was started in the scope: the
+  loser of a race, the members of a failed group, and also if your workflow ends right after it.
+  A step with the policy `abandon` runs on.
 - While the workflow is in a shield, the cancellation of the run and of the scopes around the
   shield waits. If the workflow has left a scope, that scope's own `cancel()` reaches its steps,
   also when you await them in a shield, and also when the run was cancelled before.
