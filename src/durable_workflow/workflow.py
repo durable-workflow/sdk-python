@@ -4944,6 +4944,7 @@ def replay(
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
+    ran_locally: list[Command] | None = None,
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
@@ -4959,6 +4960,8 @@ def replay(
     recorded member failure (sdk-python#307). Direct calls to this helper
     default to recording off. Workers pass their configured setting. Replay
     always follows a marker already present in history.
+
+    ``ran_locally`` receives the commands up to the last local activity that ran, also if the replay then fails.
 
     ``task_started_at`` is the workflow task's ``started_at``: the workflow's
     time after a condition that became true in this task. Without it, that is
@@ -4986,6 +4989,7 @@ def replay(
         cancel_requested=cancel_requested,
         cancellation_request=cancellation_request,
         local_activity_executor=local_activity_executor,
+        ran_locally=ran_locally,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
         run_started_at=run_started_at,
@@ -6420,6 +6424,7 @@ def _replay_state(
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
+    ran_locally: list[Command] | None = None,
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
     record_parallel_failure_order: bool = False,
@@ -8863,6 +8868,8 @@ def _replay_state(
         )
         if any(command.outcome is None or command.arguments_envelope is None for command in commands):
             raise ValueError("local activity executor did not produce a durable outcome")
+        if ran_locally is not None:
+            ran_locally[:] = map(_snapshot_command, (*pending, *commands))
         return list(results)
 
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:

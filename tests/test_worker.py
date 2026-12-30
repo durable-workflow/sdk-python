@@ -1342,23 +1342,40 @@ class TestWorkflowTaskExecution:
         assert commands[0]["attempts"][0]["exception_type"] == "NonRetryableError"
 
     @pytest.mark.asyncio
-    async def test_local_record_survives_unencodable_workflow_result(self, mock_client: AsyncMock) -> None:
-        mock_client.heartbeat_workflow_task.return_value = {
-            "task_id": "local-task", "lease_owner": "local-worker",
-            "workflow_task_attempt": 1, "renewed": True,
+    async def test_a_task_that_fails_records_the_local_activities_that_ran(self, mock_client: AsyncMock) -> None:
+        worker = self._local_worker(mock_client, LocalUnencodableWorkflow)
+        assert await worker._dispatch_workflow_task(self._local_task("local-unencodable-wf")) is None
+        commands = mock_client.complete_workflow_task.await_args.kwargs["commands"]
+        assert [(command["type"], command["outcome"]) for command in commands] == [
+            ("record_local_activity", "completed"),
+        ]
+        mock_client.complete_workflow_task.assert_awaited_once()
+        mock_client.fail_workflow_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_server_keeps_the_local_activities_of_a_completion_that_it_refuses(
+        self, mock_client: AsyncMock,
+    ) -> None:
+        mock_client.complete_workflow_task.side_effect = ServerError(422, {"reason": "validation_failed"})
+        worker = self._local_worker(mock_client, LocalThenNexusWorkflow)
+        assert await worker._dispatch_workflow_task(self._local_task("local-then-nexus-wf")) is None
+        mock_client.complete_workflow_task.assert_awaited_once()
+        mock_client.fail_workflow_task.assert_awaited_once()
+
+    @staticmethod
+    def _local_worker(client: AsyncMock, workflow_cls: type) -> Worker:
+        client.heartbeat_workflow_task.return_value = {
+            "task_id": "local-task", "lease_owner": "local-worker", "workflow_task_attempt": 1, "renewed": True,
         }
-        worker = Worker(
-            mock_client, task_queue="q1", worker_id="local-worker",
-            workflows=[LocalUnencodableWorkflow], activities=[local_echo],
-        )
-        commands = await worker._run_workflow_task({
-            "task_id": "local-task", "workflow_type": "local-unencodable-wf",
-            "workflow_task_attempt": 1, "history_events": [],
-            "arguments": serializer.encode(["Ada"], codec="avro"), "payload_codec": "avro",
-        })
-        assert commands is not None
-        assert [command["type"] for command in commands] == ["record_local_activity", "fail_workflow"]
-        assert commands[0]["outcome"] == "completed"
+        return Worker(client, task_queue="q1", worker_id="local-worker",
+                      workflows=[workflow_cls], activities=[local_echo])
+
+    @staticmethod
+    def _local_task(workflow_type: str) -> dict[str, Any]:
+        return {
+            "task_id": "local-task", "workflow_type": workflow_type, "workflow_task_attempt": 1,
+            "history_events": [], "arguments": serializer.encode(["Ada"], codec="avro"), "payload_codec": "avro",
+        }
 
     @pytest.mark.asyncio
     async def test_local_record_and_following_nexus_admission_share_the_workflow_completion(
