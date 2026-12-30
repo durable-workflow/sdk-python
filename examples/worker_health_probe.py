@@ -3,7 +3,7 @@
 Run against a Server:
 
     DURABLE_WORKFLOW_SERVER_URL=http://localhost:8080 \\
-    DURABLE_WORKFLOW_AUTH_TOKEN=dev-token-123 \\
+    DURABLE_WORKFLOW_AUTH_TOKEN=dev-token \\
     python examples/worker_health_probe.py
 
 Then probe it:

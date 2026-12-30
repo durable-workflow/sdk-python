@@ -83,6 +83,7 @@ from tests.scoped_children_workflows import ScopeWithTwoChildren
 from tests.shielded_refund_workflows import RefundsInAShield
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
+from tests.steps_before_workflow import StepsBeforeWorkflow
 from tests.stopping_workflows import OrderWhileAWorkerStops
 from tests.test_cancelled_timer_handle import ReawaitCancelledTimerHandle
 from tests.test_condition_replay_drift import ConditionIdentityWorkflow
@@ -619,6 +620,7 @@ WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.step-after-scope-delivery"] = StepAfterScopeWorkflow
 WORKFLOW_TYPES["tests.shielded-scope"] = ShieldedScopeWorkflow
 WORKFLOW_TYPES["tests.awaited-loser"] = AwaitedLoserWorkflow
+WORKFLOW_TYPES["tests.steps-before"] = StepsBeforeWorkflow
 WORKFLOW_TYPES["tests.cancelled-loser"] = CancelledLoserWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow

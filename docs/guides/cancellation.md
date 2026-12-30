@@ -119,8 +119,7 @@ next step outside raises `WorkflowCancelled`.
   also when you await them in a shield, and also when the run was cancelled before.
 - After the shield, a waiting cancellation arrives at the next wait and stops all open steps that
   it covers, including those that were started in the shield. A step that must go on belongs in a
-  scope that you open with `shield_parent=True`. With a Server before
-  3.79.0, a run whose shield outlasts the scope's cleanup time waits until you update the Server.
+  scope that you open with `shield_parent=True`.
 - After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.
 - The scope's cleanup time is 30 seconds, or what you set with

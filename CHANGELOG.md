@@ -4,7 +4,14 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.67.0]
+
+**This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
+workers with this release. A worker doesn't start with an older Server and says which version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://localhost:8080 is 3.81.0.
+```
 
 ### Removed
 
@@ -39,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#790](https://github.com/durable-workflow/sdk-python/issues/790)). If the loser was a condition, the scope's
   cancellation didn't reach the wait for it, whether the workflow or an update cancelled the scope. If a condition had
   decided the race at once, every attempt of the task failed as non-deterministic.
+- **Any step can stand before a local activity or a cancellation scope** ([#792](https://github.com/durable-workflow/sdk-python/issues/792)).
+  Before, the run stood still if a workflow cancelled the loser of a race and opened a scope
+  right after it. A local activity could run twice if a signal to another workflow, a service call or the cancellation
+  of a scope or loser stood before it.
 
 ## [2.66.0]
 

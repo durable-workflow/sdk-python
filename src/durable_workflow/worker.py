@@ -149,6 +149,7 @@ from .client import (
     Client,
     WorkflowExecution,
     _ProtectedWorkerCompletion,
+    _takes_sequence,
     _worker_poll_http_timeout,
 )
 from .errors import (
@@ -219,6 +220,7 @@ from .worker_status import (
     _WorkerStatusTracker,
 )
 from .workflow import (
+    CancelDurableOperation,
     CancelledScopeLoop,
     Command,
     CompleteUpdate,
@@ -502,11 +504,8 @@ _STOPPING_REQUEST_SECONDS = 10.0
 _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "durable_workflow_activity_claim", default=None,
 )
-# Commands that only a workflow task's completion can carry.
-_COMPLETION_ONLY_COMMANDS = frozenset({
-    "complete_workflow", "fail_workflow", "continue_as_new", "cancel_selection_operation",
-    "signal_external_workflow", "request_scope_cancellation",
-})
+# Commands that end the run. Only a workflow task's completion can carry them.
+_RUN_ENDING_COMMANDS = frozenset({"complete_workflow", "fail_workflow", "continue_as_new"})
 # A local activity in a list with other steps, or with a cancellation policy, which the Server
 # admits before it runs.
 _PREPARED_LOCAL_CAPABILITIES = {
@@ -1005,11 +1004,6 @@ def _what_follows(claim: Mapping[str, Any], non_retryable: bool, error_types: se
         return "this was the last attempt"
     waits = policy.get("backoff_seconds") or [0]
     return f"the next attempt follows in {waits[min(attempt, len(waits)) - 1]} s"
-
-
-def _takes_sequence(command: Mapping[str, Any]) -> bool:
-    """Whether a retained command is a step of its own. The end of a condition's wait names the wait's step."""
-    return bool(command["type"] != "resolve_condition_wait")
 
 
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
@@ -2583,7 +2577,13 @@ class Worker:
                     outcome.cancellation_scope_delivery.boundary if outcome.cancellation_scope_delivery is not None
                     else outcome.cancellation_scope_opening
                 )
-                next_step = outcome.record_before if scope_boundary is None else scope_boundary.sequence
+                next_step = outcome.record_before
+                if scope_boundary is not None:
+                    next_step = scope_boundary.sequence
+                elif next_step is None and outcome.prepared_local_activity_group is not None:
+                    next_step = outcome.prepared_local_activity_group.base_sequence
+                elif next_step is None and outcome.prepared_local_activity is not None:
+                    next_step = outcome.prepared_local_activity.sequence
                 if outcome.commands and next_step is not None:
                     try:
                         committed_prefix = await self._checkpoint_scope_prefix(
@@ -2848,7 +2848,7 @@ class Worker:
         self, task: dict[str, Any], outcome: ReplayOutcome, next_sequence: int, payload_codec: str | None,
         payload_protection: NamespacePayloadProtection | None,
     ) -> list[dict[str, Any]] | None:
-        """Commit the steps before a scope opening or delivery, and return the history with them.
+        """Commit the steps before a scope or a local activity, and return the history with them.
 
         Without this the task would complete with the steps alone. Steps that
         start no work, such as a side effect, bring the run no new task, so it
@@ -2868,12 +2868,10 @@ class Worker:
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             payload_protection=payload_protection,
         )
-        start = next_sequence - sum(not isinstance(command, _ResolveConditionWait) for command in outcome.commands)
-        if start < 1 or any(
-            command["type"] in _COMPLETION_ONLY_COMMANDS
-            or command["type"] == "start_child_workflow" and command.get("await") == "started"
-            for command in wire
-        ):
+        start = next_sequence - sum(
+            not isinstance(command, (_ResolveConditionWait, CancelDurableOperation)) for command in outcome.commands
+        )
+        if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
         try:
             receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
