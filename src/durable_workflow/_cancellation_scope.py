@@ -6,6 +6,8 @@ to execute scoped cancellation or change the worker's advertised capabilities.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeGuard
@@ -20,6 +22,17 @@ def scope_identity(value: Any) -> TypeGuard[str]:
         return len(value.encode("utf-8")) <= 255
     except UnicodeError:
         return False
+
+
+def checkpoint_identity(task_id: str, owner: str, attempt: int, start: int, commands: list[dict[str, Any]]) -> str:
+    """Name a checkpoint after its content.
+
+    A repeat has the same name, and any other checkpoint another one. The first
+    step alone doesn't identify it: the end of a condition wait takes no step,
+    so the next checkpoint can start there too, and the Server would refuse it.
+    """
+    content = json.dumps([task_id, owner, attempt, start, commands], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 def _invalid() -> ServerError:

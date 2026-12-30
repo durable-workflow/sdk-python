@@ -17,17 +17,16 @@ from tests.recorded_workflows import Recorded
 from tests.test_recorded_runs import recorded
 
 #: The run read the member that had lost: both members have their results.
-LATE = ["handle-then-run-cancelled", "handle-then-run-in-a-scope-cancelled", "handle-then-scope-cancelled"]
+LATE = ["handle-then-run-cancelled", "handle-then-scope-cancelled"]
 #: It read the winner, and the timer was still open.
-EARLY = ["handle-then-run-cancelled-early", "handle-then-run-in-a-scope-cancelled-early",
-         "handle-then-scope-cancelled-early"]
+EARLY = ["handle-then-run-cancelled-early", "handle-then-scope-cancelled-early"]
 
 
 def cold(name: str, change: str = "") -> ReplayOutcome:
     run = recorded(name)
     history = run["history"]
     # Up to the task that takes the cancellation, which is the one that stood still.
-    end = next(index for index, event in enumerate(history)
+    end = max(index for index, event in enumerate(history)
                if event["event_type"] in {"CooperativeCancellationDelivered", "CancellationScopeDelivered"}) + 1
 
     class Changed(Recorded):

@@ -87,7 +87,8 @@ For an approval with a deadline you don't need a race. Use `ctx.wait_condition` 
   race.
 - **The loser keeps running.** Get its result later with `yield first.handles[key]`, or
   cancel it with `yield first.handles[key].cancel()`. Only activities and timers can be
-  cancelled like that.
+  cancelled like that. To cancel child workflows, start the race in a
+  [cancellation scope](cancellation.md), cancel the scope and wait for the loser's handle.
 - **These pairs work:** an activity and a timer, a child workflow and a condition, a child
   workflow and a timer, a condition and a timer. Instead of one child you can pass a list
   of them. With another pair the workflow task fails, and the run waits until you change

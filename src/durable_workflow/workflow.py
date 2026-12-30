@@ -68,7 +68,12 @@ from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
 from ._condition_fingerprint import fingerprint_verdict
 from ._continue_as_new import ContinueAsNewTargetBuild
 from ._continue_as_new import valid_target as _valid_continue_as_new_target
-from ._cooperative_cancellation import CancellationDelivery, CancellationRequest, read_cancellation_history
+from ._cooperative_cancellation import (
+    SCOPE_EXIT,
+    CancellationDelivery,
+    CancellationRequest,
+    read_cancellation_history,
+)
 from ._failure_reporting import exception_message, matches_recorded_failure_message
 from ._history_export import (
     BUNDLE_SCHEMA,
@@ -112,7 +117,6 @@ from .errors import (
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
-    NonRetryableError,
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
@@ -977,6 +981,8 @@ class RecordLocalActivity:
     arguments_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     result_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _parallel_group_path: list[dict[str, Any]] | None = field(default=None, init=False, repr=False, compare=False)
+    #: It began in a shield, so the run's cancellation doesn't stop it.
+    _shielded: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         try:
@@ -2282,7 +2288,17 @@ class DurableOperationHandle:
 
         Only ``SelectionOperationCancelled`` history proves cancellation won;
         awaiting a member that completed first still returns that completion.
+
+        Only an activity and a timer can be cancelled like this. For a child
+        or a group this raises ``ValueError``, also when it has ended: start
+        the race in a cancellation scope, cancel the scope and await the
+        member's handle. A condition has no wait left to cancel.
         """
+        if self.kind not in ("activity", "timer", "condition"):
+            raise ValueError(
+                f"cancel() can't cancel the {self.kind} {self.key!r} of a race, only an activity or a timer. To cancel "
+                "child workflows, start the race in ctx.cancellation_scope(), cancel the scope and await this handle."
+            )
         return CancelDurableOperation(self)
 
 
@@ -2397,6 +2413,9 @@ class _ResolveConditionWait:
     """The condition of an open wait is true. The wait is named by the sequence of its opening."""
 
     sequence: int
+    #: Another member of its race, or its time limit, can have ended the wait while the task runs.
+    #: The Server then refuses this command and hands the task out again.
+    contested: bool = False
 
     def to_server_command(self, task_queue: str, **_: Any) -> dict[str, Any]:
         return {"type": "resolve_condition_wait", "sequence": self.sequence}
@@ -3001,6 +3020,13 @@ class _OpenCancellationScope:
     shield_parent: bool
 
 
+@dataclass(frozen=True)
+class _ReceiveRunCancellation:
+    """The error of a scope left the outermost scope. If one of these requests is the run's own, it's delivered here."""
+
+    request_ids: tuple[str, ...]
+
+
 @dataclass
 class _HandlerScopeAccess:
     """What an update or query handler may do with the run's scopes (sdk-python#548).
@@ -3116,6 +3142,10 @@ class WorkflowContext:
         # The depth at which the current scope opened. Shields above it are the scope's own.
         self._cancellation_scope_shield_depth = 0
         self._cancellation_scope_id = "root"
+        # The run's cancellation, once the code of a scope got it at a step from outside every scope.
+        self._run_cancelled_in_scope: tuple[bool, str | None, CancellationContext | None] | None = None
+        # Whether a scope with shield_parent=True around the code holds back the run's cancellation.
+        self._in_shielded_scope = False
         # Set while an update or query handler runs (sdk-python#548).
         self._handler_scope_access: _HandlerScopeAccess | None = None
         seed = int(hashlib.sha256(run_id.encode()).hexdigest()[:16], 16)
@@ -3199,8 +3229,14 @@ class WorkflowContext:
 
         After the scope's cancellation arrived, no new step starts in it: each
         one raises the same ``CancellationScopeCancelled`` at once. Run cleanup
-        inside ``cancellation_shield()``, also after the scope: if the whole run
-        is cancelled, the first step after the scope is interrupted once more.
+        in the scope inside ``cancellation_shield()``.
+
+        If the whole run was cancelled, its cancellation arrives together with
+        the scope's error where that leaves the outermost scope:
+        :attr:`is_cancellation_requested` is true there, and all next steps are
+        cleanup and need no shield. An error that names the scope's as its cause
+        (``raise ... from error``) counts too. If the code in the scope handled
+        the error, the next step outside raises :class:`WorkflowCancelled`.
         """
         if _ACTIVE_WORKFLOW_REPLAY.get() is not self:
             raise CancellationScopeNotSupported(
@@ -3221,7 +3257,8 @@ class WorkflowContext:
         if not scope_identity(scope_id) or scope_id == "root":
             raise LocalActivityExecutionAborted("scope body requires its original canonical opening identity")
         self._cancellation_scope_parents[scope_id] = opening_parent
-        outer_shield_depth = self._cancellation_scope_shield_depth
+        outer_shield_depth, outer_shielded = self._cancellation_scope_shield_depth, self._in_shielded_scope
+        self._in_shielded_scope = outer_shielded or shield_parent
         self._cancellation_scope_shield_depth = self._cancellation_shield_depth
         self._cancellation_scope_id = scope_id
         scoped_context = self._scope_cancellation_states.get(scope_id)
@@ -3229,20 +3266,39 @@ class WorkflowContext:
         self._cancellation_request_id = scoped_context.request_id if scoped_context is not None else None
         self._cancellation_context = scoped_context
         try:
-            result = body(CancellationScope(scope_id, opening_parent, shield_parent)) if takes_scope else body()
-            if isinstance(result, Generator):
-                return (yield from result)
-            return result
-        finally:
-            self._cancellation_scope_shield_depth = outer_shield_depth
-            self._cancellation_scope_id = parent
-            parent_context = self._scope_cancellation_states.get(parent)
-            if parent_context is None:
-                self._cancel_requested, self._cancellation_request_id, self._cancellation_context = prior
-            else:
-                self._cancel_requested = True
-                self._cancellation_request_id = parent_context.request_id
-                self._cancellation_context = parent_context
+            try:
+                result = body(CancellationScope(scope_id, opening_parent, shield_parent)) if takes_scope else body()
+                if isinstance(result, Generator):
+                    return (yield from result)
+                return result
+            finally:
+                self._cancellation_scope_shield_depth, self._in_shielded_scope = outer_shield_depth, outer_shielded
+                self._cancellation_scope_id = parent
+                parent_context = self._scope_cancellation_states.get(parent)
+                if parent_context is None:
+                    self._cancel_requested, self._cancellation_request_id, self._cancellation_context = (
+                        self._run_cancelled_in_scope if parent == "root" and self._run_cancelled_in_scope else prior)
+                else:
+                    self._cancel_requested = True
+                    self._cancellation_request_id = parent_context.request_id
+                    self._cancellation_context = parent_context
+        except GeneratorExit:
+            raise
+        except BaseException as error:
+            requests = self._run_requests_behind(error)
+            if requests:
+                yield _ReceiveRunCancellation(requests)
+            raise
+
+    def _run_requests_behind(self, error: BaseException) -> tuple[str, ...]:
+        """The requests of runs that this error of a scope stands for, if it's now outside every scope and shield.
+
+        A cancellation of the run reaches a scope first. The run's own arrives when that error comes out of the
+        outermost scope, so the code there gets one error for both (.github#904).
+        """
+        if self._cancellation_scope_id != "root" or self._cancellation_shield_depth > 0:
+            return ()
+        return _timeout_cleanup.run_requests_behind(error, delivered=self._delivered_cancellations)
 
     def _uncancelled_scope(self, scope_id: str) -> str:
         """The nearest scope, from ``scope_id`` outwards, whose cancellation wasn't delivered."""
@@ -3440,7 +3496,7 @@ class WorkflowContext:
         The cancellation of the run, or of a scope around the shield, arrives
         at the first call after the shield. A scope opened inside the shield
         isn't reached by it either. If the workflow cancels a scope *inside*
-        the shield, that arrives at once. A step that
+        the shield, or one that it has left, that arrives at once. A step that
         starts in a shield after that belongs to the nearest scope that isn't
         cancelled, or to the run. Only timers stay in the cancelled scope, as
         its cleanup.
@@ -4168,6 +4224,8 @@ class ReplayOutcome:
     prepared_local_activity_group: PreparedLocalActivityGroup | None = None
     cancellation_scope_opening: CancellationScopeOpening | None = None
     cancellation_scope_delivery: CancellationScopeDeliveryIntent | None = None
+    #: The worker records ``commands``, which end before this step, and replays again.
+    record_before: int | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
     arguments_not_compared: tuple[str, ...] = ()
@@ -6475,6 +6533,11 @@ def _replay_state(
     cancellation_intent: CancellationDelivery | None = None
     scope_intent: CancellationScopeDeliveryIntent | None = None
     consumed_scope_deliveries: set[int] = set()
+    # Where the workflow cancelled a scope itself, by scope.
+    asked_scopes: dict[str, int] = {}
+    for place, event in enumerate(events):
+        if _history_event_type(event) == "ScopeCancellationRequested":
+            asked_scopes.setdefault(event["payload"].get("scope_id"), place)
     # Each scope a consumed delivery reached, with that delivery's history index.
     scope_delivery_indexes: dict[str, int] = {}
     workflow_id = workflow_id or _workflow_id_from_history(events)
@@ -6793,14 +6856,14 @@ def _replay_state(
     def _state(
         commands: list[Command], prepared_local_activity: PreparedLocalActivityCall | None = None,
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
-        cancellation_scope_opening: CancellationScopeOpening | None = None,
+        cancellation_scope_opening: CancellationScopeOpening | None = None, record_before: int | None = None,
     ) -> _ReplayState:
         nonlocal cancellation_intent, scope_intent
         try:
             _apply_messages(everything=True)
         except _GoOnInTheNextTask:
             commands, prepared_local_activity, prepared_local_activity_group = [], None, None
-            cancellation_scope_opening, cancellation_intent, scope_intent = None, None, None
+            cancellation_scope_opening, cancellation_intent, scope_intent, record_before = None, None, None, None
         if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
             ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
         if prepared_local_activity is not None:
@@ -6819,6 +6882,7 @@ def _replay_state(
             prepared_local_activity_group=prepared_local_activity_group,
             cancellation_scope_opening=cancellation_scope_opening,
             cancellation_scope_delivery=scope_intent,
+            record_before=record_before,
             message_stream_cursors=[
                 {"stream_name": name, "through_position": position}
                 for name, position in sorted(ctx._message_stream_cursors.items())
@@ -7166,7 +7230,7 @@ def _replay_state(
             return False
         if cancellation.delivery is not None:
             return _same_call(cancellation.delivery, boundary)
-        return (ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"
+        return (_takes_run_cancellation(cmd)
                 and cancellation.eligible(boundary.sequence, boundary.sequence_span)
                 # A race that a condition won at once: history holds that condition alone.
                 and (boundary.sequence in selection_opening_payloads or boundary.sequence
@@ -8778,6 +8842,22 @@ def _replay_state(
                 )
         return None
 
+    def _shielded_list_refusal(operation: Any) -> CancellationScopeNotSupported | None:
+        """Refuse a list in a shield that can't run with the task, before it starts and whether or not the run
+        is cancelled. The Server would end its local activities at the run's cancellation.
+        """
+        if (not isinstance(operation, list) or ctx._cancellation_shield_depth == 0 or cancellation_consumed
+                or authored_sequence in event_types_by_sequence):
+            return None
+        local = [isinstance(leaf, RecordLocalActivity) for leaf in _parallel_leaves(operation)]
+        if all(local) or not any(local):
+            return None
+        return CancellationScopeNotSupported(
+            "cancellation_shield_list_not_supported",
+            "a list of local activities and other steps can't run in ctx.cancellation_shield(). Put the local "
+            "activities in a list of their own, or use ordinary activities, with ctx.schedule_activity(...)",
+        )
+
     def _validate_local_activity_policies(operation: Any) -> None:
         if isinstance(operation, RecordLocalActivity) and operation.cancellation_policy is not None:
             if (
@@ -8814,12 +8894,31 @@ def _replay_state(
         } or None
         return recorded
 
+    def _ends_to_record(next_sequence: int) -> _ReplayState | None:
+        """What to record before the task runs a local activity or a side effect, if that is needed.
+
+        If the Server refused the end of a condition only with the task's completion,
+        the next task would run that code a second time.
+        """
+        last = max((
+            index for index, command in enumerate(pending)
+            if isinstance(command, _ResolveConditionWait) and command.contested
+        ), default=-1)
+        if local_activity_executor is None or last < 0 or any(
+            isinstance(command, CancelDurableOperation | SignalExternalWorkflow | RequestScopeCancellation)
+            for command in pending[:last + 1]
+        ):
+            return None
+        behind = sum(not isinstance(command, _ResolveConditionWait) for command in pending[last + 1:])
+        return _state(pending[:last + 1], record_before=next_sequence - behind)
+
     def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
         assert local_activity_executor is not None
         for command in commands:
             # The Server takes a group and a policy only for prepared ones.
             command.cancellation_policy = None
             command._parallel_group_path = None
+            command._shielded = ctx._cancellation_shield_depth > 0
         results = (
             [local_activity_executor(commands[0])] if len(commands) == 1 else local_activity_executor(commands)
         )
@@ -8865,13 +8964,15 @@ def _replay_state(
         Without prepared local activities, each one does. With them, one does if the cleanup
         began at a cancelled scope: the Server starts a prepared one only after the run's own
         delivery (sdk-python#655). So does the next one of the same task, because only the
-        completion can carry the first outcome.
+        completion can carry the first outcome. And so does one in a shield: the Server
+        doesn't know of the shield, and ends a prepared one if the run is cancelled.
         """
         if not prepare_local_activities:
             return True
         if sequence in event_types_by_sequence:
             return False
-        return (cancellation.request is not None and not cancellation_consumed) or any(
+        shielded = ctx._cancellation_shield_depth > 0
+        return ((cancellation.request is not None or shielded) and not cancellation_consumed) or any(
             isinstance(command, RecordLocalActivity) for command in pending)
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
@@ -9033,6 +9134,17 @@ def _replay_state(
             )
         return memberships.pop()
 
+    def _takes_run_cancellation(command: Any) -> bool:
+        """Whether the run's cancellation can end the wait for this step, outside of a shield.
+
+        That is a step outside every scope. The workflow can also await it inside one: the scope's cancellation
+        doesn't end that wait, so the run's has to.
+        """
+        if _scope_call_membership(command) != "root":
+            return False
+        return ctx._cancellation_scope_id == "root" or (
+            isinstance(command, DurableOperationHandle) and not ctx._in_shielded_scope)
+
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
         _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
         _validate_workflow_result(value, workflow_cls)
@@ -9059,8 +9171,8 @@ def _replay_state(
             selection_marker_cursor += 1
 
     def _consume_cancellation(command: Any, boundary: CancellationDelivery) -> _ReplayState | None:
-        nonlocal cancellation_consumed, authored_sequence, wait_yield_count, advanced_cmd, resumed_by
-        if ctx._cancellation_scope_id != "root" or _scope_call_membership(command) != "root":
+        nonlocal authored_sequence, wait_yield_count, advanced_cmd
+        if not _takes_run_cancellation(command):
             raise NonDeterministicReplayError(
                 boundary.sequence, "original root operation", ["CooperativeCancellationDelivered"],
                 detail="root cancellation cannot replace a scoped operation",
@@ -9072,16 +9184,7 @@ def _replay_state(
         ):
             wait_yield_count += 1
         _skip_cancelled_winner(boundary)
-        _pass(boundary.sequence + boundary.sequence_span - 1)
-        cancellation_consumed = True
-        ctx._cancel_requested = True
-        ctx._cancellation_request_id = boundary.request_id
-        metadata = cancellation.request.context if cancellation.request is not None else None
-        if metadata is not None:
-            if cancellation.delivery_index is not None:
-                ctx._clock.advance(_history_event_time(events[cancellation.delivery_index]))
-            ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
-        resumed_by = cancellation.delivery_index
+        _accept_run_cancellation(boundary)
         if isinstance(command, DurableOperationHandle):
             authored_sequence += 1
         try:
@@ -9092,6 +9195,42 @@ def _replay_state(
             return None
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
+
+    def _accept_run_cancellation(boundary: CancellationDelivery) -> None:
+        nonlocal cancellation_consumed, resumed_by
+        _pass(boundary.sequence + boundary.sequence_span - 1)
+        cancellation_consumed = True
+        ctx._cancel_requested = True
+        ctx._cancellation_request_id = boundary.request_id
+        metadata = cancellation.request.context if cancellation.request is not None else None
+        if metadata is not None:
+            if cancellation.delivery_index is not None:
+                ctx._clock.advance(_history_event_time(events[cancellation.delivery_index]))
+            ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
+        if ctx._cancellation_scope_id != "root":
+            ctx._run_cancelled_in_scope = (True, boundary.request_id, metadata)
+        resumed_by = cancellation.delivery_index
+
+    def _receive_at_scope_exit(request_ids: tuple[str, ...]) -> _ReplayState | None:
+        """Take the run's cancellation where a scope's error leaves the outermost scope, or ask the Server for it."""
+        nonlocal authored_sequence, cancellation_intent
+        request = cancellation.request
+        if cancellation_consumed or request is None or request.request_id not in request_ids:
+            return None
+        _skip_update_requests()
+        here = CancellationDelivery(request.request_id, authored_sequence, SCOPE_EXIT)
+        if cancellation.delivery is None and authored_sequence > last_recorded_sequence:
+            cancellation_intent = here
+            return _state(pending)
+        if cancellation.delivery != here:
+            raise NonDeterministicReplayError(
+                authored_sequence, "cancellation of the run where the error left the outermost scope",
+                event_types_by_sequence.get(authored_sequence, []),
+                detail="the run's cancellation belongs where the scope's error left the outermost scope",
+            )
+        authored_sequence += 1
+        _accept_run_cancellation(here)
+        return None
 
     def _holds(command: WaitCondition) -> bool:
         try:
@@ -9139,8 +9278,14 @@ def _replay_state(
                 return False
             if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
-                # A cancellation from outside the shield waits until the shield ends (sdk-python#756).
-                return False
+                # A cancellation from outside the shield waits until the shield ends (sdk-python#756). But if the
+                # workflow has left a scope and cancels it, that reaches its steps in a shield, too.
+                request = committed_scopes.pending_request_of_the_workflow(
+                    membership, scope_history, asked_scopes, ctx._cancellation_scope_id,
+                )
+                if request is None or request.context.scope_id in ctx._scope_cancellation_states:
+                    return False
+                preparation = committed_scopes.preparations.get(request.context.scope_id)
             # A selection resolves with its first winner; its losers
             # stay open in the scope and are fenced at a later call.
             settled = any if isinstance(cmd, SelectGroup) else all
@@ -9210,8 +9355,12 @@ def _replay_state(
             membership == ctx._cancellation_scope_id and membership in ctx._scope_cancellation_states
             and ctx._uncancelled_scope(membership) in states
         )
+        # The workflow waits elsewhere for a member that was started in a scope which has ended.
+        from_outside = (isinstance(command, DurableOperationHandle) and membership != ctx._cancellation_scope_id
+                        and not shielded_from_inner)
         if not at_cleanup and (
-            membership not in states or membership != ctx._cancellation_scope_id and not shielded_from_inner
+            membership not in states
+            or membership != ctx._cancellation_scope_id and not shielded_from_inner and not from_outside
         ):
             raise NonDeterministicReplayError(
                 boundary.sequence, "original scoped operation", ["CancellationScopeDelivered"],
@@ -9244,15 +9393,20 @@ def _replay_state(
         active_context = ctx._scope_cancellation_states.get(delivery.context.scope_id if at_cleanup else membership)
         if active_context is None:
             raise LocalActivityExecutionAborted("scope delivery lacks its original active descendant context")
-        ctx._cancel_requested = True
-        ctx._cancellation_request_id = active_context.request_id
-        ctx._cancellation_context = active_context
+        here = ctx._scope_cancellation_states.get(ctx._cancellation_scope_id) if from_outside else active_context
+        if here is not None:
+            ctx._cancel_requested = True
+            ctx._cancellation_request_id = here.request_id
+            ctx._cancellation_context = here
         resumed_by = delivery_index
         if isinstance(command, DurableOperationHandle):
             # The delivery at a selection handle takes the next sequence.
             authored_sequence += 1
+        error = ctx._delivered_scope_cancellation(active_context)
+        if from_outside and (asked := _receive_at_scope_exit(ctx._run_requests_behind(error))) is not None:
+            return asked
         try:
-            advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(active_context))
+            advanced_cmd = _resume_business(gen.throw, error)
             return None
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
@@ -9471,6 +9625,12 @@ def _replay_state(
             # In a run's first task, the workflow runs up to its first step before any handler.
             _apply_messages()
             matching_yield = True
+            if isinstance(cmd, _ReceiveRunCancellation):
+                asked = _receive_at_scope_exit(cmd.request_ids)
+                if asked is not None:
+                    return asked
+                next_value = None
+                continue
             if isinstance(cmd, CancelDurableOperation) and cmd.handle._unstarted is not None:
                 cmd.handle._unstarted.cancel()
                 next_value = None
@@ -9536,7 +9696,7 @@ def _replay_state(
                     _refuse_unprotected_steps(cmd)
                 next_value = None
                 continue
-            scope_refusal = _scope_member_refusal(cmd)
+            scope_refusal = _scope_member_refusal(cmd) or _shielded_list_refusal(cmd)
             if scope_refusal is not None:
                 # This worker can't run the step. That isn't a failure of the step, so the
                 # workflow's code doesn't get it: a saga would compensate although nothing
@@ -9589,8 +9749,7 @@ def _replay_state(
                 )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
-                and (isinstance(cmd, _OpenCancellationScope) or ctx._cancellation_scope_id != "root"
-                     or _scope_call_membership(cmd) != "root")):
+                and (isinstance(cmd, _OpenCancellationScope) or not _takes_run_cancellation(cmd))):
                 raise NonDeterministicReplayError(
                     current_call_sequence, "original root operation", ["CooperativeCancellationDelivered"],
                     detail="root cancellation cannot replace a scoped operation",
@@ -9654,7 +9813,7 @@ def _replay_state(
                         return terminal
                     continue
             elif (boundary is not None and not cancellation_consumed and ctx._cancellation_shield_depth == 0
-                  and ctx._cancellation_scope_id == "root" and _scope_call_membership(cmd) == "root"):
+                  and _takes_run_cancellation(cmd)):
                 eligible_sequence = boundary.operation_sequence or boundary.sequence
                 eligible_span = (
                     boundary.operation_sequence_span
@@ -9705,7 +9864,7 @@ def _replay_state(
                             ):
                                 if (isinstance(leaf, WaitCondition) and sequence not in selection_resolutions
                                         and not reconstruction_only and _holds(leaf)):
-                                    pending.append(_ResolveConditionWait(sequence))
+                                    pending.append(_ResolveConditionWait(sequence, contested=True))
                                     selection_resolutions[sequence] = True
                             if len(pending) == before:
                                 continue
@@ -9909,16 +10068,6 @@ def _replay_state(
                     if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
                         current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
                     ):
-                        if prepare_local_activity_groups:
-                            # No worker can run it, so the run ends here instead of waiting for one.
-                            refused = NonRetryableError(
-                                "The cleanup after a cancelled scope can't run a list of local activities and other "
-                                "steps while the run itself is being cancelled. Put the local activities in a list "
-                                "of their own.",
-                            )
-                            # The Server ends the run as cancelled and doesn't keep this text.
-                            _LOG.error("workflow %s, run %s: %s", ctx.workflow_id, ctx.run_id, refused)
-                            raise refused
                         raise LocalActivityExecutionAborted(
                             "a group of local activities and other steps needs a worker with "
                             "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']",
@@ -9931,6 +10080,8 @@ def _replay_state(
                     if local_activity_executor is None:
                         pending.extend(cmd[ended:])
                         return _state(pending)
+                    if (recording := _ends_to_record(current_call_sequence + ended)) is not None:
+                        return recording
                     try:
                         vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
                     except LocalActivityCancelled:
@@ -10133,6 +10284,8 @@ def _replay_state(
                     # execute its callback. Only a workflow task may do that.
                     pending.append(cmd)
                     return _state(pending)
+                if (recording := _ends_to_record(current_call_sequence)) is not None:
+                    return recording
                 if cmd._effect is not None:
                     try:
                         produced = cmd._effect()
@@ -10194,7 +10347,10 @@ def _replay_state(
                         if reconstruction_only or not _holds(cmd):
                             _set_replaying(False)
                             return _state(pending)
-                        pending.append(_ResolveConditionWait(wait_step.workflow_sequence))
+                        pending.append(_ResolveConditionWait(
+                            wait_step.workflow_sequence,
+                            contested=cmd.timeout_seconds is not None or waiting_alone is not None,
+                        ))
                         ctx._clock.advance(task_time)
                     elif resolution == "satisfied":
                         _observe_condition(condition_wait_terminal_indexes[wait_id])
@@ -10256,6 +10412,8 @@ def _replay_state(
                 if isinstance(cmd, RecordLocalActivity) and not _runs_with_the_task(current_call_sequence):
                     return _state(pending, _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:
+                    if (recording := _ends_to_record(current_call_sequence)) is not None:
+                        return recording
                     try:
                         local_result, = _run_local_activities([cmd])
                     except LocalActivityCancelled:

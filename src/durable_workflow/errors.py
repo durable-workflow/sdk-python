@@ -1615,7 +1615,10 @@ class CancellationScopeNotSupported(DurableWorkflowError):
       outside the code of a running workflow;
     - ``cancellation_scope_member_not_supported``: a local activity was
       started inside a scope that isn't cancelled. Use
-      ``ctx.schedule_activity(...)`` there.
+      ``ctx.schedule_activity(...)`` there;
+    - ``cancellation_shield_list_not_supported``: a list in
+      ``ctx.cancellation_shield()`` has local activities and other steps.
+      Put the local activities in a list of their own.
 
     This worker can't run the step, so the workflow task fails with this error,
     and the workflow's code doesn't get it. The Server retries the task, and a

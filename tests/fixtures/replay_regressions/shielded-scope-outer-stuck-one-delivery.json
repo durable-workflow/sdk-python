@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "shielded-scope-outer-stuck",
+  "id": "shielded-scope-outer-stuck-one-delivery",
   "protocol_version": "1.20",
   "bindings": [
     "python"
   ],
-  "description": "Live history from a build of Server 3.75.0 (sdk-python#652). The run is cancelled in a shield inside a scope. 2.56.5 could not replay the scope's delivery inside the shield. After a repair, the fixed SDK does.",
+  "description": "Live history from a build of Server 3.75.0 (sdk-python#652). The run is cancelled in a shield inside a scope. 2.56.5 could not replay the scope's delivery inside the shield. After a repair, the fixed SDK does. The delivery at the exit of the scope was added later (.github#904).",
   "workflow": {
     "type": "tests.shielded-scope",
     "input": [
@@ -590,8 +590,47 @@
       "namespace": "default"
     },
     {
-      "id": "01MAF1448NGF1VPYT3Y3BZMXHX",
+      "id": "01MAF13HJM420B1MDGWR3GKV30",
       "sequence": 10,
+      "event_type": "CooperativeCancellationDelivered",
+      "workflow_task_id": "01MAF13HHR5M9M7SX186685YVH",
+      "workflow_command_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
+      "recorded_at": "2026-12-22T14:04:54.740000Z",
+      "payload": {
+        "workflow_command_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
+        "workflow_run_id": "01MAF13FJ1XYCBFG81NC21VYRH",
+        "sequence": 3,
+        "sequence_span": 1,
+        "call_kind": "cancellation_scope",
+        "cancellation": {
+          "schema": "durable-workflow.cancellation-context/v1",
+          "request_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
+          "root_request_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
+          "root_workflow_instance_id": "shielded-scope-outer-stuck-1797948284",
+          "root_workflow_run_id": "01MAF13FJ1XYCBFG81NC21VYRH",
+          "parent_request_id": null,
+          "reason": null,
+          "requester": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "source": "control_plane",
+          "requested_at": "2026-12-22T14:04:54.710000Z",
+          "cleanup_deadline_at": "2026-12-22T14:14:54.710000Z",
+          "lineage": [
+            {
+              "request_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
+              "workflow_instance_id": "shielded-scope-outer-stuck-1797948284",
+              "workflow_run_id": "01MAF13FJ1XYCBFG81NC21VYRH"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "01MAF1448NGF1VPYT3Y3BZMXHX",
+      "sequence": 11,
       "workflow_task_id": "01MAF13HHR5M9M7SX186685YVH",
       "workflow_command_id": "01MAF1448MF5BAQWDG1JQMRXAP",
       "recorded_at": "2026-12-22T14:05:13.877000Z",
@@ -619,7 +658,7 @@
         },
         "command": {
           "id": "01MAF1448MF5BAQWDG1JQMRXAP",
-          "sequence": 3,
+          "sequence": 4,
           "type": "repair",
           "target_scope": "instance",
           "resolved_run_id": "01MAF13FJ1XYCBFG81NC21VYRH",
@@ -656,13 +695,13 @@
     },
     {
       "id": "01MAF144AJC86P42S3BDP2PHA5",
-      "sequence": 11,
+      "sequence": 12,
       "workflow_task_id": "01MAF13HHR5M9M7SX186685YVH",
       "workflow_command_id": null,
       "recorded_at": "2026-12-22T14:05:13.938000Z",
       "payload": {
         "timer_id": "01MAF144AJC86P42S3BDP2PHA4",
-        "sequence": 3,
+        "sequence": 4,
         "delay_seconds": 1,
         "fire_at": "2026-12-22T14:05:14.938000Z",
         "task": {
@@ -686,13 +725,13 @@
     },
     {
       "id": "01MAF145C71GNVZF7C46RCE07H",
-      "sequence": 12,
+      "sequence": 13,
       "workflow_task_id": "01MAF144AJC86P42S3BDP2PHA6",
       "workflow_command_id": null,
       "recorded_at": "2026-12-22T14:05:15.015000Z",
       "payload": {
         "timer_id": "01MAF144AJC86P42S3BDP2PHA4",
-        "sequence": 3,
+        "sequence": 4,
         "delay_seconds": 1,
         "fire_at": "2026-12-22T14:05:14.938000Z",
         "fired_at": "2026-12-22T14:05:15.015Z",
@@ -717,7 +756,7 @@
     },
     {
       "id": "01MAF145EH1TM17XFS1G2YPTGF",
-      "sequence": 13,
+      "sequence": 14,
       "workflow_task_id": "01MAF145C71GNVZF7C46RCE07J",
       "workflow_command_id": "01MAF13HHPG7MM7PK8FCW7KCAR",
       "recorded_at": "2026-12-22T14:05:15.089000Z",

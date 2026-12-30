@@ -16,9 +16,11 @@ from .errors import NonDeterministicReplayError
 
 REQUEST_EVENT = "CooperativeCancellationRequested"
 DELIVERY_EVENT = "CooperativeCancellationDelivered"
+#: The run's cancellation arrives where a scope's error leaves the outermost scope, not at a step.
+SCOPE_EXIT = "cancellation_scope"
 _CALL_KINDS = {
     "activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle",
-    "service_operation",
+    "service_operation", SCOPE_EXIT,
 }
 _RESOLUTION_EVENTS = {
     "ActivityCompleted",

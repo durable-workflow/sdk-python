@@ -136,8 +136,8 @@ activity then runs in a process of its own, so it must be importable from a modu
 script that starts the worker needs `if __name__ == "__main__":`. If the worker dies during such
 an attempt, the attempt has failed. The function runs again only if its `retry_policy` allows it.
 
-Such a list can't run in the cleanup after a cancelled scope while the whole run is being
-cancelled. It ends the cleanup at once, and the worker's log has the error. Put the local
+Such a list can't run in `ctx.cancellation_shield()`, except in the cleanup after the whole run
+was cancelled. The workflow task fails, and the worker's log has the error. Put the local
 activities in a list of their own there.
 
 More about this:

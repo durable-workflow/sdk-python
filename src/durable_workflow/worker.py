@@ -88,6 +88,7 @@ from ._activity_process import (
     release_when_stopped,
     validate_spawn_readiness_timeout,
 )
+from ._cancellation_scope import checkpoint_identity
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
     CancellationScopeBudgetExceeded,
@@ -501,8 +502,8 @@ _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = context
 )
 # Commands that only a workflow task's completion can carry.
 _COMPLETION_ONLY_COMMANDS = frozenset({
-    "record_local_activity", "complete_workflow", "fail_workflow", "continue_as_new",
-    "cancel_selection_operation", "signal_external_workflow", "request_scope_cancellation",
+    "complete_workflow", "fail_workflow", "continue_as_new", "cancel_selection_operation",
+    "signal_external_workflow", "request_scope_cancellation",
 })
 # The steps that a claim can record before a prepared local activity.
 _PREPARED_PREFIX_COMMANDS = (
@@ -1475,21 +1476,18 @@ def _command_handler_contract(
     attribute_name: str,
 ) -> dict[str, Any]:
     descriptor = inspect.getattr_static(workflow_cls, attribute_name)
-    is_static = isinstance(descriptor, staticmethod)
-    if isinstance(descriptor, staticmethod | classmethod):
-        handler = descriptor.__func__
-    else:
-        handler = getattr(workflow_cls, attribute_name)
-
-    signature = inspect.signature(handler)
+    # Bind the handler as an instance does. So `self` is gone, but not the
+    # `*args` that a decorator's wrapper takes it with.
+    handler = descriptor.__get__(object(), workflow_cls) if hasattr(descriptor, "__get__") else descriptor
+    try:
+        signature_parameters = list(inspect.signature(handler).parameters.values())
+    except (TypeError, ValueError):
+        # Without a signature to read, the handler takes any arguments.
+        signature_parameters = [inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL)]
     try:
         type_hints = get_type_hints(handler)
     except (NameError, TypeError):
         type_hints = {}
-
-    signature_parameters = list(signature.parameters.values())
-    if not is_static and signature_parameters:
-        signature_parameters = signature_parameters[1:]
 
     parameters: list[dict[str, Any]] = []
     for position, parameter in enumerate(signature_parameters):
@@ -2623,10 +2621,18 @@ class Worker:
                     outcome.cancellation_scope_delivery.boundary if outcome.cancellation_scope_delivery is not None
                     else outcome.cancellation_scope_opening
                 )
-                if outcome.commands and scope_boundary is not None:
-                    committed_prefix = await self._checkpoint_scope_prefix(
-                        task, outcome, scope_boundary.sequence, payload_codec, payload_protection,
-                    )
+                next_step = outcome.record_before if scope_boundary is None else scope_boundary.sequence
+                if outcome.commands and next_step is not None:
+                    try:
+                        committed_prefix = await self._checkpoint_scope_prefix(
+                            task, outcome, next_step, payload_codec, payload_protection,
+                        )
+                    except ServerError as error:
+                        if error.status != 409 or error.reason() != "condition_wait_ended":
+                            raise
+                        raise _WorkflowClaimDeferred(
+                            "a condition wait ended before this task could end it: the Server hands the task out again",
+                        ) from error
                     if committed_prefix is None:
                         return outcome, history
                     history = committed_prefix
@@ -2948,9 +2954,7 @@ class Worker:
         start = next_sequence - sum(map(_takes_sequence, commands))
         if start < 1:
             raise LocalActivityExecutionAborted("prepared checkpoint has no authored sequence range")
-        checkpoint = hashlib.sha256(json.dumps(
-            [task_id, self.worker_id, epoch, start, commands], sort_keys=True, allow_nan=False,
-        ).encode()).hexdigest()
+        checkpoint = checkpoint_identity(task_id, self.worker_id, epoch, start, commands)
         try:
             receipt = await self.client.prepared_local_activity_operation(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
@@ -3166,7 +3170,7 @@ class Worker:
         reference = store_external_payload(storage, data, codec=envelope["codec"])
         return {"codec": envelope["codec"], "external_storage": reference.to_dict()}
 
-    async def _wait_local_retry_backoff(self, task: dict[str, Any], seconds: float) -> None:
+    async def _wait_local_retry_backoff(self, task: dict[str, Any], seconds: float, *, shielded: bool = False) -> None:
         """Wait a local retry backoff while keeping the workflow task leased.
 
         A backoff, such as the generated 60-second default cap, can be as long
@@ -3181,7 +3185,7 @@ class Worker:
             await asyncio.sleep(step)
             remaining -= step
             if remaining > 0:
-                await self._renew_before_local_activity(task)
+                await (self._renew_local_workflow_lease(task) if shielded else self._renew_before_local_activity(task))
 
     async def _execute_local_callable(
         self, task: dict[str, Any], command: RecordLocalActivity, handler: Callable[..., Any],
@@ -3333,7 +3337,7 @@ class Worker:
             )
 
         for attempt_number in range(1, max_attempts + 1):
-            if in_group:
+            if in_group or command._shielded:
                 await self._renew_local_workflow_lease(task)
             else:
                 await self._renew_before_local_activity(task)
@@ -3361,7 +3365,8 @@ class Worker:
                 if self._local_activity_shutdown.is_set():
                     state["lease_aborted"] = True
                     raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
-                if (task.get("cancel_requested") is True and task.get("cancellation_request") is None
+                if (not command._shielded and task.get("cancel_requested") is True
+                        and task.get("cancellation_request") is None
                         and task.get("_delivered_cancellation_request_id") is None):
                     raise ActivityCancelled("local activity cancelled")
                 if (
@@ -3401,7 +3406,7 @@ class Worker:
                 except LocalActivityExecutionAborted:
                     state["lease_aborted"] = True
                     raise
-                if cancelled:
+                if cancelled and not command._shielded:
                     raise ActivityCancelled("local activity cancelled")
                 now = time.monotonic()
                 elapsed_ms = max(0, round((now - started) * 1000))
@@ -3514,7 +3519,7 @@ class Worker:
                     if backoff_seconds and in_group:
                         await asyncio.sleep(backoff_seconds)
                     elif backoff_seconds:
-                        await self._wait_local_retry_backoff(task, backoff_seconds)
+                        await self._wait_local_retry_backoff(task, backoff_seconds, shielded=command._shielded)
                     continue
                 return terminal_failure(
                     status, message, exception_type,

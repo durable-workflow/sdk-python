@@ -104,10 +104,12 @@ class AwaitLoser(Races):
 @workflow.defn(name="cancel-loser")
 class CancelLoser(Races):
     def run(self, ctx: WorkflowContext) -> Any:
-        won = yield self.race(ctx)
-        yield won.handles["child"].cancel()
+        won = yield ctx.select({
+            "work": ctx.schedule_activity("work", []), "go": ctx.wait_condition(lambda: self.go, key="go"),
+        })
+        yield won.handles["work"].cancel()
         try:
-            yield won.handles["child"]
+            yield won.handles["work"]
         except DurableOperationCancelled as error:
             return [won.key, error.operation_kind]
         return "not cancelled"
@@ -157,7 +159,7 @@ def test_awaiting_a_member_that_was_not_started_starts_it_once() -> None:
 
 
 def test_cancelling_a_member_that_was_not_started_sends_nothing() -> None:
-    assert replay(CancelLoser, [*signal(), *held(1)], []).commands == [CompleteWorkflow(result=["go", "child"])]
+    assert replay(CancelLoser, [*signal(), *held(1)], []).commands == [CompleteWorkflow(result=["go", "activity"])]
 
 
 def test_a_cancellation_that_is_due_goes_before_a_decided_race() -> None:

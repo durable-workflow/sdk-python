@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -100,23 +98,6 @@ def test_every_other_error_is_a_failed_cleanup(
     assert error.cleanup_failure is not None and error.cleanup_failure["type"] == failure
     assert message in error.cleanup_failure["message"]
     assert str(error) == f"workflow was cancelled (the cleanup failed: {failure}: {error.cleanup_failure['message']})"
-
-
-def test_the_cancellation_of_the_run_counts_in_a_scope() -> None:
-    class InAScope:
-        def run(self, ctx: WorkflowContext) -> Any:
-            def body() -> Any:
-                yield ctx.start_timer(10)
-
-            yield from ctx.cancellation_scope(body)
-
-    value = json.loads((Path(__file__).parent / "fixtures" / "run-inherited-scope-delivery.json").read_text())
-    [failure] = workflow.replay(
-        InAScope, value["history"][:value["history_ranges"]["scope_delivered"]], [], payload_codec="avro",
-        workflow_id=value["task"]["workflow_id"], run_id=value["task"]["run_id"], prepare_local_activities=True,
-    ).commands
-    assert isinstance(failure, workflow.FailWorkflow)
-    assert (failure.exception_type, failure.interruption) == ("CancellationScopeCancelled", "cancellation")
 
 
 @pytest.mark.parametrize(("payload", "text", "failure"), [

@@ -10,7 +10,7 @@ import pytest
 
 from durable_workflow import CancellationScopeCancelled, workflow
 from durable_workflow.errors import CancellationScopeNotSupported
-from durable_workflow.workflow import LocalActivityExecutionAborted, RecordLocalActivity
+from durable_workflow.workflow import RecordLocalActivity
 from tests.local_cleanup_workflows import LocalActivityInACleanup
 from tests.test_cancelled_scope_steps import FIXTURE, go_on
 
@@ -49,8 +49,8 @@ def test_without_a_shield_it_gets_the_cancellation() -> None:
     assert outcome.commands == []
 
 
-def test_a_list_with_a_timer_needs_the_capabilities_of_any_such_list() -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="prepared_local_activity_groups"):
+def test_a_list_with_a_timer_is_refused() -> None:
+    with pytest.raises(CancellationScopeNotSupported, match="cancellation_shield_list_not_supported"):
         go_on(shielded(lambda ctx: [ctx.start_timer(1), ctx.local_activity("refund", [])]))
 
 

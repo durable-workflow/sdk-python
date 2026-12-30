@@ -13,7 +13,6 @@ ACTIVITY, CHILD = "order-1 noted", "order-1 by a child"
 RUNS: list[tuple[list[Any], Any]] = [
     ([["timer", "activity"], False], [None, ACTIVITY]),
     ([["child", "timer"], False], [CHILD, None]),
-    ([["timer", "local", "activity"], False], [None, ACTIVITY, ACTIVITY]),
     # A scope around the cancelled one is open.
     (["activity", True], ACTIVITY),
     (["child", True], CHILD),

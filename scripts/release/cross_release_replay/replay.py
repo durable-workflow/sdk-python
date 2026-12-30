@@ -32,10 +32,10 @@ OUTPUT = Path("cross-release-replay").resolve()
 SERVER_IMAGE = "ghcr.io/durable-workflow/server@"
 # The Server that this SDK release needs, and the one that the release before
 # ran with. After a release, set the previous one to the current one.
-SERVER = ("3.80.0", "sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37")
-PREVIOUS_SERVER = ("3.79.0", "sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f")
+SERVER = ("3.81.0", "sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19")
+PREVIOUS_SERVER = ("3.80.0", "sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37")
 # The commit of durable-workflow/.github that holds the predecessor's set.
-CORPUS_REVISION = "3e880c06192d85733829ffefa709284ae74734f6"
+CORPUS_REVISION = "63cb22734c1188233913f41d4a7a6b0b700f155e"
 CORPUS = f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS_REVISION}/conformance/cross-release-replay"
 # Raise it when the workflow of a shared case changes.
 FIXTURE_VERSION = 2

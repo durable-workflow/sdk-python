@@ -4,14 +4,56 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.66.0]
+
+**This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
+workers. Older workers can miss activities of a cleanup on Server 3.81.0, and this version needs that Server to clean up
+after a cancellation scope.
+
+A child workflow that lost a race in a cancellation scope isn't cancelled with the scope unless the workflow awaits it
+([#785](https://github.com/durable-workflow/sdk-python/issues/785)): after `scope.cancel()`, await its handle.
+
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  scope's `CancellationScopeCancelled` leaves the outermost scope. Before, it interrupted the next step, so the first step
+  of the cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested` first. A run that was cancelled in a scope before the
+  upgrade may fail its replay as non-deterministic.
 
 ### Fixed
 
+- **A local activity or side effect no longer runs twice if its condition had already lost.** The workflow saw its
+  condition come true in a race or with a time limit, and ran the next local activity in the same task. If another member
+  had ended first, or the time was over, the Server refused the task, and it ran again. Now the end of such a condition is
+  recorded before the code runs.
+- **A cancelled run no longer loses a local activity in `ctx.cancellation_shield()`.** On a worker with
+  `"prepared_local_activities"`, the run's cancellation stopped the activity, and the run failed. Now it ends first, and the
+  cancellation comes after the shield. A list of local activities and other steps can't run in a shield, except in the
+  cleanup after the run's cancellation: the task fails, and the worker's log says what to change.
+- **Two different records of a task never have the same ID.** The Server would refuse the second one.
+- **A cancelled run also gets its cancellation if it waits in a scope for a step that started before the scope.** Before, the
+  cancellation waited until the step ended. If that took longer than the cleanup time, the run ended without its cleanup.
+- **`cancel()` on a child workflow or a group of a race raises `ValueError`.** Before, the Server refused the request, and the
+  run stood still. The error comes also if the member has ended. Only activities and timers can be cancelled like this. To
+  cancel child workflows, start the race in `ctx.cancellation_scope()`, cancel the scope and await the member's handle.
+- **A run goes on if a local activity is followed by a scope or by a wait for a step of a cancelled scope.** The task ended
+  with the local activity alone, and nothing woke the run again. Now the local activity is recorded first, and the same
+  task opens the scope or delivers the cancellation.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left, also if it awaits them in a shield.** Before,
+  the shield held the cancellation back until the step ended by itself. If the run had been cancelled too, its cleanup
+  time ran out meanwhile, and the cleanup never ran.
+- **A signal, query or update reaches a handler that takes its arguments with `*args` in place of `self`**, such as a
+  decorator's wrapper without `functools.wraps`, a `lambda *args` or a callable object. Before, the worker declared it as a
+  handler without arguments, so the Server refused every argument.
+- **A run no longer stands still if it's cancelled while the workflow waits for a member of a race after the race's scope
+  has ended**, for example `yield race.handles["late"]` outside the scope. It gets the cancellation there.
 - **`ctx.now()` now returns the same time in a failed run and its redrive.** Workflow, query, and update-validation
   tasks now read the Server's `replay_clock` (`durable-workflow.worker-replay-clock/v1`) entry instant, and offline
   export replay reads `workflow.started_at` for ordinary runs, so entry time uses the canonical run `started_at` rather
-  than `WorkflowStarted.recorded_at`.
+  than `WorkflowStarted.recorded_at`. That can be up to a few milliseconds earlier. With
+  `changed_arguments="block"`, a run that passed such a time to a step has to end before you update.
 - **Replaying long message streams now scales linearly with message count.** `WorkflowContext._accept_message_stream`
   and `MessageStream.receive` now use an indexed `deque`-backed queue with O(1) deduplication, in-order append, cursor
   advancement, and batch pop instead of linear queue scans, repeated sorting, and front-slice deletion.
@@ -32,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selection timer handle after its cancellation scope was cancelled now raises `CancellationScopeCancelled` immediately
   (matching cancelled waits and abandoned activities), and replaying past it allows a subsequent run cancellation to be
   delivered cleanly.
+- **A workflow that reaches a staged patch its worker doesn't declare says so.** The Server refused such a task before too,
+  without the patch's name. The task's failure now names it, and the run goes on once a worker lists it in
+  `supported_patch_ids`.
 - **A worker takes the activities of a cleanup also if its poll had been open for a while.** The Server reserves an
   activity for a worker, which then confirms it. In a cancelled run that reservation can be as short as a few seconds
   from Server 3.81.0 on. The worker counted it from when it had sent the poll, which can be 30 seconds earlier, took it

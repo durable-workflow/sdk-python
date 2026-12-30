@@ -70,15 +70,16 @@ class OuterScopeAfterInner:
             if error:
                 raise error
 
+        cancelled = None
         try:
             yield from ctx.cancellation_scope(outer)
         except CancellationScopeCancelled as error:
             seen.append(f"left outer: {self.names[error.scope_id]}")
-        error = yield from activity("after")
-        if error:
-            with ctx.cancellation_shield():
-                yield ctx.schedule_activity("report", [seen])
-            raise error
+            cancelled = error if ctx.is_cancellation_requested else None
+        yield from activity("after")
+        if cancelled:
+            yield ctx.schedule_activity("report", [seen])
+            raise cancelled
         return seen
 
     @workflow.update("stop")

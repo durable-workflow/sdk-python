@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from durable_workflow import ActivityFailure, CancellationScopeCancelled, Client, Worker, activity, workflow
-from durable_workflow.errors import ActivityFailed
+from durable_workflow.errors import ActivityFailed, CancellationScopeNotSupported
 from durable_workflow.workflow import LocalActivityExecutionAborted, RecordLocalActivity, replay
 from tests.local_groups_workflow import RefundTwo
 
@@ -64,7 +64,7 @@ def test_the_members_of_a_prepared_group_may_end_in_any_order() -> None:
     assert step(run, position(run, "ActivityCompleted", 2), False).commands[0] == effect
 
 
-def test_a_cleanup_after_a_cancelled_scope_runs_its_group_with_the_task() -> None:
+def test_a_cleanup_in_a_cancelled_scope_runs_its_group_with_the_task() -> None:
     # Until the run's own delivery, the Server refuses a prepared one (sdk-python#655).
     run = recorded("scope")
     ran: list[Any] = []
@@ -134,31 +134,29 @@ def test_a_group_with_other_steps_says_what_it_needs() -> None:
         replay(Group, [], ["mixed"], local_activity_executor=lambda _: pytest.fail("it ran"))
 
 
-def test_a_mixed_group_that_no_worker_can_run_ends_the_run(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_mixed_group_in_a_shield_is_refused() -> None:
     @workflow.defn(name="refund-two")
     class Mixed(RefundTwo):
         def run(self, ctx, in_scope):  # type: ignore[no-untyped-def]
             def wait(_scope: Any) -> Any:
-                yield ctx.start_timer(600)
+                try:
+                    yield ctx.start_timer(600)
+                except CancellationScopeCancelled:
+                    with ctx.cancellation_shield():
+                        try:
+                            yield [ctx.local_activity("refund", ["first", 1]), ctx.start_timer(1)]
+                        except Exception:
+                            yield ctx.side_effect(lambda: "the workflow's code got the error")
 
-            try:
-                yield from ctx.cancellation_scope(wait)
-            except CancellationScopeCancelled:
-                with ctx.cancellation_shield():
-                    try:
-                        yield [ctx.local_activity("refund", ["first", 1]), ctx.start_timer(1)]
-                    except Exception:
-                        yield ctx.side_effect(lambda: "the workflow's code got the error")
+            yield from ctx.cancellation_scope(wait)
 
     run = recorded("scope")
-    (command,) = replay(
-        Mixed, run["history"][:position(run, "CancellationScopeDelivered")], [True], workflow_id=run["workflow_id"],
-        run_id=run["run_id"], payload_codec="avro", **PREPARED,
-        local_activity_executor=lambda _: pytest.fail("it ran"),
-    ).commands
-    assert isinstance(command, workflow.FailWorkflow)
-    assert command.message.endswith("Put the local activities in a list of their own.")
-    assert f"workflow {run['workflow_id']}, run {run['run_id']}: {command.message}" in caplog.text
+    with pytest.raises(CancellationScopeNotSupported, match="a list of their own"):
+        replay(
+            Mixed, run["history"][:position(run, "CancellationScopeDelivered")], [True],
+            workflow_id=run["workflow_id"], run_id=run["run_id"], payload_codec="avro", **PREPARED,
+            local_activity_executor=lambda _: pytest.fail("it ran"),
+        )
 
 
 async def in_worker(names: list[str], fn: Any, cancelled: list[bool] | None = None, **options: Any) -> Any:
