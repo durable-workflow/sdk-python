@@ -1,0 +1,372 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "an-argument-nested-too-deeply",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "description": "Live history from Server 3.82.0 and the Python SDK 2.67.0 (durable-workflow/.github#1058). The argument of the first activity can't be encoded. The workflow handled the error and went on, so the run recorded only the second activity. Now the first call fails the task, and it doesn't take the record of the second one.",
+  "workflow": {
+    "type": "tests.replay.argument-nested-too-deeply",
+    "input": [],
+    "payload_codec": "avro",
+    "workflow_id": "an-argument-nested-too-deeply",
+    "run_id": "01MB4NEX59FMWKXQN204QD5E12"
+  },
+  "history": [
+    {
+      "id": "01MB4NEX59FMWKXQN204QD5E14",
+      "sequence": 1,
+      "type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB4NEX59FMWKXQN204QD5E13",
+      "recorded_at": "2026-12-30T23:44:41.641000Z",
+      "payload": {
+        "workflow_instance_id": "an-argument-nested-too-deeply",
+        "workflow_run_id": "01MB4NEX59FMWKXQN204QD5E12",
+        "workflow_type": "tests.replay.argument-nested-too-deeply",
+        "workflow_class": "tests.replay.argument-nested-too-deeply",
+        "workflow_command_id": "01MB4NEX59FMWKXQN204QD5E13",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MB4NEX59FMWKXQN204QD5E13",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MB4NEX59FMWKXQN204QD5E12",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:68bc9a6ba797a32fdf1b4cafa0c1dfa85960c1da31197e5b602a83ecf5d618ea",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-30T23:44:41.641000Z",
+          "applied_at": "2026-12-30T23:44:41.641000Z"
+        }
+      }
+    },
+    {
+      "id": "01MB4NEX5ANVCT2CW40M4TZQ9J",
+      "sequence": 2,
+      "type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB4NEX59FMWKXQN204QD5E13",
+      "recorded_at": "2026-12-30T23:44:41.642000Z",
+      "payload": {
+        "workflow_instance_id": "an-argument-nested-too-deeply",
+        "workflow_run_id": "01MB4NEX59FMWKXQN204QD5E12",
+        "workflow_type": "tests.replay.argument-nested-too-deeply",
+        "workflow_class": "tests.replay.argument-nested-too-deeply",
+        "workflow_command_id": "01MB4NEX59FMWKXQN204QD5E13",
+        "command": {
+          "id": "01MB4NEX59FMWKXQN204QD5E13",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01MB4NEX59FMWKXQN204QD5E12",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:68bc9a6ba797a32fdf1b4cafa0c1dfa85960c1da31197e5b602a83ecf5d618ea",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-30T23:44:41.641000Z",
+          "applied_at": "2026-12-30T23:44:41.641000Z"
+        }
+      }
+    },
+    {
+      "id": "01MB4NEX5WRW8KDN6JEYRHZ17E",
+      "sequence": 3,
+      "type": "ActivityScheduled",
+      "workflow_task_id": "01MB4NEX5ANVCT2CW40M4TZQ9K",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T23:44:41.660000Z",
+      "payload": {
+        "activity_execution_id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "idempotency_key": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "pending",
+          "attempt_count": 0,
+          "closed_at": null,
+          "attempt_id": null,
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "an-argument-nested-too-deeply",
+          "namespace_start_to_close_timeout_seconds": 3600
+        },
+        "task": {
+          "id": "01MB4NEX5ANVCT2CW40M4TZQ9K",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "an-argument-nested-too-deeply",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T23:44:41.642000Z",
+          "leased_at": "2026-12-30T23:44:41.649000Z",
+          "lease_expires_at": "2026-12-30T23:45:41.649000Z",
+          "last_dispatch_attempt_at": "2026-12-30T23:44:41.642000Z",
+          "last_dispatched_at": "2026-12-30T23:44:41.642000Z",
+          "lease_owner": "py-worker-b3daba30f358"
+        }
+      }
+    },
+    {
+      "id": "01MB4NEX63Q3EFVXAX6DWQKS07",
+      "sequence": 4,
+      "type": "ActivityStarted",
+      "workflow_task_id": "01MB4NEX5WRW8KDN6JEYRHZ17F",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T23:44:41.666000Z",
+      "payload": {
+        "activity_execution_id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "idempotency_key": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "running",
+          "attempt_count": 1,
+          "closed_at": null,
+          "attempt_id": "01MB4NEX5YA46A9DYVJY1EPT9C",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "an-argument-nested-too-deeply",
+          "started_at": "2026-12-30T23:44:41.666Z"
+        },
+        "activity_attempt_id": "01MB4NEX5YA46A9DYVJY1EPT9C",
+        "attempt_number": 1,
+        "task": {
+          "id": "01MB4NEX5WRW8KDN6JEYRHZ17F",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-30T23:44:41.660Z",
+          "leased_at": "2026-12-30T23:44:41.662Z",
+          "lease_owner": "py-worker-b3daba30f358",
+          "lease_expires_at": "2026-12-30T23:49:41.666Z",
+          "attempt_count": 1,
+          "queue": "an-argument-nested-too-deeply",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01MB4NEX6B0HP41H5RQ984GR4S",
+      "sequence": 5,
+      "type": "ActivityCompleted",
+      "workflow_task_id": "01MB4NEX5WRW8KDN6JEYRHZ17F",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T23:44:41.675000Z",
+      "payload": {
+        "activity_execution_id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+        "activity_type": "charge",
+        "activity_class": "charge",
+        "sequence": 1,
+        "activity": {
+          "id": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "idempotency_key": "01MB4NEX5WRW8KDN6JEYRHZ17D",
+          "sequence": 1,
+          "type": "charge",
+          "class": "charge",
+          "local_activity": false,
+          "activity_type": "charge",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": null,
+            "backoff_seconds": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32,
+              64,
+              100
+            ],
+            "non_retryable_error_types": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null
+          },
+          "status": "completed",
+          "attempt_count": 1,
+          "closed_at": "2026-12-30T23:44:41.675Z",
+          "attempt_id": "01MB4NEX5YA46A9DYVJY1EPT9C",
+          "exception": null,
+          "payload_codec": "avro",
+          "queue": "an-argument-nested-too-deeply",
+          "started_at": "2026-12-30T23:44:41.666Z"
+        },
+        "activity_attempt_id": "01MB4NEX5YA46A9DYVJY1EPT9C",
+        "attempt_number": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwQC"
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MB4NEX5WRW8KDN6JEYRHZ17F",
+          "type": "activity",
+          "status": "leased",
+          "repair_count": 0,
+          "available_at": "2026-12-30T23:44:41.660Z",
+          "leased_at": "2026-12-30T23:44:41.662Z",
+          "lease_owner": "py-worker-b3daba30f358",
+          "lease_expires_at": "2026-12-30T23:49:41.670Z",
+          "attempt_count": 1,
+          "queue": "an-argument-nested-too-deeply",
+          "connection": "sqlite"
+        }
+      }
+    },
+    {
+      "id": "01MB4NEX6P5ND6FAM1266YXT29",
+      "sequence": 6,
+      "type": "WorkflowCompleted",
+      "workflow_task_id": "01MB4NEX6B0HP41H5RQ984GR4T",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T23:44:41.686000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwQC"
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MB4NEX6B0HP41H5RQ984GR4T",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "an-argument-nested-too-deeply",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T23:44:41.675000Z",
+          "leased_at": "2026-12-30T23:44:41.677000Z",
+          "lease_expires_at": "2026-12-30T23:45:41.677000Z",
+          "last_dispatch_attempt_at": "2026-12-30T23:44:41.675000Z",
+          "last_dispatched_at": "2026-12-30T23:44:41.675000Z",
+          "lease_owner": "py-worker-b3daba30f358"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "error": "ctx\\.schedule_activity\\('charge'\\) has a value that can't be encoded.*nested too deeply"
+  }
+}
