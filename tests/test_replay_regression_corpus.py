@@ -45,6 +45,7 @@ from durable_workflow.workflow import (
     replay,
 )
 from tests.already_true_wait_workflow import AlreadyTrueWaitWorkflow
+from tests.awaited_loser_workflow import AwaitedLoserWorkflow
 from tests.business_clock_workflows import (
     ResolutionClockProbe,
     SelectionBusinessClockWorkflow,
@@ -611,6 +612,7 @@ WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.step-after-scope-delivery"] = StepAfterScopeWorkflow
 WORKFLOW_TYPES["tests.shielded-scope"] = ShieldedScopeWorkflow
+WORKFLOW_TYPES["tests.awaited-loser"] = AwaitedLoserWorkflow
 WORKFLOW_TYPES["tests.cancelled-loser"] = CancelledLoserWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
