@@ -224,12 +224,11 @@ async def test_only_a_position_in_a_known_stream_leaves_a_protected_worker(
     assert sent == []
 
 
-@pytest.mark.parametrize("prepared", [True, False])
-def test_a_local_activity_between_two_attempts_does_not_run_again_under_protection(prepared: bool) -> None:
+def test_a_local_activity_between_two_attempts_does_not_run_again_under_protection() -> None:
     run, options = turned_on("protection-turned-on.json")
     scheduled = next(i for i, event in enumerate(run["history"]) if event["type"] == "ActivityStarted") + 1
     outcome = replay(
-        BegunWithoutProtection, run["history"][:scheduled], [None], **options, prepare_local_activities=prepared,
+        BegunWithoutProtection, run["history"][:scheduled], [None], **options,
         local_activity_executor=lambda command: pytest.fail("the local activity ran"),
     )
     (command,) = outcome.commands
@@ -237,16 +236,14 @@ def test_a_local_activity_between_two_attempts_does_not_run_again_under_protecti
     assert command.message == NOT_COVERED[local]
 
 
-@pytest.mark.parametrize("prepared", [True, False])
-def test_a_group_of_local_activities_does_not_run_under_protection(prepared: bool) -> None:
+def test_a_group_of_local_activities_does_not_run_under_protection() -> None:
     @workflow.defn(name="local-group")
     class LocalGroup:
         def run(self, ctx):  # type: ignore[no-untyped-def]
             yield [local(ctx), local(ctx)]
 
     outcome = replay(
-        LocalGroup, [], [], payload_protection=SEALING, prepare_local_activities=prepared,
-        prepare_local_activity_groups=prepared,
+        LocalGroup, [], [], payload_protection=SEALING,
         local_activity_executor=lambda commands: pytest.fail("a local activity ran"),
     )
     (command,) = outcome.commands

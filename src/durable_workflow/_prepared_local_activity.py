@@ -1,4 +1,4 @@
-"""Source-only prepared local admission and supervised callback execution.
+"""Prepared local admission and the execution of the activity in the worker's process.
 
 Native owns retry policy, execution deadlines and terminal history. Control
 observes authority independently of application heartbeats. A lost receipt
@@ -11,22 +11,20 @@ import asyncio
 import contextlib
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from . import serializer
-from ._activity_process import (
-    DEFAULT_SPAWN_READINESS_TIMEOUT,
-    CallbackInvocation,
-    SupervisedCallback,
-    release_when_stopped,
-)
+from ._activity_process import CallbackOutcome, CallbackProcessLost, failed_outcome, release_when_stopped
 from .cancellation import CancellationContext
 from .client import Client
+from .errors import ActivityCancelled
 from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
 
+_STOP_TIMEOUT = 5.0
+Heartbeat = Callable[[dict[str, Any] | None], Awaitable[None]]
 _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at")
 
 
@@ -231,20 +229,94 @@ class PreparedAttempt:
         return min(5.0, remaining)
 
 
+class LocalCallback:
+    """An activity function that runs in the worker's own process.
+
+    Python can't end a thread, so a function that isn't a coroutine learns of a
+    stop at its next heartbeat, and otherwise runs to its end. Its attempt is
+    fenced then, and its result is dropped.
+    """
+
+    def __init__(self, run: Callable[[LocalCallback], Awaitable[Any]], *, coroutine: bool) -> None:
+        self._run = run
+        self._coroutine = coroutine
+        self._heartbeat: Heartbeat | None = None
+        self._lost: asyncio.Future[None] | None = None
+        self._task: asyncio.Task[CallbackOutcome] | None = None
+        self._stopping = False
+
+    @property
+    def stopped(self) -> bool:
+        return self._task is None or self._task.done()
+
+    def check(self) -> None:
+        """Called before the function starts and at each heartbeat."""
+        if self._stopping:
+            raise ActivityCancelled("the attempt of this local activity has ended")
+
+    async def heartbeat(self, details: dict[str, Any] | None) -> None:
+        self.check()
+        assert self._heartbeat is not None and self._lost is not None
+        try:
+            await self._heartbeat(details)
+        except Exception as error:
+            # The activity's code must not catch what is about the claim.
+            self._stopping = True
+            if not self._lost.done():
+                self._lost.set_exception(error)
+            raise ActivityCancelled("the attempt of this local activity has ended") from error
+
+    async def _outcome(self) -> CallbackOutcome:
+        try:
+            return CallbackOutcome(value=await self._run(self))
+        except (Exception, ActivityCancelled, asyncio.CancelledError) as error:
+            if self._stopping and isinstance(error, asyncio.CancelledError):
+                raise
+            return failed_outcome(error)
+
+    async def result(self, heartbeat: Heartbeat) -> CallbackOutcome:
+        self._heartbeat = heartbeat
+        self._lost = asyncio.get_running_loop().create_future()
+        self._task = asyncio.create_task(self._outcome())
+        try:
+            waiting: set[asyncio.Future[Any]] = {self._task, self._lost}
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if self._lost.done():
+                self._lost.result()
+            return self._task.result()
+        finally:
+            if not self._lost.done():
+                self._lost.cancel()
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._task is None or self._task.done():
+            return
+        if self._coroutine:
+            self._task.cancel()
+        await asyncio.wait({self._task}, timeout=_STOP_TIMEOUT)
+        if not self._task.done():
+            raise CallbackProcessLost("the local activity still runs after its attempt has ended")
+
+    async def wait_until_stopped(self) -> bool:
+        if self._task is not None and not self._task.done():
+            await asyncio.wait({self._task})
+        return True
+
+
 class PreparedLocalRunner:
     def __init__(
         self, client: Client, attempt: PreparedAttempt, *, observe: Callable[[Mapping[str, Any]], Any],
-        shutdown: asyncio.Event, spawn_timeout: float = DEFAULT_SPAWN_READINESS_TIMEOUT,
+        shutdown: asyncio.Event,
     ) -> None:
         self.client = client
-        self.spawn_timeout = spawn_timeout
         self.attempt = attempt
         self.observe = observe
         self.shutdown = shutdown
         self.stop_request: CancellationContext | None = None
         self.stop_acknowledged = False
         self.lock = asyncio.Lock()
-        self.callback: SupervisedCallback | None = None
+        self.callback: LocalCallback | None = None
 
     async def operation(self, operation: str, body: Mapping[str, Any]) -> dict[str, Any]:
         return await self.client.prepared_local_activity_operation(
@@ -279,7 +351,7 @@ class PreparedLocalRunner:
             self.stop_request = context
             raise PreparedCancellationObserved("prepared callback observed cooperative cancellation")
 
-    async def execute(self, invocation: CallbackInvocation, processes: set[SupervisedCallback]) -> dict[str, Any]:
+    async def execute(self, callback: LocalCallback, callbacks: set[LocalCallback]) -> dict[str, Any]:
         async def observe() -> None:
             while True:
                 await asyncio.sleep(min(1.0, self.attempt.remaining()))
@@ -291,15 +363,13 @@ class PreparedLocalRunner:
         try:
             await self.control()
         except PreparedCancellationObserved:
-            # Admission was fenced before any process existed.
+            # Admission was fenced before the function started.
             await self.acknowledge_stop()
             raise
-        callback = SupervisedCallback(invocation, readiness_timeout=self.spawn_timeout)
         self.callback = callback
-        processes.add(callback)
+        callbacks.add(callback)
         background: list[asyncio.Task[Any]] = []
         try:
-            await asyncio.wait_for(callback.start(), timeout=self.attempt.remaining())
             result = asyncio.create_task(callback.result(heartbeat))
             observer = asyncio.create_task(observe())
             shutdown = asyncio.create_task(self.shutdown.wait())
@@ -335,13 +405,11 @@ class PreparedLocalRunner:
                         pending.cancel()
                 await asyncio.gather(*background, return_exceptions=True)
                 try:
-                    if not callback.stopped:
-                        await callback.stop()
-                    _require(callback.stopped, "prepared callback stop remains unconfirmed")
+                    await callback.stop()
                 except BaseException:
-                    release_when_stopped(processes, callback, self.acknowledge_stop)
+                    release_when_stopped(callbacks, callback, self.acknowledge_stop)
                     raise
-                processes.discard(callback)
+                callbacks.discard(callback)
                 await self.acknowledge_stop()
 
             joined = asyncio.create_task(finish())

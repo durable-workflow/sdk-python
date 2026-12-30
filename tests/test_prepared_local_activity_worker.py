@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -13,14 +11,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from durable_workflow import activity, serializer, workflow
+from durable_workflow import _prepared_local_activity, activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved
 from durable_workflow.client import Client
 from durable_workflow.errors import WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
-from tests.test_activity_process import blocked_without_python_progress, wait_for_exit, wait_for_file, wait_for_release
+from tests.test_activity_process import wait_for_file
 from tests.test_activity_retry_info import inspect_activity_context
 from tests.test_cancellation_context import delivery, request, snapshot
 from tests.test_replay_regression_corpus import PreparedLocalColdResultsWorkflow
@@ -30,7 +28,7 @@ from tests.test_worker import compatible_cluster_info
 @workflow.defn(name="prepared.sequential")
 class SequentialWorkflow:
     def run(self, ctx: workflow.WorkflowContext, marker: str, prefix: bool = False,
-            policy: str | None = None):  # type: ignore[no-untyped-def]
+            policy: str | None = "try_cancel"):  # type: ignore[no-untyped-def]
         if prefix:
             yield ctx.upsert_memo({"before": "local"})
         return (yield ctx.local_activity("prepared.callback", [marker], cancellation_policy=policy))
@@ -44,9 +42,9 @@ class CleanupWorkflow:
         except WorkflowCancelled:
             if shield:
                 with ctx.cancellation_shield():
-                    yield ctx.local_activity("prepared.callback", [])
+                    yield ctx.local_activity("prepared.callback", [], cancellation_policy="try_cancel")
             else:
-                yield ctx.local_activity("prepared.callback", [])
+                yield ctx.local_activity("prepared.callback", [], cancellation_policy="try_cancel")
             return "cleaned"
 
 
@@ -58,15 +56,40 @@ class GroupWorkflow:
 
 @activity.defn(name="prepared.callback")
 def typed_callback(marker: str) -> dict[str, Any]:
-    Path(marker).write_text(str(os.getpid()))
+    Path(marker).touch()
     return {"value": b"\x00\xff", "attempt": activity.context().info.activity_attempt_id}
 
 
 @activity.defn(name="prepared.progress")
 async def progress_callback(marker: str) -> dict[str, Any]:
-    Path(marker).write_text(str(os.getpid()))
+    Path(marker).touch()
     await activity.context().heartbeat({"phase": "processing", "count": 2})
     return {"value": b"\x00\xff", "attempt": activity.context().info.activity_attempt_id}
+
+
+async def endless_coroutine(marker: str) -> None:
+    Path(marker).touch()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        Path(marker + ".ended").touch()
+
+
+def endless_function(marker: str) -> None:
+    Path(marker).touch()
+    try:
+        while True:
+            time.sleep(0.02)
+            activity.context().heartbeat_sync()
+    finally:
+        Path(marker + ".ended").touch()
+
+
+def deaf_function(marker: str) -> None:
+    """It never sends a heartbeat, so it can't learn that its attempt has ended."""
+    Path(marker).touch()
+    while not Path(marker + ".release").exists():
+        time.sleep(0.02)
 
 
 def timestamp(seconds: float = 0) -> str:
@@ -184,11 +207,15 @@ def test_cleanup_admission_and_control_cannot_replace_original_cascade_authority
 
 
 def test_replay_captures_a_fresh_local_call_before_invoking_its_executor() -> None:
-    outcome = replay(SequentialWorkflow, [], ["unused", True], prepare_local_activities=True,
+    outcome = replay(SequentialWorkflow, [], ["unused", True],
                      local_activity_executor=lambda _: pytest.fail("callback ran before admission"))
+    # The step before it is recorded first, and the replay then goes on.
     assert [type(command).__name__ for command in outcome.commands] == ["UpsertMemo"]
+    assert outcome.record_before == 2 and outcome.prepared_local_activity is None
+    outcome = replay(SequentialWorkflow, [], ["unused"],
+                     local_activity_executor=lambda _: pytest.fail("callback ran before admission"))
     call = outcome.prepared_local_activity
-    assert call is not None and call.sequence == 2 and call.recover is False and call.cleanup is None
+    assert call is not None and call.sequence == 1 and call.recover is False and call.cleanup is None
     descriptor = call.descriptor("avro")
     assert "outcome" not in descriptor and "result" not in descriptor
     assert serializer.decode_envelope(descriptor["arguments"]) == ["unused"]
@@ -201,7 +228,7 @@ def test_cold_replay_distinguishes_unknown_started_callback_from_durable_retry(l
     }}, {"event_type": last_event, "payload": {
         "sequence": 1, "activity_type": "prepared.callback", "execution_mode": "local",
     }}]
-    outcome = replay(SequentialWorkflow, history, ["unused"], prepare_local_activities=True)
+    outcome = replay(SequentialWorkflow, history, ["unused"])
     assert outcome.commands == []
     assert outcome.prepared_local_activity is not None
     assert outcome.prepared_local_activity.sequence == 1 and outcome.prepared_local_activity.recover is recover
@@ -212,12 +239,12 @@ def test_immutable_cold_results_skip_completed_callback_and_recover_unfinished_o
         Path(__file__).parent / "fixtures/replay_regressions/prepared-local-cold-results.json"
     ).read_text())
     history = fixture["history"]
-    outcome = replay(PreparedLocalColdResultsWorkflow, history[:-1], [], prepare_local_activities=True,
+    outcome = replay(PreparedLocalColdResultsWorkflow, history[:-1], [],
                      local_activity_executor=lambda _: pytest.fail("unfinished Started callback was reexecuted"))
     call = outcome.prepared_local_activity
     assert call is not None and call.sequence == 2 and call.recover is True
     assert call.command.activity_type == "prepared.second" and outcome.commands == []
-    completed = replay(PreparedLocalColdResultsWorkflow, history, [], prepare_local_activities=True,
+    completed = replay(PreparedLocalColdResultsWorkflow, history, [],
                        local_activity_executor=lambda _: pytest.fail("completed callback was reexecuted"))
     assert completed.prepared_local_activity is None
     assert completed.commands[0].result == ["fast-value", "fast-value"]  # type: ignore[union-attr]
@@ -226,7 +253,7 @@ def test_immutable_cold_results_skip_completed_callback_and_recover_unfinished_o
 def test_cleanup_capture_preserves_the_original_delivery_root_and_deadline() -> None:
     marker = {**delivery(), "id": "canonical-delivery"}
     original = [request(), marker]
-    outcome = replay(CleanupWorkflow, original, [], run_id="run-1", prepare_local_activities=True)
+    outcome = replay(CleanupWorkflow, original, [], run_id="run-1")
     call = outcome.prepared_local_activity
     assert call is not None and call.sequence == 2
     assert call.cleanup == {
@@ -237,18 +264,18 @@ def test_cleanup_capture_preserves_the_original_delivery_root_and_deadline() -> 
         "request_id": "request-1", "delivery_history_event_id": "canonical-delivery",
     }
     # Without a shield the cleanup's step is the same.
-    unshielded = replay(CleanupWorkflow, original, [False], run_id="run-1", prepare_local_activities=True)
+    unshielded = replay(CleanupWorkflow, original, [False], run_id="run-1")
     assert unshielded.prepared_local_activity is not None
     assert unshielded.prepared_local_activity.cleanup == call.cleanup
     original[1]["id"] = ""
     with pytest.raises(LocalActivityExecutionAborted, match="canonical cancellation delivery"):
-        replay(CleanupWorkflow, original, [], run_id="run-1", prepare_local_activities=True)
+        replay(CleanupWorkflow, original, [], run_id="run-1")
 
 
-def test_a_group_with_other_steps_names_the_capabilities_that_it_needs() -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="capabilities=.*'prepared_local_activity_groups'"):
-        replay(GroupWorkflow, [], [], prepare_local_activities=True,
-               local_activity_executor=lambda _: pytest.fail("group callback ran before complete admission"))
+def test_a_list_with_other_steps_needs_no_worker_option() -> None:
+    group = replay(GroupWorkflow, [], [], local_activity_executor=lambda _: pytest.fail(
+        "group callback ran before complete admission")).prepared_local_activity_group
+    assert group is not None and group.size == 2 and [call.sequence for call in group.calls] == [1]
 
 
 class PreparedServer:
@@ -256,8 +283,10 @@ class PreparedServer:
         self.client = AsyncMock(spec=Client)
         self.history: list[dict[str, Any]] = []
         self.trace: list[str] = []
+        self.reports: list[dict[str, Any]] = []
         self.receipt: dict[str, Any] = {}
         self.stop = False
+        self.context: dict[str, Any] | None = None
         self.bad_admission = False
         self.omit_outcome_history = False
         self.fail_outcome = False
@@ -273,6 +302,12 @@ class PreparedServer:
         self.client.prepared_local_activity_operation.side_effect = self.operation
         self.client.workflow_task_history.side_effect = self.page
         self.client.complete_workflow_task.return_value = {"outcome": "completed"}
+
+    def stop_context(self) -> dict[str, Any]:
+        """Each request of the claim gets the same one."""
+        if self.context is None:
+            self.context = {**snapshot(), "requested_at": timestamp(), "cleanup_deadline_at": timestamp(30)}
+        return self.context
 
     async def page(self, **kwargs: Any) -> dict[str, Any]:
         assert kwargs == {"task_id": "task", "lease_owner": "owner", "workflow_task_attempt": 3,
@@ -303,25 +338,29 @@ class PreparedServer:
             assert body == {"renew_lease": True}
             if not self.stop:
                 return control(self.receipt)
-            context = snapshot()
-            context.update(requested_at=timestamp(), cleanup_deadline_at=timestamp(30))
             return control(self.receipt, active=False, stop_required=True, renewed=False,
-                           reason="cancellation_requested", fenced=True, cancellation_request=context,
+                           reason="cancellation_requested", fenced=True, cancellation_request=self.stop_context(),
                            cancellation_history_event_id="cancelled", history_refresh_page_token="canonical-page")
         if name == "acknowledge-cancellation":
             assert body == {"request_id": "request-1"}
             assert self.marker is not None
-            pid = int(self.marker.read_text())
-            with pytest.raises(ProcessLookupError):
-                os.kill(pid, 0)
+            assert Path(str(self.marker) + ".ended").exists()
             return {"acknowledged": True, "duplicate": False, "reason": None, "history_event_id": "joined"}
         if name == "heartbeat":
+            if self.stop:
+                return control(self.receipt, active=False, stop_required=True, renewed=False,
+                               reason="cancellation_requested", fenced=True, cancellation_request=self.stop_context(),
+                               cancellation_history_event_id="cancelled", history_refresh_page_token="canonical-page")
+            if not body["progress"]:
+                return control(self.receipt, renewed=False, heartbeat_recorded=True,
+                               heartbeat_history_event_id="progress")
             assert body == {"progress": {"details": {"phase": "processing", "count": 2}}}
             payload = {**self.history[-1]["payload"], "progress": body["progress"]}
             self.history.append({"id": "progress", "event_type": "ActivityHeartbeatRecorded", "payload": payload})
             return control(self.receipt, renewed=False, heartbeat_recorded=True,
                            heartbeat_history_event_id="progress")
         assert name == "outcome"
+        self.reports.append(body["report"])
         if self.fail_outcome:
             raise TimeoutError("outcome acknowledgment lost")
         if not self.omit_outcome_history:
@@ -332,8 +371,7 @@ class PreparedServer:
                 "created_task_ids": [], "history_refresh_page_token": "canonical-page"}
 
     async def worker(self, *, handler: Any = typed_callback) -> Worker:
-        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[SequentialWorkflow],
-                        capabilities=["prepared_local_activities"])
+        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[SequentialWorkflow])
         await worker._register()
         worker.activities["prepared.callback"] = handler
         return worker
@@ -345,8 +383,8 @@ class PreparedServer:
                 "arguments": serializer.envelope([str(marker)]), "history_events": deepcopy(self.history)}
 
 
-@pytest.mark.parametrize("policy", [None, "try_cancel", "wait_cancellation_completed"])
-async def test_worker_runs_only_an_admitted_process_then_replays_canonical_result(
+@pytest.mark.parametrize("policy", ["try_cancel", "wait_cancellation_completed"])
+async def test_worker_runs_only_an_admitted_callback_then_replays_canonical_result(
     tmp_path: Path, policy: str | None,
 ) -> None:
     server = PreparedServer()
@@ -361,9 +399,33 @@ async def test_worker_runs_only_an_admitted_process_then_replays_canonical_resul
     assert serializer.decode_envelope(commands[0]["result"]) == {"value": b"\x00\xff", "attempt": "attempt"}
     assert server.trace == ["prepare", "control", "control", "outcome", "history"]
     assert server.history[0]["payload"].get("activity", {}).get("cancellation_policy") == policy
-    assert not worker._prepared_local_activity_processes
+    assert not worker._prepared_local_callbacks
     server.client.fail_workflow_task.assert_not_awaited()
-    await wait_for_exit(int((tmp_path / "callback").read_text()))
+
+
+async def test_without_a_policy_it_runs_with_the_task_and_costs_no_request(tmp_path: Path) -> None:
+    server = PreparedServer()
+    worker = await server.worker()
+    task = server.task(tmp_path / "callback")
+    task["arguments"] = serializer.envelope([str(tmp_path / "callback"), False, None])
+    server.client.heartbeat_workflow_task.side_effect = lambda **claim: {**claim, "renewed": True}
+    commands = await worker._run_workflow_task(task)
+    assert commands is not None
+    assert [command["type"] for command in commands] == ["record_local_activity", "complete_workflow"]
+    assert server.trace == []
+
+
+async def test_an_activity_that_raises_a_cancellation_itself_has_failed(tmp_path: Path) -> None:
+    async def gives_up(_marker: str) -> None:
+        raise asyncio.CancelledError("of its own accord")
+
+    server = PreparedServer()
+    worker = await server.worker(handler=gives_up)
+    server.omit_outcome_history = True
+    assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
+    report = server.reports[0]
+    assert (report["outcome"], report["message"]) == ("failed", "of its own accord")
+
 
 
 async def test_prepared_local_activity_preserves_admitted_execution_and_parent_context(
@@ -383,7 +445,7 @@ async def test_prepared_local_activity_preserves_admitted_execution_and_parent_c
             "policy": None, "maximum": None, "unlimited": False, "last": None,
         }
         server.client.fail_workflow_task.assert_not_awaited()
-        assert not worker._prepared_local_activity_processes
+        assert not worker._prepared_local_callbacks
     finally:
         await worker.stop()
 
@@ -401,7 +463,7 @@ async def test_bad_admission_never_spawns_and_never_completes_a_claim(
     assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
-async def test_supervised_application_heartbeat_preserves_progress_in_canonical_history(
+async def test_application_heartbeat_preserves_progress_in_canonical_history(
     tmp_path: Path,
 ) -> None:
     server = PreparedServer()
@@ -412,7 +474,6 @@ async def test_supervised_application_heartbeat_preserves_progress_in_canonical_
     progress = [event for event in server.history if event["event_type"] == "ActivityHeartbeatRecorded"]
     assert len(progress) == 1 and progress[0]["payload"]["progress"]["details"] == {"phase": "processing", "count": 2}
     assert server.trace.count("heartbeat") == 1 and server.trace.count("outcome") == 1
-    await wait_for_exit(int(marker.read_text()))
     server.client.fail_workflow_task.assert_not_awaited()
 
 
@@ -427,36 +488,34 @@ async def test_lost_or_noncanonical_outcome_abandons_without_reexecuting_callbac
     assert server.trace.count("prepare") == 1 and server.trace.count("outcome") == 1
     server.client.complete_workflow_task.assert_not_awaited()
     assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
-    assert not worker._prepared_local_activity_processes
+    assert not worker._prepared_local_callbacks
 
 
-@pytest.mark.parametrize("policy", [None, "try_cancel", "wait_cancellation_completed"])
-async def test_control_stops_and_joins_a_gil_blocked_local_callback_without_application_heartbeats(
-    tmp_path: Path, policy: str | None,
+@pytest.mark.parametrize("policy", ["try_cancel", "wait_cancellation_completed"])
+@pytest.mark.parametrize("handler", [endless_coroutine, endless_function])
+async def test_control_stops_and_joins_a_running_local_callback(
+    tmp_path: Path, policy: str, handler: Any,
 ) -> None:
     server = PreparedServer()
     server.client.get_cluster_info.return_value["worker_protocol"]["server_capabilities"].update(
         prepared_local_activity_cancellation_policies=["try_cancel", "wait_cancellation_completed"],
     )
-    worker = await server.worker(handler=blocked_without_python_progress)
+    worker = await server.worker(handler=handler)
     marker = tmp_path / "callback"
     task = server.task(marker)
-    outcome = replay(SequentialWorkflow, [], [str(marker), False, policy], prepare_local_activities=True,
-                     local_activity_cancellation_policies=worker._local_activity_cancellation_policies)
+    outcome = replay(SequentialWorkflow, [], [str(marker), False, policy])
     pending = asyncio.create_task(worker._execute_prepared_local_activity(task, [], outcome))
     try:
         await wait_for_file(marker)
-        pid = int(marker.read_text())
         started = time.monotonic()
         server.stop = True
         with pytest.raises(PreparedCancellationObserved):
             await asyncio.wait_for(pending, timeout=7.0)
         assert time.monotonic() - started < 4.0
-        await wait_for_exit(pid)
-        assert server.trace.count("acknowledge-cancellation") == 1
-        assert "heartbeat" not in server.trace and "outcome" not in server.trace
+        assert Path(str(marker) + ".ended").exists()
+        assert server.trace.count("acknowledge-cancellation") == 1 and "outcome" not in server.trace
         assert task["_prepared_cancellation_context"]["request_id"] == "request-1"
-        assert not worker._prepared_local_activity_processes
+        assert not worker._prepared_local_callbacks
         server.client.complete_workflow_task.assert_not_awaited()
         server.client.fail_workflow_task.assert_not_awaited()
     finally:
@@ -465,14 +524,16 @@ async def test_control_stops_and_joins_a_gil_blocked_local_callback_without_appl
         await asyncio.gather(pending, return_exceptions=True)
 
 
-async def test_prepared_capability_never_advertises_group_support() -> None:
+async def test_a_worker_with_workflows_announces_everything_about_local_activities() -> None:
     server = PreparedServer()
     await server.worker()
     manifest = server.client.register_worker.await_args.kwargs["capability_manifest"]
     assert manifest["prepared_local_activities"]["implementation"] == "durable_sequential_admission"
-    assert "prepared_local_activity_groups" not in manifest
-    with pytest.raises(ValueError, match="require prepared_local_activities"):
-        Worker(server.client, task_queue="queue", capabilities=["prepared_local_activity_groups"])
+    assert manifest["prepared_local_activity_groups"]["implementation"] == "durable_atomic_all_admission"
+    assert manifest["prepared_local_activity_cancellation_policies"]["supported"] is True
+    assert set(server.client.register_worker.await_args.kwargs["capabilities"]) >= {
+        "prepared_local_activities", "prepared_local_activity_groups", "prepared_local_activity_cancellation_policies",
+    }
 
 
 async def test_descendant_stop_keeps_local_observation_time_and_canonical_root_time_distinct(
@@ -511,23 +572,22 @@ async def test_descendant_stop_keeps_local_observation_time_and_canonical_root_t
     assert server.client.deliver_workflow_cancellation.await_count == 1
 
 
-async def test_lost_prepared_supervisor_retains_workflow_capacity_and_never_reports_stop(
-    tmp_path: Path,
+async def test_a_function_that_cant_be_stopped_keeps_the_capacity_until_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(_prepared_local_activity, "_STOP_TIMEOUT", 0.1)
     server = PreparedServer()
-    worker = await server.worker(handler=wait_for_release)
+    worker = await server.worker(handler=deaf_function)
     worker.max_concurrent_workflow_tasks = 1
     worker._wf_semaphore = asyncio.Semaphore(1)
     marker = tmp_path / "callback"
     await worker._reserve_workflow_capacity()
     pending = worker._admit_workflow_work(server.task(marker), "workflow")
     await wait_for_file(marker)
-    callback = next(iter(worker._prepared_local_activity_processes))
-    pid = int(marker.read_text())
+    callback = next(iter(worker._prepared_local_callbacks))
     try:
-        callback._supervisor.kill()
+        server.stop = True
         assert await asyncio.wait_for(pending, timeout=4.0) is None
-        os.kill(pid, 0)
         assert callback.stopped is False
         assert worker._current_task_slots()["workflow_available"] == 0 and worker._workflow_reserved == 1
         assert "acknowledge-cancellation" not in server.trace and "outcome" not in server.trace
@@ -537,9 +597,12 @@ async def test_lost_prepared_supervisor_retains_workflow_capacity_and_never_repo
             await worker._shutdown()
         server.client.deregister_worker_registration.assert_not_awaited()
     finally:
+        Path(str(marker) + ".ended").touch()
         Path(str(marker) + ".release").touch()
-        await wait_for_exit(pid)
-        shutil.rmtree(callback.directory, ignore_errors=True)
-        worker._prepared_local_activity_processes.discard(callback)
-        worker._abandoned_prepared_local_claims.discard("task")
-        worker._release_workflow_capacity()
+    assert await asyncio.wait_for(callback.wait_until_stopped(), timeout=4.0)
+    for _ in range(400):
+        if "acknowledge-cancellation" in server.trace:
+            break
+        await asyncio.sleep(0.01)
+    assert "acknowledge-cancellation" in server.trace
+    assert not worker._prepared_local_callbacks and "outcome" not in server.trace

@@ -9,9 +9,12 @@ from durable_workflow import ActivityFailed, NonRetryableError, activity, workfl
 
 @workflow.defn(name="tests.local.failure-observation")
 class LocalFailureObservation:
-    def run(self, ctx: Any, non_retryable: bool = False) -> Any:
+    def run(self, ctx: Any, non_retryable: bool = False, policy: str | None = None) -> Any:
         try:
-            yield ctx.local_activity("tests.local.large-failure", [non_retryable], retry_policy={"max_attempts": 1})
+            yield ctx.local_activity(
+                "tests.local.large-failure", [non_retryable], retry_policy={"max_attempts": 1},
+                cancellation_policy=policy,
+            )
         except ActivityFailed as error:
             message = str(error)
             return {

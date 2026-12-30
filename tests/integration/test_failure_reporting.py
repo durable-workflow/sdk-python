@@ -189,11 +189,11 @@ async def test_worker_reports_original_three_mib_exception(server_url: str, serv
     await asyncio.wait_for(exercise(), timeout=30)
 
 
-@pytest.mark.parametrize("prepared", [False, True], ids=["legacy", "prepared"])
+@pytest.mark.parametrize("policy", [None, "try_cancel"], ids=["with the task", "admitted first"])
 @pytest.mark.parametrize("non_retryable", [False, True])
 @pytest.mark.parametrize("limit", [1024 * 1024, 3500])
 async def test_local_workflow_observation_matches_recorded_failure_and_cold_replay(
-    server_url: str, server_token: str, prepared: bool, non_retryable: bool, limit: int, tmp_path: Any,
+    server_url: str, server_token: str, policy: str | None, non_retryable: bool, limit: int, tmp_path: Any,
 ) -> None:
     import hashlib
 
@@ -222,13 +222,12 @@ async def test_local_workflow_observation_matches_recorded_failure_and_cold_repl
             worker = Worker(
                 client, task_queue=identity, worker_id=identity, workflows=[LocalFailureObservation],
                 activities=[large_local_failure],
-                capabilities=["prepared_local_activities"] if prepared else [],
             )
             await worker._register()
             try:
                 handle = await client.start_workflow(
                     workflow_type="tests.local.failure-observation", task_queue=identity,
-                    workflow_id=identity, input=[non_retryable],
+                    workflow_id=identity, input=[non_retryable, policy],
                 )
                 task = await client.poll_workflow_task(worker_id=identity, task_queue=identity, timeout=2)
                 assert isinstance(task, dict)
@@ -246,8 +245,8 @@ async def test_local_workflow_observation_matches_recorded_failure_and_cold_repl
                 assert first["type"] == ("NonRetryableError" if non_retryable else "OriginalFailure")
                 assert first["non_retryable"] is non_retryable
                 cold = replay(
-                    LocalFailureObservation, events, [non_retryable], workflow_id=identity, run_id=handle.run_id or "",
-                    prepare_local_activities=prepared,
+                    LocalFailureObservation, events, [non_retryable, policy], workflow_id=identity,
+                    run_id=handle.run_id or "",
                     local_activity_executor=lambda _command: pytest.fail("cold replay reran local callback"),
                 )
                 assert len(cold.commands) == 1
@@ -257,7 +256,7 @@ async def test_local_workflow_observation_matches_recorded_failure_and_cold_repl
                 assert reports
                 assert all(status == 200 and len(body) <= limit for _, status, body in reports)
                 (tmp_path / "observation.json").write_text(json.dumps({
-                    "workflow_id": identity, "run_id": handle.run_id, "prepared": prepared,
+                    "workflow_id": identity, "run_id": handle.run_id, "policy": policy,
                     "first_and_cold": first, "limit": limit,
                     "requests": [{"path": path, "status": status, "bytes": len(body),
                                   "sha256": hashlib.sha256(body).hexdigest()} for path, status, body in recorded],

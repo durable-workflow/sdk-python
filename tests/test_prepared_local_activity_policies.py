@@ -6,7 +6,6 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.cancellation import CancellationPolicy, ParentClosePolicy
-from durable_workflow.worker import Worker
 from durable_workflow.workflow import (
     CompleteUpdate,
     LocalActivityExecutionAborted,
@@ -18,7 +17,6 @@ from durable_workflow.workflow import (
 from tests.applied_messages import answer_update
 from tests.test_cancellation_context import request
 from tests.test_prepared_local_activity_groups import local_event
-from tests.test_prepared_local_activity_worker import PreparedServer
 from tests.test_updates import _update_accepted_event
 
 POLICIES = ("try_cancel", "wait_cancellation_completed")
@@ -67,8 +65,7 @@ def history(policy: str | None, *, complete: bool = False) -> list[dict[str, Any
 @pytest.mark.parametrize("policy", [*POLICIES, CancellationPolicy.TRY_CANCEL,
                                     CancellationPolicy.WAIT_CANCELLATION_COMPLETED])
 def test_explicit_policy_is_preserved_before_admission(policy: Any) -> None:
-    outcome = replay(PolicyWorkflow, [], [policy], prepare_local_activities=True,
-                     local_activity_cancellation_policies=POLICIES,
+    outcome = replay(PolicyWorkflow, [], [policy],
                      local_activity_executor=lambda _: pytest.fail("callback ran before admission"))
     call = outcome.prepared_local_activity
     assert call is not None and not call.recover
@@ -78,15 +75,14 @@ def test_explicit_policy_is_preserved_before_admission(policy: Any) -> None:
 
 @pytest.mark.parametrize("policy", [None, *POLICIES])
 def test_cold_replay_retains_policy_and_skips_completed_callback(policy: str | None) -> None:
-    options = {"prepare_local_activities": True, "local_activity_cancellation_policies": POLICIES}
-    pending = replay(PolicyWorkflow, history(policy), [policy], **options)
+    pending = replay(PolicyWorkflow, history(policy), [policy])
     call = pending.prepared_local_activity
     assert call is not None and call.recover
     assert call.descriptor("avro").get("cancellation_policy") == policy
-    completed = replay(PolicyWorkflow, history(policy, complete=True), [policy], **options)
+    completed = replay(PolicyWorkflow, history(policy, complete=True), [policy])
     assert completed.prepared_local_activity is None
     assert completed.commands[0].result == b"completed"  # type: ignore[union-attr]
-    assert query_state(PolicyWorkflow, history(policy, complete=True), [policy], "result", **options) == b"completed"
+    assert query_state(PolicyWorkflow, history(policy, complete=True), [policy], "result") == b"completed"
 
 
 @pytest.mark.parametrize("recorded,authored", [
@@ -97,8 +93,7 @@ def test_cold_replay_retains_policy_and_skips_completed_callback(policy: str | N
 def test_a_later_attempt_keeps_the_options_of_the_first(
     recorded: str | None, authored: str | None, cancelled: bool,
 ) -> None:
-    options = {"prepare_local_activities": True, "local_activity_cancellation_policies": POLICIES}
-    assert replay(PolicyWorkflow, history(recorded, complete=True), [authored], **options).commands == [
+    assert replay(PolicyWorkflow, history(recorded, complete=True), [authored]).commands == [
         workflow.CompleteWorkflow(b"completed"),
     ]
     events = history(recorded)
@@ -112,7 +107,7 @@ def test_a_later_attempt_keeps_the_options_of_the_first(
     }
     if cancelled:
         events.append(request())
-    outcome = replay(PolicyWorkflow, events, [authored], run_id="run-1", **options)
+    outcome = replay(PolicyWorkflow, events, [authored], run_id="run-1")
     if cancelled:
         assert outcome.cancellation_delivery is not None
         return
@@ -131,13 +126,11 @@ def test_atomic_group_recovery_preserves_policy_from_canonical_nested_snapshot()
             "cancellation_policy": "try_cancel" if sequence == 1 else "wait_cancellation_completed",
         }))
         events.append(local_event("ActivityStarted", sequence))
-    options = {"prepare_local_activities": True, "prepare_local_activity_groups": True,
-               "local_activity_cancellation_policies": POLICIES}
-    outcome = replay(PolicyGroupWorkflow, events, [], **options)
+    outcome = replay(PolicyGroupWorkflow, events, [])
     group = outcome.prepared_local_activity_group
     assert group is not None and group.committed and all(call.recover for call in group.calls)
     assert group.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
-    changed = replay(PolicyGroupWorkflow, events, ["try_cancel"], **options).prepared_local_activity_group
+    changed = replay(PolicyGroupWorkflow, events, ["try_cancel"]).prepared_local_activity_group
     assert changed is not None
     assert changed.calls[1].descriptor("avro")["cancellation_policy"] == "wait_cancellation_completed"
 
@@ -149,30 +142,23 @@ def test_local_abandon_and_malformed_authoring_are_refused(policy: Any) -> None:
         RecordLocalActivity("prepared.callback", [], cancellation_policy=policy)
 
 
-@pytest.mark.parametrize("prepared,group", [(False, False), (False, True), (True, False), (True, True)])
-def test_unsupported_policy_refuses_the_entire_call_before_callback_or_checkpoint(prepared: bool, group: bool) -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="needs a worker with capabilities"):
-        replay(PolicyWorkflow, [], ["wait_cancellation_completed", group], prepare_local_activities=prepared,
-               prepare_local_activity_groups=prepared,
-               local_activity_executor=lambda _: pytest.fail("unsupported callback ran"))
+@pytest.mark.parametrize("group", [False, True])
+def test_a_policy_needs_no_worker_option(group: bool) -> None:
+    outcome = replay(PolicyWorkflow, [], ["wait_cancellation_completed", group],
+                     local_activity_executor=lambda _: pytest.fail("it ran before its admission"))
+    assert outcome.commands == []
+    assert (outcome.prepared_local_activity_group if group else outcome.prepared_local_activity) is not None
     with pytest.raises(LocalActivityExecutionAborted, match="explicit policies require prepared admission"):
         RecordLocalActivity("prepared.callback", [], cancellation_policy="try_cancel").to_server_command("queue")
-
-
-def test_explicit_worker_policy_capability_requires_prepared_admission() -> None:
-    with pytest.raises(ValueError, match="require prepared_local_activities"):
-        Worker(PreparedServer().client, task_queue="queue",
-               capabilities=["prepared_local_activity_cancellation_policies"])
 
 
 @pytest.mark.parametrize("complete", [False, True])
 def test_queries_updates_and_validators_replay_explicit_local_policy_without_running_callback(complete: bool) -> None:
     policy = "wait_cancellation_completed"
     events = history(policy, complete=complete)
-    options = {"prepare_local_activities": True, "local_activity_cancellation_policies": POLICIES}
     expected = b"completed" if complete else None
-    assert query_state(PolicyWorkflow, events, [policy], "result", **options) == expected
-    assert validate_update(PolicyWorkflow, events, [policy], "inspect", [], **options) == expected
+    assert query_state(PolicyWorkflow, events, [policy], "result") == expected
+    assert validate_update(PolicyWorkflow, events, [policy], "inspect", []) == expected
     updated = answer_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
-                           [policy], "inspect-1", **options)
+                           [policy], "inspect-1")
     assert updated == CompleteUpdate("inspect-1", None)  # It runs before the workflow goes on.

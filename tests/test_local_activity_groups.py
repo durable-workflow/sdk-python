@@ -15,12 +15,11 @@ import pytest
 
 from durable_workflow import ActivityFailure, CancellationScopeCancelled, Client, Worker, activity, workflow
 from durable_workflow.errors import ActivityFailed, CancellationScopeNotSupported
-from durable_workflow.workflow import LocalActivityExecutionAborted, RecordLocalActivity, replay
+from durable_workflow.workflow import RecordLocalActivity, replay
 from tests.local_groups_workflow import RefundTwo
 
 FIXTURES = Path(__file__).parent / "fixtures"
 REFUNDS = ["refunded first", "refunded second"]
-PREPARED = {"prepare_local_activities": True, "prepare_local_activity_groups": True}
 
 
 def recorded(case: str) -> dict[str, Any]:
@@ -57,18 +56,16 @@ def test_the_members_of_a_prepared_group_may_end_in_any_order() -> None:
     run = recorded("run")
     ended = [event["payload"]["sequence"] for event in run["history"] if event["type"] == "ActivityCompleted"]
     assert ended == [3, 2]
-    outcome = step(run, position(run, "ActivityCompleted", 2), False, **PREPARED)
+    outcome = step(run, position(run, "ActivityCompleted", 2), False)
     (effect, _timer) = outcome.commands
     assert isinstance(effect, workflow.RecordSideEffect) and effect.result == REFUNDS
-    # A worker without prepared local activities can take the run over at this point.
-    assert step(run, position(run, "ActivityCompleted", 2), False).commands[0] == effect
 
 
 def test_a_cleanup_in_a_cancelled_scope_runs_its_group_with_the_task() -> None:
     # Until the run's own delivery, the Server refuses a prepared one (sdk-python#655).
     run = recorded("scope")
     ran: list[Any] = []
-    outcome = step(run, position(run, "CancellationScopeDelivered"), True, **PREPARED,
+    outcome = step(run, position(run, "CancellationScopeDelivered"), True,
                    local_activity_executor=executor(ran))
     assert ran == [["first", "second"]]
     assert outcome.prepared_local_activity_group is None
@@ -80,11 +77,10 @@ def test_a_cleanup_in_a_cancelled_scope_runs_its_group_with_the_task() -> None:
         assert not [name for name in sent if name.startswith("parallel_group")]
 
 
-@pytest.mark.parametrize("options", [{}, PREPARED], ids=["ordinary", "prepared"])
-def test_a_group_that_ran_with_its_task_replays_in_every_worker(options: dict[str, Any]) -> None:
+def test_a_group_that_ran_with_its_task_replays() -> None:
     run = recorded("scope")
     for events in (position(run, "ActivityCompleted", 4), len(run["history"]) - 1):
-        outcome = step(run, events, True, **options, local_activity_executor=lambda _: pytest.fail("it ran again"))
+        outcome = step(run, events, True, local_activity_executor=lambda _: pytest.fail("it ran again"))
         assert not [command for command in outcome.commands if isinstance(command, RecordLocalActivity)]
 
 
@@ -105,12 +101,11 @@ class Group:
             return f"failed: {error}"
 
 
-@pytest.mark.parametrize("options", [{}, {"prepare_local_activities": True}], ids=["ordinary", "no groups"])
 @pytest.mark.parametrize(("shape", "result"), [
     ("flat", ["refunded a", "refunded b"]), ("nested", [["refunded a", "refunded b"], "refunded c"])])
-def test_a_group_needs_no_setting(shape: str, result: Any, options: dict[str, Any]) -> None:
+def test_a_group_needs_no_setting(shape: str, result: Any) -> None:
     ran: list[Any] = []
-    commands = replay(Group, [], [shape], local_activity_executor=executor(ran), **options).commands
+    commands = replay(Group, [], [shape], local_activity_executor=executor(ran)).commands
     assert len(ran) == 1
     assert commands[-1] == workflow.CompleteWorkflow(result)
     assert [type(command) for command in commands[:-1]] == [RecordLocalActivity] * len(ran[0])
@@ -127,11 +122,10 @@ def test_the_first_failed_member_in_the_list_is_raised() -> None:
     assert len(commands) == 3
 
 
-def test_a_group_with_other_steps_says_what_it_needs() -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match=(
-        r"needs a worker with capabilities=\['prepared_local_activities', 'prepared_local_activity_groups'\]$"
-    )):
-        replay(Group, [], ["mixed"], local_activity_executor=lambda _: pytest.fail("it ran"))
+def test_a_group_with_other_steps_needs_no_setting() -> None:
+    outcome = replay(Group, [], ["mixed"], local_activity_executor=lambda _: pytest.fail("it ran before its admission"))
+    group = outcome.prepared_local_activity_group
+    assert outcome.commands == [] and group is not None and group.size == 2
 
 
 def test_a_mixed_group_in_a_shield_is_refused() -> None:
@@ -154,7 +148,7 @@ def test_a_mixed_group_in_a_shield_is_refused() -> None:
     with pytest.raises(CancellationScopeNotSupported, match="a list of their own"):
         replay(
             Mixed, run["history"][:position(run, "CancellationScopeDelivered")], [True],
-            workflow_id=run["workflow_id"], run_id=run["run_id"], payload_codec="avro", **PREPARED,
+            workflow_id=run["workflow_id"], run_id=run["run_id"], payload_codec="avro",
             local_activity_executor=lambda _: pytest.fail("it ran"),
         )
 

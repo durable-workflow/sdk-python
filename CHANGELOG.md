@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`parallel_group_policies` is gone from `Worker`, `Replayer.replay`, `replay`, `query_state` and `validate_update`.**
   Every worker runs all three policies of `ctx.parallel`. Delete the argument.
+- **The capabilities `prepared_local_activities` and `prepared_local_activity_groups` need no naming any more**
+  ([#796](https://github.com/durable-workflow/sdk-python/issues/796)). Every worker with workflows has them. Delete them
+  from `Worker(capabilities=[...])`. `replay`, `query_state` and `validate_update` lose `prepare_local_activities`,
+  `prepare_local_activity_groups` and `local_activity_cancellation_policies`.
+
+### Changed
+
+- **A local activity always runs in the worker's own process.** With `prepared_local_activities` it ran in a process of
+  its own, so it had to be importable, and a cancelled run could end that process. Now a cancelled run cancels a
+  coroutine at once, and any other function gets `ActivityCancelled` at its next heartbeat. Without heartbeats it runs to
+  its end first.
 
 ### Fixed
 
@@ -17,9 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A run stood still at its first `ctx.parallel`, also with the default policy, if the worker didn't name the policy in
   `parallel_group_policies`. Only a warning in the worker's log said so.
 - **A run now shows why its worker can't go on with a task.** The worker dropped such a task and logged a warning, and the
-  same happened after each lease. Examples are a local activity in `ctx.parallel` or `ctx.select`, a list of local
-  activities and other steps without the capability for it, and a payload that can't be stored. Now the task fails with
-  the reason, and the Server tries it again after a pause that grows.
+  same happened after each lease. Examples are a local activity in `ctx.parallel` or `ctx.select`, and a payload that
+  can't be stored. Now the task fails with the reason, and the Server tries it again after a pause that grows.
+- **A list of local activities and other steps, and a local activity with a `cancellation_policy`, work without a worker
+  option** ([#796](https://github.com/durable-workflow/sdk-python/issues/796)). A run stood still at them.
 - **A run no longer stands still if it cancels the loser of a race right before a local activity or side effect.** This
   happened if a condition with a time limit, or one in another race, had come true in the same task. The Server refused
   the task each time with `cancellation_scope_checkpoint_sequence_mismatch`.

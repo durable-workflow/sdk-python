@@ -32,7 +32,6 @@ async def test_they_run(server_url: str, server_token: str) -> None:
     async with Client(server_url, token=server_token, namespace="default") as client:
         worker = Worker(
             client, task_queue=queue, workflows=[StepsInACleanup, Noted], activities=[note], poll_timeout=2,
-            capabilities=["prepared_local_activities", "prepared_local_activity_groups"],
         )
         task = asyncio.create_task(worker.run())
         try:
