@@ -70,6 +70,7 @@ from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
 from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.late_scope_workflows import CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup
+from tests.left_open_workflows import LeavesAStepOpen
 from tests.local_cleanup_workflows import LocalActivityAndTheCleanupTime, LocalActivityInACleanup
 from tests.local_groups_workflow import LocalAndOtherSteps
 from tests.mixed_cleanup_workflows import StepsInACleanup
@@ -628,6 +629,7 @@ WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
+WORKFLOW_TYPES["leaves-a-step-open"] = LeavesAStepOpen
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
