@@ -813,6 +813,9 @@ class _WorkflowTaskReport:
     task: Mapping[str, Any]
     fault: tuple[str, int | None] | None = None
     completed: bool = False
+    # The commands up to the last local activity that ran in this task, and the function that records them.
+    ran_locally: list[Command] = dataclasses.field(default_factory=list)
+    record_ran_locally: Callable[[], Awaitable[None]] | None = None
 
 
 _WORKFLOW_TASK_REPORT: contextvars.ContextVar[_WorkflowTaskReport | None] = contextvars.ContextVar(
@@ -2533,6 +2536,7 @@ class Worker:
         self, cls: type, task: dict[str, Any], history: list[dict[str, Any]], start_input: list[Any],
         *, payload_codec: str | None, execute_local: Callable[[Any], Any],
         payload_protection: NamespacePayloadProtection | None = None,
+        ran_locally: list[Command] | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         observation = task.get("cancellation_request")
         if observation is not None:
@@ -2540,7 +2544,9 @@ class Worker:
             history = await self._refresh_cancellation_history(task, observed)
         delivery_attempts = 0
         scope_claims: dict[str, tuple[CancellationScopeDeliveryReceipt | None, bool]] = {}
+        ran_locally = [] if ran_locally is None else ran_locally
         for _ in range(1000):
+            ran_locally.clear()  # History has them now.
             snapshot = task.get("_tracked_turn_history")
             tracked_turns = (
                 WorkflowTurnReplay(snapshot, task, self._supported_patch_ids or ())
@@ -2565,6 +2571,7 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
+                    ran_locally=ran_locally,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
@@ -3666,10 +3673,46 @@ class Worker:
             )
             return future.result()
 
+        def serialize_commands(
+            source: list[Command], update_name: str | None = None,
+        ) -> list[dict[str, Any]]:
+            if payload_protection is not None and not self._scope_reason_noticed and any(
+                isinstance(command, RequestScopeCancellation) and command.reason is not None for command in source
+            ):
+                self._scope_reason_noticed = True
+                log.warning(
+                    "payload protection is on, so the worker leaves out the reason for cancelling a scope: "
+                    "it would be readable on the Server",
+                )
+            return commands_to_server_commands(
+                source,
+                self.task_queue,
+                payload_codec=command_codec,
+                size_warning=self._payload_size_warning_config(),
+                warning_context=self._workflow_payload_warning_context(
+                    task,
+                    kind="workflow_command",
+                    update_name=update_name,
+                ),
+                external_storage=self.external_storage,
+                external_storage_threshold_bytes=self.external_storage_threshold_bytes,
+                payload_protection=payload_protection,
+            )
+
+        ran_locally: list[Command] = []
+
+        async def record_ran_locally() -> None:
+            await self._complete_workflow_task_with_retry(
+                task_id=task_id, attempt=attempt, commands=serialize_commands(ran_locally),
+                lease_expires_at=task.get("lease_expires_at"), payload_protection=payload_protection,
+            )
+
+        if (dispatch := _WORKFLOW_TASK_REPORT.get()) is not None:
+            dispatch.ran_locally, dispatch.record_ran_locally = ran_locally, record_ran_locally
         try:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
-                payload_protection=payload_protection,
+                ran_locally=ran_locally, payload_protection=payload_protection,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3784,32 +3827,6 @@ class Worker:
             return None
 
         workflow_commands = list(outcome.commands)
-        def serialize_commands(
-            source: list[Command], update_name: str | None = None,
-        ) -> list[dict[str, Any]]:
-            if payload_protection is not None and not self._scope_reason_noticed and any(
-                isinstance(command, RequestScopeCancellation) and command.reason is not None for command in source
-            ):
-                self._scope_reason_noticed = True
-                log.warning(
-                    "payload protection is on, so the worker leaves out the reason for cancelling a scope: "
-                    "it would be readable on the Server",
-                )
-            return commands_to_server_commands(
-                source,
-                self.task_queue,
-                payload_codec=command_codec,
-                size_warning=self._payload_size_warning_config(),
-                warning_context=self._workflow_payload_warning_context(
-                    task,
-                    kind="workflow_command",
-                    update_name=update_name,
-                ),
-                external_storage=self.external_storage,
-                external_storage_threshold_bytes=self.external_storage_threshold_bytes,
-                payload_protection=payload_protection,
-            )
-
         answers: list[dict[str, Any]] = []
         try:
             for answer in outcome.update_answers:
@@ -3818,22 +3835,6 @@ class Worker:
         except ExternalPayloadError as error:
             await self._give_up_workflow_task(task_id, attempt, error)
             return None
-        except Exception as error:
-            last_local = max(
-                (index for index, command in enumerate(workflow_commands)
-                 if isinstance(command, RecordLocalActivity) and command.outcome is not None),
-                default=-1,
-            )
-            if last_local < 0:
-                raise
-            commands = serialize_commands([
-                *workflow_commands[:last_local + 1],
-                FailWorkflow(
-                    "workflow command after local activity could not be encoded",
-                    exception_type=type(error).__name__,
-                    non_retryable=True,
-                ),
-            ])
         commands = [*answers, *commands]
         log.info(
             "completing workflow task %s with %d command(s): %s",
@@ -3883,9 +3884,11 @@ class Worker:
                 await self._give_up_workflow_task(task_id, attempt, e)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
-            if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
+            if not isinstance(e, WorkflowTaskCompletionTooLarge):
+                ran_locally.clear()  # The Server keeps them from a completion that it refuses.
+            if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge) and not ran_locally:
                 return None
-            if _should_fail_workflow_task_after_completion_error(e):
+            if _should_fail_workflow_task_after_completion_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
                 await self._report_workflow_task_after_completion_error(task_id, attempt, e)
                 return None
         return commands
@@ -5400,10 +5403,21 @@ class Worker:
     async def _fail_workflow_task(self, **report: Any) -> Any:
         """Report a workflow-task failure and note its fence for the run's backoff.
 
+        If local activities ran in the task, their outcomes are recorded instead. Each new try would run them
+        again otherwise (durable-workflow/.github#1052). The next task comes to the same fault, and reports it.
+
         A waiting-for-history acknowledgement is not a fault. A report that
         raises is not noted: the Server keeps the task leased until it expires.
         """
         dispatch = _WORKFLOW_TASK_REPORT.get()
+        if dispatch is not None and dispatch.ran_locally and dispatch.record_ran_locally is not None:
+            record, dispatch.record_ran_locally = dispatch.record_ran_locally, None
+            try:
+                await record()
+                return None
+            except Exception as error:
+                log.warning("workflow task %s failed, and what its local activities did couldn't be recorded: %s",
+                            report["task_id"], error)
         response = await self._send_while_leased(
             report["task_id"], "failure report",
             lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,

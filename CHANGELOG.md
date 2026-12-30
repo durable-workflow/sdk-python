@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   race, or whose group had failed, ran on unless the workflow awaited it, even after the workflow had ended. Now it's
   cancelled when the workflow waits for its next step, or before the run ends. An awaited handle of such a step raises
   `CancellationScopeCancelled`.
+- **A local activity doesn't run again when its workflow task fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a step that was never yielded, or any
+  other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them
+  first, with everything before them, and the next try fails at the same place without running them.
+
+### Changed
+
+- **A value that can't be encoded after a local activity fails the workflow task, not the run.** It's the same without a
+  local activity before it: the run waits, says why, and goes on once the code is corrected.
 
 ## [2.67.0]
 
