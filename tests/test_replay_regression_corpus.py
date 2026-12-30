@@ -58,6 +58,7 @@ from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
 from tests.ended_workflow import EndedWorkflow
+from tests.failed_task_workflow import FailedTask
 from tests.fake_server import accepts_registration
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.integration.test_cancellation_scope_update import UPDATE as SCOPE_UPDATE
@@ -630,6 +631,7 @@ WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
 WORKFLOW_TYPES["leaves-a-step-open"] = LeavesAStepOpen
+WORKFLOW_TYPES["tests.failed-task"] = FailedTask
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
