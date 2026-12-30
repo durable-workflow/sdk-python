@@ -156,3 +156,60 @@ async def test_the_run_goes_on(
     assert SECRET not in caplog.text and "Traceback" not in caplog.text
     if worker_key is None:
         assert Replayer(workflows=[kind]).replay(exported) is not None
+
+
+class Keeper:
+    def __init__(self) -> None:
+        self.kept: list[Any] = []
+
+    @workflow.signal("map")
+    def keep_map(self, data: dict[str, Any]) -> None:
+        self.kept.append(data)
+
+    @workflow.signal("maybe")
+    def keep_maybe(self, data: dict[str, Any] | None) -> None:
+        self.kept.append(data)
+
+    @workflow.signal("number")
+    def keep_number(self, data: float) -> None:
+        self.kept.append(data)
+
+    def run(self, ctx: workflow.WorkflowContext) -> Any:
+        yield ctx.wait_condition(lambda: len(self.kept) == 6, key="kept")
+        return self.kept
+
+
+@workflow.defn(name="keeper")
+class PlainKeeper(Keeper):
+    pass
+
+
+@workflow.defn(name="typed-keeper", typed=True)
+class TypedKeeper(Keeper):
+    pass
+
+
+@pytest.mark.parametrize("kind", [PlainKeeper, TypedKeeper])
+@pytest.mark.parametrize("key", [None, KEY], ids=["plain", "encrypted"])
+async def test_a_signal_that_fits_stays(
+    server_url: str, server_token: str, kind: type, key: PayloadProtection | None,
+) -> None:
+    name = f"py-fits-{uuid.uuid4().hex[:8]}"
+    sent = [("map", {}), ("map", {"2024": 5}), ("maybe", {}), ("maybe", None), ("maybe", {"1": "a"}), ("number", 5)]
+    async with Client(server_url, token=server_token, namespace="default", payload_protection=key) as client:
+        worker = Worker(client, task_queue=name, workflows=[kind], activities=[], poll_timeout=2)
+        task = asyncio.create_task(worker.run())
+        try:
+            handle = await client.start_workflow(
+                workflow_type=kind.__workflow_name__, workflow_id=name, task_queue=name,  # type: ignore[attr-defined]
+                input=[],
+            )
+            await asyncio.sleep(1)
+            for signal, data in sent:
+                await client.signal_workflow(name, signal, args=[data])
+            assert await client.get_result(handle, timeout=20) == [data for _, data in sent]
+        finally:
+            await worker.stop()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task

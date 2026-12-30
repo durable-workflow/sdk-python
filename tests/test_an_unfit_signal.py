@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from durable_workflow import _applied_messages, serializer, workflow
+from durable_workflow._command_contract import CommandArgumentsError, command_arguments, command_handler_contract
 from durable_workflow.errors import (
     ExternalPayloadNotFound,
     PayloadProtectionError,
@@ -90,3 +92,46 @@ def test_only_what_the_worker_lacks_makes_the_run_wait(error: Exception, has_key
     wrapped = PayloadTypeMismatch(0, 2, error, recorded="signal_arguments")
     wrapped.__cause__ = error
     assert _waits_for_the_worker(wrapped, has_keys) is waits
+
+
+class Unknown:
+    pass
+
+
+LIST, MAP, LONG, DOUBLE, TEXT, FLAG, BYTES = [], {}, 5, 1.5, "x", True, b"x"
+EVERY = [LIST, [1], MAP, {"2024": 5}, {"1": "a"}, {"a": 1}, LONG, DOUBLE, TEXT, FLAG, BYTES]
+
+
+# What `matches_type` of the Server takes. It has already told the sender yes,
+# so the worker may not refuse more than that.
+@pytest.mark.parametrize(("declared", "takes"), [
+    (dict, [LIST, [1], MAP, {"2024": 5}, {"1": "a"}, {"a": 1}]),
+    (dict[str, Any], [LIST, [1], MAP, {"2024": 5}, {"1": "a"}, {"a": 1}]),
+    (list[int], [LIST, [1], MAP, {"2024": 5}, {"1": "a"}, {"a": 1}]),
+    (dict | None, [None, LIST, [1], MAP, {"2024": 5}, {"1": "a"}, {"a": 1}]),
+    (int, [LONG]),
+    (float, [LONG, DOUBLE]),
+    (float | None, [None, LONG, DOUBLE]),
+    (int | str, [LONG, TEXT]),
+    (str, [TEXT]),
+    (bool, [FLAG]),
+    (Callable[[int], int], EVERY),
+    (Callable[[int], int] | None, [None, *EVERY]),
+    (Unknown, [None, *EVERY]),
+    (Unknown | int, [None, *EVERY]),
+    (Any, [None, *EVERY]),
+])
+def test_a_handler_takes_what_the_server_takes(declared: Any, takes: list[Any]) -> None:
+    class Flow:
+        def go(self, data: Any) -> None: ...
+
+    Flow.go.__annotations__["data"] = declared
+    contract = command_handler_contract(Flow, "go", "go")
+
+    def taken(value: Any) -> bool:
+        try:
+            return command_arguments([value], contract, contract) == [value]
+        except CommandArgumentsError:
+            return False
+
+    assert [value for value in [None, *EVERY] if taken(value)] == takes

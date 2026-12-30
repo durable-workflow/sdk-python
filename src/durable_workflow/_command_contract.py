@@ -200,35 +200,18 @@ class CommandArgumentsError(ValueError):
     """Arguments that don't fit the declaration. The text never contains a value."""
 
 
-def _command_array(value: Any) -> bool:
-    if isinstance(value, list):
-        return True
-    if not isinstance(value, dict) or not value:
-        return False
-
-    def integer_key(key: str) -> bool:
-        if not key or len(key) > 20:
-            return False
-        try:
-            number = int(key)
-        except ValueError:
-            return False
-        return str(number) == key and -(2**63) <= number < 2**63
-
-    return not any(integer_key(key) for key in value)
+# What the Server takes for a type that it knows. It takes any value for every
+# other type, such as `mixed` or `callable`. A signal that it accepted must fit here too.
+_TAKES: dict[str, tuple[type, ...]] = {
+    "array": (list, dict), "bool": (bool,), "float": (float, int), "int": (int,), "null": (), "string": (str,),
+}
 
 
 def _matches(parameter: dict[str, Any], value: Any) -> bool:
     if value is None:
         return parameter["allows_null"] is True
-    types = (parameter["type"] or "mixed").split("|")
-    return any(kind == "mixed" or (
-        kind == "bool" and type(value) is bool
-        or kind == "int" and type(value) is int
-        or kind == "float" and type(value) in {int, float}
-        or kind == "string" and isinstance(value, str)
-        or kind == "array" and _command_array(value)
-    ) for kind in types)
+    kinds = (parameter["type"] or "mixed").split("|")
+    return any(kind not in _TAKES or type(value) in _TAKES[kind] for kind in kinds)
 
 
 def command_arguments(
