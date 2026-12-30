@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from . import serializer
 from ._failure_reporting import (
@@ -163,6 +163,23 @@ def _portable_failure_details(details: Any) -> tuple[Any, bool]:
     return value, False
 
 
+def failed_outcome(error: BaseException) -> CallbackOutcome:
+    """What the activity's error, which is being handled, tells the Server."""
+    code = getattr(error, "code", None)
+    classification = classify_activity_failure(error)
+    details, details_unencodable = _portable_failure_details(classification.details)
+    return CallbackOutcome(failure=CallbackFailure(
+        message=exception_message(classification.source), failure_type=classification.failure_type,
+        failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
+        failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
+        stack_trace=protected_decoder_text(error) or traceback.format_exc(),
+        non_retryable=classification.non_retryable,
+        cancelled=isinstance(error, ActivityCancelled),
+        details=details, details_unencodable=details_unencodable,
+        causes=failure_cause_candidates(classification.source),
+    ))
+
+
 def _write_payload(directory: str, name: str, payload: Any) -> None:
     destination = Path(directory, name)
     temporary = destination.with_suffix(".writing")
@@ -231,19 +248,7 @@ def _callback(directory: str, channel: socket.socket) -> None:
             try:
                 _write_payload(directory, "outcome", CallbackOutcome(value=asyncio.run(invoke(invocation))))
             except BaseException as error:
-                code = getattr(error, "code", None)
-                classification = classify_activity_failure(error)
-                details, details_unencodable = _portable_failure_details(classification.details)
-                _write_payload(directory, "outcome", CallbackOutcome(failure=CallbackFailure(
-                    message=exception_message(classification.source), failure_type=classification.failure_type,
-                    failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
-                    failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
-                    stack_trace=protected_decoder_text(error) or traceback.format_exc(),
-                    non_retryable=classification.non_retryable,
-                    cancelled=isinstance(error, ActivityCancelled),
-                    details=details, details_unencodable=details_unencodable,
-                    causes=failure_cause_candidates(classification.source),
-                )))
+                _write_payload(directory, "outcome", failed_outcome(error))
     finally:
         channel.close()
 
@@ -331,13 +336,20 @@ def _in_background(work: Coroutine[Any, Any, Any]) -> None:
     task.add_done_callback(_background.discard)
 
 
+class _Stoppable(Protocol):
+    async def wait_until_stopped(self) -> bool: ...
+
+
+_Callback = TypeVar("_Callback", bound=_Stoppable)
+
+
 def release_when_stopped(
-    processes: set[SupervisedCallback], callback: SupervisedCallback, then: Callable[[], Awaitable[None]],
+    callbacks: set[_Callback], callback: _Callback, then: Callable[[], Awaitable[None]],
 ) -> None:
-    """Give the slot of an unconfirmed callback back once its processes have ended."""
+    """Give the slot of an unconfirmed callback back once it has ended."""
     async def release() -> None:
         if await callback.wait_until_stopped():
-            processes.discard(callback)
+            callbacks.discard(callback)
             with contextlib.suppress(Exception):  # The Server may have ended the attempt.
                 await then()
 

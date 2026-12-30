@@ -25,11 +25,8 @@ STEPS = {
         lambda ctx: ctx.parallel([_local(ctx)]), "ctx.parallel() can't hold local activities",
     ),
     "a local activity in ctx.select": (
-        lambda ctx: ctx.select([_local(ctx), ctx.start_timer(1)]), "ctx.select() doesn't support local activities",
-    ),
-    "a list of both kinds": (lambda ctx: [_local(ctx), ctx.start_timer(1)], "prepared_local_activity_groups"),
-    "a policy for a local activity": (
-        lambda ctx: _local(ctx, cancellation_policy="try_cancel"), "capabilities=['prepared_local_activities']",
+        lambda ctx: ctx.select([_local(ctx), ctx.start_timer(1)]),
+        "local_activity_race_not_supported: a race can't have a local activity. Use a normal activity in it.",
     ),
     "a group that waits for a cancellation": (
         lambda ctx: ctx.parallel(
@@ -59,7 +56,7 @@ def _worker(client: AsyncMock) -> Worker:
     return Worker(client, task_queue="queue", workflows=[GivenUp], activities=[local], worker_id="worker")
 
 
-def _task(step: str = "a list of both kinds") -> dict[str, Any]:
+def _task(step: str = "a local activity in ctx.parallel") -> dict[str, Any]:
     return {
         "task_id": "task", "workflow_id": "workflow", "run_id": "run", "workflow_type": "tests.given-up",
         "workflow_task_attempt": 2, "history_events": [], "payload_codec": "avro",

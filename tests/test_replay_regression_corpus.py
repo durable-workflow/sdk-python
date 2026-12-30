@@ -71,6 +71,7 @@ from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.late_scope_workflows import CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup
 from tests.local_cleanup_workflows import LocalActivityAndTheCleanupTime, LocalActivityInACleanup
+from tests.local_groups_workflow import LocalAndOtherSteps
 from tests.mixed_cleanup_workflows import StepsInACleanup
 from tests.names_workflows import NameOfSpaces, PatchWithASpace, SpaceAroundAName
 from tests.now_workflows import StepsWorkflow
@@ -626,6 +627,7 @@ WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWo
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
+WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 

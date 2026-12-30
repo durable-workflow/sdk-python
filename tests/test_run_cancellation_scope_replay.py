@@ -47,7 +47,7 @@ def probe(seen: list[CancellationContext | ScopedCancellationContext]) -> type:
 def run(cls: type, value: dict[str, Any], count: int) -> workflow.ReplayOutcome:
     return workflow.replay(
         cls, value["history"][:count], [], workflow_id=value["task"]["workflow_id"],
-        run_id=value["task"]["run_id"], payload_codec="avro", prepare_local_activities=True,
+        run_id=value["task"]["run_id"], payload_codec="avro",
         local_activity_executor=lambda _: pytest.fail("callback executed before canonical admission"),
     )
 

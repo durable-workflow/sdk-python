@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -17,9 +16,15 @@ from durable_workflow.errors import NonDeterministicReplayError, ServerError, Wo
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
-from tests.test_activity_process import blocked_without_python_progress, wait_for_exit, wait_for_file
+from tests.test_activity_process import wait_for_file
 from tests.test_cancellation_context import delivery, request, snapshot
-from tests.test_prepared_local_activity_worker import admission, control, timestamp
+from tests.test_prepared_local_activity_worker import (
+    admission,
+    control,
+    endless_coroutine,
+    endless_function,
+    timestamp,
+)
 from tests.test_replay_regression_corpus import PreparedLocalGroupColdResultsWorkflow
 from tests.test_worker import compatible_cluster_info
 
@@ -29,7 +34,8 @@ class TwoLocals:
     def run(self, ctx: workflow.WorkflowContext, marker: str, prefix: bool = False):  # type: ignore[no-untyped-def]
         if prefix:
             yield ctx.upsert_memo({"before": "group"})
-        return (yield [ctx.local_activity("prepared.group", [marker + ".0", marker + ".1"]),
+        return (yield [ctx.local_activity("prepared.group", [marker + ".0", marker + ".1"],
+                                          cancellation_policy="try_cancel"),
                       ctx.local_activity("prepared.group", [marker + ".1", marker + ".0"])])
 
 
@@ -47,13 +53,14 @@ class GroupCleanup:
             yield ctx.start_timer(60)
         except WorkflowCancelled:
             with ctx.cancellation_shield():
-                yield [ctx.local_activity("prepared.group", []), ctx.local_activity("prepared.group", [])]
+                yield [ctx.local_activity("prepared.group", [], cancellation_policy="try_cancel"),
+                       ctx.local_activity("prepared.group", [])]
             return "cleaned"
 
 
 @activity.defn(name="prepared.group")
 async def concurrent_callback(marker: str, peer: str) -> dict[str, Any]:
-    Path(marker).write_text(str(os.getpid()))
+    Path(marker).touch()
     for _ in range(200):
         if Path(peer).exists():
             return {"bytes": b"\x00\xff", "attempt": activity.context().info.activity_attempt_id}
@@ -62,8 +69,7 @@ async def concurrent_callback(marker: str, peer: str) -> dict[str, Any]:
 
 
 def capture(cls: type = TwoLocals, history: list[dict[str, Any]] | None = None, inputs: list[Any] | None = None):  # type: ignore[no-untyped-def]
-    return replay(cls, history or [], ["unused"] if inputs is None else inputs,
-                  prepare_local_activities=True, prepare_local_activity_groups=True, run_id="run-1",
+    return replay(cls, history or [], ["unused"] if inputs is None else inputs, run_id="run-1",
                   local_activity_executor=lambda _: pytest.fail("callback ran without group admission"))
 
 
@@ -93,9 +99,9 @@ def test_complete_nested_mixed_batch_is_captured_without_inventing_local_outcome
 def test_group_prefix_is_checkpointed_separately_and_preserves_authored_sequences() -> None:
     outcome = capture(inputs=["unused", True])
     assert [type(command).__name__ for command in outcome.commands] == ["UpsertMemo"]
-    assert outcome.prepared_local_activity_group is not None
-    assert outcome.prepared_local_activity_group.base_sequence == 2
-    assert [call.sequence for call in outcome.prepared_local_activity_group.calls] == [2, 3]
+    assert outcome.record_before == 2 and outcome.prepared_local_activity_group is None
+    group = capture().prepared_local_activity_group
+    assert group is not None and group.base_sequence == 1 and [call.sequence for call in group.calls] == [1, 2]
 
 
 @pytest.mark.parametrize("history", [
@@ -149,7 +155,7 @@ def test_unsupported_group_shapes_are_refused_before_callbacks(selection: bool) 
     class Unsupported:
         def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
             local = ctx.local_activity("prepared.group", [])
-            yield ctx.select([local]) if selection else [local] * 101
+            yield ctx.select([local]) if selection else [ctx.start_timer(1), *[local] * 100]
 
     with pytest.raises(LocalActivityExecutionAborted):
         capture(Unsupported, inputs=[])
@@ -222,9 +228,12 @@ class GroupServer:
         assert isinstance(attempt_id, str) and attempt_id in self.attempts
         receipt = self.attempts[attempt_id]
         sequence = int(attempt_id[-1])
-        if name == "control":
-            assert body == {"renew_lease": True}
+        if name in {"control", "heartbeat"}:
+            assert name == "heartbeat" or body == {"renew_lease": True}
             if not self.stop:
+                if name == "heartbeat":
+                    return control(receipt, renewed=False, heartbeat_recorded=True,
+                                   heartbeat_history_event_id="progress")
                 return control(receipt)
             context = {**snapshot(), "requested_at": timestamp(), "cleanup_deadline_at": timestamp(30)}
             # One immutable context for the entire group.
@@ -236,10 +245,9 @@ class GroupServer:
         if name == "acknowledge-cancellation":
             assert body == {"request_id": "request-1"}
             for marker in self.markers:
-                # This member must have physically exited before its own ACK.
+                # This member must have ended before its own ACK.
                 if marker.exists() and marker == self.markers[sequence - 1]:
-                    with pytest.raises(ProcessLookupError):
-                        os.kill(int(marker.read_text()), 0)
+                    assert Path(str(marker) + ".ended").exists()
             return {"acknowledged": True, "duplicate": False, "reason": None,
                     "history_event_id": "joined-" + attempt_id}
         assert name == "outcome"
@@ -253,9 +261,7 @@ class GroupServer:
                 "claim_released": False, "created_task_ids": [], "history_refresh_page_token": "canonical-page"}
 
     async def worker(self, *, handler: Any = concurrent_callback) -> Worker:
-        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoLocals],
-                        capabilities=["prepared_local_activities",
-                                      "prepared_local_activity_groups"])
+        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoLocals])
         await worker._register()
         worker.activities["prepared.group"] = handler
         return worker
@@ -281,9 +287,7 @@ async def test_atomic_batch_then_complete_admission_precedes_concurrent_callback
     assert [item["attempt"] for item in result] == ["attempt-1", "attempt-2"]
     assert all(item["bytes"] == b"\x00\xff" for item in result)
     assert fixture.trace[:4] == [("checkpoint-group", None), ("history", None), ("prepare", 1), ("prepare", 2)]
-    for marker in fixture.markers:
-        await wait_for_exit(int(marker.read_text()))
-    assert not worker._prepared_local_activity_processes
+    assert not worker._prepared_local_callbacks
     fixture.client.fail_workflow_task.assert_not_awaited()
 
 
@@ -310,23 +314,20 @@ async def test_unknown_or_noncanonical_group_result_joins_siblings_and_never_rei
     worker = await fixture.worker()
     assert await worker._run_workflow_task(fixture.task()) is None
     assert sum(name == "prepare" for name, _ in fixture.trace) == 2
-    for marker in fixture.markers:
-        await wait_for_exit(int(marker.read_text()))
-    assert not worker._prepared_local_activity_processes
+    assert not worker._prepared_local_callbacks
     fixture.client.complete_workflow_task.assert_not_awaited()
     assert fixture.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
-async def test_cancellation_joins_both_blocked_callbacks_without_application_heartbeats_before_replay(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("handler", [endless_coroutine, endless_function])
+async def test_cancellation_joins_both_running_callbacks_before_replay(tmp_path: Path, handler: Any) -> None:
     fixture = server(tmp_path)
-    worker = await fixture.worker(handler=blocked_without_python_progress)
+    worker = await fixture.worker(handler=handler)
     task = fixture.task()
     initial = capture(history=fixture.history, inputs=[str(tmp_path / "callback")])
     fixture.history = await worker._execute_prepared_local_activity_group(task, [], initial)
     outcome = capture(history=fixture.history, inputs=[str(tmp_path / "callback")])
-    # The blocked fixture accepts one marker, with no app heartbeat.
+    # The endless activity takes one marker.
     for call in outcome.prepared_local_activity_group.calls:
         call.command.arguments = call.command.arguments[:1]
     pending = asyncio.create_task(worker._execute_prepared_local_activity_group(task, fixture.history, outcome))
@@ -337,10 +338,10 @@ async def test_cancellation_joins_both_blocked_callbacks_without_application_hea
         with pytest.raises(PreparedCancellationObserved):
             await asyncio.wait_for(pending, timeout=8)
         for marker in fixture.markers:
-            await wait_for_exit(int(marker.read_text()))
+            assert Path(str(marker) + ".ended").exists()
         assert sum(name == "acknowledge-cancellation" for name, _ in fixture.trace) == 2
-        assert not any(name in {"heartbeat", "outcome"} for name, _ in fixture.trace)
-        assert not worker._prepared_local_activity_processes
+        assert not any(name == "outcome" for name, _ in fixture.trace)
+        assert not worker._prepared_local_callbacks
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
@@ -363,13 +364,6 @@ async def test_cancel_during_second_admission_acks_unstarted_first_attempt_witho
         await worker._execute_prepared_local_activity_group(task, fixture.history, capture(history=fixture.history))
     assert all(not marker.exists() for marker in fixture.markers)
     assert sum(name == "acknowledge-cancellation" for name, _ in fixture.trace) == 1
-
-
-async def test_group_capability_is_explicit(tmp_path: Path) -> None:
-    fixture = server(tmp_path)
-    await fixture.worker()
-    manifest = fixture.client.register_worker.await_args.kwargs["capability_manifest"]
-    assert manifest["prepared_local_activity_groups"]["implementation"] == "durable_atomic_all_admission"
 
 
 def test_immutable_atomic_group_fixture_recovers_only_the_unfinished_original_sibling() -> None:

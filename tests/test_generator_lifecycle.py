@@ -377,14 +377,17 @@ class CommandAlias:
     def run(self, ctx: Any, local: bool = False) -> Any:
         value = {"phase": "waiting"}
         try:
-            yield ctx.local_activity("work", [value]) if local else ctx.schedule_activity("work", [value])
+            if local:
+                yield ctx.local_activity("work", [value], cancellation_policy="try_cancel")
+            else:
+                yield ctx.schedule_activity("work", [value])
         finally:
             value["phase"] = "cleanup"
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["remote-command", "prepared-local-command"])
 def test_authored_command_payload_survives_releasing_replay_owner(local: bool) -> None:
-    outcome = replay(CommandAlias, [], [local], prepare_local_activities=local)
+    outcome = replay(CommandAlias, [], [local])
     if local:
         assert outcome.prepared_local_activity is not None
         command = outcome.prepared_local_activity.command

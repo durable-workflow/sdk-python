@@ -17,7 +17,7 @@ REQUEST = {
 
 
 def replay(
-    step: Callable[[workflow.WorkflowContext], Any], *, shield: bool, prepared: bool = True,
+    step: Callable[[workflow.WorkflowContext], Any], *, shield: bool,
 ) -> workflow.ReplayOutcome:
     @workflow.defn(name="tests.shield")
     class Shielded:
@@ -29,13 +29,12 @@ def replay(
 
     return workflow.replay(
         Shielded, [], [], workflow_id="workflow", run_id="run", payload_codec="avro",
-        prepare_local_activities=prepared, prepare_local_activity_groups=prepared,
     )
 
 
 @pytest.mark.parametrize(("step", "count"), [
-    (lambda ctx: ctx.local_activity("tidy", []), 1),
-    (lambda ctx: [ctx.local_activity("tidy", []), ctx.local_activity("tidy", [])], 2),
+    (lambda ctx: ctx.local_activity("tidy", [], cancellation_policy="try_cancel"), 1),
+    (lambda ctx: [ctx.local_activity("tidy", [], cancellation_policy="try_cancel"), ctx.local_activity("tidy", [])], 2),
 ])
 def test_it_runs_with_the_task(step: Callable[[workflow.WorkflowContext], Any], count: int) -> None:
     outcome = replay(step, shield=True)
@@ -45,15 +44,13 @@ def test_it_runs_with_the_task(step: Callable[[workflow.WorkflowContext], Any], 
     assert outcome.prepared_local_activity is not None or outcome.prepared_local_activity_group is not None
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_a_list_with_another_step_is_refused_at_the_call(prepared: bool) -> None:
+def test_a_list_with_another_step_is_refused_at_the_call() -> None:
     def step(ctx: workflow.WorkflowContext) -> Any:
         return [ctx.local_activity("tidy", []), ctx.start_timer(1)]
 
     with pytest.raises(CancellationScopeNotSupported, match="a list of their own"):
-        replay(step, shield=True, prepared=prepared)
-    if prepared:
-        assert replay(step, shield=False).prepared_local_activity_group is not None
+        replay(step, shield=True)
+    assert replay(step, shield=False).prepared_local_activity_group is not None
 
 
 @pytest.mark.parametrize("shield", [False, True])
