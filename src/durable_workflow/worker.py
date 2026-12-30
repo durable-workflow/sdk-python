@@ -2578,7 +2578,7 @@ class Worker:
                     else outcome.cancellation_scope_opening
                 )
                 next_step = outcome.record_before
-                if scope_boundary is not None:
+                if next_step is None and scope_boundary is not None:
                     next_step = scope_boundary.sequence
                 elif next_step is None and outcome.prepared_local_activity_group is not None:
                     next_step = outcome.prepared_local_activity_group.base_sequence
