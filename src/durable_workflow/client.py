@@ -55,7 +55,7 @@ from . import (
 from . import version_usage as _version_usage
 from ._activity_checkpoint import capture_poll as _capture_activity_checkpoint
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
-from ._cancellation_scope import CancellationScopeOpenReceipt, scope_identity
+from ._cancellation_scope import CancellationScopeOpenReceipt, checkpoint_identity, scope_identity
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
     CancellationScopeDeliveryReceipt,
@@ -7879,7 +7879,7 @@ class Client:
             expected_namespace = _protected_completion.namespace if _protected_completion else self.namespace
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
-        checkpoint_id = f"python-scope-prefix-{start_sequence}"
+        checkpoint_id = checkpoint_identity(task_id, lease_owner, workflow_task_attempt, start_sequence, commands)
         receipt = await asyncio.wait_for(
             self._request(
                 "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/cancellation-scopes/checkpoint",

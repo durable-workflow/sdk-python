@@ -108,6 +108,79 @@ async def test_a_local_activity_before_a_scope_is_committed_on_the_same_task(mon
     assert [command["type"] for command in checkpoint["commands"]] == ["record_local_activity"]
 
 
+@workflow.defn(name="tests.code-after-a-condition")
+class CodeAfterACondition:
+    def run(self, ctx: Any, timeout: int | None, step: str) -> Any:
+        ready = yield ctx.wait_condition(lambda: True, key="ready", timeout=timeout)
+        if step == "side effect":
+            yield ctx.side_effect(lambda: RAN.append("side effect"))
+        else:
+            yield ctx.local_activity("tests.counted", [])
+        return ready
+
+
+RAN: list[str] = []
+
+
+@activity.defn(name="tests.counted")
+async def counted() -> None:
+    RAN.append("local activity")
+
+
+@pytest.mark.parametrize("step", ["local activity", "side effect"])
+@pytest.mark.parametrize(("timeout", "ended"), [(5, False), (5, True), (None, False)])
+async def test_the_end_of_a_condition_that_can_be_refused_is_recorded_before_code_runs(
+    monkeypatch: pytest.MonkeyPatch, step: str, timeout: int | None, ended: bool,
+) -> None:
+    RAN.clear()
+    worker, client = scope_worker(CodeAfterACondition)
+    worker.activities["tests.counted"] = counted
+    monkeypatch.setattr(worker, "_renew_local_workflow_lease", AsyncMock(return_value=False))
+    opened = {"sequence": 1, "condition_wait_id": "wait-one", "condition_key": "ready"}
+    waiting = [started(), event("ConditionWaitOpened", {**opened, "timeout_seconds": timeout}, 2)]
+    satisfied = event("ConditionWaitSatisfied", opened, 3)
+    before: list[list[str]] = []
+
+    async def checkpoint(**_request: Any) -> dict[str, Any]:
+        before.append(list(RAN))
+        if ended:
+            raise ServerError(409, {"reason": "condition_wait_ended"})
+        return {}
+
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = checkpoint
+    histories(worker, monkeypatch, waiting, [*waiting, satisfied])
+    start = {**task(waiting), "workflow_type": "tests.code-after-a-condition"}
+    await worker._run_workflow_task({**start, "arguments": serializer.encode([timeout, step], codec="avro")})
+    client.fail_workflow_task.assert_not_called()
+    # A condition without a limit can't be refused, so it costs no request.
+    assert before == ([] if timeout is None else [[]])
+    assert not RAN if ended else [step] == RAN
+    assert client.complete_workflow_task.called is not ended
+    if timeout is not None:
+        request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+        assert request["start_sequence"] == 2
+        assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 1}]
+
+
+async def test_two_checkpoints_from_the_same_step_have_ids_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, sent = Client("http://server", namespace="tenant"), []
+
+    async def request(_method: str, _path: str, *, json: dict[str, Any], **_options: Any) -> None:
+        sent.append(json["checkpoint_id"])
+
+    monkeypatch.setattr(client, "_request", request)
+    # The end of a condition wait takes no step.
+    for commands in ([{"type": "resolve_condition_wait", "sequence": 3}], [{"type": "record_side_effect"}]):
+        for _repeat in range(2):
+            with pytest.raises(ServerError):
+                await client.checkpoint_cancellation_scope_prefix_on_claim(
+                    task_id="task", run_id="run", lease_owner="worker", workflow_task_attempt=1, start_sequence=7,
+                    commands=commands,
+                )
+    await client.aclose()
+    assert sent[0] == sent[1] != sent[2] == sent[3]
+
+
 async def test_a_checkpoint_that_its_history_does_not_show_goes_no_further(monkeypatch: pytest.MonkeyPatch) -> None:
     worker, client = scope_worker(ScopeAfterASideEffect)
     histories(worker, monkeypatch, [started()], [started()])

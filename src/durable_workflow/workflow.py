@@ -117,7 +117,6 @@ from .errors import (
     InvalidWorkflowDefinition,
     NexusOperationFailed,
     NonDeterministicReplayError,
-    NonRetryableError,
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
@@ -982,6 +981,8 @@ class RecordLocalActivity:
     arguments_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     result_envelope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _parallel_group_path: list[dict[str, Any]] | None = field(default=None, init=False, repr=False, compare=False)
+    #: It began in a shield, so the run's cancellation doesn't stop it.
+    _shielded: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         try:
@@ -2412,6 +2413,9 @@ class _ResolveConditionWait:
     """The condition of an open wait is true. The wait is named by the sequence of its opening."""
 
     sequence: int
+    #: Another member of its race, or its time limit, can have ended the wait while the task runs.
+    #: The Server then refuses this command and hands the task out again.
+    contested: bool = False
 
     def to_server_command(self, task_queue: str, **_: Any) -> dict[str, Any]:
         return {"type": "resolve_condition_wait", "sequence": self.sequence}
@@ -4220,6 +4224,8 @@ class ReplayOutcome:
     prepared_local_activity_group: PreparedLocalActivityGroup | None = None
     cancellation_scope_opening: CancellationScopeOpening | None = None
     cancellation_scope_delivery: CancellationScopeDeliveryIntent | None = None
+    #: The worker records ``commands``, which end before this step, and replays again.
+    record_before: int | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
     arguments_not_compared: tuple[str, ...] = ()
@@ -6850,14 +6856,14 @@ def _replay_state(
     def _state(
         commands: list[Command], prepared_local_activity: PreparedLocalActivityCall | None = None,
         prepared_local_activity_group: PreparedLocalActivityGroup | None = None,
-        cancellation_scope_opening: CancellationScopeOpening | None = None,
+        cancellation_scope_opening: CancellationScopeOpening | None = None, record_before: int | None = None,
     ) -> _ReplayState:
         nonlocal cancellation_intent, scope_intent
         try:
             _apply_messages(everything=True)
         except _GoOnInTheNextTask:
             commands, prepared_local_activity, prepared_local_activity_group = [], None, None
-            cancellation_scope_opening, cancellation_intent, scope_intent = None, None, None
+            cancellation_scope_opening, cancellation_intent, scope_intent, record_before = None, None, None, None
         if reconstruction_only and commands and isinstance(commands[0], FailWorkflow):
             ctx._recorded_steps_left = _next_unconsumed_recorded_step() is not None
         if prepared_local_activity is not None:
@@ -6876,6 +6882,7 @@ def _replay_state(
             prepared_local_activity_group=prepared_local_activity_group,
             cancellation_scope_opening=cancellation_scope_opening,
             cancellation_scope_delivery=scope_intent,
+            record_before=record_before,
             message_stream_cursors=[
                 {"stream_name": name, "through_position": position}
                 for name, position in sorted(ctx._message_stream_cursors.items())
@@ -8835,6 +8842,22 @@ def _replay_state(
                 )
         return None
 
+    def _shielded_list_refusal(operation: Any) -> CancellationScopeNotSupported | None:
+        """Refuse a list in a shield that can't run with the task, before it starts and whether or not the run
+        is cancelled. The Server would end its local activities at the run's cancellation.
+        """
+        if (not isinstance(operation, list) or ctx._cancellation_shield_depth == 0 or cancellation_consumed
+                or authored_sequence in event_types_by_sequence):
+            return None
+        local = [isinstance(leaf, RecordLocalActivity) for leaf in _parallel_leaves(operation)]
+        if all(local) or not any(local):
+            return None
+        return CancellationScopeNotSupported(
+            "cancellation_shield_list_not_supported",
+            "a list of local activities and other steps can't run in ctx.cancellation_shield(). Put the local "
+            "activities in a list of their own, or use ordinary activities, with ctx.schedule_activity(...)",
+        )
+
     def _validate_local_activity_policies(operation: Any) -> None:
         if isinstance(operation, RecordLocalActivity) and operation.cancellation_policy is not None:
             if (
@@ -8871,12 +8894,31 @@ def _replay_state(
         } or None
         return recorded
 
+    def _ends_to_record(next_sequence: int) -> _ReplayState | None:
+        """What to record before the task runs a local activity or a side effect, if that is needed.
+
+        If the Server refused the end of a condition only with the task's completion,
+        the next task would run that code a second time.
+        """
+        last = max((
+            index for index, command in enumerate(pending)
+            if isinstance(command, _ResolveConditionWait) and command.contested
+        ), default=-1)
+        if local_activity_executor is None or last < 0 or any(
+            isinstance(command, CancelDurableOperation | SignalExternalWorkflow | RequestScopeCancellation)
+            for command in pending[:last + 1]
+        ):
+            return None
+        behind = sum(not isinstance(command, _ResolveConditionWait) for command in pending[last + 1:])
+        return _state(pending[:last + 1], record_before=next_sequence - behind)
+
     def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
         assert local_activity_executor is not None
         for command in commands:
             # The Server takes a group and a policy only for prepared ones.
             command.cancellation_policy = None
             command._parallel_group_path = None
+            command._shielded = ctx._cancellation_shield_depth > 0
         results = (
             [local_activity_executor(commands[0])] if len(commands) == 1 else local_activity_executor(commands)
         )
@@ -8922,13 +8964,15 @@ def _replay_state(
         Without prepared local activities, each one does. With them, one does if the cleanup
         began at a cancelled scope: the Server starts a prepared one only after the run's own
         delivery (sdk-python#655). So does the next one of the same task, because only the
-        completion can carry the first outcome.
+        completion can carry the first outcome. And so does one in a shield: the Server
+        doesn't know of the shield, and ends a prepared one if the run is cancelled.
         """
         if not prepare_local_activities:
             return True
         if sequence in event_types_by_sequence:
             return False
-        return (cancellation.request is not None and not cancellation_consumed) or any(
+        shielded = ctx._cancellation_shield_depth > 0
+        return ((cancellation.request is not None or shielded) and not cancellation_consumed) or any(
             isinstance(command, RecordLocalActivity) for command in pending)
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
@@ -9652,7 +9696,7 @@ def _replay_state(
                     _refuse_unprotected_steps(cmd)
                 next_value = None
                 continue
-            scope_refusal = _scope_member_refusal(cmd)
+            scope_refusal = _scope_member_refusal(cmd) or _shielded_list_refusal(cmd)
             if scope_refusal is not None:
                 # This worker can't run the step. That isn't a failure of the step, so the
                 # workflow's code doesn't get it: a saga would compensate although nothing
@@ -9820,7 +9864,7 @@ def _replay_state(
                             ):
                                 if (isinstance(leaf, WaitCondition) and sequence not in selection_resolutions
                                         and not reconstruction_only and _holds(leaf)):
-                                    pending.append(_ResolveConditionWait(sequence))
+                                    pending.append(_ResolveConditionWait(sequence, contested=True))
                                     selection_resolutions[sequence] = True
                             if len(pending) == before:
                                 continue
@@ -10024,16 +10068,6 @@ def _replay_state(
                     if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
                         current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
                     ):
-                        if prepare_local_activity_groups:
-                            # No worker can run it, so the run ends here instead of waiting for one.
-                            refused = NonRetryableError(
-                                "The cleanup after a cancelled scope can't run a list of local activities and other "
-                                "steps while the run itself is being cancelled. Put the local activities in a list "
-                                "of their own.",
-                            )
-                            # The Server ends the run as cancelled and doesn't keep this text.
-                            _LOG.error("workflow %s, run %s: %s", ctx.workflow_id, ctx.run_id, refused)
-                            raise refused
                         raise LocalActivityExecutionAborted(
                             "a group of local activities and other steps needs a worker with "
                             "capabilities=['prepared_local_activities', 'prepared_local_activity_groups']",
@@ -10046,6 +10080,8 @@ def _replay_state(
                     if local_activity_executor is None:
                         pending.extend(cmd[ended:])
                         return _state(pending)
+                    if (recording := _ends_to_record(current_call_sequence + ended)) is not None:
+                        return recording
                     try:
                         vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
                     except LocalActivityCancelled:
@@ -10248,6 +10284,8 @@ def _replay_state(
                     # execute its callback. Only a workflow task may do that.
                     pending.append(cmd)
                     return _state(pending)
+                if (recording := _ends_to_record(current_call_sequence)) is not None:
+                    return recording
                 if cmd._effect is not None:
                     try:
                         produced = cmd._effect()
@@ -10309,7 +10347,10 @@ def _replay_state(
                         if reconstruction_only or not _holds(cmd):
                             _set_replaying(False)
                             return _state(pending)
-                        pending.append(_ResolveConditionWait(wait_step.workflow_sequence))
+                        pending.append(_ResolveConditionWait(
+                            wait_step.workflow_sequence,
+                            contested=cmd.timeout_seconds is not None or waiting_alone is not None,
+                        ))
                         ctx._clock.advance(task_time)
                     elif resolution == "satisfied":
                         _observe_condition(condition_wait_terminal_indexes[wait_id])
@@ -10371,6 +10412,8 @@ def _replay_state(
                 if isinstance(cmd, RecordLocalActivity) and not _runs_with_the_task(current_call_sequence):
                     return _state(pending, _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:
+                    if (recording := _ends_to_record(current_call_sequence)) is not None:
+                        return recording
                     try:
                         local_result, = _run_local_activities([cmd])
                     except LocalActivityCancelled:

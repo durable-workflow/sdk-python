@@ -24,6 +24,15 @@ A child workflow that lost a race in a cancellation scope isn't cancelled with t
 
 ### Fixed
 
+- **A local activity or side effect no longer runs twice if its condition had already lost.** The workflow saw its
+  condition come true in a race or with a time limit, and ran the next local activity in the same task. If another member
+  had ended first, or the time was over, the Server refused the task, and it ran again. Now the end of such a condition is
+  recorded before the code runs.
+- **A cancelled run no longer loses a local activity in `ctx.cancellation_shield()`.** On a worker with
+  `"prepared_local_activities"`, the run's cancellation stopped the activity, and the run failed. Now it ends first, and the
+  cancellation comes after the shield. A list of local activities and other steps can't run in a shield, except in the
+  cleanup after the run's cancellation: the task fails, and the worker's log says what to change.
+- **Two different records of a task never have the same ID.** The Server would refuse the second one.
 - **A cancelled run also gets its cancellation if it waits in a scope for a step that started before the scope.** Before, the
   cancellation waited until the step ended. If that took longer than the cleanup time, the run ended without its cleanup.
 - **`cancel()` on a child workflow or a group of a race raises `ValueError`.** Before, the Server refused the request, and the
