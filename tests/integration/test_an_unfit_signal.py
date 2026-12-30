@@ -37,7 +37,13 @@ class Body:
     def __init__(self) -> None:
         self.got: list[int] = []
 
+    def in_a_scope(self, ctx: workflow.WorkflowContext) -> Any:
+        yield ctx.wait_condition(lambda: bool(self.got), key="in a scope")
+
     def run(self, ctx: workflow.WorkflowContext, body: str, run: str) -> Any:
+        if body == "scope":
+            yield from ctx.cancellation_scope(lambda: self.in_a_scope(ctx))
+            return self.got
         wait = ctx.wait_condition(lambda: bool(self.got), key="got")
         if body == "race":
             first = yield ctx.select({"got": wait, "late": ctx.start_timer(600)})
@@ -81,6 +87,7 @@ class Plain(Body):
     ("wait", [[{"m": SECRET}]], None, None, [7]),
     ("race", [[{"n": SECRET}]], None, None, ["got", 7]),
     ("slow race", [[{"n": SECRET}]], None, None, ["late"]),
+    ("scope", [[{"n": SECRET}]] * 2, None, None, [7]),
     ("local", [[{"n": SECRET}]], None, None, [7]),
     ("never read", [[{"n": SECRET}]], None, None, []),
     ("wait", [[SECRET]], KEY, KEY, [7]),
@@ -90,7 +97,7 @@ class Plain(Body):
     ("wait", [[5]], KEY, FORGED, [7]),
     ("wait", [[5]], KEY, MISSING, None),
     ("wait", [[5]], None, KEY, None),
-], ids=["wait", "three times", "a field is missing", "race", "the timer wins", "after a local activity", "never read",
+], ids=["wait", "three times", "a field is missing", "race", "the timer wins", "scope", "after a local activity", "never read",
         "encrypted", "encrypted, no argument", "encrypted, too many", "not encrypted", "forged", "key missing",
         "no keys"])
 async def test_the_run_goes_on(

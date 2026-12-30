@@ -47,7 +47,7 @@ def without_withdrawn(events: list[Mapping[str, Any]]) -> list[Any]:
     if not withdrawn:
         return events
     return [
-        {"event_type": "SignalRejected", "sequence": event["sequence"], "payload": {}}
+        {**event, "event_type": "SignalRejected", "type": "SignalRejected", "payload": {}}
         if event.get("sequence") in withdrawn else event
         for event in events
     ]
