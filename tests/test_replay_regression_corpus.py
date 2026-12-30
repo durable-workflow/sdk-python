@@ -1386,7 +1386,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             run_id=workflow.get("run_id", ""),
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
-            parallel_group_policies=tuple(workflow.get("parallel_group_policies", [])),
             staged_patch_ids=tuple(workflow.get("staged_patch_ids", [])),
         )
         commands = _command_documents(outcome.commands)

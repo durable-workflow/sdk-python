@@ -388,7 +388,7 @@ async def test_prepared_local_activity_preserves_admitted_execution_and_parent_c
         await worker.stop()
 
 
-async def test_bad_admission_never_spawns_and_never_completes_or_fails_a_claim(
+async def test_bad_admission_never_spawns_and_never_completes_a_claim(
     tmp_path: Path,
 ) -> None:
     server = PreparedServer()
@@ -398,7 +398,7 @@ async def test_bad_admission_never_spawns_and_never_completes_or_fails_a_claim(
     assert not (tmp_path / "callback").exists()
     assert server.trace == ["prepare"]
     server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
+    assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 async def test_supervised_application_heartbeat_preserves_progress_in_canonical_history(
@@ -426,7 +426,7 @@ async def test_lost_or_noncanonical_outcome_abandons_without_reexecuting_callbac
     assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
     assert server.trace.count("prepare") == 1 and server.trace.count("outcome") == 1
     server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
+    assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
     assert not worker._prepared_local_activity_processes
 
 

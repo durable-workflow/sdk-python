@@ -1117,7 +1117,11 @@ class PreparedLocalActivityGroup:
 
 
 class LocalActivityExecutionAborted(Exception):
-    """The workflow task lease could not be trusted after local execution began."""
+    """This worker can't go on with the workflow task. The task fails with the reason, and the Server retries it."""
+
+
+class WorkflowClaimLost(LocalActivityExecutionAborted):
+    """The worker has no say in the task any more, so it reports nothing: the lease is gone or ends unused."""
 
 
 class LocalActivityCancelled(LocalActivityExecutionAborted):
@@ -4351,7 +4355,6 @@ class Replayer:
         external_storage_cache: ExternalPayloadCache | None = None,
         cancel_requested: bool = False,
         record_parallel_failure_order: bool = False,
-        parallel_group_policies: tuple[str, ...] = (),
         signing_key: str | None = None,
         staged_patch_ids: Iterable[str] = (),
     ) -> ReplayOutcome:
@@ -4434,7 +4437,6 @@ class Replayer:
             payload_protection=self._payload_protection,
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
-            parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=frozenset(patch_ids),
             run_started_at=replay_clock.exported_entry(exported_metadata, events),
@@ -4940,7 +4942,6 @@ def replay(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
-    parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
@@ -4986,7 +4987,6 @@ def replay(
         prepare_local_activities=prepare_local_activities,
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
-        parallel_group_policies=parallel_group_policies,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
         run_started_at=run_started_at,
@@ -5057,7 +5057,6 @@ def _prepare_query_state(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
-    parallel_group_policies: tuple[str, ...] = (),
     tracked_turns: WorkflowTurnReplay | None = None,
     staged_patch_ids: frozenset[str] = frozenset(),
     run_started_at: datetime | None = None,
@@ -5080,7 +5079,6 @@ def _prepare_query_state(
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
-            parallel_group_policies=parallel_group_policies,
             tracked_turns=tracked_turns,
             staged_patch_ids=staged_patch_ids,
             run_started_at=run_started_at,
@@ -5143,7 +5141,6 @@ def query_state(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
-    parallel_group_policies: tuple[str, ...] = (),
     run_started_at: datetime | None = None,
 ) -> Any:
     """Replay workflow state and invoke a query, normalizing handler failures.
@@ -5158,7 +5155,6 @@ def query_state(
         prepare_local_activities=prepare_local_activities,
         prepare_local_activity_groups=prepare_local_activity_groups,
         local_activity_cancellation_policies=local_activity_cancellation_policies,
-        parallel_group_policies=parallel_group_policies,
         run_started_at=run_started_at,
     )()
     try:
@@ -5179,7 +5175,6 @@ class _UpdateValidationReplayOptions:
     prepare_local_activities: bool = False
     prepare_local_activity_groups: bool = False
     local_activity_cancellation_policies: tuple[str, ...] = ()
-    parallel_group_policies: tuple[str, ...] = ()
     tracked_turns: WorkflowTurnReplay | None = None
     staged_patch_ids: frozenset[str] = frozenset()
     run_started_at: datetime | None = None
@@ -5200,7 +5195,6 @@ def validate_update(
     prepare_local_activities: bool = False,
     prepare_local_activity_groups: bool = False,
     local_activity_cancellation_policies: tuple[str, ...] = (),
-    parallel_group_policies: tuple[str, ...] = (),
 ) -> Any:
     """Replay and invoke a validator synchronously, refusing asynchronous results."""
     from .errors import UpdateRejected
@@ -5213,7 +5207,6 @@ def validate_update(
             prepare_local_activities=prepare_local_activities,
             prepare_local_activity_groups=prepare_local_activity_groups,
             local_activity_cancellation_policies=local_activity_cancellation_policies,
-            parallel_group_policies=parallel_group_policies,
         ),
     )()
     try:
@@ -5256,7 +5249,6 @@ def _prepare_update_validation(
             prepare_local_activities=replay_options.prepare_local_activities,
             prepare_local_activity_groups=replay_options.prepare_local_activity_groups,
             local_activity_cancellation_policies=replay_options.local_activity_cancellation_policies,
-            parallel_group_policies=replay_options.parallel_group_policies,
             tracked_turns=replay_options.tracked_turns,
             staged_patch_ids=replay_options.staged_patch_ids,
             run_started_at=replay_options.run_started_at,
@@ -5690,7 +5682,10 @@ def _merge_parallel_group_policies(
             raise ValueError("parallel_group_policy is inconsistent across members or history")
         policies[key] = recorded
     if has_explicit and len(set(ordinary_policies)) > 1:
-        raise LocalActivityExecutionAborted("parallel_group_policy mixed nested composition is not supported")
+        raise LocalActivityExecutionAborted(
+            "the groups in a ctx.parallel() group must all have the same on_failure as the outer one: "
+            "mixed nested composition is not supported",
+        )
 
 
 _GROUP_CANCELLATION_CAUSE = "parallel_group_cancellation"
@@ -5726,11 +5721,9 @@ def _assert_group_cancellation_cause(
 
 
 def _read_parallel_group_policies(
-    events: list[dict[str, Any]], supported: tuple[str, ...],
+    events: list[dict[str, Any]],
 ) -> dict[tuple[str, str, int, int], str | None]:
     """Validate recorded policy before application code can observe the history."""
-    if any(policy not in _PARALLEL_FAILURE_POLICIES for policy in supported):
-        raise ValueError("parallel_group_policy consumer is not implemented")
     policies: dict[tuple[str, str, int, int], str | None] = {}
     first_failures: dict[tuple[str, str, int, int], tuple[int, int]] = {}
     for event in events:
@@ -5747,10 +5740,6 @@ def _read_parallel_group_policies(
             and path[0].get("parallel_group_policy") == "cancel_remaining"
             and (member := _parallel_group_entry(path[0])) is not None):
             first_failures.setdefault(member[:4], (sequence, member[4]))
-    if any(policy is not None and policy not in supported for policy in policies.values()):
-        raise LocalActivityExecutionAborted(
-            "parallel_group_policy_not_supported: explicit history requires a qualified policy consumer",
-        )
     return policies
 
 
@@ -6461,7 +6450,6 @@ def _replay_state(
     local_activity_cancellation_policies: tuple[str, ...] = (),
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
-    parallel_group_policies: tuple[str, ...] = (),
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
@@ -6506,7 +6494,7 @@ def _replay_state(
             detail="SDK behavior flag history requires recorded workflow turns",
         )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
-    recorded_group_policies = _read_parallel_group_policies(retained_events, parallel_group_policies)
+    recorded_group_policies = _read_parallel_group_policies(retained_events)
     # A run-close cancellation never resolves a select() member, never fails
     # an all() group and never supplies replay time: the workflow had closed
     # past it. Every history reader below sees the activity as still open.
@@ -6518,7 +6506,7 @@ def _replay_state(
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)
     if len(events) != len(retained_events):
-        recorded_group_policies = _read_parallel_group_policies(events, parallel_group_policies)
+        recorded_group_policies = _read_parallel_group_policies(events)
     # A malformed delivery span refuses replay before any history parser can
     # read it more permissively.
     _assert_delivery_spans(events)
@@ -8865,8 +8853,8 @@ def _replay_state(
                 or operation.cancellation_policy not in local_activity_cancellation_policies
             ):
                 raise LocalActivityExecutionAborted(
-                    "prepared_local_activity_cancellation_policy_not_supported: "
-                    f"{operation.cancellation_policy} requires installed Server discovery and a prepared consumer",
+                    "a local activity with a cancellation_policy needs a worker with "
+                    "capabilities=['prepared_local_activities']",
                 )
         elif isinstance(operation, list):
             for member in operation:
@@ -9675,11 +9663,6 @@ def _replay_state(
             requested_parallel_policy: ParallelFailurePolicy | None = None
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
-                if requested_parallel_policy not in parallel_group_policies:
-                    raise LocalActivityExecutionAborted(
-                        f"parallel_group_policy_not_supported: {requested_parallel_policy} "
-                        "requires a capable server and worker",
-                    )
                 cmd = list(cmd.operations)
             cancelled_scope = _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
             if cancelled_scope is not None:
@@ -9722,7 +9705,7 @@ def _replay_state(
             if isinstance(cmd, RecordVersionMarker):
                 next_value = _resolve_version(cmd)
                 continue
-            if prepare_local_activities and isinstance(cmd, SelectGroup) and _contains_local_activity(cmd):
+            if isinstance(cmd, SelectGroup) and _contains_local_activity(cmd):
                 raise LocalActivityExecutionAborted("ctx.select() doesn't support local activities")
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
@@ -9995,12 +9978,17 @@ def _replay_state(
                         detail=f"the recorded group uses {explicit_policy or 'propagate'}",
                     )
                 if explicit_policy is not None and local_group:
-                    raise LocalActivityExecutionAborted("parallel_group_policy requires qualified local admission")
+                    raise LocalActivityExecutionAborted(
+                        "ctx.parallel() can't hold local activities. Yield them as a plain list",
+                    )
                 if explicit_policy == "cancel_remaining" and any(
                     isinstance(leaf, ScheduleActivity | StartChildWorkflow)
                     and leaf.cancellation_policy == CancellationPolicy.WAIT_CANCELLATION_COMPLETED for leaf in cmd
                 ) and not _group_is_open(cmd):
-                    raise LocalActivityExecutionAborted("parallel_group_wait_cancellation_unqualified")
+                    raise LocalActivityExecutionAborted(
+                        "ctx.parallel(on_failure='cancel_remaining') can't hold a step whose cancellation_policy is "
+                        "wait_cancellation_completed",
+                    )
                 fails_fast, marked, record_decision = (
                     _absent_policy_failure_decision(cmd) if cmd and not local_group and explicit_policy is None
                     else (False, None, False)

@@ -96,7 +96,7 @@ def test_a_step_that_protection_does_not_cover_ends_the_run(step: Any, place: st
     run, events = recorded_until("CancellationScopeOpened")
     outcome = replay(
         NotCovered, events if place == "scope" else [], [], workflow_id=run["workflow_id"], run_id=run["run_id"],
-        payload_protection=SEALING, parallel_group_policies=("propagate",),
+        payload_protection=SEALING,
     )
     (command,) = outcome.commands
     assert isinstance(command, workflow.FailWorkflow)

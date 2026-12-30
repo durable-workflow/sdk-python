@@ -216,7 +216,7 @@ async def test_a_checkpoint_that_its_history_does_not_show_goes_no_further(monke
     await worker._run_workflow_task(task([started()]))
     client.open_cancellation_scope_on_claim.assert_not_called()
     client.complete_workflow_task.assert_not_called()
-    client.fail_workflow_task.assert_not_called()
+    assert client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 def assert_retried(client: AsyncMock) -> None:

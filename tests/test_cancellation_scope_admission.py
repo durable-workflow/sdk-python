@@ -103,5 +103,5 @@ async def test_worker_abandons_an_invalid_scope_history_without_publishing_a_ter
     assert await worker._run_workflow_task_core(task) is None
     assert ScopeProbe.calls == []
     client.complete_workflow_task.assert_not_awaited()
-    client.fail_workflow_task.assert_not_awaited()
+    assert client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
     assert "invalid_cancellation_scope_history" in caplog.text

@@ -57,9 +57,9 @@ class Check:
 ```
 
 `settle` waits for all of them and returns each result or failure. `cancel_remaining`
-cancels the others and raises the first failure. Name the policies that you use on the
-worker, `Worker(..., parallel_group_policies=["settle"])`, and upgrade all workers of the
-queue first. More about this: [concurrency](https://durable-workflow.com/docs/features/concurrency/).
+cancels the others and raises the first failure. A group can't hold local activities: put
+those in a plain list. More about this:
+[concurrency](https://durable-workflow.com/docs/features/concurrency/).
 
 ## The first of two steps
 

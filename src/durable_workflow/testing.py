@@ -47,7 +47,6 @@ from typing import Any
 
 from . import _clock_warning, serializer
 from ._failure_reporting import classify_activity_failure, require_matching_arguments
-from ._parallel_group_policy import POLICIES
 from ._test_run import Input, RunHistory
 from ._typed_values import to_payload_value
 from .errors import (
@@ -413,7 +412,6 @@ class WorkflowEnvironment:
                 self._drain_inputs_into(run)
                 state = _replay_state(
                     current_cls, run.replayed, list(current_args), workflow_id=workflow_id, run_id=current_run_id,
-                    parallel_group_policies=POLICIES,
                     task_started_at=run.timestamp,
                 )
                 terminal_outcome, continuation = self._apply_commands(state.outcome, run)

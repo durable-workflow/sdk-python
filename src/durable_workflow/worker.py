@@ -229,6 +229,7 @@ from .workflow import (
     UpsertMemo,
     UpsertSearchAttributes,
     WaitCondition,
+    WorkflowClaimLost,
     _fail_update_from_exception,
     _prepare_query_state,
     _prepare_update_validation,
@@ -417,7 +418,7 @@ class _LocalActivityTimedOut(Exception):
         self.kind = kind
 
 
-class _WorkflowClaimDeferred(LocalActivityExecutionAborted):
+class _WorkflowClaimDeferred(WorkflowClaimLost):
     """Server released this claim until cancellation acknowledgments resolve."""
 
 
@@ -1011,8 +1012,6 @@ def _should_fail_workflow_task_after_completion_error(error: BaseException) -> b
     # The run already failed with a structural-limit failure. A workflow-task
     # failure would retry the same oversized completion or block replay.
     if isinstance(error, WorkflowTaskCompletionTooLarge):
-        return False
-    if isinstance(error, ExternalPayloadError):
         return False
     if isinstance(error, InvalidArgument):
         return True
@@ -1718,7 +1717,6 @@ class Worker:
         external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
         record_parallel_failure_order: bool | None = None,
-        parallel_group_policies: Iterable[_parallel_group_policy.ParallelFailurePolicy] = (),
         supported_patch_ids: Iterable[str] | None = None,
         refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
         changed_arguments: str = "off",
@@ -1734,10 +1732,6 @@ class Worker:
         worker on the task queue to SDK 2.21.0 or later. Set ``False`` to keep
         recording off. Workers on 2.21.0 and later follow a marker that a run
         already recorded regardless of the setting.
-
-        ``parallel_group_policies`` enables the listed policies. Workers with the same task queue and
-        workflow types should enable the same policies before those types
-        author explicit groups.
 
         Supply staged patch IDs through ``supported_patch_ids`` to register
         support for those decisions. If workflow code reaches a patch that is
@@ -1783,7 +1777,6 @@ class Worker:
         self._server_link = _ServerLink()
         self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
         self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
-        self._parallel_group_policies = _parallel_group_policy.canonical_policies(parallel_group_policies)
         self.record_parallel_failure_order = _record_parallel_failure_order(record_parallel_failure_order)
         self.task_queue = task_queue
         self.workflows: dict[str, type] = {}
@@ -1810,8 +1803,6 @@ class Worker:
                 raise DuplicateRegistrationError("activity", name, self.activities[name], activity_definition)
             self.activities[name] = activity_definition
         self.capabilities = tuple(dict.fromkeys(capability.strip() for capability in capabilities))
-        if _parallel_group_policy.CAPABILITY in self.capabilities:
-            raise ValueError("set parallel_group_policies to enable explicit parallel group policies")
         self._sticky_cache = StickyWorkflowCache(
             sticky_cache_capacity, sticky_cache_max_bytes, sticky_cache_ttl_seconds,
         )
@@ -2106,11 +2097,11 @@ class Worker:
                 "supported": True, "minimum_protocol_version": "1.18", "version": 1,
             }
 
-        if self._parallel_group_policies:
+        if _parallel_group_policy.CAPABILITY not in capabilities:
             capabilities.append(_parallel_group_policy.CAPABILITY)
-            affinity_manifest[_parallel_group_policy.CAPABILITY] = {
-                "supported": True, "version": 1, "policies": list(self._parallel_group_policies),
-            }
+        affinity_manifest[_parallel_group_policy.CAPABILITY] = {
+            "supported": True, "version": 1, "policies": list(_parallel_group_policy.POLICIES),
+        }
 
         registration: dict[str, Any] = dict(
             worker_id=self.worker_id,
@@ -2324,21 +2315,21 @@ class Worker:
 
     async def _renew_workflow_payload_lease(self, task: dict[str, Any]) -> None:
         if self._local_activity_shutdown.is_set():
-            raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
+            raise WorkflowClaimLost("worker shutdown stopped its workflow payload transfer")
         response = await self._while_leased(task, "lease renewal", functools.partial(
             self.client.heartbeat_workflow_task,
             task_id=task["task_id"], lease_owner=self.worker_id,
             workflow_task_attempt=task["workflow_task_attempt"],
         ))
         if self._local_activity_shutdown.is_set():
-            raise LocalActivityExecutionAborted("worker shutdown stopped its workflow payload transfer")
+            raise WorkflowClaimLost("worker shutdown stopped its workflow payload transfer")
         if not isinstance(response, Mapping) or any((
             response.get("task_id") != task["task_id"],
             response.get("lease_owner") != self.worker_id,
             response.get("workflow_task_attempt") != task["workflow_task_attempt"],
             response.get("renewed") is not True,
         )):
-            raise LocalActivityExecutionAborted("workflow payload lease was not fenced and acknowledged")
+            raise WorkflowClaimLost("workflow payload lease was not fenced and acknowledged")
         self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
@@ -2355,7 +2346,7 @@ class Worker:
 
     async def _local_heartbeat(self, task: dict[str, Any]) -> Any:
         if self._local_activity_shutdown.is_set():
-            raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
+            raise WorkflowClaimLost("worker shutdown abandoned its local workflow claim")
         return await self.client.heartbeat_workflow_task(
             task_id=str(task["task_id"]), lease_owner=self.worker_id,
             workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
@@ -2370,16 +2361,16 @@ class Worker:
         except LocalActivityExecutionAborted:
             raise
         except Exception as exc:
-            raise LocalActivityExecutionAborted("workflow task lease renewal failed") from exc
+            raise WorkflowClaimLost("workflow task lease renewal failed") from exc
         if self._local_activity_shutdown.is_set():
-            raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
+            raise WorkflowClaimLost("worker shutdown abandoned its local workflow claim")
         if not isinstance(response, Mapping) or any((
             response.get("task_id") != task_id,
             response.get("lease_owner") != self.worker_id,
             response.get("workflow_task_attempt") != attempt,
             response.get("renewed") is not True,
         )):
-            raise LocalActivityExecutionAborted("workflow task lease renewal was not fenced and acknowledged")
+            raise WorkflowClaimLost("workflow task lease renewal was not fenced and acknowledged")
         self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
@@ -2608,7 +2599,6 @@ class Worker:
                         self._prepared_local_activity_groups and not inline_local
                     ),
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                    parallel_group_policies=self._parallel_group_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
@@ -2880,10 +2870,12 @@ class Worker:
         except ServerError as error:
             if error.reason() == "cancellation_requested":
                 await self._renew_before_local_activity(task)
-            raise LocalActivityExecutionAborted("prepared operation has an unknown or refused outcome") from error
+            raise LocalActivityExecutionAborted(
+                f"prepared local activity operation was refused: {error.reason() or error.status}",
+            ) from error
         except Exception as error:
             raise LocalActivityExecutionAborted(
-                "prepared operation could not validate its original authority",
+                f"prepared operation could not validate its original authority: {type(error).__name__}",
             ) from error
 
     async def _checkpoint_scope_prefix(
@@ -3142,7 +3134,9 @@ class Worker:
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise
         except Exception as error:
-            raise LocalActivityExecutionAborted("prepared group could not validate original authority") from error
+            raise LocalActivityExecutionAborted(
+                f"prepared group could not validate original authority: {type(error).__name__}",
+            ) from error
         finally:
             await self._join_prepared_group(executions, members, task)
 
@@ -3157,7 +3151,7 @@ class Worker:
         if any(runner.callback is not None and runner.callback in self._prepared_local_activity_processes
                for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
-            raise LocalActivityExecutionAborted("prepared group callback stop remains unconfirmed")
+            raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
 
     def _maybe_externalize_local_payload(self, envelope: dict[str, str]) -> dict[str, Any]:
         storage = self.external_storage
@@ -3204,10 +3198,10 @@ class Worker:
         try:
             done, _ = await asyncio.wait([invocation, observation, shutdown], return_when=asyncio.FIRST_COMPLETED)
             if shutdown in done:
-                raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
+                raise WorkflowClaimLost("worker shutdown abandoned its local workflow claim")
             if observation in done:
                 await observation  # Propagate the lost lease.
-                raise LocalActivityExecutionAborted("local lease observer stopped without an acknowledgment")
+                raise WorkflowClaimLost("local lease observer stopped without an acknowledgment")
             return await invocation
         finally:
             shutdown.cancel()
@@ -3361,10 +3355,10 @@ class Worker:
             ) -> None:
                 now = time.monotonic()
                 if state["lease_aborted"]:
-                    raise LocalActivityExecutionAborted("local activity lost its workflow task lease")
+                    raise WorkflowClaimLost("local activity lost its workflow task lease")
                 if self._local_activity_shutdown.is_set():
                     state["lease_aborted"] = True
-                    raise LocalActivityExecutionAborted("worker shutdown abandoned its local workflow claim")
+                    raise WorkflowClaimLost("worker shutdown abandoned its local workflow claim")
                 if (not command._shielded and task.get("cancel_requested") is True
                         and task.get("cancellation_request") is None
                         and task.get("_delivered_cancellation_request_id") is None):
@@ -3576,7 +3570,7 @@ class Worker:
         try:
             history = await self._load_workflow_claim_history(task)
         except LocalActivityExecutionAborted as error:
-            log.warning("abandoning workflow task %s: %s", task.get("task_id"), error)
+            await self._give_up_workflow_task(task["task_id"], task.get("workflow_task_attempt", 1), error)
             return None
 
         async def loaded(ctx: WorkflowTaskInterceptorContext) -> list[dict[str, Any]] | None:
@@ -3724,7 +3718,7 @@ class Worker:
             await self._release_behavior_flag(task, task_id, attempt, error)
             return None
         except LocalActivityExecutionAborted as e:
-            log.warning("abandoning workflow task %s before local activity commit: %s", task_id, e)
+            await self._give_up_workflow_task(task_id, attempt, e)
             return None
         except (_WorkflowClaimRequestFailed, CancellationScopeBudgetExceeded) as e:
             # Not a replay failure, which would block the run until a repair.
@@ -3859,7 +3853,7 @@ class Worker:
                 answers += self._serialize_update_answer(task, history, answer, serialize_commands)
             commands = serialize_commands(workflow_commands)
         except ExternalPayloadError as error:
-            log.warning("abandoning workflow task %s before commit: %s", task_id, error)
+            await self._give_up_workflow_task(task_id, attempt, error)
             return None
         except Exception as error:
             last_local = max(
@@ -3921,6 +3915,9 @@ class Worker:
                 return None
             if isinstance(e, ServerError) and e.reason() == "condition_wait_ended":
                 log.info("workflow task %s: a wait ended meanwhile; the task comes again", task_id)
+                return None
+            if isinstance(e, ExternalPayloadError):
+                await self._give_up_workflow_task(task_id, attempt, e)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
@@ -5197,7 +5194,6 @@ class Worker:
                 prepare_local_activities=self._prepared_local_activities,
                 prepare_local_activity_groups=self._prepared_local_activity_groups,
                 local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                parallel_group_policies=self._parallel_group_policies,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
                 run_started_at=replay_clock.entry(task),
@@ -5415,6 +5411,29 @@ class Worker:
             )
         except Exception as failure:
             log.warning("failed to report a refused workflow step: %s", failure)
+
+    async def _give_up_workflow_task(self, task_id: str, attempt: int, error: Exception) -> None:
+        """End this attempt of the task, so that the run shows the reason (sdk-python#794).
+
+        The task is left to its lease only if this worker has no say in it any more, or if one of its
+        local activities may still be running: a new claim would start that one a second time.
+        """
+        refusal = error.__cause__
+        lost = isinstance(error, WorkflowClaimLost) or (
+            isinstance(refusal, ServerError)
+            and refusal.reason() in _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS
+        )
+        if lost or task_id in self._abandoned_prepared_local_claims:
+            log.warning("workflow task %s is left until its lease ends: %s", task_id, error)
+            return
+        log.error("workflow task %s failed and will be retried: %s", task_id, error)
+        try:
+            await self._fail_workflow_task(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                message=str(error), failure_type=type(error).__name__, failure_reason="workflow_task_aborted",
+            )
+        except Exception as failure:
+            log.warning("failed to report why workflow task %s ended: %s", task_id, failure)
 
     async def _fail_workflow_task(self, **report: Any) -> Any:
         """Report a workflow-task failure and note its fence for the run's backoff.
@@ -6001,7 +6020,6 @@ class Worker:
                         prepare_local_activities=self._prepared_local_activities,
                         prepare_local_activity_groups=self._prepared_local_activity_groups,
                         local_activity_cancellation_policies=self._local_activity_cancellation_policies,
-                        parallel_group_policies=self._parallel_group_policies,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
                         run_started_at=replay_clock.entry(task),

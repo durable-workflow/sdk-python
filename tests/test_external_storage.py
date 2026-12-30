@@ -562,7 +562,7 @@ async def test_local_activity_result_storage_failure_does_not_commit_failure(
     assert commands is None
     assert executions == 1
     client.complete_workflow_task.assert_not_awaited()
-    client.fail_workflow_task.assert_not_awaited()
+    assert client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 @pytest.mark.asyncio
@@ -607,7 +607,7 @@ async def test_command_storage_failure_after_local_activity_does_not_fail_workfl
     assert uploads == 3
     assert commands is None
     client.complete_workflow_task.assert_not_awaited()
-    client.fail_workflow_task.assert_not_awaited()
+    assert client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 @pytest.mark.asyncio
@@ -640,10 +640,9 @@ async def test_completion_payload_upload_failure_after_local_activity_leaves_tas
         "payload_codec": "avro",
     })
 
-    assert commands is not None
-    assert [command["type"] for command in commands] == ["record_local_activity", "complete_workflow"]
+    assert commands is None
     assert client.complete_workflow_task.await_count == 3
-    client.fail_workflow_task.assert_not_awaited()
+    assert client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 def test_external_storage_envelope_keeps_small_payload_inline(tmp_path: Path) -> None:

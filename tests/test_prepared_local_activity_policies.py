@@ -151,7 +151,7 @@ def test_local_abandon_and_malformed_authoring_are_refused(policy: Any) -> None:
 
 @pytest.mark.parametrize("prepared,group", [(False, False), (False, True), (True, False), (True, True)])
 def test_unsupported_policy_refuses_the_entire_call_before_callback_or_checkpoint(prepared: bool, group: bool) -> None:
-    with pytest.raises(LocalActivityExecutionAborted, match="installed Server discovery"):
+    with pytest.raises(LocalActivityExecutionAborted, match="needs a worker with capabilities"):
         replay(PolicyWorkflow, [], ["wait_cancellation_completed", group], prepare_local_activities=prepared,
                prepare_local_activity_groups=prepared,
                local_activity_executor=lambda _: pytest.fail("unsupported callback ran"))

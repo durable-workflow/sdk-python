@@ -25,7 +25,7 @@ from ._activity_process import (
 )
 from .cancellation import CancellationContext
 from .client import Client
-from .workflow import LocalActivityExecutionAborted
+from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
 
 _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at")
 
@@ -255,7 +255,8 @@ class PreparedLocalRunner:
 
     async def control(self, details: dict[str, Any] | None = None, *, heartbeat: bool = False) -> None:
         async with self.lock:
-            _require(not self.shutdown.is_set(), "worker shutdown abandoned its prepared local claim")
+            if self.shutdown.is_set():
+                raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
             started = time.monotonic()
             receipt = await self.operation("heartbeat" if heartbeat else "control",
                                            {"progress": {"details": details} if details else {}}
@@ -266,7 +267,7 @@ class PreparedLocalRunner:
                 self.attempt.remaining()
                 return
             if receipt["reason"] not in {"cancellation_requested", "cancellation_deadline_expired"}:
-                raise LocalActivityExecutionAborted("prepared local callback lost its original authority")
+                raise WorkflowClaimLost("prepared local callback lost its original authority")
             try:
                 context = CancellationContext.from_dict(receipt.get("cancellation_request", {}))
             except (ValueError, TypeError, AttributeError) as error:
@@ -305,10 +306,10 @@ class PreparedLocalRunner:
             background = [result, observer, shutdown]
             done, _ = await asyncio.wait(background, return_when=asyncio.FIRST_COMPLETED)
             if shutdown in done:
-                raise LocalActivityExecutionAborted("worker shutdown abandoned its prepared local claim")
+                raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
             if observer in done:
                 await observer
-                raise LocalActivityExecutionAborted("prepared local authority observer stopped")
+                raise WorkflowClaimLost("prepared local authority observer stopped")
             outcome = await result
             await self.control()
             report: dict[str, Any]
