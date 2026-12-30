@@ -134,7 +134,10 @@ def run(args: argparse.Namespace) -> int:
             requirements = DEPENDENCIES.read_text()
             mounts, install_wheel = [], ""
             if wheel is None:
-                requirements += f"durable-workflow=={sdk['version']} --hash=sha256:{sdk['sha256']}\n"
+                # The package index can be 10 minutes behind a release. The file itself is there at once.
+                address = ("https://files.pythonhosted.org/packages/py3/d/durable-workflow/"
+                           f"durable_workflow-{sdk['version']}-py3-none-any.whl")
+                requirements += f"durable-workflow @ {address} --hash=sha256:{sdk['sha256']}\n"
             else:
                 mounts = ["--mount", f"type=bind,src={wheel},dst=/app/wheel/{wheel.name},readonly"]
                 install_wheel = f"{PIP} --no-deps /app/wheel/{wheel.name}; "
