@@ -46,7 +46,7 @@ class LeavesAStepOpen:
 
         def body(scope: workflow.CancellationScope) -> Any:
             if left == "race":
-                race = yield ctx.select({"open": late(20), "quick": ctx.start_timer(1)})
+                race = yield ctx.select({"open": late(6 if then == "shield" else 20), "quick": ctx.start_timer(1)})
                 return scope, race.handles["open"]
             try:
                 yield ctx.parallel([late(-1), late(20)], on_failure="propagate")
@@ -55,6 +55,10 @@ class LeavesAStepOpen:
             raise AssertionError("the list didn't fail")
 
         scope, handle = yield from ctx.cancellation_scope(body)
+        if then == "shield":
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(3)
+                return (yield handle)
         yield scope.cancel("stop")
         if then == "fail":
             raise ValueError("no")
