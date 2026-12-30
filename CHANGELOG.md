@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#805](https://github.com/durable-workflow/sdk-python/issues/805)). If another scope opened in the same task, the
   worker took the workflow's request for one of the update's handler, and every replay failed. Now history says whose
   request it was. This needs Server 3.83.0.
+- **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
+  ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
+  answered after that cancellation, and other updates at once. This needs Server 3.83.0.
 
 ### Changed
 
