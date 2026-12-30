@@ -431,6 +431,7 @@ class TestWorkerRegistration:
                 "nexus_cooperative_cancellation",
                 "timeout_cleanup",
                 "worker_sessions",
+                "parallel_group_policies",
             ],
             "capability_manifest": {
                 "local_activities": {
@@ -462,6 +463,11 @@ class TestWorkerRegistration:
                     "supported": True,
                     "minimum_protocol_version": "1.20",
                     "version": 1,
+                },
+                "parallel_group_policies": {
+                    "supported": True,
+                    "version": 1,
+                    "policies": ["propagate", "cancel_remaining", "settle"],
                 },
             },
             "task_slots": {
@@ -629,6 +635,7 @@ class TestWorkerRegistration:
             "nexus_cooperative_cancellation",
             "timeout_cleanup",
             "worker_sessions",
+            "parallel_group_policies",
         ]
 
     @pytest.mark.asyncio
@@ -675,6 +682,7 @@ class TestWorkerRegistration:
             "nexus_cooperative_cancellation",
             "timeout_cleanup",
             "worker_sessions",
+            "parallel_group_policies",
         ]
 
     @pytest.mark.asyncio

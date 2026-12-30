@@ -361,7 +361,7 @@ async def test_reader_required_history_page_is_fatal_to_the_task(mock_client: As
     assert result is None
     assert mock_client.workflow_task_history.await_count == 2
     mock_client.complete_workflow_task.assert_not_awaited()
-    mock_client.fail_workflow_task.assert_not_awaited()
+    assert mock_client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 def export_client(responses: list[httpx.Response], requests: list[httpx.Request]) -> Client:

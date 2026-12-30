@@ -575,11 +575,11 @@ async def test_outage_recovery_replays_cold_history_and_restores_readiness(clien
     assert client.register_worker.await_count == 1
 
 
-async def test_worker_registers_the_parallel_policies_it_was_given(client: AsyncMock) -> None:
-    worker = make_worker(client, worker_id="w1", parallel_group_policies=("settle", "cancel_remaining"))
+async def test_every_worker_registers_all_parallel_policies(client: AsyncMock) -> None:
+    worker = make_worker(client, worker_id="w1")
     await worker._register()
     payload = client.register_worker.call_args.kwargs
     assert "parallel_group_policies" in payload["capabilities"]
     assert payload["capability_manifest"]["parallel_group_policies"] == {
-        "supported": True, "version": 1, "policies": ["cancel_remaining", "settle"],
+        "supported": True, "version": 1, "policies": ["propagate", "cancel_remaining", "settle"],
     }

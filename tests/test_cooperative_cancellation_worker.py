@@ -320,7 +320,7 @@ async def test_nexus_pending_reply_requires_matching_claim_release(
     assert await worker._run_workflow_task(nexus_claim()) is None
     assert server.trace == ["history", "history"]
     server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
+    assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 async def test_retained_nexus_delivery_replays_without_new_discovery_or_admission() -> None:
@@ -367,7 +367,9 @@ async def test_ack_without_matching_marker_cannot_run_cleanup_or_complete(
     assert await worker._run_workflow_task({**claimed_task(), **LEASE_OVER}) is None
     assert server.trace == ["history", "delivery", "history"]
     server.client.complete_workflow_task.assert_not_awaited()
-    server.client.fail_workflow_task.assert_not_awaited()
+    # Without a lease, the worker has no say in the task any more.
+    lost = isinstance(error, ServerError) and error.reason() == "lease_expired"
+    assert server.client.fail_workflow_task.await_count == (0 if lost else 1)
 
 
 async def test_claim_loss_during_refresh_cannot_complete_or_fail_stale_attempt() -> None:

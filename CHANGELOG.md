@@ -6,8 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **`parallel_group_policies` is gone from `Worker`, `Replayer.replay`, `replay`, `query_state` and `validate_update`.**
+  Every worker runs all three policies of `ctx.parallel`. Delete the argument.
+
 ### Fixed
 
+- **`ctx.parallel` works without a worker option** ([#794](https://github.com/durable-workflow/sdk-python/issues/794)).
+  A run stood still at its first `ctx.parallel`, also with the default policy, if the worker didn't name the policy in
+  `parallel_group_policies`. Only a warning in the worker's log said so.
+- **A run now shows why its worker can't go on with a task.** The worker dropped such a task and logged a warning, and the
+  same happened after each lease. Examples are a local activity in `ctx.parallel` or `ctx.select`, a list of local
+  activities and other steps without the capability for it, and a payload that can't be stored. Now the task fails with
+  the reason, and the Server tries it again after a pause that grows.
 - **A run no longer stands still if it cancels the loser of a race right before a local activity or side effect.** This
   happened if a condition with a time limit, or one in another race, had come true in the same task. The Server refused
   the task each time with `cancellation_scope_checkpoint_sequence_mismatch`.

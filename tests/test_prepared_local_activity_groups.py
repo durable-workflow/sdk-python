@@ -298,7 +298,7 @@ async def test_incomplete_admission_never_spawns_or_publishes_application_work(
     assert all(not marker.exists() for marker in fixture.markers)
     assert not any(name == "outcome" for name, _ in fixture.trace)
     fixture.client.complete_workflow_task.assert_not_awaited()
-    fixture.client.fail_workflow_task.assert_not_awaited()
+    assert fixture.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 @pytest.mark.parametrize("failure", ["lost_outcome", "omit_second_outcome"])
@@ -314,7 +314,7 @@ async def test_unknown_or_noncanonical_group_result_joins_siblings_and_never_rei
         await wait_for_exit(int(marker.read_text()))
     assert not worker._prepared_local_activity_processes
     fixture.client.complete_workflow_task.assert_not_awaited()
-    fixture.client.fail_workflow_task.assert_not_awaited()
+    assert fixture.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
 
 
 async def test_cancellation_joins_both_blocked_callbacks_without_application_heartbeats_before_replay(

@@ -65,9 +65,7 @@ class Group:
 def group(
     recorded: str | None, code: str | None, *, failed: bool = False, cancelled: bool = False,
 ) -> ReplayOutcome:
-    options: dict[str, Any] = {
-        "record_parallel_failure_order": True, "parallel_group_policies": ("propagate", "cancel_remaining", "settle"),
-    }
+    options: dict[str, Any] = {"record_parallel_failure_order": True}
     events: list[dict[str, Any]] = []
     for sequence, command in enumerate(replay(Group, [], [recorded], **options).commands, start=1):
         wire = workflow.commands_to_server_commands([command], "queue", size_warning=None)[0]

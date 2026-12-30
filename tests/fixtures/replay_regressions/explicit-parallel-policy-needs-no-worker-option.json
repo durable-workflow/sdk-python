@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "explicit-parallel-policy-requires-consumer",
+  "id": "explicit-parallel-policy-needs-no-worker-option",
   "protocol_version": "1.20",
   "bindings": [
     "python"
@@ -99,10 +99,11 @@
     }
   ],
   "expected": {
-    "command_sequence": []
-  },
-  "expected_replay_error": {
-    "type": "LocalActivityExecutionAborted",
-    "message_contains": "parallel_group_policy_not_supported"
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": "fast-second"
+      }
+    ]
   }
 }
