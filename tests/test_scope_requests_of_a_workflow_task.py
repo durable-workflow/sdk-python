@@ -162,6 +162,67 @@ async def test_the_end_of_a_condition_that_can_be_refused_is_recorded_before_cod
         assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 1}]
 
 
+@workflow.defn(name="tests.cancel-a-loser-before-code")
+class CancelALoserBeforeCode:
+    def run(self, ctx: Any) -> Any:
+        race = yield ctx.select([ctx.schedule_activity("tests.idle", []), ctx.start_timer(1)])
+        yield ctx.wait_condition(lambda: True, key="ready", timeout=5)
+        yield race.handles[0].cancel()
+        yield ctx.local_activity("tests.counted", [])
+
+
+def lost_race() -> list[dict[str, Any]]:
+    """An open activity that lost its race against a timer."""
+
+    def member(index: int, kind: str) -> dict[str, Any]:
+        path = {
+            "parallel_group_id": "select-calls:1:2", "parallel_group_kind": "mixed", "parallel_group_mode": "select",
+            "parallel_group_base_sequence": 1, "parallel_group_size": 2, "parallel_group_index": index,
+            "selection_member_key": index, "selection_member_index": index,
+            "selection_member_base_sequence": index + 1, "selection_member_size": 1, "selection_member_kind": kind,
+        }
+        return {"sequence": index + 1, **path, "parallel_group_path": [path]}
+
+    timer = {**member(1, "timer"), "timer_id": "timer-one", "delay_seconds": 1}
+    return [
+        started(),
+        event("ActivityScheduled", {
+            **member(0, "activity"), "activity_execution_id": "activity-one", "activity_type": "tests.idle",
+            "arguments": serializer.envelope([], codec="avro"),
+        }, 2),
+        event("TimerScheduled", timer, 3),
+        event("TimerFired", timer, 4),
+        event("SelectionResolved", {
+            "selection_group_id": "select-calls:1:2", "selection_group_base_sequence": 1, "selection_group_size": 2,
+            "member_key": 1, "member_index": 1, "member_base_sequence": 2, "member_size": 1, "operation_kind": "timer",
+            "operation_identity": "timer-one", "outcome": "completed", "resolution_event_id": "event-4",
+            "resolution_event_type": "TimerFired",
+        }, 5),
+    ]
+
+
+async def test_cancelling_the_loser_of_a_race_does_not_count_as_a_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    RAN.clear()
+    worker, client = scope_worker(CancelALoserBeforeCode)
+    worker.activities["tests.counted"] = counted
+    monkeypatch.setattr(worker, "_renew_local_workflow_lease", AsyncMock(return_value=False))
+    opened = {"sequence": 3, "condition_wait_id": "wait-one", "condition_key": "ready"}
+    waiting = [*lost_race(), event("ConditionWaitOpened", {**opened, "timeout_seconds": 5}, 6)]
+    client.checkpoint_cancellation_scope_prefix_on_claim.return_value = {}
+    histories(worker, monkeypatch, waiting, [*waiting, event("ConditionWaitSatisfied", opened, 7)])
+    await worker._run_workflow_task({**task(waiting), "workflow_type": "tests.cancel-a-loser-before-code"})
+    client.fail_workflow_task.assert_not_called()
+    request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+    # The Server refuses any other start, and the run would stand still.
+    assert request["start_sequence"] == 4
+    assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 3}]
+    assert RAN == ["local activity"]
+    sent = client.complete_workflow_task.call_args.kwargs["commands"]
+    assert [command["type"] for command in sent] == [
+        "cancel_selection_operation", "record_local_activity", "complete_workflow",
+    ]
+
+
 async def test_two_checkpoints_from_the_same_step_have_ids_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
     client, sent = Client("http://server", namespace="tenant"), []
 

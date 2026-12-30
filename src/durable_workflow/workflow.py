@@ -8909,7 +8909,10 @@ def _replay_state(
             for command in pending[:last + 1]
         ):
             return None
-        behind = sum(not isinstance(command, _ResolveConditionWait) for command in pending[last + 1:])
+        # The end of a condition and the cancellation of a race's member are no steps of their own.
+        behind = sum(
+            not isinstance(command, _ResolveConditionWait | CancelDurableOperation) for command in pending[last + 1:]
+        )
         return _state(pending[:last + 1], record_before=next_sequence - behind)
 
     def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:

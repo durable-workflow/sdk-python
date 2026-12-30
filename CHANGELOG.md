@@ -4,6 +4,14 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A run no longer stands still if it cancels the loser of a race right before a local activity or side effect.** This
+  happened if a condition with a time limit, or one in another race, had come true in the same task. The Server refused
+  the task each time with `cancellation_scope_checkpoint_sequence_mismatch`.
+
 ## [2.66.0]
 
 **This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
