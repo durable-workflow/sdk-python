@@ -80,7 +80,7 @@ A local activity's failure is bounded before workflow code observes it. First
 execution and cold replay therefore see the same persisted message. If a later
 command batch or newly discovered lower limit cannot fit that observed value,
 reporting fails explicitly rather than changing a value already used by the
-workflow. Prepared local activities observe the runtime's canonical history.
+workflow. A local activity that the Server admits first takes its failure from the run's history.
 
 If essential identity or semantic fields cannot fit even without optional
 text, the client raises `FailureReportTooLarge` before sending the report.

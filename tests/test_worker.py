@@ -430,6 +430,9 @@ class TestWorkerRegistration:
                 "cooperative_cancellation",
                 "nexus_cooperative_cancellation",
                 "timeout_cleanup",
+                "prepared_local_activities",
+                "prepared_local_activity_groups",
+                "prepared_local_activity_cancellation_policies",
                 "worker_sessions",
                 "parallel_group_policies",
             ],
@@ -468,6 +471,21 @@ class TestWorkerRegistration:
                     "supported": True,
                     "version": 1,
                     "policies": ["propagate", "cancel_remaining", "settle"],
+                },
+                "prepared_local_activities": {
+                    "supported": True,
+                    "minimum_protocol_version": "1.20",
+                    "implementation": "durable_sequential_admission",
+                },
+                "prepared_local_activity_groups": {
+                    "supported": True,
+                    "minimum_protocol_version": "1.20",
+                    "implementation": "durable_atomic_all_admission",
+                },
+                "prepared_local_activity_cancellation_policies": {
+                    "supported": True,
+                    "minimum_protocol_version": "1.20",
+                    "implementation": "prepared_local_policy_admission_and_replay",
                 },
             },
             "task_slots": {
@@ -634,6 +652,9 @@ class TestWorkerRegistration:
             "cooperative_cancellation",
             "nexus_cooperative_cancellation",
             "timeout_cleanup",
+            "prepared_local_activities",
+            "prepared_local_activity_groups",
+            "prepared_local_activity_cancellation_policies",
             "worker_sessions",
             "parallel_group_policies",
         ]
@@ -681,6 +702,9 @@ class TestWorkerRegistration:
             "cooperative_cancellation",
             "nexus_cooperative_cancellation",
             "timeout_cleanup",
+            "prepared_local_activities",
+            "prepared_local_activity_groups",
+            "prepared_local_activity_cancellation_policies",
             "worker_sessions",
             "parallel_group_policies",
         ]

@@ -6,12 +6,8 @@ import asyncio
 import uuid
 from typing import Any
 
-import pytest
-
 from durable_workflow import Client, Worker, activity
 from tests.local_cleanup_workflows import LocalActivityAndTheCleanupTime, LocalActivityInACleanup
-
-PREPARED = ["prepared_local_activities", "prepared_local_activity_groups"]
 
 
 @activity.defn(name="refund")
@@ -26,8 +22,7 @@ async def note(order: str) -> str:
     return order + " noted"
 
 
-@pytest.mark.parametrize("capabilities", [[], PREPARED], ids=["default", "prepared"])
-async def test_it_runs(server_url: str, server_token: str, capabilities: list[str]) -> None:
+async def test_it_runs(server_url: str, server_token: str) -> None:
     queue = f"py-local-cleanup-{uuid.uuid4().hex[:8]}"
     # The cleanup time is 3 seconds: one activity takes longer, and one starts later.
     runs: list[tuple[type, list[Any], Any]] = [
@@ -39,7 +34,7 @@ async def test_it_runs(server_url: str, server_token: str, capabilities: list[st
     async with Client(server_url, token=server_token, namespace="default") as client:
         worker = Worker(
             client, task_queue=queue, workflows=[LocalActivityInACleanup, LocalActivityAndTheCleanupTime],
-            activities=[refund, note], poll_timeout=2, capabilities=capabilities,
+            activities=[refund, note], poll_timeout=2,
         )
         task = asyncio.create_task(worker.run())
         try:

@@ -130,14 +130,18 @@ one fails, the others still run to their end, and then the first failure in the 
 raised. If the run is cancelled meanwhile, the list still finishes, and the next step raises
 `WorkflowCancelled`.
 
-To put a local activity in a list with other kinds of steps, start the worker with
-`capabilities=["prepared_local_activities", "prepared_local_activity_groups"]`. Each local
-activity then runs in a process of its own, so it must be importable from a module, and the
-script that starts the worker needs `if __name__ == "__main__":`. If the worker dies during such
-an attempt, the attempt has failed. The function runs again only if its `retry_policy` allows it.
+A list can also hold local activities and other kinds of steps, for example a timer. The Server
+then admits each local activity before it runs, which takes a few more requests. The same goes
+for a local activity with a `cancellation_policy`. There are two differences:
 
-Such a list can't run in `ctx.cancellation_shield()`, except in the cleanup after the whole run
-was cancelled. The workflow task fails, and the worker's log has the error. Put the local
+- If the worker dies during an attempt, the attempt has failed. The function runs again only if
+  its `retry_policy` allows it.
+- If the run is cancelled meanwhile, a coroutine is cancelled at once. Python can't stop any
+  other function, so it gets `ActivityCancelled` at its next `heartbeat_sync()`. Without
+  heartbeats it runs to its end, and only then does the run go on.
+
+A list with other steps can't run in `ctx.cancellation_shield()`, except in the cleanup after the whole run
+was cancelled. The workflow task then fails, and the run shows the reason. Put the local
 activities in a list of their own there.
 
 More about this:

@@ -116,7 +116,12 @@ from ._payload_protection import (
     PayloadProtection,
     check_protected_frame,
 )
-from ._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved, PreparedLocalRunner
+from ._prepared_local_activity import (
+    LocalCallback,
+    PreparedAttempt,
+    PreparedCancellationObserved,
+    PreparedLocalRunner,
+)
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
 from ._stop_signals import stop_signals
@@ -204,7 +209,7 @@ from .metrics import (
     MetricsRecorder,
 )
 from .retry_policy import _worker_storage_admission_stop
-from .telemetry import ExecutionTelemetry, current_execution_telemetry
+from .telemetry import ExecutionTelemetry
 from .telemetry_carrier import identity as observability_identity
 from .worker_session import WorkerSession, WorkerSessionOptions
 from .worker_status import (
@@ -222,12 +227,8 @@ from .workflow import (
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
-    RecordSideEffect,
-    RecordVersionMarker,
     ReplayOutcome,
     RequestScopeCancellation,
-    UpsertMemo,
-    UpsertSearchAttributes,
     WaitCondition,
     WorkflowClaimLost,
     _fail_update_from_exception,
@@ -506,10 +507,13 @@ _COMPLETION_ONLY_COMMANDS = frozenset({
     "complete_workflow", "fail_workflow", "continue_as_new", "cancel_selection_operation",
     "signal_external_workflow", "request_scope_cancellation",
 })
-# The steps that a claim can record before a prepared local activity.
-_PREPARED_PREFIX_COMMANDS = (
-    RecordSideEffect, RecordVersionMarker, UpsertMemo, UpsertSearchAttributes, WaitCondition, _ResolveConditionWait,
-)
+# A local activity in a list with other steps, or with a cancellation policy, which the Server
+# admits before it runs.
+_PREPARED_LOCAL_CAPABILITIES = {
+    "prepared_local_activities": "durable_sequential_admission",
+    "prepared_local_activity_groups": "durable_atomic_all_admission",
+    "prepared_local_activity_cancellation_policies": "prepared_local_policy_admission_and_replay",
+}
 # If the Server forgets a worker again this soon after it registered, the worker waits
 # before it registers once more: 1 s, then twice as long each time, up to the maximum.
 _REGISTER_AGAIN_MEMORY_SECONDS = 180.0
@@ -1814,20 +1818,6 @@ class Worker:
                 f"remove {automatic!r} from the worker's capabilities: every worker lets a cancelled workflow clean "
                 "up. To stop activities by force, in a process of their own, set activity_processes=True"
             )
-        # What the worker itself can do. The Server supports all of it.
-        self._prepared_local_activities = "prepared_local_activities" in self.capabilities
-        self._prepared_local_activity_groups = "prepared_local_activity_groups" in self.capabilities
-        self._local_activity_cancellation_policies = (
-            ("try_cancel", "wait_cancellation_completed") if self._prepared_local_activities else ()
-        )
-        if "prepared_local_activity_cancellation_policies" in self.capabilities and (
-            "prepared_local_activities" not in self.capabilities
-        ):
-            raise ValueError("prepared local cancellation policies require prepared_local_activities capability")
-        if "prepared_local_activity_groups" in self.capabilities and (
-            "prepared_local_activities" not in self.capabilities
-        ):
-            raise ValueError("prepared local groups require prepared_local_activities capability")
         if any(not capability for capability in self.capabilities):
             raise ValueError("worker capabilities must be non-empty strings")
         self.worker_id = worker_id or f"py-worker-{uuid.uuid4().hex[:12]}"
@@ -1863,7 +1853,7 @@ class Worker:
         # Attempts whose activity has ended, until their outcome is settled:
         # whether the Server refused the outcome.
         self._ended_activity_attempts: dict[str, bool] = {}
-        self._prepared_local_activity_processes: set[SupervisedCallback] = set()
+        self._prepared_local_callbacks: set[LocalCallback] = set()
         self._abandoned_prepared_local_claims: set[str] = set()
         self._remote_activity_thread_slots = asyncio.Semaphore(max_concurrent_activity_tasks)
         self._wf_semaphore = asyncio.Semaphore(max_concurrent_workflow_tasks)
@@ -2073,11 +2063,8 @@ class Worker:
                 _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
             }
         )
-        if (
-            self._local_activity_cancellation_policies
-            and "prepared_local_activity_cancellation_policies" not in capabilities
-        ):
-            capabilities.append("prepared_local_activity_cancellation_policies")
+        if self.workflows:
+            capabilities.extend(name for name in _PREPARED_LOCAL_CAPABILITIES if name not in capabilities)
         if PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST["worker_sessions"]["supported"]:
             capabilities.append("worker_sessions")
         affinity_manifest: dict[str, dict[str, Any]] = {
@@ -2125,18 +2112,9 @@ class Worker:
                     "implementation": "owned_workflow_run_canonical_delivery",
                     "binding_kinds": ["workflow_run"],
                 }, _timeout_cleanup.CAPABILITY: _timeout_cleanup.manifest_entry()} if self.workflows else {}),
-                **({"prepared_local_activities": {
-                    "supported": True, "minimum_protocol_version": "1.20",
-                    "implementation": "durable_sequential_admission",
-                }} if self._prepared_local_activities else {}),
-                **({"prepared_local_activity_groups": {
-                    "supported": True, "minimum_protocol_version": "1.20",
-                    "implementation": "durable_atomic_all_admission",
-                }} if self._prepared_local_activity_groups else {}),
-                **({"prepared_local_activity_cancellation_policies": {
-                    "supported": True, "minimum_protocol_version": "1.20",
-                    "implementation": "prepared_local_policy_admission_and_replay",
-                }} if self._local_activity_cancellation_policies else {}),
+                **({name: {
+                    "supported": True, "minimum_protocol_version": "1.20", "implementation": implementation,
+                } for name, implementation in _PREPARED_LOCAL_CAPABILITIES.items()} if self.workflows else {}),
                 **({name: {"supported": True, "minimum_protocol_version": TURN_PROTOCOL}
                     for name in (*TURN_CAPABILITIES, _behavior_flags.CAPABILITY)}
                    if self._supported_patch_ids is not None else {}),
@@ -2581,7 +2559,6 @@ class Worker:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
             if state.request is not None:
                 task["_replayed_cancellation_request_id"] = state.request.request_id
-            inline_local = task.get("_inline_local_activities") is True
             try:
                 outcome = await asyncio.to_thread(
                     replay, cls, history, start_input, workflow_id=task.get("workflow_id"),
@@ -2594,11 +2571,6 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    prepare_local_activities=self._prepared_local_activities and not inline_local,
-                    prepare_local_activity_groups=(
-                        self._prepared_local_activity_groups and not inline_local
-                    ),
-                    local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
@@ -2674,15 +2646,11 @@ class Worker:
                     )))
                     history = list(opening_receipt.history)
                     continue
-                if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
-                    if not all(isinstance(command, _PREPARED_PREFIX_COMMANDS) for command in outcome.commands):
-                        # Only the completion can carry these commands, so the
-                        # local activities run now and their outcomes go with them.
-                        task["_inline_local_activities"] = True
-                    elif outcome.prepared_local_activity_group is not None:
-                        history = await self._execute_prepared_local_activity_group(task, history, outcome)
-                    else:
-                        history = await self._execute_prepared_local_activity(task, history, outcome)
+                if outcome.prepared_local_activity_group is not None:
+                    history = await self._execute_prepared_local_activity_group(task, history, outcome)
+                    continue
+                if outcome.prepared_local_activity is not None:
+                    history = await self._execute_prepared_local_activity(task, history, outcome)
                     continue
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
@@ -2799,8 +2767,6 @@ class Worker:
         epoch = task.get("workflow_task_attempt", 1)
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
         try:
-            if outcome.commands:
-                return await self._checkpoint_prepared_prefix(task, outcome.commands, call.sequence, codec)
             descriptor = call.descriptor(codec)
             if call.recover:
                 original = next((event.get("payload", {}) for event in reversed(history)
@@ -2847,12 +2813,12 @@ class Worker:
                         "prepared recovery is absent from this claim's canonical history",
                     )
                 return refreshed
-            runner, invocation = await self._prepare_local_callback(task, call, codec)
+            runner, callback = await self._prepare_local_callback(task, call, codec)
             attempt = runner.attempt
             try:
-                receipt = await runner.execute(invocation, self._prepared_local_activity_processes)
+                receipt = await runner.execute(callback, self._prepared_local_callbacks)
             finally:
-                if runner.callback is not None and runner.callback in self._prepared_local_activity_processes:
+                if runner.callback is not None and runner.callback in self._prepared_local_callbacks:
                     self._abandoned_prepared_local_claims.add(task_id)
             if receipt["claim_released"]:
                 raise _WorkflowClaimDeferred("durable prepared local retry released the original workflow claim")
@@ -2931,15 +2897,8 @@ class Worker:
             raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
         return history
 
-    async def _checkpoint_prepared_prefix(
-        self, task: dict[str, Any], commands: list[Command], next_sequence: int, codec: str,
-    ) -> list[dict[str, Any]]:
-        wire = commands_to_server_commands(commands, self.task_queue, payload_codec=codec)
-        receipt = await self._checkpoint_prepared_commands(task, wire, next_sequence)
-        return await self._refresh_prepared_local_history(task, receipt)
-
-    async def _checkpoint_prepared_commands(
-        self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int, *, group: bool = False,
+    async def _checkpoint_prepared_group(
+        self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int,
     ) -> dict[str, Any]:
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
@@ -2950,7 +2909,7 @@ class Worker:
         try:
             receipt = await self.client.prepared_local_activity_operation(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
-                operation="checkpoint-group" if group else "checkpoint",
+                operation="checkpoint-group",
                 body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
             )
         except ServerError as error:
@@ -2970,7 +2929,7 @@ class Worker:
 
     async def _prepare_local_callback(
         self, task: dict[str, Any], call: PreparedLocalActivityCall, codec: str,
-    ) -> tuple[PreparedLocalRunner, CallbackInvocation]:
+    ) -> tuple[PreparedLocalRunner, LocalCallback]:
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
         nonce = hashlib.sha256(json.dumps(
@@ -2995,34 +2954,40 @@ class Worker:
                 raise LocalActivityExecutionAborted("prepared group members observed different cancellation authority")
             task["_prepared_cancellation_context"] = dict(value)
 
-        runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe,
-                                     spawn_timeout=self.activity_spawn_timeout)
-        telemetry = current_execution_telemetry()
-        invocation = CallbackInvocation(
-            handler, tuple(call.command.arguments), ActivityInfo(
-                task_id, call.command.activity_type, attempt.attempt_id, attempt.attempt_number,
-                self.task_queue, self.worker_id,
-                task_metadata={"workflow_id": task.get("workflow_id"), "run_id": task.get("run_id"),
-                               "activity_execution_id": attempt.execution_id},
-            ), {**task, "activity_attempt_id": attempt.attempt_id}, self.interceptors,
-            namespace=getattr(self.client, "namespace", None),
-            execution_context=telemetry.capture() if telemetry is not None else None,
+        runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe)
+        info = ActivityInfo(
+            task_id, call.command.activity_type, attempt.attempt_id, attempt.attempt_number,
+            self.task_queue, self.worker_id,
+            task_metadata={"workflow_id": task.get("workflow_id"), "run_id": task.get("run_id"),
+                           "activity_execution_id": attempt.execution_id},
         )
-        return runner, invocation
+        coroutine = inspect.iscoroutinefunction(handler)
+
+        async def run(callback: LocalCallback) -> Any:
+            @functools.wraps(handler)
+            def unless_stopped(*args: Any) -> Any:
+                callback.check()  # It may have waited for a free thread.
+                return handler(*args)
+
+            _set_context(ActivityContext(info=info, client=self.client, heartbeat_callback=callback.heartbeat))
+            return await self._execute_activity_callable(
+                {**task, "activity_attempt_id": attempt.attempt_id}, info.activity_type,
+                tuple(call.command.arguments), handler if coroutine else unless_stopped,
+            )
+
+        return runner, LocalCallback(run, coroutine=coroutine)
 
     async def _execute_prepared_local_activity_group(
         self, task: dict[str, Any], history: list[dict[str, Any]], outcome: ReplayOutcome,
     ) -> list[dict[str, Any]]:
         group = outcome.prepared_local_activity_group
-        if group is None or not self._prepared_local_activity_groups:
-            raise LocalActivityExecutionAborted("prepared group lacks negotiated atomic admission")
+        if group is None:
+            raise LocalActivityExecutionAborted("prepared replay did not identify its authored local group")
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
-        members: list[tuple[PreparedLocalRunner, CallbackInvocation]] = []
+        members: list[tuple[PreparedLocalRunner, LocalCallback]] = []
         executions: dict[asyncio.Task[dict[str, Any]], int] = {}
         receipts: dict[int, dict[str, Any]] = {}
         try:
-            if outcome.commands:
-                return await self._checkpoint_prepared_prefix(task, outcome.commands, group.base_sequence, codec)
             if not group.committed:
                 calls = {call.sequence: call for call in group.calls}
                 commands: list[dict[str, Any]] = []
@@ -3031,8 +2996,8 @@ class Worker:
                         commands.append({**calls[sequence].descriptor(codec), "type": "prepare_local_activity"})
                     else:
                         commands.extend(commands_to_server_commands([command], self.task_queue, payload_codec=codec))
-                receipt = await self._checkpoint_prepared_commands(
-                    task, commands, group.base_sequence + group.size, group=True,
+                receipt = await self._checkpoint_prepared_group(
+                    task, commands, group.base_sequence + group.size,
                 )
                 locals_ = receipt.get("local_activities")
                 identities: set[str] = set()
@@ -3074,8 +3039,8 @@ class Worker:
                     )
             for call in group.calls:
                 members.append(await self._prepare_local_callback(task, call, codec))
-            for index, (runner, invocation) in enumerate(members):
-                execution = asyncio.create_task(runner.execute(invocation, self._prepared_local_activity_processes))
+            for index, (runner, callback) in enumerate(members):
+                execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks))
                 executions[execution] = index
             pending = set(executions)
             while pending:
@@ -3142,13 +3107,13 @@ class Worker:
 
     async def _join_prepared_group(
         self, executions: Mapping[asyncio.Task[dict[str, Any]], int],
-        members: list[tuple[PreparedLocalRunner, CallbackInvocation]], task: dict[str, Any],
+        members: list[tuple[PreparedLocalRunner, LocalCallback]], task: dict[str, Any],
     ) -> None:
         for execution in executions:
             if not execution.done():
                 execution.cancel()
         await asyncio.gather(*executions, return_exceptions=True)
-        if any(runner.callback is not None and runner.callback in self._prepared_local_activity_processes
+        if any(runner.callback is not None and runner.callback in self._prepared_local_callbacks
                for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
@@ -4169,7 +4134,7 @@ class Worker:
             )
 
     def _validate_activity_process_handlers(self) -> None:
-        if not self._activity_processes and not self._prepared_local_activities:
+        if not self._activity_processes:
             return
         for activity_type, handler in self.activities.items():
             try:
@@ -5006,8 +4971,10 @@ class Worker:
                     if self._local_activity_executor is None:
                         # Replay threads wait for local results, so sharing their pool can deadlock.
                         self._local_activity_executor = ThreadPoolExecutor(
-                            # One for each workflow task, and as many for the members of groups.
-                            max_workers=2 * self.max_concurrent_workflow_tasks, thread_name_prefix="dw-local-activity",
+                            # An admitted list has at most 100 members, and the time of each one runs once
+                            # the Server admits it. The pool starts a thread only if none is free.
+                            max_workers=100 * self.max_concurrent_workflow_tasks,
+                            thread_name_prefix="dw-local-activity",
                         )
                     result = await asyncio.get_running_loop().run_in_executor(
                         self._local_activity_executor, contextvars.copy_context().run, fn, *ctx.args,
@@ -5191,9 +5158,6 @@ class Worker:
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
                 payload_protection=payload_protection,
-                prepare_local_activities=self._prepared_local_activities,
-                prepare_local_activity_groups=self._prepared_local_activity_groups,
-                local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                 tracked_turns=tracked_turns,
                 staged_patch_ids=self._staged_patch_ids,
                 run_started_at=replay_clock.entry(task),
@@ -6017,9 +5981,6 @@ class Worker:
                         external_storage=self.external_storage,
                         external_storage_cache=self.external_storage_cache,
                         payload_protection=payload_protection,
-                        prepare_local_activities=self._prepared_local_activities,
-                        prepare_local_activity_groups=self._prepared_local_activity_groups,
-                        local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                         tracked_turns=tracked_turns,
                         staged_patch_ids=self._staged_patch_ids,
                         run_started_at=replay_clock.entry(task),
@@ -6992,8 +6953,7 @@ class Worker:
     def activity_spawn_timeout(self) -> float:
         """Seconds that the process of an activity may take to report readiness.
 
-        It counts for ``Worker(activity_processes=True)`` and for prepared
-        local activities. The default is 30 seconds, or
+        It counts for ``Worker(activity_processes=True)``. The default is 30 seconds, or
         ``DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT`` when set. Assign a
         positive number before running the worker to change it. A start that
         misses the wait had not reported its handler started: the worker stops
@@ -7253,7 +7213,7 @@ class Worker:
                 # A cancelled request needs a moment to close.
                 await asyncio.wait(pending, timeout=1.0)
             still_running = {task for task in pending if not task.done()}
-            if still_running and (self._remote_activity_processes or self._prepared_local_activity_processes):
+            if still_running and (self._remote_activity_processes or self._prepared_local_callbacks):
                 # Application drain has ended. Allow bounded process reaping and
                 # stop-report transport without granting more callback work or
                 # extending the run's original cancellation deadline.
@@ -7282,7 +7242,7 @@ class Worker:
         if self._remote_activity_executor is not None:
             self._remote_activity_executor.shutdown(wait=False, cancel_futures=True)
 
-        if self._remote_activity_processes or self._prepared_local_activity_processes:
+        if self._remote_activity_processes or self._prepared_local_callbacks:
             kind = "remote" if self._remote_activity_processes else "prepared local"
             raise RuntimeError(
                 f"worker shutdown has unconfirmed {kind} callback stop(s); "
