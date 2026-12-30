@@ -218,7 +218,7 @@ async def test_a_loser_s_cancellation_is_recorded_before_a_scope_opens(monkeypat
         **task(history[:satisfied + 1]), "workflow_type": "tests.scope-after-a-cancelled-loser",
         "run_id": fixture["workflow"]["run_id"],
     })
-    # A completion with this step alone would bring the run no next task.
+    # A completion with this step alone brings no next task while another step is open.
     client.complete_workflow_task.assert_not_called()
     request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
     assert request["start_sequence"] == 4
