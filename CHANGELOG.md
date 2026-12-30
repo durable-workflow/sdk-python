@@ -4,6 +4,17 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`scope.cancel()` reaches every step that was started in the scope**
+  ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
+  [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that had lost a
+  race, or whose group had failed, ran on unless the workflow awaited it, even after the workflow had ended. Now it's
+  cancelled when the workflow waits for its next step, or before the run ends. An awaited handle of such a step raises
+  `CancellationScopeCancelled`.
+
 ## [2.67.0]
 
 **This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
