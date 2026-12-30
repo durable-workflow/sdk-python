@@ -33,7 +33,6 @@ import sys
 import threading
 import time
 import traceback
-import types
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -41,17 +40,12 @@ from datetime import datetime, timezone
 from functools import wraps
 from types import FunctionType, TracebackType
 from typing import (
-    Annotated,
     Any,
     Concatenate,
     Literal,
     ParamSpec,
     TypedDict,
     TypeVar,
-    Union,
-    get_args,
-    get_origin,
-    get_type_hints,
 )
 
 import httpx
@@ -95,6 +89,7 @@ from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CancellationScopeDeliveryReceipt,
 )
+from ._command_contract import CommandArgumentsError, command_arguments, workflow_command_contract
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import (
     CAUSE_READER_CAPABILITY,
@@ -179,6 +174,7 @@ from .errors import (
     SignalHandlerUnavailable,
     TypedValueError,
     Unauthorized,
+    UnfitSignal,
     UnsupportedSdkBehaviorFlag,
     UpdateHandlerUnavailable,
     UpdateRejected,
@@ -249,7 +245,6 @@ log = logging.getLogger("durable_workflow.worker")
 QUERY_TASKS_CAPABILITY = "query_tasks"
 _PROTECTED_QUERY_TASKS_CAPABILITY = "protected_query_tasks_v1"
 _PROTECTED_UPDATE_TASKS_CAPABILITY = "protected_update_tasks_v1"
-_PROTECTED_SIGNAL_VALIDATION_CAPABILITY = "protected_signal_validation_v1"
 WORKFLOW_HISTORY_PAGE_SIZE = 500
 UPDATE_VALIDATION_TASKS_CAPABILITY = "update_validation_tasks"
 WORKFLOW_UPDATES_CAPABILITY = "workflow_updates"
@@ -1366,257 +1361,6 @@ def _workflow_definition_fingerprint(cls: type) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _string_annotation_type(annotation: str) -> tuple[str | None, bool]:
-    value = annotation.strip().replace("typing.", "")
-    if (
-        (value.startswith("Optional[") or value.startswith("Union["))
-        and value.endswith("]")
-    ):
-        inner = value[value.index("[") + 1 : -1]
-        separator = "," if value.startswith("Union[") else None
-        members = inner.split(separator) if separator is not None else [inner, "None"]
-        return _union_annotation_type(members)
-    if "|" in value:
-        return _union_annotation_type(value.split("|"))
-
-    base = value.split("[", 1)[0].strip().lower()
-    protocol_type = {
-        "any": "mixed",
-        "bool": "bool",
-        "callable": "callable",
-        "dict": "array",
-        "float": "float",
-        "frozenset": "array",
-        "int": "int",
-        "iterable": "array",
-        "list": "array",
-        "mapping": "array",
-        "none": "null",
-        "nonetype": "null",
-        "object": "mixed",
-        "sequence": "array",
-        "set": "array",
-        "str": "string",
-        "tuple": "array",
-    }.get(base)
-    if protocol_type is None:
-        return None, True
-    return protocol_type, protocol_type in {"mixed", "null"}
-
-
-def _union_annotation_type(annotations: Iterable[Any]) -> tuple[str, bool]:
-    types_seen: list[str] = []
-    allows_null = False
-    for annotation in annotations:
-        protocol_type, member_allows_null = _command_parameter_type(annotation)
-        if protocol_type is None or protocol_type == "mixed":
-            return "mixed", True
-        if protocol_type == "null":
-            allows_null = True
-        if protocol_type not in types_seen:
-            types_seen.append(protocol_type)
-        allows_null = allows_null or member_allows_null
-
-    if not types_seen:
-        return "mixed", True
-    return "|".join(types_seen), allows_null
-
-
-def _command_parameter_type(annotation: Any) -> tuple[str | None, bool]:
-    if annotation is inspect.Parameter.empty:
-        return None, True
-    if isinstance(annotation, str):
-        return _string_annotation_type(annotation)
-    if annotation is Any or annotation is object:
-        return "mixed", True
-    if annotation is None or annotation is type(None):
-        return "null", True
-
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        arguments = get_args(annotation)
-        return _command_parameter_type(arguments[0]) if arguments else ("mixed", True)
-    if origin in {Union, types.UnionType}:
-        return _union_annotation_type(get_args(annotation))
-    if origin is Literal:
-        return _union_annotation_type(type(value) if value is not None else None for value in get_args(annotation))
-
-    scalar_type = {
-        bool: "bool",
-        float: "float",
-        int: "int",
-        str: "string",
-    }.get(annotation)
-    if scalar_type is not None:
-        return scalar_type, False
-    if annotation in {datetime, uuid.UUID}:
-        return "string", False
-
-    candidate = origin or annotation
-    if candidate is Callable:
-        return "callable", False
-    if isinstance(candidate, type):
-        try:
-            if issubclass(candidate, Mapping) or (
-                issubclass(candidate, Iterable) and not issubclass(candidate, str | bytes)
-            ):
-                return "array", False
-        except TypeError:
-            pass
-
-    # Custom Python objects do not have a language-neutral admission type.
-    # Keep their arguments permissive and let the SDK serializer/handler
-    # perform the language-specific conversion and validation.
-    return None, True
-
-
-def _command_handler_contract(
-    workflow_cls: type,
-    command_name: str,
-    attribute_name: str,
-) -> dict[str, Any]:
-    descriptor = inspect.getattr_static(workflow_cls, attribute_name)
-    # Bind the handler as an instance does. So `self` is gone, but not the
-    # `*args` that a decorator's wrapper takes it with.
-    handler = descriptor.__get__(object(), workflow_cls) if hasattr(descriptor, "__get__") else descriptor
-    try:
-        signature_parameters = list(inspect.signature(handler).parameters.values())
-    except (TypeError, ValueError):
-        # Without a signature to read, the handler takes any arguments.
-        signature_parameters = [inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL)]
-    try:
-        type_hints = get_type_hints(handler)
-    except (NameError, TypeError):
-        type_hints = {}
-
-    parameters: list[dict[str, Any]] = []
-    for position, parameter in enumerate(signature_parameters):
-        if parameter.kind in {
-            inspect.Parameter.KEYWORD_ONLY,
-            inspect.Parameter.VAR_KEYWORD,
-        }:
-            raise TypeError(
-                f"Workflow command handler {workflow_cls.__name__}.{attribute_name} "
-                f"uses unsupported parameter {parameter.name!r}; handlers must accept positional arguments."
-            )
-
-        default_available = parameter.default is not inspect.Parameter.empty
-        default: Any = None
-        if default_available:
-            default = parameter.default
-            try:
-                json.dumps(default, allow_nan=False)
-            except (TypeError, ValueError) as exc:
-                raise TypeError(
-                    f"Workflow command handler {workflow_cls.__name__}.{attribute_name} "
-                    f"has a non-serializable default for parameter {parameter.name!r}."
-                ) from exc
-
-        parameter_type, allows_null = _command_parameter_type(
-            type_hints.get(parameter.name, parameter.annotation)
-        )
-        variadic = parameter.kind is inspect.Parameter.VAR_POSITIONAL
-        parameters.append(
-            {
-                "name": parameter.name,
-                "position": position,
-                "required": not default_available and not variadic,
-                "variadic": variadic,
-                "default_available": default_available,
-                "default": default,
-                "type": parameter_type,
-                "allows_null": allows_null,
-            }
-        )
-
-    return {
-        "name": command_name,
-        "parameters": parameters,
-    }
-
-
-def _workflow_command_contract(cls: type) -> dict[str, Any]:
-    contract: dict[str, Any] = {}
-    for plural, singular, registry_name in (
-        ("queries", "query", "__workflow_queries__"),
-        ("signals", "signal", "__workflow_signals__"),
-        ("updates", "update", "__workflow_updates__"),
-    ):
-        registry = getattr(cls, registry_name, {}) or {}
-        names = sorted(registry)
-        contract[plural] = names
-        contract[f"{singular}_contracts"] = [_command_handler_contract(cls, name, registry[name]) for name in names]
-    validators = getattr(cls, "__workflow_update_validators__", {}) or {}
-    contract["update_validators"] = sorted(validators)
-    return contract
-
-
-class _ProtectedCommandArgumentsError(ValueError):
-    pass
-
-
-def _command_array(value: Any) -> bool:
-    if isinstance(value, list):
-        return True
-    if not isinstance(value, dict) or not value:
-        return False
-
-    def integer_key(key: str) -> bool:
-        if not key or len(key) > 20:
-            return False
-        try:
-            number = int(key)
-        except ValueError:
-            return False
-        return str(number) == key and -(2**63) <= number < 2**63
-
-    return not any(integer_key(key) for key in value)
-
-
-def _protected_command_parameter_matches(parameter: dict[str, Any], value: Any) -> bool:
-    if value is None:
-        return parameter["allows_null"] is True
-    types = (parameter["type"] or "mixed").split("|")
-    return any(kind == "mixed" or (
-        kind == "bool" and type(value) is bool
-        or kind == "int" and type(value) is int
-        or kind == "float" and type(value) in {int, float}
-        or kind == "string" and isinstance(value, str)
-        or kind == "array" and _command_array(value)
-    ) for kind in types)
-
-
-def _protected_command_arguments(
-    values: Any, recorded: Any, local: dict[str, Any] | None,
-) -> list[Any]:
-    # Protected SDK command requests carry positional arguments. Match the
-    # durable contract before running any code from the workflow definition.
-    if not isinstance(values, list) or (recorded is not None and recorded != local):
-        raise _ProtectedCommandArgumentsError("Protected argument contract mismatch")
-    if recorded is None:
-        return values
-    normalized = []
-    consumed = 0
-    for parameter in recorded["parameters"]:
-        if parameter["variadic"]:
-            arguments = values[consumed:]
-            consumed = len(values)
-        elif consumed < len(values):
-            arguments = values[consumed:consumed + 1]
-            consumed += 1
-        elif parameter["default_available"]:
-            normalized.append(parameter["default"])
-            continue
-        else:
-            raise _ProtectedCommandArgumentsError("Missing protected argument")
-        if not all(_protected_command_parameter_matches(parameter, value) for value in arguments):
-            raise _ProtectedCommandArgumentsError("Invalid protected argument type")
-        normalized.extend(arguments)
-    if consumed < len(values):
-        raise _ProtectedCommandArgumentsError("Too many protected arguments")
-    return normalized
-
-
 def _open_positional_protected_command(
     envelope: Any, *, protection: BoundPayloadProtection | None, codec: str,
 ) -> Any:
@@ -1794,7 +1538,7 @@ class Worker:
             for workflow_type, workflow_cls in self.workflows.items()
         }
         self.workflow_command_contracts = {
-            workflow_type: _workflow_command_contract(workflow_cls)
+            workflow_type: workflow_command_contract(workflow_cls)
             for workflow_type, workflow_cls in self.workflows.items()
         }
         self.activities: dict[str, Callable[..., Any]] = {}
@@ -2021,10 +1765,7 @@ class Worker:
         protection = getattr(self.client, "_payload_protection", None)
         can_write_protected = isinstance(protection, PayloadProtection) and protection._active_key_id is not None
         protected_updates = has_updates and can_write_protected
-        protected_signals = can_write_protected and any(
-            contract["signal_contracts"] for contract in self.workflow_command_contracts.values()
-        )
-        self._update_validation_tasks = has_update_validators or protected_updates or protected_signals
+        self._update_validation_tasks = has_update_validators or protected_updates
 
         capabilities = list(_WORKFLOW_COMMAND_CAPABILITIES)
         capabilities.append(QUERY_TASKS_CAPABILITY)
@@ -2034,8 +1775,6 @@ class Worker:
             capabilities.append(UPDATE_VALIDATION_TASKS_CAPABILITY)
         if protected_updates:
             capabilities.append(_PROTECTED_UPDATE_TASKS_CAPABILITY)
-        if protected_signals:
-            capabilities.append(_PROTECTED_SIGNAL_VALIDATION_CAPABILITY)
         if has_updates:
             capabilities.append(WORKFLOW_UPDATES_CAPABILITY)
         capabilities.append(MESSAGE_STREAMS_CAPABILITY)
@@ -2055,10 +1794,7 @@ class Worker:
         capabilities.extend(_CANCELLATION_CAPABILITIES if self.workflows else _CANCELLATION_CAPABILITIES[:1])
         capabilities.extend(
             capability for capability in self.capabilities
-            if capability not in {
-                _PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY,
-                _PROTECTED_SIGNAL_VALIDATION_CAPABILITY,
-            }
+            if capability not in {_PROTECTED_QUERY_TASKS_CAPABILITY, _PROTECTED_UPDATE_TASKS_CAPABILITY}
         )
         if self.workflows:
             capabilities.extend(name for name in _PREPARED_LOCAL_CAPABILITIES if name not in capabilities)
@@ -3784,7 +3520,13 @@ class Worker:
                 except Exception as fe:
                     log.warning("failed to report a refused workflow task request: %s", fe)
                 return None
-            log.exception("replay failed")
+            if isinstance(e, UnfitSignal):
+                log.warning(
+                    "workflow %s got a signal that doesn't fit. The Server is asked to withdraw signal %s (%s): %s",
+                    task.get("workflow_id"), e.signal_name, e.signal_id, e.why,
+                )
+            else:
+                log.exception("replay failed")
             failure_details: dict[str, Any] = (
                 {"failure_reason": e.reason}
                 if isinstance(e, WorkflowEntryArgumentsMismatchError)
@@ -3802,6 +3544,8 @@ class Worker:
             if isinstance(e, SignalHandlerFailed):
                 # The handler's detail goes only in the bounded stack trace.
                 replay_stack_trace = _signal_handler_stack_trace(e)
+            if isinstance(e, UnfitSignal):
+                replay_stack_trace = None
             if isinstance(e, _FIXED_TEXT_TASK_FAULTS):
                 # Fenced task fault: the run waits for a compatible worker.
                 # Servers scan the failure type and message for replay-block
@@ -3814,7 +3558,7 @@ class Worker:
                 failure_details = {"failure_reason": e.reason}
                 if e.history_sequence is not None:
                     failure_details["failure_sequence"] = e.history_sequence
-                if isinstance(e, PayloadTypeMismatch):
+                if isinstance(e, PayloadTypeMismatch) and not isinstance(e, UnfitSignal):
                     failure_details["failure_codec_error"] = e.codec_error
             try:
                 await self._fail_workflow_task(
@@ -5143,7 +4887,7 @@ class Worker:
                     (entry for entry in self.workflow_command_contracts[wf_type]["query_contracts"]
                      if entry["name"] == query_name), None,
                 )
-                query_args = _protected_command_arguments(decoded, protected_query.get("contract"), local_contract)
+                query_args = command_arguments(decoded, protected_query.get("contract"), local_contract)
             else:
                 query_args = self._decode_list_payload(
                     task.get("query_arguments"),
@@ -5186,7 +4930,7 @@ class Worker:
             # Refused before any workflow code; the run's lease is untouched.
             await fail_query_task(str(error), reason=error.reason, failure_type=type(error).__name__)
             return "failed"
-        except _ProtectedCommandArgumentsError:
+        except CommandArgumentsError:
             await fail_query_task(
                 "Protected query argument validation failed.",
                 reason="invalid_query_arguments",
@@ -5410,7 +5154,7 @@ class Worker:
         If local activities ran in the task, their outcomes are recorded instead. Each new try would run them
         again otherwise (durable-workflow/.github#1052). The next task comes to the same fault, and reports it.
 
-        A waiting-for-history acknowledgement is not a fault. A report that
+        A waiting-for-history acknowledgement is not a fault, nor is a signal that doesn't fit. A report that
         raises is not noted: the Server keeps the task leased until it expires.
         """
         dispatch = _WORKFLOW_TASK_REPORT.get()
@@ -5427,7 +5171,10 @@ class Worker:
             lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,
             lambda: self.client.fail_workflow_task(**report, **self._workflow_protocol_options()),
         )
-        if dispatch is not None and report.get("failure_type") != "WorkflowTaskWaitingForHistory":
+        # Without its unfit signal, the run goes on at once.
+        if dispatch is not None and report.get("failure_type") not in {
+            "WorkflowTaskWaitingForHistory", UnfitSignal.task_failure_type,
+        }:
             reason = report.get("failure_reason") or report.get("failure_type") or "workflow_task_failed"
             sequence = report.get("failure_sequence")
             dispatch.fault = (str(reason), sequence if type(sequence) is int else None)
@@ -5925,9 +5672,6 @@ class Worker:
             log.warning("received malformed validation task")
             return "failed"
 
-        if "protected_signal" in task:
-            return await self._run_protected_signal_validation(task, task_id, attempt)
-
         protected_update = task.get("protected_update")
 
         async def reject(reason: str, error: Exception) -> str:
@@ -5975,7 +5719,7 @@ class Worker:
                 if (local_contract is None or type(requires_validator) is not bool
                         or requires_validator != (update_name in declaration["update_validators"])):
                     raise UpdateValidationFailed("protected update validator declaration mismatch")
-                update_args = _protected_command_arguments(decoded, protected_update.get("contract"), local_contract)
+                update_args = command_arguments(decoded, protected_update.get("contract"), local_contract)
             else:
                 requires_validator = True
                 update_args = self._decode_list_payload(
@@ -6010,7 +5754,7 @@ class Worker:
                         f"update validator {update_name!r} returned false",
                         exception_type="ValueError",
                     )
-        except _ProtectedCommandArgumentsError as error:
+        except CommandArgumentsError as error:
             return await reject("invalid_update_arguments", error)
         except UnsupportedStagedWorkflowPatch as error:
             released = await self._release_workflow_patch("update_validation", task, task_id, attempt, error)
@@ -6028,36 +5772,6 @@ class Worker:
         except Exception as error:
             return await reject("update_validator_rejected", error)
 
-        return await self._approve_update_validation_task(task_id, attempt)
-
-    async def _run_protected_signal_validation(
-        self, task: dict[str, Any], task_id: str, attempt: int,
-    ) -> str:
-        try:
-            protection = self._task_payload_protection(task)
-            signal = task["protected_signal"]
-            name = task.get("signal_name")
-            declaration = self.workflow_command_contracts.get(task.get("workflow_type", ""), {})
-            local = next((entry for entry in declaration.get("signal_contracts", ())
-                          if entry["name"] == name), None)
-            if (protection is None or task.get("namespace") != protection.namespace
-                    or task.get("lease_owner") != self.worker_id
-                    or "protected_update" in task or "update_arguments" in task
-                    or not isinstance(signal, dict) or local is None or signal.get("contract") is None):
-                raise PayloadProtectionError("payload_authentication_failed")
-            codec = _validate_payload_codec(task.get("payload_codec"))
-            arguments = _open_positional_protected_command(
-                task.get("signal_arguments"), codec=codec, protection=protection.bind("signal_input"),
-            )
-            _protected_command_arguments(arguments, signal["contract"], local)
-        except _ProtectedCommandArgumentsError:
-            return await self._reject_update_validation_task(
-                task_id, attempt, "Protected signal argument validation failed.", reason="invalid_signal_arguments",
-            )
-        except Exception:
-            return await self._reject_update_validation_task(
-                task_id, attempt, "Protected signal validation failed.", reason="protected_signal_validation_failed",
-            )
         return await self._approve_update_validation_task(task_id, attempt)
 
     async def _approve_update_validation_task(self, task_id: str, attempt: int) -> str:
@@ -6121,9 +5835,7 @@ class Worker:
             log.warning("failed to reject update validation task %s: %s", task_id, exc)
             return "failed"
 
-        return "rejected" if reason in {
-            "update_validator_rejected", "invalid_update_arguments", "invalid_signal_arguments",
-        } else "failed"
+        return "rejected" if reason in {"update_validator_rejected", "invalid_update_arguments"} else "failed"
 
     def _admit_update_validation_task(self, task: dict[str, Any]) -> asyncio.Task[Any]:
         return self._admit_workflow_work(task, "update_validation")
