@@ -58,6 +58,7 @@ from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval
 from tests.deregistration_recovery import RecoveredWorkflow as FencedRecoveryWorkflow
 from tests.ended_workflow import EndedWorkflow
+from tests.failed_task_workflow import FailedTask
 from tests.fake_server import accepts_registration
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.integration.test_an_unfit_signal import Typed as UnfitSignal
@@ -71,6 +72,7 @@ from tests.integration.test_selection_pairs import PAIRS as SELECTION_PAIRS
 from tests.integration.test_selection_pairs import SelectionPairsWorkflow
 from tests.integration.test_signal_external_workflow import IntegrationSenderWorkflow
 from tests.late_scope_workflows import CleanupLongerThanItsTime, TimerForTheRestOfTheCleanup
+from tests.left_open_workflows import LeavesAStepOpen
 from tests.local_cleanup_workflows import LocalActivityAndTheCleanupTime, LocalActivityInACleanup
 from tests.local_groups_workflow import LocalAndOtherSteps
 from tests.mixed_cleanup_workflows import StepsInACleanup
@@ -630,6 +632,8 @@ WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
 WORKFLOW_TYPES["unfit-typed"] = UnfitSignal
+WORKFLOW_TYPES["leaves-a-step-open"] = LeavesAStepOpen
+WORKFLOW_TYPES["tests.failed-task"] = FailedTask
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
