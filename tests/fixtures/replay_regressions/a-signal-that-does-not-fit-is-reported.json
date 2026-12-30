@@ -1,10 +1,14 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "committed-signal-argument-mismatch-faults-task",
+  "id": "a-signal-that-does-not-fit-is-reported",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
+  ],
+  "supersedes": [
+    "committed-signal-argument-mismatch-faults-task"
   ],
   "workflow": {
     "type": "sdk.signal-delivery-recovery",
@@ -40,7 +44,7 @@
     }
   ],
   "provenance": {
-    "issue": "durable-workflow/sdk-python#439",
-    "observation": "Recorded signal arguments that a replacement worker cannot bind to its handler must fault the workflow task with invalid_signal_arguments and the history sequence of the SignalReceived row, leaving the run open. Python 2.37.0 failed the workflow run with the handler's TypedValueError instead."
+    "issue": "durable-workflow/server#2331",
+    "observation": "The worker reports a signal that doesn't fit its handler with invalid_signal_arguments and the history sequence of its SignalReceived, and the Server withdraws it. The run doesn't fail."
   }
 }
