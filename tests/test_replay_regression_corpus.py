@@ -98,7 +98,12 @@ from tests.test_native_export_replay import Continued as NativeExportContinued
 from tests.test_native_export_replay import TwoArguments as NativeExportTwoArguments
 from tests.test_parallel_failure_order import ReviewPlain, ReviewSelectCancel, ReviewZeroCommandCatch
 from tests.test_parallel_group_boundaries import GroupAfterSelectionWithCancellation
-from tests.test_parallel_group_policy import CancelsParallelGroup, ParallelFailurePolicyWorkflow, SettlesParallelGroup
+from tests.test_parallel_group_policy import (
+    CancelsParallelGroup,
+    NestedParallelGroup,
+    ParallelFailurePolicyWorkflow,
+    SettlesParallelGroup,
+)
 from tests.test_parallel_member_failure_open_siblings import (
     NativeCaughtMemberFailure,
     NativeSettledGroupCaught,
@@ -618,6 +623,7 @@ WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentW
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
+WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 

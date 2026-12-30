@@ -431,6 +431,15 @@ def test_cancel_remaining_keeps_the_initiating_failure_and_sends_no_cancellation
     })]
 
 
+@workflow.defn(name="tests.parallel-nested-list")
+class NestedParallelGroup:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        squares, _ = yield ctx.parallel([
+            [ctx.schedule_activity("square", [2]), ctx.schedule_activity("square", [3])], ctx.start_timer(1),
+        ])
+        return squares
+
+
 @pytest.mark.parametrize("definition,policy", [
     (SettlesParallelGroup, "settle"), (CancelsParallelGroup, "cancel_remaining"),
 ])
