@@ -1,16 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "cancellation-scope-update-failed-3-77",
+  "id": "cancellation-scope-update-failed-3-83",
   "protocol_version": "1.20",
-  "fixture_revision": 2,
+  "fixture_revision": 3,
   "bindings": [
     "python"
   ],
   "supersedes": [
-    "cancellation-scope-update-native-failed"
+    "cancellation-scope-update-failed-3-77"
   ],
-  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. An update handler requests the cancellation of a scope and then raises. No request is recorded.",
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. An update handler requests the cancellation of a scope and then raises. No request is recorded. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.python-scope-update",
     "input": [],
@@ -680,7 +680,8 @@
           "last_dispatch_attempt_at": "2026-12-24T20:59:32.530000Z",
           "last_dispatched_at": "2026-12-24T20:59:32.530000Z",
           "lease_owner": "py-scope-update-failed-fb092da8-worker"
-        }
+        },
+        "update_id": "01MAMXM69HCT1GC3KF56V4SF2Z"
       }
     },
     {

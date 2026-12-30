@@ -2468,6 +2468,8 @@ class RequestScopeCancellation:
     scope_id: str
     reason: str | None = None
     cleanup_timeout_seconds: int | None = None
+    #: The update whose handler makes this request. History keeps it, so replay knows whose request it was.
+    update_id: str | None = None
 
     def __post_init__(self) -> None:
         if not scope_identity(self.scope_id) or self.scope_id == "root":
@@ -2486,6 +2488,8 @@ class RequestScopeCancellation:
             command["reason"] = self.reason
         if self.cleanup_timeout_seconds is not None:
             command["cleanup_timeout_seconds"] = self.cleanup_timeout_seconds
+        if self.update_id is not None:
+            command["update_id"] = self.update_id
         return command
 
 
@@ -7876,7 +7880,7 @@ def _replay_state(
         if answered or reconstruction_only:
             return
         if isinstance(answer, CompleteUpdate) and access.requests:
-            update_answers.extend(access.requests)
+            update_answers.extend(replace(request, update_id=message.update_id) for request in access.requests)
             scope_requested = True
         update_answers.append(answer)
 

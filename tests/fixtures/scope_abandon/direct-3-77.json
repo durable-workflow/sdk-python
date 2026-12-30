@@ -562,7 +562,8 @@
           "last_dispatch_attempt_at": "2026-12-24T20:59:23.096000Z",
           "last_dispatched_at": "2026-12-24T20:59:23.096000Z",
           "lease_owner": "py-scope-abandon-direct-b682b164-worker"
-        }
+        },
+        "update_id": "01MAMXKX2QH1Y1WQ2YZKGNXDV2"
       }
     },
     {
