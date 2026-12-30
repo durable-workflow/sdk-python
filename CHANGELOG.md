@@ -4,6 +4,20 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A local activity doesn't run again when its workflow task fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a step that was never yielded, or any
+  other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them
+  first, with everything before them, and the next try fails at the same place without running them.
+
+### Changed
+
+- **A value that can't be encoded after a local activity fails the workflow task, not the run.** It's the same without a
+  local activity before it: the run waits, says why, and goes on once the code is corrected.
+
 ## [2.67.0]
 
 **This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
