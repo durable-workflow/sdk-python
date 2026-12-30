@@ -98,6 +98,7 @@ class Plain(Body):
     ("wait", [[5]], KEY, MISSING, None),
     ("wait", [[5]], None, KEY, None),
 ], ids=["wait", "three times", "a field is missing", "race", "the timer wins", "scope",
+        "never read",
         "after a local activity", "never read", "encrypted", "encrypted, no argument", "encrypted, too many", "not encrypted", "forged", "key missing",
         "no keys"])
 async def test_the_run_goes_on(
