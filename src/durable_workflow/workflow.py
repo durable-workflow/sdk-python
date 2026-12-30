@@ -8892,10 +8892,7 @@ def _replay_state(
             index for index, command in enumerate(pending)
             if isinstance(command, _ResolveConditionWait) and command.contested
         ), default=-1)
-        if local_activity_executor is None or last < 0 or any(
-            isinstance(command, CancelDurableOperation | SignalExternalWorkflow | RequestScopeCancellation)
-            for command in pending[:last + 1]
-        ):
+        if local_activity_executor is None or last < 0:
             return None
         # The end of a condition and the cancellation of a race's member are no steps of their own.
         behind = sum(

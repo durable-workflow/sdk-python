@@ -2183,6 +2183,15 @@ _SESSION_POST_PATH = re.compile(r"^/worker/sessions(?:/[^/]+/heartbeat)?$")
 _SESSION_DELETE_PATH = re.compile(r"^/worker/sessions/[^/]+$")
 
 
+# Commands about an earlier step, which they name. They take no sequence of their own.
+_COMMANDS_WITHOUT_A_SEQUENCE = frozenset({"resolve_condition_wait", "cancel_selection_operation"})
+
+
+def _takes_sequence(command: Mapping[str, Any]) -> bool:
+    """Whether a retained command is a step of its own."""
+    return command["type"] not in _COMMANDS_WITHOUT_A_SEQUENCE
+
+
 class Client:
     """Async HTTP client for Durable Workflow control-plane and worker APIs.
 
@@ -7903,10 +7912,7 @@ class Client:
             "checkpointed": True, "reason": None, "task_id": task_id, "workflow_run_id": run_id,
             "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
             "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
-            # A resolve_condition_wait ends a wait and takes no sequence of its own.
-            "next_sequence": start_sequence + sum(
-                command.get("type") != "resolve_condition_wait" for command in commands
-            ),
+            "next_sequence": start_sequence + sum(map(_takes_sequence, commands)),
         }
         if not isinstance(receipt, dict) or any(
             key not in receipt or receipt[key] != value for key, value in expected.items()

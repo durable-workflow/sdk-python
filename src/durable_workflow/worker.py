@@ -144,6 +144,7 @@ from .client import (
     Client,
     WorkflowExecution,
     _ProtectedWorkerCompletion,
+    _takes_sequence,
     _worker_poll_http_timeout,
 )
 from .errors import (
@@ -214,6 +215,7 @@ from .worker_status import (
     _WorkerStatusTracker,
 )
 from .workflow import (
+    CancelDurableOperation,
     CancelledScopeLoop,
     Command,
     CompleteUpdate,
@@ -222,12 +224,8 @@ from .workflow import (
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
     RecordLocalActivity,
-    RecordSideEffect,
-    RecordVersionMarker,
     ReplayOutcome,
     RequestScopeCancellation,
-    UpsertMemo,
-    UpsertSearchAttributes,
     WaitCondition,
     WorkflowClaimLost,
     _fail_update_from_exception,
@@ -501,15 +499,8 @@ _STOPPING_REQUEST_SECONDS = 10.0
 _current_activity_claim: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "durable_workflow_activity_claim", default=None,
 )
-# Commands that only a workflow task's completion can carry.
-_COMPLETION_ONLY_COMMANDS = frozenset({
-    "complete_workflow", "fail_workflow", "continue_as_new", "cancel_selection_operation",
-    "signal_external_workflow", "request_scope_cancellation",
-})
-# The steps that a claim can record before a prepared local activity.
-_PREPARED_PREFIX_COMMANDS = (
-    RecordSideEffect, RecordVersionMarker, UpsertMemo, UpsertSearchAttributes, WaitCondition, _ResolveConditionWait,
-)
+# Commands that end the run. Only a workflow task's completion can carry them.
+_RUN_ENDING_COMMANDS = frozenset({"complete_workflow", "fail_workflow", "continue_as_new"})
 # If the Server forgets a worker again this soon after it registered, the worker waits
 # before it registers once more: 1 s, then twice as long each time, up to the maximum.
 _REGISTER_AGAIN_MEMORY_SECONDS = 180.0
@@ -1001,11 +992,6 @@ def _what_follows(claim: Mapping[str, Any], non_retryable: bool, error_types: se
         return "this was the last attempt"
     waits = policy.get("backoff_seconds") or [0]
     return f"the next attempt follows in {waits[min(attempt, len(waits)) - 1]} s"
-
-
-def _takes_sequence(command: Mapping[str, Any]) -> bool:
-    """Whether a retained command is a step of its own. The end of a condition's wait names the wait's step."""
-    return bool(command["type"] != "resolve_condition_wait")
 
 
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
@@ -2581,7 +2567,6 @@ class Worker:
                 task["_delivered_cancellation_request_id"] = state.delivery.request_id
             if state.request is not None:
                 task["_replayed_cancellation_request_id"] = state.request.request_id
-            inline_local = task.get("_inline_local_activities") is True
             try:
                 outcome = await asyncio.to_thread(
                     replay, cls, history, start_input, workflow_id=task.get("workflow_id"),
@@ -2594,10 +2579,8 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    prepare_local_activities=self._prepared_local_activities and not inline_local,
-                    prepare_local_activity_groups=(
-                        self._prepared_local_activity_groups and not inline_local
-                    ),
+                    prepare_local_activities=self._prepared_local_activities,
+                    prepare_local_activity_groups=self._prepared_local_activity_groups,
                     local_activity_cancellation_policies=self._local_activity_cancellation_policies,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
@@ -2611,7 +2594,13 @@ class Worker:
                     outcome.cancellation_scope_delivery.boundary if outcome.cancellation_scope_delivery is not None
                     else outcome.cancellation_scope_opening
                 )
-                next_step = outcome.record_before if scope_boundary is None else scope_boundary.sequence
+                next_step = outcome.record_before
+                if scope_boundary is not None:
+                    next_step = scope_boundary.sequence
+                elif next_step is None and outcome.prepared_local_activity_group is not None:
+                    next_step = outcome.prepared_local_activity_group.base_sequence
+                elif next_step is None and outcome.prepared_local_activity is not None:
+                    next_step = outcome.prepared_local_activity.sequence
                 if outcome.commands and next_step is not None:
                     try:
                         committed_prefix = await self._checkpoint_scope_prefix(
@@ -2674,15 +2663,11 @@ class Worker:
                     )))
                     history = list(opening_receipt.history)
                     continue
-                if outcome.prepared_local_activity_group is not None or outcome.prepared_local_activity is not None:
-                    if not all(isinstance(command, _PREPARED_PREFIX_COMMANDS) for command in outcome.commands):
-                        # Only the completion can carry these commands, so the
-                        # local activities run now and their outcomes go with them.
-                        task["_inline_local_activities"] = True
-                    elif outcome.prepared_local_activity_group is not None:
-                        history = await self._execute_prepared_local_activity_group(task, history, outcome)
-                    else:
-                        history = await self._execute_prepared_local_activity(task, history, outcome)
+                if outcome.prepared_local_activity_group is not None:
+                    history = await self._execute_prepared_local_activity_group(task, history, outcome)
+                    continue
+                if outcome.prepared_local_activity is not None:
+                    history = await self._execute_prepared_local_activity(task, history, outcome)
                     continue
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
@@ -2799,8 +2784,6 @@ class Worker:
         epoch = task.get("workflow_task_attempt", 1)
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
         try:
-            if outcome.commands:
-                return await self._checkpoint_prepared_prefix(task, outcome.commands, call.sequence, codec)
             descriptor = call.descriptor(codec)
             if call.recover:
                 original = next((event.get("payload", {}) for event in reversed(history)
@@ -2882,7 +2865,7 @@ class Worker:
         self, task: dict[str, Any], outcome: ReplayOutcome, next_sequence: int, payload_codec: str | None,
         payload_protection: NamespacePayloadProtection | None,
     ) -> list[dict[str, Any]] | None:
-        """Commit the steps before a scope opening or delivery, and return the history with them.
+        """Commit the steps before a scope or a local activity, and return the history with them.
 
         Without this the task would complete with the steps alone. Steps that
         start no work, such as a side effect, bring the run no new task, so it
@@ -2902,12 +2885,10 @@ class Worker:
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             payload_protection=payload_protection,
         )
-        start = next_sequence - sum(not isinstance(command, _ResolveConditionWait) for command in outcome.commands)
-        if start < 1 or any(
-            command["type"] in _COMPLETION_ONLY_COMMANDS
-            or command["type"] == "start_child_workflow" and command.get("await") == "started"
-            for command in wire
-        ):
+        start = next_sequence - sum(
+            not isinstance(command, (_ResolveConditionWait, CancelDurableOperation)) for command in outcome.commands
+        )
+        if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
         try:
             receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
@@ -2930,13 +2911,6 @@ class Worker:
         if any(sequence not in recorded for sequence in range(start, start + sum(map(_takes_sequence, wire)))):
             raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
         return history
-
-    async def _checkpoint_prepared_prefix(
-        self, task: dict[str, Any], commands: list[Command], next_sequence: int, codec: str,
-    ) -> list[dict[str, Any]]:
-        wire = commands_to_server_commands(commands, self.task_queue, payload_codec=codec)
-        receipt = await self._checkpoint_prepared_commands(task, wire, next_sequence)
-        return await self._refresh_prepared_local_history(task, receipt)
 
     async def _checkpoint_prepared_commands(
         self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int, *, group: bool = False,
@@ -3021,8 +2995,6 @@ class Worker:
         executions: dict[asyncio.Task[dict[str, Any]], int] = {}
         receipts: dict[int, dict[str, Any]] = {}
         try:
-            if outcome.commands:
-                return await self._checkpoint_prepared_prefix(task, outcome.commands, group.base_sequence, codec)
             if not group.committed:
                 calls = {call.sequence: call for call in group.calls}
                 commands: list[dict[str, Any]] = []
