@@ -51,6 +51,7 @@ from tests.business_clock_workflows import (
 )
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
 from tests.cancelled_local_activity_workflow import CancelledLocalActivityWorkflow
+from tests.cancelled_loser_workflow import CancelledLoserWorkflow
 from tests.cancelled_race_workflow import CancelledRaceWorkflow
 from tests.cancelled_wait_workflow import CancelledWaitWorkflow
 from tests.condition_fingerprint_workflows import FingerprintApproval
@@ -610,6 +611,7 @@ WORKFLOW_TYPES["tests.cancelled-race"] = CancelledRaceWorkflow
 WORKFLOW_TYPES["tests.cancelled-wait"] = CancelledWaitWorkflow
 WORKFLOW_TYPES["tests.step-after-scope-delivery"] = StepAfterScopeWorkflow
 WORKFLOW_TYPES["tests.shielded-scope"] = ShieldedScopeWorkflow
+WORKFLOW_TYPES["tests.cancelled-loser"] = CancelledLoserWorkflow
 WORKFLOW_TYPES["tests.replay.entry-arguments-required"] = RequiredEntryArgumentWorkflow
 WORKFLOW_TYPES["tests.replay.parallel-failure-policy"] = ParallelFailurePolicyWorkflow
 WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup

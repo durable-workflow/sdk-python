@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -19,6 +21,7 @@ from durable_workflow.client import Client
 from durable_workflow.errors import InvalidArgument, ServerError
 from durable_workflow.worker import Worker
 from tests.cancelled_group_workflow import CancelledGroupWorkflow
+from tests.cancelled_loser_workflow import CancelledLoserWorkflow, charge
 from tests.test_cancellation_scope_authoring import event, started
 from tests.test_cancelled_groups import recorded, replay
 
@@ -160,6 +163,31 @@ async def test_the_end_of_a_condition_that_can_be_refused_is_recorded_before_cod
         request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
         assert request["start_sequence"] == 2
         assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 1}]
+
+
+async def test_cancelling_the_loser_of_a_race_does_not_count_as_a_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/replay_regressions/cancelled-loser-before-a-local-activity.json").read_text()
+    )
+    history = fixture["history"]
+    ended = next(index for index, item in enumerate(history) if item["event_type"] == "ConditionWaitSatisfied")
+    worker, client = scope_worker(CancelledLoserWorkflow)
+    worker.activities["tests.charge"] = charge
+    monkeypatch.setattr(worker, "_renew_local_workflow_lease", AsyncMock(return_value=False))
+    client.checkpoint_cancellation_scope_prefix_on_claim.return_value = {}
+    histories(worker, monkeypatch, history[:ended], history[:ended + 1])
+    await worker._run_workflow_task({
+        **task(history[:ended]), "workflow_type": "tests.cancelled-loser", "run_id": fixture["workflow"]["run_id"],
+    })
+    client.fail_workflow_task.assert_not_called()
+    request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+    # The Server refuses any other start, and the run would stand still.
+    assert request["start_sequence"] == 4
+    assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 3}]
+    sent = client.complete_workflow_task.call_args.kwargs["commands"]
+    assert [command["type"] for command in sent] == [
+        "cancel_selection_operation", "record_local_activity", "complete_workflow",
+    ]
 
 
 async def test_two_checkpoints_from_the_same_step_have_ids_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
