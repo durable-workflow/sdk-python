@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run that waits for an activity to stop doesn't hold up other runs**
+  ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
+  cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
+  ends at once, and the Server wakes the run.
 - **`scope.cancel()` reaches every step that was started in the scope**
   ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
   [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that had lost a

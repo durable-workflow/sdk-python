@@ -99,22 +99,21 @@ def pending_stop(receipt: dict[str, Any]) -> dict[str, Any]:
             "delivered": False, "reason": "cancellation_scope_activity_stop_not_acknowledged"}
 
 
-async def test_pending_callback_stop_waits_for_delivery_on_the_original_claim_and_preparation() -> None:
+async def test_a_delivery_that_waits_for_an_activity_to_stop_asks_once() -> None:
     receipt, history, arguments = exchange()
-    delivered, full_history, delivery_arguments = exchange(True)
+    _, _, delivery_arguments = exchange(True)
     budget = CancellationScopeBudget.start()
     async with Client("http://server", namespace=history[0]["namespace"]) as client:
         with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[
-            receipt, page(history), pending_stop(receipt), page(history), delivered, page(full_history),
+            receipt, page(history), pending_stop(receipt), page(history),
         ]) as send:
             prepared = await client.cancellation_scope_boundary_on_claim(**arguments, budget=budget)
             result = await client.cancellation_scope_boundary_on_claim(
                 **delivery_arguments, preparation=prepared, budget=budget,
             )
     result.assert_original_preparation(prepared)
-    assert result.delivery is not None
-    assert send.await_args_list[2].kwargs["json"] == send.await_args_list[4].kwargs["json"]
-    assert send.await_args_list[4].kwargs["timeout"] < send.await_args_list[2].kwargs["timeout"]
+    assert result.delivery is None
+    assert sum(call.args[1].endswith("/deliver") for call in send.await_args_list) == 1
 
 
 @pytest.mark.parametrize("change", [
@@ -137,29 +136,6 @@ async def test_pending_stop_cannot_substitute_authority_or_invent_delivery(chang
                     **delivery_arguments, preparation=prepared, budget=CancellationScopeBudget.start(),
                 )
             assert sum(call.args[1].endswith("/deliver") for call in send.await_args_list) == 1
-
-
-async def test_pending_stop_does_not_renew_the_original_budget() -> None:
-    receipt, history, arguments = exchange()
-    _, _, delivery_arguments = exchange(True)
-    async with Client("http://server", namespace=history[0]["namespace"]) as client:
-        with patch.object(client, "_request", new_callable=AsyncMock, side_effect=[receipt, page(history)]):
-            prepared = await client.cancellation_scope_boundary_on_claim(
-                **arguments, budget=CancellationScopeBudget.start(),
-            )
-        async def respond(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            return pending_stop(receipt) if args[1].endswith("/deliver") else page(history)
-        budget = CancellationScopeBudget.start(0.25)
-        original_expiry = budget.expires_at
-        with (
-            patch.object(client, "_request", side_effect=respond) as send,
-            pytest.raises((TimeoutError, asyncio.TimeoutError)),
-        ):
-            await client.cancellation_scope_boundary_on_claim(**delivery_arguments, preparation=prepared, budget=budget)
-        assert budget.expires_at == original_expiry
-        mutations = [call for call in send.await_args_list if call.args[1].endswith("/deliver")]
-        assert len(mutations) >= 2
-        assert all(call.kwargs["json"] == mutations[0].kwargs["json"] for call in mutations)
 
 
 @pytest.mark.parametrize("edit", [

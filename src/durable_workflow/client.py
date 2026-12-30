@@ -7928,7 +7928,9 @@ class Client:
     ) -> CancellationScopeDeliveryReceipt:
         """Prove preparation or delivery on the original candidate worker claim.
 
-        Every retry and history page shares the original bounded budget.
+        The request and its history pages share the original bounded budget.
+        While an activity of the scope hasn't confirmed its stop, the receipt
+        of a delivery has no `delivery`.
         Delivery requires an earlier proved preparation and does not advertise
         scope execution or grant callback authority.
         """
@@ -7971,15 +7973,6 @@ class Client:
         authority = {"lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt}
 
         async def prove() -> CancellationScopeDeliveryReceipt:
-            while True:
-                proved, pending = await prove_reply()
-                if not pending:
-                    return proved
-                # Allow the activity supervisor to stop and acknowledge the
-                # callback without renewing this workflow's original budget.
-                await asyncio.sleep(0.1)
-
-        async def prove_reply() -> tuple[CancellationScopeDeliveryReceipt, bool]:
             receipt = await self._request(
                 "POST", path + "/cancellation-scopes/" + phase, worker=True,
                 timeout=budget.remaining(), json={**authority, **body, "accepts_cleanup_ends_at": True},
@@ -8027,7 +8020,7 @@ class Client:
                 if preparation is not None:
                     proved.assert_original_preparation(preparation)
                 budget.remaining()
-                return proved, pending
+                return proved
             except (ValueError, TypeError, KeyError, NonDeterministicReplayError) as error:
                 raise ServerError(200, {"reason": "invalid_cancellation_scope_boundary"}) from error
 
