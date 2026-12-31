@@ -1895,23 +1895,6 @@ def _json_type_name(value: Any) -> str:
     return "unsupported value"
 
 
-def _check_search_attribute_limits(attributes: Mapping[str, Any]) -> None:
-    """Refuse what the Server would refuse with the whole workflow task, on every try."""
-    if len(attributes) > 100:
-        raise ValueError(f"a workflow can set 100 search attributes at once, not {len(attributes)}")
-    for name, value in attributes.items():
-        if isinstance(name, str) and re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}", name) is None:
-            raise ValueError(f"search attribute [{name:.100}]: a name has 1 to 64 letters, digits and underscores, "
-                             "and begins with a letter")
-        in_list = isinstance(value, list | tuple)
-        limit = 255 if in_list else 2048
-        for text in value if in_list else [value]:
-            size = len(text.encode("utf-8", "surrogatepass")) if isinstance(text, str) else 0
-            if size > limit:
-                raise ValueError(f"search attribute [{name}]: {'a list item' if in_list else 'a text'} can have "
-                                 f"{limit} bytes, and this one has {size}")
-
-
 def _tagged_search_attributes(attributes: Any, *, authored: bool = False) -> dict[str, tuple[str, Any]]:
     """Return a search-attribute update with the type of each value.
 
@@ -3914,16 +3897,11 @@ class WorkflowContext:
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
         """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
 
-        The Server records a text as written, with the space around it. This raises
-        ``ValueError`` for a name that isn't 1 to 64 letters, digits and underscores
-        with a letter first, a text of more than 2,048 bytes, a list item of more than
-        255 bytes, and more than 100 attributes: the Server never takes them.
-
-        The SDK doesn't know which type a name is registered with. If a value doesn't
-        fit it, the Server refuses the workflow task: the worker logs the name and
-        the reason, and the run goes on once a worker with corrected code runs it.
+        The Server records a text as written, with the space around it. It takes 2,048 bytes
+        for a text, 255 for a keyword or a list item, and names of 1 to 64 letters, digits
+        and underscores with a letter first. If it refuses an attribute, the run waits, its
+        description says why under ``task_attention``, and it goes on with corrected code.
         """
-        _check_search_attribute_limits(attributes)
         return UpsertSearchAttributes(attributes=_as_it_is_now(attributes))
 
     @_unyielded.step
