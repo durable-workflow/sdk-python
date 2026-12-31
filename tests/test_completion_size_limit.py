@@ -132,6 +132,20 @@ async def test_too_much_in_one_task_fails_the_task_and_not_the_run(status: int, 
         assert part.format(sent=len(requests[0].content)) in report["failure"]["message"]
 
 
+@pytest.mark.parametrize("reason, warned", [("workflow_task_attempt_mismatch", False), ("invalid_request", True)])
+@pytest.mark.asyncio
+async def test_a_task_that_the_server_took_back_is_no_warning(
+    reason: str, warned: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[httpx.Request] = []
+    client, worker = worker_for([(409, TYPED_409), (409, {"reason": reason})], requests)
+    async with client:
+        await worker._run_workflow_task(task())
+
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["complete", "fail"]
+    assert ("failed to report workflow task" in caplog.text) is warned
+
+
 @pytest.mark.asyncio
 async def test_untyped_413_keeps_the_existing_task_failure() -> None:
     requests: list[httpx.Request] = []

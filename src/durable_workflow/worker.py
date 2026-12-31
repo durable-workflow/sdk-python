@@ -3674,7 +3674,10 @@ class Worker:
                 failure_reason=failure_reason or WORKFLOW_TASK_COMPLETION_REFUSED,
             )
         except Exception as fail_error:
-            log.warning(
+            # The Server takes a task back when it has recorded the local activities of a refused completion.
+            taken_back = isinstance(fail_error, ServerError) and fail_error.reason() == "workflow_task_attempt_mismatch"
+            log.log(
+                logging.DEBUG if taken_back else logging.WARNING,
                 "failed to report workflow task %s completion failure: %s",
                 task_id,
                 fail_error,
