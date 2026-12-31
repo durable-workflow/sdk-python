@@ -54,6 +54,28 @@ verify_replay(OrderWorkflow, history, accept_changed_arguments=["charge"])
 A running worker can compare them as well, see
 [Changed arguments](worker.md#changed-arguments).
 
+## Compare how a run ends
+
+If the history is that of a run that has ended, a replay test also compares the end:
+
+| The run | The workflow must now |
+| --- | --- |
+| completed | complete with an equal result, by the rules for arguments above |
+| failed | fail with the same exception type; the message may differ |
+| continued as new | continue as new; the next run's arguments aren't in the history |
+| was cancelled, was terminated or ran out of time | end in any way: the run didn't decide its end alone |
+
+```text
+The workflow now completes with another result (recorded -> now):
+  result.total: 4200 -> 0
+```
+
+`Replayer.replay()`, `replay_history()` and `replay_history_file()` raise this as
+`NonDeterministicReplayError`, and `verify_replay()` reports it as drift. If you changed
+the end on purpose, put the change behind `yield ctx.patched(...)`, or test with the
+history of a newer run. If the test can't read the recorded result,
+`ReplayOutcome.arguments_not_compared` says so.
+
 ## Test timers, signals and cancellation
 
 `WorkflowEnvironment` gives the run a clock of its own. The clock jumps to the next
