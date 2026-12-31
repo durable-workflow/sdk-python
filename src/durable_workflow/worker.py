@@ -98,7 +98,7 @@ from ._cancellation_scope_history import (
 from ._cooperative_cancellation import CancellationRequest, read_cancellation_history
 from ._failure_reporting import (
     CAUSE_READER_CAPABILITY,
-    REQUEST_BYTES,
+    COMPLETION_BYTES,
     CauseChainBounds,
     bounded_failure_causes,
     cause_chain_bounds,
@@ -152,12 +152,14 @@ from .activity import (
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
+    MAX_ANSWER_BYTES,
     PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
     Client,
     WorkflowExecution,
     _ProtectedWorkerCompletion,
     _takes_sequence,
     _worker_poll_http_timeout,
+    answer_too_large,
 )
 from .errors import (
     ACTIVITY_FAILURE_CAUSES_INVALID,
@@ -231,9 +233,11 @@ from .workflow import (
     CancelledScopeLoop,
     Command,
     CompleteUpdate,
+    FailUpdate,
     FailWorkflow,
     LocalActivityCancelled,
     LocalActivityExecutionAborted,
+    LocalActivityPostponed,
     PreparedLocalActivityCall,
     RecordLocalActivity,
     ReplayOutcome,
@@ -638,6 +642,7 @@ def _positive_seconds(value: object) -> bool:
 #: Failure type and class of an activity attempt whose result cannot be
 #: delivered under the Server's payload limits (the same in PHP and Rust).
 ACTIVITY_RESULT_TOO_LARGE = "ActivityResultTooLarge"
+UPDATE_RESULT_TOO_LARGE = "UpdateResultTooLarge"
 
 
 def _activity_result_too_large_message(error: BaseException) -> str | None:
@@ -649,8 +654,37 @@ def _activity_result_too_large_message(error: BaseException) -> str | None:
                       else "the Server's payload limit")
         return f"activity result exceeds {limit_text} and cannot be stored externally under the current policy"
     if isinstance(error, ExternalPayloadOversized):
-        return f"activity result exceeds the Server's external payload limit: {error}"
+        return f"the activity's result is too large: {error}"
     return None
+
+
+def _payload_limit(client: Any) -> int:
+    """How many bytes the Server takes as one inline payload."""
+    limits = (getattr(client, "_cluster_info", None) or {}).get("limits")
+    limit = limits.get("max_payload_bytes") if isinstance(limits, dict) else None
+    return limit if type(limit) is int and limit > 0 else 2 * 1024 * 1024
+
+
+async def _payload_refusal(client: Client, envelope: Mapping[str, Any]) -> str | None:
+    """Why the Server takes the payload neither inline nor by reference, or ``None``."""
+    blob = envelope.get("blob")
+    if not isinstance(blob, str) or len(blob) <= _payload_limit(client):
+        return None
+    transport = await client._runtime_external_payload_transport()
+    if transport is None or transport.refusal(len(blob)) is None:
+        return None
+    try:
+        transport = await client._current_payload_transport() or transport
+    except Exception as error:  # noqa: BLE001 - the activity has run, so what is known decides
+        log.warning("could not read the payload policy again: %s", _poll_error_summary(error))
+    return transport.refusal(len(blob))
+
+
+def _local_activity_bytes(command: Command) -> int:
+    """About how much room a local activity that ran takes in its task's completion."""
+    if not isinstance(command, RecordLocalActivity) or command.outcome is None:
+        return 0
+    return len(json.dumps([command.arguments_envelope, command.result_envelope, command.outcome]))
 
 
 def _encoding_error(value: Any, codec: str) -> Exception | None:
@@ -2553,6 +2587,7 @@ class Worker:
         *, payload_codec: str | None, execute_local: Callable[[Any], Any],
         payload_protection: NamespacePayloadProtection | None = None,
         ran_locally: list[Command] | None = None,
+        check_before_local: Callable[[list[Command]], None] | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         observation = task.get("cancellation_request")
         if observation is not None:
@@ -2587,7 +2622,7 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    ran_locally=ran_locally,
+                    ran_locally=ran_locally, check_before_local=check_before_local,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
@@ -3269,6 +3304,10 @@ class Worker:
         }
         json.dumps(pre_execution, allow_nan=False).encode("utf-8")
         command.arguments_envelope = arguments_envelope
+        if (refusal := await _payload_refusal(self.client, arguments_envelope)) is not None:
+            raise LocalActivityExecutionAborted("the activity can't be recorded") from ExternalPayloadOversized(
+                f"the arguments of local activity {command.activity_type!r}: {refusal}",
+            )
 
         retry_policy = command.retry_policy or {}
         max_attempts = int(retry_policy.get("max_attempts", 1))
@@ -3279,9 +3318,9 @@ class Worker:
         total_heartbeats = heartbeat_bytes = 0
 
         def report_limit() -> int:
-            known_limit = getattr(self.client, "_failure_report_limit", None)
-            limit = known_limit() if callable(known_limit) else REQUEST_BYTES
-            return limit if type(limit) is int else REQUEST_BYTES
+            known_limit = getattr(self.client, "_completion_limit", None)
+            limit = known_limit() if callable(known_limit) else COMPLETION_BYTES
+            return limit if type(limit) is int else COMPLETION_BYTES
 
         def terminal_failure(
             status: str,
@@ -3378,8 +3417,10 @@ class Worker:
                 if details is not None:
                     if not isinstance(details, dict):
                         raise _InvalidLocalActivityReport("local activity heartbeat details must be an object")
-                    # The report of the activity's failure holds them all, and has to fit.
                     size = len(json.dumps(details))
+                    if size > _payload_limit(self.client):
+                        raise heartbeat_too_large()
+                    # One completion holds them all.
                     limit = report_limit() // 2
                     if heartbeat_bytes + size > limit:
                         raise heartbeat_too_large(
@@ -3432,21 +3473,26 @@ class Worker:
                 # The workflow receives the same neutral value on this first
                 # run as on replay of the recorded result.
                 result = to_payload_value(result)
+                def refuse_result(message: str, exception_type: str) -> ActivityFailed:
+                    attempts[-1].update({
+                        "outcome": "failed", "message": message, "exception_type": exception_type,
+                        "non_retryable": True,
+                    })
+                    return terminal_failure("failed", message, exception_type, non_retryable=True)
+
                 try:
                     inline_result = serializer.envelope(result, codec=payload_codec)
                 except Exception:
-                    message = "local activity result could not be encoded with the avro payload codec"
-                    attempts[-1].update({
-                        "outcome": "failed",
-                        "message": message,
-                        "exception_type": "InvalidLocalActivityReport",
-                        "non_retryable": True,
-                    })
-                    return terminal_failure("failed", message, "InvalidLocalActivityReport", non_retryable=True)
+                    return refuse_result(
+                        "local activity result could not be encoded with the avro payload codec",
+                        "InvalidLocalActivityReport",
+                    )
                 try:
                     command.result_envelope = self._maybe_externalize_local_payload(inline_result)
                 except Exception as exc:
                     raise LocalActivityExecutionAborted("local activity result upload failed before commit") from exc
+                if (refusal := await _payload_refusal(self.client, command.result_envelope)) is not None:
+                    return refuse_result(f"the activity's result is too large: {refusal}", ACTIVITY_RESULT_TOO_LARGE)
                 command.outcome = {"outcome": "completed", "attempts": attempts}
                 return result
             except LocalActivityExecutionAborted:
@@ -3687,6 +3733,8 @@ class Worker:
         loop = asyncio.get_running_loop()
 
         def execute_local(command: RecordLocalActivity | list[RecordLocalActivity]) -> Any:
+            if sum(map(_local_activity_bytes, ran_locally)) > _payload_limit(self.client):
+                raise LocalActivityPostponed("what has run is recorded first, so that no completion grows too large")
             future = asyncio.run_coroutine_threadsafe(
                 self._execute_local_group(task, command, payload_codec=command_codec) if isinstance(command, list)
                 else self._execute_local_activity(task, command, payload_codec=command_codec),
@@ -3722,6 +3770,16 @@ class Worker:
 
         ran_locally: list[Command] = []
 
+        def check_before_local(steps: list[Command]) -> None:
+            steps = [step for step in steps if not isinstance(step, RecordLocalActivity)]
+            if not steps:
+                return
+            check = self.client._check_payload_sizes(serialize_commands(steps))
+            try:
+                asyncio.run_coroutine_threadsafe(check, loop).result()
+            except ExternalPayloadOversized as error:
+                raise LocalActivityExecutionAborted("a step before the local activity is too large") from error
+
         async def record_ran_locally() -> None:
             await self._complete_workflow_task_with_retry(
                 task_id=task_id, attempt=attempt, commands=serialize_commands(ran_locally),
@@ -3733,7 +3791,7 @@ class Worker:
         try:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
-                ran_locally=ran_locally, payload_protection=payload_protection,
+                ran_locally=ran_locally, check_before_local=check_before_local, payload_protection=payload_protection,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3745,7 +3803,8 @@ class Worker:
             await self._release_behavior_flag(task, task_id, attempt, error)
             return None
         except LocalActivityExecutionAborted as e:
-            await self._give_up_workflow_task(task_id, attempt, e)
+            oversized = e.__cause__ if isinstance(e.__cause__, ExternalPayloadOversized) else None
+            await self._give_up_workflow_task(task_id, attempt, oversized or e)
             return None
         except (_WorkflowClaimRequestFailed, CancellationScopeBudgetExceeded) as e:
             # Not a replay failure, which would block the run until a repair.
@@ -3921,7 +3980,16 @@ class Worker:
         """Encode an update's answer. A result that can't be encoded fails the update, not the workflow."""
         name = self._update_name_for_id(history, answer.update_id) if isinstance(answer, CompleteUpdate) else None
         try:
-            return serialize([answer], name)
+            commands = serialize([answer], name)
+            blob = (commands[0].get("result") or {}).get("blob")
+            if isinstance(answer, CompleteUpdate) and isinstance(blob, str) and len(blob) > MAX_ANSWER_BYTES:
+                message = answer_too_large("update", len(blob))
+                log.warning("workflow task %s: %s; failing update %s", task["task_id"], message, answer.update_id)
+                return serialize([FailUpdate(
+                    answer.update_id, message, exception_class=UPDATE_RESULT_TOO_LARGE,
+                    exception_type=UPDATE_RESULT_TOO_LARGE, non_retryable=True,
+                )], name)
+            return commands
         except ExternalPayloadError:
             raise
         except Exception as error:
@@ -5307,6 +5375,9 @@ class Worker:
                 stack_trace=traceback.format_exc(),
             )
             return "failed"
+        except ExternalPayloadOversized as e:
+            await fail_query_task(str(e), reason="query_result_exceeds_budget", failure_type=type(e).__name__)
+            return "failed"
         except AvroNotInstalledError as e:
             await fail_query_task(
                 (
@@ -5435,7 +5506,10 @@ class Worker:
         try:
             await self._fail_workflow_task(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
-                message=str(error), failure_type=type(error).__name__, failure_reason="workflow_task_aborted",
+                message=str(error), failure_type=type(error).__name__,
+                failure_reason=(
+                    "payload_encode_failed" if isinstance(error, ExternalPayloadOversized) else "workflow_task_aborted"
+                ),
             )
         except Exception as failure:
             log.warning("failed to report why workflow task %s ended: %s", task_id, failure)

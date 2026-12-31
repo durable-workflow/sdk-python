@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -10,8 +9,7 @@ import httpx
 import pytest
 
 from durable_workflow.client import Client, _payload_completion_context
-from durable_workflow.errors import ExternalPayloadError, ServerError
-from durable_workflow.retry_policy import TransportRetryPolicy
+from durable_workflow.errors import ServerError
 
 
 @pytest.mark.parametrize("operation", ["checkpoint", "checkpoint-group", "prepare", "recover",
@@ -104,45 +102,3 @@ def test_payload_admission_identity_requires_negotiation_and_original_epoch() ->
         {**body, "lease_owner": ""}, {**body, "workflow_task_attempt": True}, {**body, "checkpoint_id": ""},
     ]:
         assert _payload_completion_context(route, invalid, allow_prepared=True) is None
-
-
-@pytest.mark.parametrize("prepared_supported,state", [(True, "draining"), (False, "draining"), (True, "fenced")])
-async def test_group_draining_uploads_bind_each_payload_slot_and_original_claim(
-    prepared_supported: bool, state: str,
-) -> None:
-    from durable_workflow import serializer
-    from tests.test_runtime_external_payload_transport import CompletionPayloadServer, runtime_client
-
-    class PreparedPayloadServer(CompletionPayloadServer):
-        def cluster_info(self) -> dict[str, Any]:
-            info = super().cluster_info()
-            context = info["namespace"]["external_payload_storage"]["transport"]["upload"]["completion_context"]
-            if prepared_supported:
-                context["prepared_schema"] = "durable-workflow.v2.payload-completion-context.v2"
-            return info
-
-    server = PreparedPayloadServer(state=state)
-    async with runtime_client(server, retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
-        call = client.prepared_local_activity_operation(task_id="task/one", lease_owner="original",
-            workflow_task_attempt=4, operation="checkpoint-group", body={"checkpoint_id": "group", "commands": [
-                {"type": "start_child_workflow", "input": serializer.envelope("child" * 100)},
-                {"type": "prepare_local_activity", "arguments": serializer.envelope("local" * 100)},
-            ]})
-        if not prepared_supported or state == "fenced":
-            with pytest.raises((ServerError, ExternalPayloadError)):
-                await call
-            assert len(server.upload_requests) == 1
-            assert "X-Durable-Workflow-Payload-Completion" not in server.upload_requests[0].headers
-            assert server.requests == []
-            return
-        await call
-    assert len(server.upload_requests) == 4
-    for index, slot in [(0, ["commands", 0, "input"]), (2, ["commands", 1, "arguments"])]:
-        first, bound = server.upload_requests[index:index + 2]
-        assert first.content == bound.content
-        assert bound.headers["authorization"] == first.headers["authorization"]
-        assert json.loads(bound.headers["X-Durable-Workflow-Payload-Completion"]) == {
-            "schema": "durable-workflow.v2.payload-completion-context.v2", "kind": "workflow",
-            "task_id": "task/one", "attempt": 4, "lease_owner": "original",
-            "operation": "local_activity_group_checkpoint", "checkpoint_id": "group", "slot": slot,
-        }

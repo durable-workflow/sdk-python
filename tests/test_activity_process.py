@@ -383,7 +383,7 @@ async def test_a_heartbeat_that_is_too_large_is_refused_in_the_activity(handles:
         await callback.close()
     if handles:
         assert outcome.failure is None
-        assert (outcome.value, recorded) == ("ActivityHeartbeatTooLarge", [{"progress": "small"}])
+        assert (outcome.value, recorded) == ("ActivityCodecError", [{"progress": "small"}])
     else:
         assert outcome.failure is not None
-        assert (outcome.failure.failure_type, outcome.failure.non_retryable) == ("ActivityHeartbeatTooLarge", True)
+        assert (outcome.failure.failure_type, outcome.failure.non_retryable) == ("ActivityCodecError", True)

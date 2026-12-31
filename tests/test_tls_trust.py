@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from durable_workflow import serializer
-from durable_workflow.client import Client
+from durable_workflow.client import Client, _Uploads
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.sync import Client as SyncClient
 from durable_workflow.worker import Worker
@@ -159,7 +159,7 @@ async def test_worker_poll_and_payload_upload_fetch_use_verified_https(tls_endpo
         expected = {"customer": "synthetic", "value": "x" * 200}
         wire = await client._externalize_runtime_payloads(
             serializer.envelope(expected), worker=False,
-            transport=await client._runtime_external_payload_transport(), uploaded={}, slot=("arguments",),
+            transport=await client._runtime_external_payload_transport(), uploaded=_Uploads(), slot=("arguments",),
         )
         assert "external_payload" in wire
     # A fresh client has no upload cache and must fetch the actual HTTPS bytes.

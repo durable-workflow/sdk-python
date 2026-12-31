@@ -21,7 +21,7 @@ from ._activity_process import CallbackOutcome, CallbackProcessLost, failed_outc
 from .activity import heartbeat_too_large
 from .cancellation import CancellationContext
 from .client import Client
-from .errors import ActivityCancelled, ServerError
+from .errors import ActivityCancelled, ExternalPayloadOversized, ServerError
 from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
 
 _STOP_TIMEOUT = 5.0
@@ -401,7 +401,19 @@ class PreparedLocalRunner:
             observer.cancel()
             await asyncio.gather(observer, return_exceptions=True)
             async with self.lock:
-                receipt = await self.operation("outcome", {"report": report})
+                try:
+                    receipt = await self.operation("outcome", {"report": report})
+                except (ExternalPayloadOversized, ServerError) as error:
+                    # Imported here because worker imports this module.
+                    from .worker import ACTIVITY_RESULT_TOO_LARGE, _activity_result_too_large_message
+
+                    message = _activity_result_too_large_message(error)
+                    if message is None or outcome.failure is not None:
+                        raise
+                    receipt = await self.operation("outcome", {"report": {
+                        "outcome": "failed", "message": message, "exception_type": ACTIVITY_RESULT_TOO_LARGE,
+                        "non_retryable": True,
+                    }})
                 self.attempt.validate_outcome(receipt)
                 return receipt
         finally:
