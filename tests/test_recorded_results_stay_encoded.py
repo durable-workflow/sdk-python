@@ -1,7 +1,8 @@
-"""A replay decodes a recorded result only for the step that gets it (sdk-rust#810)."""
+"""A replay decodes a recorded result only for the step that gets it (sdk-python#828)."""
 
 from __future__ import annotations
 
+import copy
 import gc
 import weakref
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import PayloadTypeMismatch
+from tests.test_durable_selection import _activity_completed, _activity_scheduled, _winner_marker
 
 STEPS = 5
 
@@ -89,3 +91,42 @@ def test_a_damaged_result_fails_the_task_at_its_step() -> None:
         workflow.replay(Damaged, events, [], payload_codec="avro")
     assert (failure.value.workflow_sequence, failure.value.history_sequence) == (2, 2)
     assert reached == [0]
+
+
+@workflow.defn(name="tests.changed-results")
+class Changed:
+    """Changes each value that it gets, and reads a race's member twice."""
+
+    def __init__(self) -> None:
+        self.seen: list[Any] = []
+
+    @workflow.query("seen")
+    def read(self) -> list[Any]:
+        return self.seen
+
+    def run(self, ctx: workflow.WorkflowContext) -> workflow.WorkflowGenerator:
+        race = yield ctx.select({
+            "slow": ctx.schedule_activity("slow-activity", []), "fast": ctx.schedule_activity("fast-activity", []),
+        })
+        won = race.result()
+        self.seen.append(list(won))
+        won.append("changed")
+        for _ in range(2):
+            for member in ("fast", "slow"):
+                rows = yield race.handles[member].await_result()
+                self.seen.append(list(rows))
+                rows.append("changed")
+        yield ctx.start_timer(60)
+
+
+def test_a_result_that_the_workflow_changed_is_as_recorded_when_it_is_read_again() -> None:
+    events = [
+        _activity_scheduled(0, "slow"), _activity_scheduled(1, "fast"),
+        _activity_completed(1, "fast", ["first"]), _winner_marker(), _activity_completed(0, "slow", ["second"]),
+    ]
+    before = copy.deepcopy(events)
+    expected = [["first"], ["first"], ["second"], ["first"], ["second"]]
+    for _ in range(2):
+        assert workflow.query_state(Changed, events, [], "seen", payload_codec="avro") == expected
+        assert isinstance(workflow.replay(Changed, events, [], payload_codec="avro").commands[0], workflow.StartTimer)
+    assert events == before

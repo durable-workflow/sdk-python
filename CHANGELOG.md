@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity fails for good, and in a workflow only the task fails, so the run goes on once the code is corrected
   ([#823](https://github.com/durable-workflow/sdk-python/issues/823)).
   On Python 3.10 and 3.11, the client can still read only about 980 levels, because Python's own JSON reader stops there.
+- **A run with many large results needs much less memory.** For each workflow task, the worker decoded all recorded
+  results and held them until the task ended. With enough of them, it ran out of memory again and again, and the run
+  stood still. Now a result stays encoded until the workflow gets it
+  ([#828](https://github.com/durable-workflow/sdk-python/issues/828)). Two things change with that: a damaged result
+  fails the workflow task when the workflow reaches its step, and no longer before the workflow's code starts. And a
+  workflow that changes the result of a race's member gets the recorded one when it reads it again.
 
 ## [2.69.0]
 
