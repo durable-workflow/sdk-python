@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memo or in the workflow's own result, or with any value that can't be encoded in a stream item, the run failed for
   good. A workflow that handled the error went on without the step. That is a mistake in the code, so now the workflow task fails and names the step, whatever the workflow does with
   the error, and the run goes on with corrected code.
+- **A run that waits for an activity to stop doesn't hold up other runs**
+  ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
+  cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
+  ends at once, and the Server wakes the run.
 - **`scope.cancel()` reaches every step that was started in the scope**
   ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
   [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that had lost a
@@ -70,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#805](https://github.com/durable-workflow/sdk-python/issues/805)). If another scope opened in the same task, the
   worker took the workflow's request for one of the update's handler, and every replay failed. Now history says whose
   request it was. This needs Server 3.83.0.
+- **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
+  ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
+  answered after that cancellation, and other updates at once. This needs Server 3.83.0.
 
 ### Changed
 

@@ -591,7 +591,7 @@ class CancellationScopeDeliveryIntent:
 
 
 class CancellationScopeBudgetExceeded(TimeoutError):
-    """No answer in time: a slow Server, or an activity in the scope that hasn't stopped yet."""
+    """The Server gave no answer in time."""
 
 
 @dataclass
