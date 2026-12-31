@@ -9,10 +9,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from . import serializer
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._payload_protection import PayloadProtection
-from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost
+from ._typed_values import to_payload_value
+from .errors import ActivityCancelled, ActivityFailure, ActivityHeartbeatUnavailable, ActivityWorkerLost
 
 if TYPE_CHECKING:
     from .client import Client
@@ -117,6 +119,40 @@ def heartbeat_details(client: Client, details: dict[str, Any] | None) -> dict[st
     return None
 
 
+#: How deep the details of a heartbeat nest, the details themselves included.
+#: They are plain JSON, and the Server refuses a request that nests much deeper.
+_HEARTBEAT_LEVELS = 16
+
+
+def _nests_deeper(value: Any, levels: int) -> bool:
+    if not isinstance(value, (dict, list)):
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return levels == 0 or any(_nests_deeper(item, levels - 1) for item in items)
+
+
+def _readable_details(details: Any) -> Any:
+    """*details* as the next attempt reads them: they are JSON, within the limits of a payload."""
+    try:
+        details = to_payload_value(details)
+        if _nests_deeper(details, _HEARTBEAT_LEVELS):
+            raise ValueError(f"they nest more than {_HEARTBEAT_LEVELS} levels deep")
+        serializer.encode(details, size_warning=None)
+        json.dumps(details, allow_nan=False)
+    except (RecursionError, TypeError, ValueError) as error:
+        reason = "they're nested too deeply" if isinstance(error, RecursionError) else str(error)
+        # Another attempt would only fail in the same way.
+        raise ActivityFailure(
+            "ActivityCodecError", f"the heartbeat's details can't be encoded: {reason}", non_retryable=True,
+        ) from error
+    return details
+
+
+def heartbeat_too_large(problem: str = "the heartbeat exceeds the Server's payload limit") -> ActivityFailure:
+    """Why a heartbeat isn't recorded. The next attempt would send the same."""
+    return ActivityFailure("ActivityHeartbeatTooLarge", problem, non_retryable=True)
+
+
 class ActivityContext:
     """Per-attempt activity context exposed by :func:`durable_workflow.activity.context`."""
 
@@ -217,6 +253,15 @@ class ActivityContext:
         the activity can choose to keep working and heartbeat again later,
         waiting at least its ``retry_after`` when set.
 
+        Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
+        ``ActivityCodecError`` before anything is sent if ``details`` can't be
+        encoded, for example because of a ``NaN``, an object or more than 16
+        levels of dicts and lists, and with the
+        type ``ActivityHeartbeatTooLarge`` if they exceed the Server's payload
+        limit. The heartbeats of a local activity hold at most 512 KiB of
+        details in all. If the activity doesn't handle it, it fails without another
+        attempt.
+
         While payload protection is on, the heartbeat goes out without its
         ``details``, and the log says so once.
         """
@@ -225,6 +270,8 @@ class ActivityContext:
         if authority is not None and authority.cancelled:
             self._cancel_requested = True
             raise ActivityCancelled()
+        if details is not None:
+            details = _readable_details(details)
         if self._heartbeat_callback is not None:
             try:
                 await self._heartbeat_callback(details)
@@ -241,12 +288,14 @@ class ActivityContext:
             )
         except Exception as error:
             # The worker's classification; imported here because worker imports this module.
-            from .worker import _transient_runtime_error
+            from .worker import _payload_too_large, _transient_runtime_error
 
             # Not retried here: the activity decides whether to keep working
             # through an outage. Definitive refusals keep their own errors.
             if _transient_runtime_error(error):
                 raise ActivityHeartbeatUnavailable(self._info.task_id, error) from error
+            if _payload_too_large(error):
+                raise heartbeat_too_large() from error
             raise
         if isinstance(resp, dict) and resp.get("cancel_requested"):
             self._cancel_requested = True

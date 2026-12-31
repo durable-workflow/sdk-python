@@ -12,6 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
   cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
   ends at once, and the Server wakes the run.
+- **A payload with too many values no longer stops a run for good**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
+  map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
+  limits, those of `set_avro_decode_limits()` included. A value of the workflow's code fails the workflow task, and the run
+  goes on with corrected code. A client's call raises `AvroDecodeLimitExceeded`. The limit of 1,024 levels
+  holds in the encoder, too, also in a program that has raised Python's recursion limit.
+- **An activity whose result can't be encoded fails with `ActivityCodecError`.** The worker only logged a warning, so the
+  Server started the activity again when its lease had ended.
+- **A heartbeat whose details can't be encoded raises `ActivityFailure` with the type `ActivityCodecError`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), before anything is sent. The activity ran again
+  without end before, because the error was an ordinary one, such as a `ValueError` for a `NaN`. Now it fails for good, or
+  goes on if it handles the error. Details nest at most 16 levels and otherwise have the types and limits of a payload,
+  without `bytes`. A tuple and a key that is no string are refused, because the next attempt read a list and a string in
+  their place.
+- **An activity whose heartbeat is above the Server's payload limit fails with `ActivityHeartbeatTooLarge`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
+  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
+  failure didn't fit into its report, and the run stood still.
+- **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails
+  the task**, as for every other step. The items were dropped without a word.
+- **A value that is nested too deeply, or can't be in a memo, no longer ends a run**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). With such a value in a step's arguments, in a
+  memo or in the workflow's own result, or with any value that can't be encoded in a stream item, the run failed for
+  good. A workflow that handled the error went on without the step. That is a mistake in the code, so now the workflow task fails and names the step, whatever the workflow does with
+  the error, and the run goes on with corrected code.
 - **`scope.cancel()` reaches every step that was started in the scope**
   ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
   [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that had lost a

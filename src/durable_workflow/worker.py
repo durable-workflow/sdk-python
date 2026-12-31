@@ -136,7 +136,14 @@ from ._workflow_turn_replay import (
     undeclared_staged_patch_behind,
     validated_patch_ids,
 )
-from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context, heartbeat_details
+from .activity import (
+    ActivityContext,
+    ActivityInfo,
+    ActivityRetryInfo,
+    _set_context,
+    heartbeat_details,
+    heartbeat_too_large,
+)
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
@@ -638,6 +645,15 @@ def _activity_result_too_large_message(error: BaseException) -> str | None:
         return f"activity result exceeds {limit_text} and cannot be stored externally under the current policy"
     if isinstance(error, ExternalPayloadOversized):
         return f"activity result exceeds the Server's external payload limit: {error}"
+    return None
+
+
+def _encoding_error(value: Any, codec: str) -> Exception | None:
+    """Why no payload can hold *value*, or ``None`` if one can."""
+    try:
+        serializer.encode(value, codec=codec, size_warning=None)
+    except (RecursionError, TypeError, ValueError) as error:
+        return error
     return None
 
 
@@ -3000,7 +3016,12 @@ class Worker:
         non_retryable_types = set(retry_policy.get("non_retryable_error_types", []))
         started_at = time.monotonic()
         attempts: list[dict[str, Any]] = []
-        total_heartbeats = 0
+        total_heartbeats = heartbeat_bytes = 0
+
+        def report_limit() -> int:
+            known_limit = getattr(self.client, "_failure_report_limit", None)
+            limit = known_limit() if callable(known_limit) else REQUEST_BYTES
+            return limit if type(limit) is int else REQUEST_BYTES
 
         def terminal_failure(
             status: str,
@@ -3019,14 +3040,11 @@ class Worker:
             }
             if timeout_kind is not None:
                 command.outcome["timeout_kind"] = timeout_kind
-            known_limit = getattr(self.client, "_failure_report_limit", None)
-            limit = known_limit() if callable(known_limit) else REQUEST_BYTES
-            if type(limit) is not int:
-                limit = REQUEST_BYTES
             try:
                 normalized = normalize_local_failure(
                     command.to_server_command(self.task_queue, payload_codec=payload_codec),
-                    lease_owner=self.worker_id, workflow_task_attempt=task["workflow_task_attempt"], limit=limit,
+                    lease_owner=self.worker_id, workflow_task_attempt=task["workflow_task_attempt"],
+                    limit=report_limit(),
                 )
             except FailureReportTooLarge as error:
                 raise LocalActivityExecutionAborted(
@@ -3092,7 +3110,7 @@ class Worker:
                 started: float = attempt_started_at,
                 boundary: Callable[[], None] = check_boundary,
             ) -> None:
-                nonlocal total_heartbeats
+                nonlocal total_heartbeats, heartbeat_bytes
                 boundary()
                 reports: list[dict[str, Any]] = state["heartbeats"]
                 if len(reports) >= _LOCAL_ACTIVITY_REPORT_LIMIT or total_heartbeats >= _LOCAL_ACTIVITY_REPORT_LIMIT:
@@ -3100,11 +3118,14 @@ class Worker:
                 if details is not None:
                     if not isinstance(details, dict):
                         raise _InvalidLocalActivityReport("local activity heartbeat details must be an object")
-                    try:
-                        serializer.encode(details, codec=payload_codec)
-                        json.dumps(details, allow_nan=False).encode("utf-8")
-                    except (TypeError, ValueError, UnicodeError) as exc:
-                        raise _InvalidLocalActivityReport("local activity heartbeat details are not portable") from exc
+                    # The report of the activity's failure holds them all, and has to fit.
+                    size = len(json.dumps(details))
+                    limit = report_limit() // 2
+                    if heartbeat_bytes + size > limit:
+                        raise heartbeat_too_large(
+                            f"the heartbeats of a local activity can't hold more than {limit} bytes in all"
+                        )
+                    heartbeat_bytes += size
                 try:
                     cancelled = await self._renew_local_workflow_lease(task)
                 except LocalActivityExecutionAborted:
@@ -4041,6 +4062,8 @@ class Worker:
                         or reply.get("cancel_requested") is not False):
                     raise _RemoteActivityExecutionAborted("remote activity heartbeat lost its ownership fence")
             except Exception as error:
+                if _payload_too_large(error):
+                    raise heartbeat_too_large() from error
                 if not _unanswered(error):
                     raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
                 log.warning("a heartbeat of remote activity %s was lost: %s", info.task_id, error)
@@ -4279,7 +4302,10 @@ class Worker:
         finally:
             _set_context(None)
 
-        result = to_payload_value(result)
+        try:
+            result = to_payload_value(result)
+        except (RecursionError, TypeError, ValueError) as error:
+            return await self._refuse_activity_result(task_id, attempt_id, error)
         completion_options = self._external_storage_completion_kwargs()
         protected_completion = None
         if payload_protection is not None:
@@ -4333,9 +4359,23 @@ class Worker:
                     non_retryable=True,
                 )
                 return "failed_non_retryable"
+            unencodable = _encoding_error(result, result_codec)
+            if unencodable is not None:
+                return await self._refuse_activity_result(task_id, attempt_id, unencodable)
             log.warning("failed to complete activity task %s: %s", task_id, e)
             return "complete_error"
         return "completed"
+
+    async def _refuse_activity_result(self, task_id: str, attempt_id: str, error: Exception) -> str:
+        """Fail an activity whose result no payload can hold. Another attempt would return such a value again."""
+        reason = "it's nested too deeply" if isinstance(error, RecursionError) else str(error)
+        log.error("the result of activity task %s can't be encoded: %s", task_id, reason)
+        await self._report_activity_task_failure(
+            task_id, attempt_id, "unencodable activity result",
+            message=f"the activity's result can't be encoded: {reason}",
+            failure_type="ActivityCodecError", failure_class="ActivityCodecError", non_retryable=True,
+        )
+        return "failed_non_retryable"
 
     async def _handle_activity_exception(self, task_id: str, attempt_id: str, error: Exception) -> str:
         if _is_storage_admission_error(error):

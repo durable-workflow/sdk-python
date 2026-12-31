@@ -2160,7 +2160,10 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
     for key, value in entries.items():
         if not isinstance(key, str) or _MEMO_KEY_PATTERN.fullmatch(key) is None:
             raise ValueError("workflow memo keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$")
-        canonical = _canonical_memo_value(value)
+        try:
+            canonical = _canonical_memo_value(value)
+        except (TypeError, ValueError) as error:
+            raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {error}") from error
         if len(_memo_avro_bytes(canonical)) > _MAX_MEMO_VALUE_SIZE_BYTES:
             raise ValueError(
                 f"workflow memo value {key!r} exceeds the {_MAX_MEMO_VALUE_SIZE_BYTES}-byte limit"
@@ -3182,6 +3185,8 @@ class WorkflowContext:
         # The replay of a query failed before the last recorded step.
         self._recorded_steps_left = False
         self._unyielded_steps: list[_unyielded.StepOrigin] = []
+        # The first step whose value no payload can hold. The task fails with it.
+        self._unencodable: _unyielded.UnencodableValue | None = None
         # The steps created before `run` returned its generator. A `run` without
         # `yield` returns its result instead, so none of them was yielded.
         self._entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None
@@ -3736,6 +3741,7 @@ class WorkflowContext:
         budget = self._task_history_budget or HistoryBudget._from_task({}, ())
         return RecordHistoryBudget(result=None, _effect=budget._to_record)
 
+    @_unyielded.step
     def append_workflow_stream(
         self,
         stream_name: str,
@@ -3764,7 +3770,10 @@ class WorkflowContext:
                 raise TypeError("workflow stream items must be WorkflowStreamAppendItem instances")
             wire_item: dict[str, Any] = {}
             if item.payload is not None or item.payload_reference is None:
-                wire_item["payload"] = serializer.envelope(item.payload)
+                try:
+                    wire_item["payload"] = serializer.envelope(item.payload)
+                except (TypeError, ValueError) as error:
+                    raise _unyielded.UnencodableValue(f"item {item_index}: {error}") from error
                 wire_item["payload_codec"] = serializer.AVRO_CODEC
             if item.payload_reference is not None:
                 wire_item["payload_reference"] = item.payload_reference
@@ -3789,6 +3798,7 @@ class WorkflowContext:
             directive["max_pending_items"] = max_pending_items
         return RecordSideEffect(result=None, workflow_stream=directive)
 
+    @_unyielded.step
     def close_workflow_stream(
         self,
         stream_name: str,
@@ -3802,6 +3812,7 @@ class WorkflowContext:
             retention_seconds=retention_seconds,
         )
 
+    @_unyielded.step
     def error_workflow_stream(
         self,
         stream_name: str,
@@ -8084,8 +8095,11 @@ def _replay_state(
         return command
 
     def _refuse_unyielded_steps(value: Any, raised: Exception | None = None) -> None:
-        """Fail the task when a step was dropped, or stands where a plain value belongs."""
+        """Fail the task when a step was dropped, stands where a plain value belongs, or can't be encoded."""
         nonlocal refused_step
+        if ctx._unencodable is not None:
+            refused_step = ctx._unencodable
+            raise refused_step
         if not ctx._beyond_history:
             return
         origin = ctx._unyielded_steps[0] if ctx._unyielded_steps else _unyielded.step_origin(value)
@@ -9295,8 +9309,15 @@ def _replay_state(
             _awaits_member(command) and not ctx._in_shielded_scope)
 
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
-        _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
-        _validate_workflow_result(value, workflow_cls)
+        nonlocal refused_step
+        try:
+            _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
+            _validate_workflow_result(value, workflow_cls)
+        except RecursionError as error:
+            refused_step = _unyielded.UnencodableValue(
+                "the workflow's result can't be encoded: it's nested too deeply"
+            )
+            raise refused_step from error
         commands = list(pending) if include_pending else []
         if isinstance(value, ContinueAsNew):
             return _state(_terminal_continuation(value, commands))
@@ -10643,7 +10664,7 @@ def _replay_state(
     except WorkflowCancelled as exc:
         return _state(pending + [ctx._workflow_failure(exc, cancellation.request)])
     except Exception as exc:
-        if exc is refused_step:
+        if exc is refused_step or exc is ctx._unencodable:
             raise
         _refuse_unyielded_steps(None, exc)
         return _state(pending + [_fail_workflow_from_exception(exc)])

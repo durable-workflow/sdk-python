@@ -1185,6 +1185,34 @@ class TestWorkflowTaskExecution:
         mock_client.complete_workflow_task.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_heartbeats_of_a_local_activity_leave_room_for_the_report_of_its_failure(
+        self, mock_client: AsyncMock
+    ) -> None:
+        mock_client.heartbeat_workflow_task.return_value = {
+            "task_id": "local-task", "lease_owner": "local-worker", "workflow_task_attempt": 1, "renewed": True,
+        }
+
+        @activity.defn(name="local.echo")
+        async def heavy(name: str) -> str:
+            for _ in range(3):
+                await activity.context().heartbeat({"progress": "x" * 200_000})
+            return name
+
+        worker = Worker(
+            mock_client, task_queue="q1", worker_id="local-worker",
+            workflows=[LocalWorkerWorkflow], activities=[heavy],
+        )
+        commands = await worker._run_workflow_task({
+            "task_id": "local-task", "workflow_type": "local-worker-wf", "workflow_task_attempt": 1,
+            "history_events": [], "arguments": serializer.encode(["Ada"], codec="avro"), "payload_codec": "avro",
+        })
+
+        assert commands is not None
+        assert commands[0]["outcome"] == "failed"
+        assert (commands[0]["exception_type"], commands[0]["non_retryable"]) == ("ActivityHeartbeatTooLarge", True)
+        assert len(commands[0]["attempts"][0]["heartbeats"]) == 2
+
+    @pytest.mark.asyncio
     async def test_local_activity_runs_in_workflow_worker_and_records_heartbeats(
         self, mock_client: AsyncMock
     ) -> None:

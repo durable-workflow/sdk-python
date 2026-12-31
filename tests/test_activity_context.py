@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from durable_workflow import activity, serializer
 from durable_workflow.activity import ActivityContext, ActivityInfo, _set_context
 from durable_workflow.client import Client
-from durable_workflow.errors import ActivityCancelled, NonRetryableError
+from durable_workflow.errors import ActivityCancelled, ActivityFailure, NonRetryableError, ServerError
 from durable_workflow.worker import Worker
 from tests.fake_server import accepts_registration
 
@@ -284,3 +285,38 @@ class TestWorkerActivityContext:
         await worker._run_activity_task(task)
 
         assert captured == [1]
+
+
+def nested(levels: int) -> dict[str, Any]:
+    value: Any = None
+    for _ in range(levels - 1):  # the dict is a level, too
+        value = [value]
+    return {"cursor": value}
+
+
+@pytest.mark.parametrize("details", [
+    {"cursor": object()}, {"cursor": float("nan")}, {"cursor": b"raw"}, {"cursor": 2**63}, {1: "one"},
+    {"cursor": (1, 2)}, nested(17), nested(1100), {"cursor": [None] * 9},
+], ids=["object", "nan", "bytes", "integer", "key", "tuple", "17 levels", "nested", "many"])
+async def test_details_that_the_next_attempt_could_not_read_are_never_sent(details: dict[Any, Any]) -> None:
+    sent: list[Any] = []
+
+    async def send(value: Any) -> None:
+        sent.append(value)
+
+    ctx = ActivityContext(info=_make_info(), client=AsyncMock(), heartbeat_callback=send)
+    with serializer.avro_decode_limits(serializer.AvroDecodeLimits(max_values=9)):
+        with pytest.raises(ActivityFailure, match="details can't be encoded") as refused:
+            await ctx.heartbeat(details)
+        assert (refused.value.failure_type, refused.value.non_retryable, sent) == ("ActivityCodecError", True, [])
+        await ctx.heartbeat({"cursor": 1})
+    await ctx.heartbeat(nested(16))
+    assert sent == [{"cursor": 1}, nested(16)]
+
+
+async def test_a_heartbeat_that_the_server_refuses_as_too_large_fails_for_good() -> None:
+    client = AsyncMock()
+    client.heartbeat_activity_task.side_effect = ServerError(413, {"reason": "payload_too_large", "limit": 2097152})
+    with pytest.raises(ActivityFailure) as refused:
+        await ActivityContext(info=_make_info(), client=client).heartbeat({"cursor": "x"})
+    assert (refused.value.failure_type, refused.value.non_retryable) == ("ActivityHeartbeatTooLarge", True)

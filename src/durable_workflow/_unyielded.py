@@ -28,6 +28,10 @@ _POP_TOP = dis.opmap["POP_TOP"]
 _ORIGIN = "_dw_origin"
 
 
+class UnencodableValue(ValueError):
+    """No payload can hold a value that the workflow gave to a step. The task fails."""
+
+
 class StepNeverYielded(RuntimeError):
     """The workflow created a step and didn't yield it. The task fails."""
 
@@ -51,6 +55,14 @@ class StepOrigin:
         return StepNeverYielded(
             f"ctx.{self.method}({name}) {problem}, at {self.filename}:{self.line}. "
             f"Write `yield ctx.{self.method}({call})`: without `yield` the step doesn't run{also}"
+        )
+
+    def unencodable(self, error: Exception) -> UnencodableValue:
+        """The error that names the step whose value can't be encoded."""
+        name = "..." if self.name is None else repr(self.name)
+        reason = "it's nested too deeply" if isinstance(error, RecursionError) else exception_message(error)
+        return UnencodableValue(
+            f"ctx.{self.method}({name}) has a value that can't be encoded, at {self.filename}:{self.line}: {reason}"
         )
 
 
@@ -87,22 +99,28 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
 
     @functools.wraps(method)
     def call(*args: P.args, **kwargs: P.kwargs) -> R:
-        command = method(*args, **kwargs)
+        context: Any = args[0]
         frame = sys._getframe(1)
         first = args[1] if len(args) > 1 else None
         origin = StepOrigin(
             method.__name__, first if isinstance(first, str) else None, frame.f_code.co_filename, frame.f_lineno,
         )
+        try:
+            command = method(*args, **kwargs)
+            # Only groups are made of steps. An argument is a plain value.
+            plain = [] if method.__name__ in ("parallel", "select") else [*args[1:], *kwargs.values()]
+            inner = step_origin(plain) if context._beyond_history else None
+        except (UnencodableValue, RecursionError) as error:
+            # The task fails even if the workflow handles this.
+            context._unencodable = context._unencodable or origin.unencodable(error)
+            raise context._unencodable from error
         object.__setattr__(command, _ORIGIN, origin)
-        context: Any = args[0]
         context._latest_steps[type(command).__name__] = origin
         if context._entry_steps is not None:
             context._entry_steps.append((command, origin))
         if context._beyond_history:
             if _result_is_discarded(frame):
                 context._unyielded_steps.append(origin)
-            # Only groups are made of steps. An argument is a plain value.
-            inner = None if method.__name__ in ("parallel", "select") else step_origin([*args[1:], *kwargs.values()])
             if inner is not None:
                 context._unyielded_steps.append(inner)
         return command
