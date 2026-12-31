@@ -237,9 +237,7 @@ def encode(
 ) -> str:
     """Encode a Python value as a payload blob for *codec*.
 
-    Raises ``ValueError`` for unknown codecs and
-    :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
-    runtime dependency is missing from a broken or partial installation.
+    Raises ``ValueError`` for unknown codecs.
     """
     if codec == AVRO_CODEC:
         blob = (
@@ -648,11 +646,9 @@ def decode(
     """Decode a payload blob into a Python value.
 
     Raises ``ValueError`` for unknown codecs or malformed blobs (including
-    nesting past :func:`get_avro_decode_limits`),
+    nesting past :func:`get_avro_decode_limits`), and
     :class:`~durable_workflow.errors.AvroDecodeLimitExceeded` (also a
-    ``ValueError``) for a blob with too many values or an impossible block,
-    and :class:`~durable_workflow.errors.AvroNotInstalledError` when the Avro
-    runtime dependency is missing from a broken or partial installation.
+    ``ValueError``) for a blob with too many values or an impossible block.
     """
     if protection is not None:
         _validate_payload_codec(codec)

@@ -238,27 +238,17 @@ async def observe_protected_result_fault() -> dict[str, Any]:
 def sealed_plaintext(plaintext: bytes, kind: BoundaryKind) -> dict[str, str]:
     """A real XChaCha20-Poly1305 envelope around arbitrary (here undecodable) plaintext."""
     import base64
-    import io
 
-    from fastavro import schemaless_writer
-
-    from durable_workflow._payload_protection import (
-        _ALGORITHM,
-        _PROTECTED_FRAME,
-        _VERSION,
-        ProtectionContext,
-        _protected_schema,
-    )
+    from durable_workflow import _avro
+    from durable_workflow._payload_protection import _PROTECTED_FRAME, ProtectionContext
 
     nonce = bytes(24)
     context = ProtectionContext(NAMESPACE, kind)
     ciphertext = PROTECTION._encrypt(plaintext, context._aad("v1"), nonce, KEY)
-    frame = io.BytesIO(_PROTECTED_FRAME)
-    frame.seek(len(_PROTECTED_FRAME))
-    schemaless_writer(frame, _protected_schema(), {
-        "dw_protected": _VERSION, "alg": _ALGORITHM, "key_id": "v1", "nonce": nonce, "ciphertext": ciphertext,
-    })
-    return {"codec": "avro", "blob": base64.b64encode(frame.getvalue()).decode("ascii")}
+    frame = bytearray(_PROTECTED_FRAME)
+    for field in (b"v1", nonce, ciphertext):
+        _avro._write_text(frame, field)
+    return {"codec": "avro", "blob": base64.b64encode(frame).decode("ascii")}
 
 
 @activity.defn(name="card.plain")

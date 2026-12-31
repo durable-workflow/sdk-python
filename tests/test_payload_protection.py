@@ -8,7 +8,7 @@ import pickle
 from pathlib import Path
 
 import pytest
-from fastavro import schemaless_reader, schemaless_writer
+from fastavro import parse_schema, schemaless_reader, schemaless_writer
 
 from durable_workflow import _avro, _payload_protection, serializer
 from durable_workflow._payload_protection import BoundPayloadProtection, PayloadProtection, ProtectionContext
@@ -24,12 +24,20 @@ KEY = bytes.fromhex(VECTOR["key_hex"])
 NONCE = bytes.fromhex(VECTOR["nonce_hex"])
 CONTEXT = ProtectionContext(VECTOR["namespace"], VECTOR["boundary_kind"])
 EXPECTED = VECTOR["outer_single_object_base64"]
+SCHEMA = parse_schema({
+    "type": "record", "name": "ProtectedValue", "namespace": "durable_workflow.protocol",
+    "fields": [
+        {"name": "dw_protected", "type": "int"}, {"name": "alg", "type": "string"},
+        {"name": "key_id", "type": "string"}, {"name": "nonce", "type": "bytes"},
+        {"name": "ciphertext", "type": "bytes"},
+    ],
+})
 FRAME_HEADER = _avro.SINGLE_OBJECT_MAGIC + _avro.PROTECTED_VALUE_SCHEMA_FINGERPRINT
 
 
 def _field_values(blob=EXPECTED):
     frame = io.BytesIO(base64.b64decode(blob)[len(FRAME_HEADER):])
-    fields = schemaless_reader(frame, _payload_protection._protected_schema())
+    fields = schemaless_reader(frame, SCHEMA)
     assert frame.read() == b""
     return fields
 
@@ -37,7 +45,7 @@ def _field_values(blob=EXPECTED):
 def _encode_fields(**changes):
     raw = io.BytesIO()
     raw.write(FRAME_HEADER)
-    schemaless_writer(raw, _payload_protection._protected_schema(), _field_values() | changes)
+    schemaless_writer(raw, SCHEMA, _field_values() | changes)
     return base64.b64encode(raw.getvalue()).decode("ascii")
 
 
@@ -168,3 +176,32 @@ def test_envelope_batch_preserves_order_and_rejects_unencoded_cleartext_null():
     assert serializer.decode_envelopes(envelopes, protection=protection) == values
     with pytest.raises(PayloadProtectionError, match="^payload_protection_required$"):
         serializer.decode_envelopes([{"codec": "avro", "blob": None}], protection=protection)
+
+
+def test_a_frame_cut_anywhere_is_refused():
+    reader = PayloadProtection({KEY_ID: KEY}, allow_plaintext=True)
+    frame = base64.b64decode(EXPECTED)
+    for size in range(len(frame)):
+        with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
+            reader.open(base64.b64encode(frame[:size]).decode("ascii"), CONTEXT)
+
+
+@pytest.mark.parametrize("length", [b"\x01", b"\xff" * 9 + b"\x01", b"\xff" * 10 + b"\x01"])
+def test_an_impossible_length_is_refused(length):
+    reader = PayloadProtection({KEY_ID: KEY}, allow_plaintext=True)
+    start = _payload_protection._PROTECTED_FRAME
+    blob = base64.b64encode(start + length + base64.b64decode(EXPECTED)[len(start) + 1:]).decode("ascii")
+    with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
+        reader.open(blob, CONTEXT)
+
+
+RECORDED = json.loads((Path(__file__).parent / "fixtures/payload-protection-fastavro-frames.json").read_text())
+
+
+@pytest.mark.parametrize("frame", RECORDED["frames"], ids=lambda frame: frame["boundary_kind"])
+def test_frames_that_fastavro_wrote_are_read_and_written_alike(frame, monkeypatch):
+    key_id, context = frame["key_id"], ProtectionContext(RECORDED["namespace"], frame["boundary_kind"])
+    protection = PayloadProtection({key_id: bytes.fromhex(RECORDED["key_hex"])}, active_key_id=key_id)
+    assert protection.open(frame["blob"], context) == RECORDED["value"]
+    monkeypatch.setattr(_payload_protection.secrets, "token_bytes", lambda size: bytes.fromhex(RECORDED["nonce_hex"]))
+    assert protection.protect(RECORDED["value"], context) == frame["blob"]

@@ -1995,7 +1995,7 @@ class TypedValueError(NonRetryableError, TypeError):
 
 
 class AvroNotInstalledError(DurableWorkflowError, ImportError):
-    """Raised when the core ``avro`` runtime dependency is unavailable."""
+    """Not raised any more: the SDK needs no Avro package."""
 
 
 def _raise_for_status(

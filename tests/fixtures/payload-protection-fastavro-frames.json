@@ -1,0 +1,148 @@
+{
+  "written_by": "durable-workflow 2.69.0 with fastavro",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "nonce_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b",
+  "namespace": "default",
+  "value": {
+    "none": null,
+    "flag": true,
+    "number": -7,
+    "rate": 0.5,
+    "name": "café",
+    "data": "0001",
+    "rows": [
+      {
+        "id": 0
+      },
+      {
+        "id": 1
+      },
+      {
+        "id": 2
+      },
+      {
+        "id": 3
+      },
+      {
+        "id": 4
+      },
+      {
+        "id": 5
+      },
+      {
+        "id": 6
+      },
+      {
+        "id": 7
+      },
+      {
+        "id": 8
+      },
+      {
+        "id": 9
+      },
+      {
+        "id": 10
+      },
+      {
+        "id": 11
+      },
+      {
+        "id": 12
+      },
+      {
+        "id": 13
+      },
+      {
+        "id": 14
+      },
+      {
+        "id": 15
+      },
+      {
+        "id": 16
+      },
+      {
+        "id": 17
+      },
+      {
+        "id": 18
+      },
+      {
+        "id": 19
+      },
+      {
+        "id": 20
+      },
+      {
+        "id": 21
+      },
+      {
+        "id": 22
+      },
+      {
+        "id": 23
+      },
+      {
+        "id": 24
+      },
+      {
+        "id": 25
+      },
+      {
+        "id": 26
+      },
+      {
+        "id": 27
+      },
+      {
+        "id": 28
+      },
+      {
+        "id": 29
+      },
+      {
+        "id": 30
+      },
+      {
+        "id": 31
+      },
+      {
+        "id": 32
+      },
+      {
+        "id": 33
+      },
+      {
+        "id": 34
+      },
+      {
+        "id": 35
+      },
+      {
+        "id": 36
+      },
+      {
+        "id": 37
+      },
+      {
+        "id": 38
+      },
+      {
+        "id": 39
+      }
+    ]
+  },
+  "frames": [
+    {
+      "key_id": "a",
+      "boundary_kind": "activity_result",
+      "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZgJhMGRlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e8AGv3IbE8LR3AKlB5MxrgHSpz67WheITa2yjVkK0kY8HWKvC0sMTcKSweoGZRxUVuhuZouxcvq4PsWuacjh8+zfGDfZzNXgXpUlnGLL58GqgEn3hOUhjuPN+ZU0zZXkkPK3SBT5c/Uh1hEE5WY7lzVXkLwJT3aZoKReqlZ34F8BLsiNGNnHZcjWbkiJBG/qK8EaPyHtw0s4mkkScozuz783+Et3jVmYkfHcuyKstjbqJiCFRRKN31CpvXMk3aH7J8qvrifuVN9PBgmEStkvN8ppCt4n8JqB3AgGhAG2cvwv2gsn/u+y/iMq8lJvJS7gIvZr+QKuBP0wBwxNJ+XchMxRkOiIYSpCrqAmPXtiKirICFFrS9W85UCeYuXhvZb4cA2uyYTqDCdcb2hFxY4Q0YaqtvPYGTbAzVRTH2sCqQQcRtSz/HzMVnjqGA8oSahjTvoXiYwEcYVBA/cS8vqpzoBaBNCk4mEY4yhrEbHRw27uAq9A3qzC5oZsxZcPVyTgeFKcbyfWzE/Ok9lkQlC7Kx37+hijCHMo6mpsB8j0/hTSpfA="
+    },
+    {
+      "key_id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "boundary_kind": "workflow_input",
+      "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZoACa2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2swZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7wAa/chsTwtHcAqUHkzGuAdKnPrtaF4hNrbKNWQrSRjwdYq8LSwxNwpLB6gZlHFRW6G5mi7Fy+rg+xa5pyOHz7N8YN9nM1eBelSWcYsvnwaqASfeE5SGO4835lTTNleSQ8rdIFPlz9SHWEQTlZjuXNVeQvAlPdpmgpF6qVnfgXwEuyI0Y2cdlyNZuSIkEb+orwRo/Ie3DSziaSRJyjO7Pvzf4S3eNWZiR8dy7Iqy2NuomIIVFEo3fUKm9cyTdofsnyq+uJ+5U308GCYRK2S83ymkK3ifwmoHcCAaEAbZy/C/aCyf+77L+IyryUm8lLuAi9mv5Aq4E/TAHDE0n5dyEzFGQ6IhhKkKuoCY9e2IqKsgIUWtL1bzlQJ5i5eG9lvhwDa7JhOoMJ1xvaEXFjhDRhqq289gZNsDNVFMfawKpBBxG1LP8fMxWeOoYDyhJqGNO+heJjARxhUED9xLy+qnOgFoE0KTiYRjjKGsRsdHDbu4Cr0DerMLmhmzFlw9XJOB4UpxvJ9bMT86T2WRCULsrHfv6W2897x9KoITBhMZ92BnSAA=="
+    }
+  ]
+}
