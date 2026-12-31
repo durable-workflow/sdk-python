@@ -463,8 +463,6 @@ MAX_ANSWER_BYTES = 256 * 1024
 #: How long the uploads of a request may take together if everything also fits inline. The shortest lease of a workflow
 #: task lasts 10 seconds.
 _OPTIONAL_UPLOAD_SECONDS = 5.0
-#: These commands take their payload only inline.
-_INLINE_COMMANDS = frozenset({"start_child_workflow", "continue_as_new", "signal_external_workflow", "complete_update"})
 
 
 def answer_too_large(kind: str, size: int) -> str:
@@ -3267,7 +3265,7 @@ class Client:
         """
         if isinstance(value, dict):
             command_type = value.get("type")
-            inline = inline or (isinstance(command_type, str) and command_type in _INLINE_COMMANDS)
+            inline = inline or command_type == "complete_update"  # The answer is limited to 256 KB either way.
             blob_key = (
                 {"record_side_effect": "result", "start_service_operation": "request_payload"}.get(command_type)
                 if isinstance(command_type, str) else None
