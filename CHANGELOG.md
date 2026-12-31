@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
+- **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
+  before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
+  the Server answers.
 
 ## [2.71.0]
 
