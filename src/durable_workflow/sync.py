@@ -37,7 +37,7 @@ from .client import (
     _client_options_from_env,
     _NamespaceActivityDeadline,
 )
-from .external_storage import ExternalPayloadCache, ExternalStorageDriver
+from .external_storage import ExternalPayloadCache
 from .metrics import MetricsRecorder
 from .prepared_payload import PreparedPayloadCommand
 from .retry_policy import TransportRetryPolicy
@@ -333,8 +333,6 @@ class Client:
         tls_context: ssl.SSLContext | None = None,
         retry_policy: TransportRetryPolicy | None = None,
         metrics: MetricsRecorder | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
         payload_protection: PayloadProtection | None = None,
         max_response_body_bytes: int = DEFAULT_MAX_RESPONSE_BODY_BYTES,
@@ -350,8 +348,6 @@ class Client:
             tls_context=tls_context,
             retry_policy=retry_policy,
             metrics=metrics,
-            external_storage=external_storage,
-            external_storage_threshold_bytes=external_storage_threshold_bytes,
             external_storage_cache=external_storage_cache,
             payload_protection=payload_protection,
             max_response_body_bytes=max_response_body_bytes,

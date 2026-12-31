@@ -1,9 +1,4 @@
-"""One unchanged workflow definition for the native timer-redrive cohort.
-
-The first callback succeeds and the second callback deliberately fails in the
-source run and first successor. A later fresh Worker lets it succeed. The outer
-acceptance adapter owns those callback outcomes and process boundaries.
-"""
+"""The workflow of `test_redrive.py`. Its last activity gets the time of the timer before it."""
 
 from __future__ import annotations
 

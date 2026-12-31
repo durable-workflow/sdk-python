@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import sys
 import textwrap
@@ -23,7 +22,6 @@ from durable_workflow import (
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import WorkflowStreamAppendItem
 from durable_workflow.errors import UnrecognizedUpdateOutcome
-from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.retry_policy import TransportRetryPolicy
 
 pytest.importorskip("nacl.bindings")
@@ -86,28 +84,6 @@ async def test_workflow_admission_retry_and_result_use_the_bound_envelopes():
     assert wire_requests[0] == wire_requests[1]
     assert b"hidden-workflow-argument" not in wire_requests[0]
     assert open_request(json.loads(wire_requests[0])["input"], "workflow_input") == input_value
-
-
-async def test_client_offloads_only_the_protected_payload_bytes(tmp_path):
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    memo = {"metadata": {"codec": "avro", "blob": "application metadata"}}
-
-    def respond(request):
-        body = json.loads(request.content)
-        assert body["memo"] == memo
-        reference = body["input"]["external_storage"]
-        payload = storage.get(reference["uri"])
-        assert len(payload) == reference["size_bytes"]
-        assert hashlib.sha256(payload).hexdigest() == reference["sha256"]
-        assert b"hidden-argument" not in payload
-        context = ProtectionContext(NAMESPACE, "workflow_input")
-        assert WRITER.open(payload.decode("ascii"), context) == ["hidden-argument"]
-        return httpx.Response(200, json={"workflow_type": "echo", "workflow_id": "wf"})
-
-    async with protected_client(respond, external_storage=storage, external_storage_threshold_bytes=1) as client:
-        await client.start_workflow(
-            workflow_type="echo", workflow_id="wf", task_queue="q", input=["hidden-argument"], memo=memo,
-        )
 
 
 async def test_implicit_arguments_are_protected_for_schedules_and_control_commands():
@@ -386,42 +362,6 @@ async def test_prepared_signal_retries_after_process_restart_without_a_writer_ke
         raise
     assert process.returncode == 0, stderr.decode()
     assert bytes.fromhex(stdout.decode()) == sent[0]
-
-
-async def test_restored_prepared_update_preserves_the_original_provider_reference(tmp_path):
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    seen = []
-
-    def respond(request):
-        assert request.url.path == "/api/workflows/wf/update/change"
-        body = json.loads(request.content)
-        seen.append(body)
-        return httpx.Response(200, json={
-            "request_id": body["request_id"], "update_status": "completed",
-            "result_envelope": protected({"success": True}, "update_result"),
-        })
-
-    async with protected_client(respond, external_storage=storage, external_storage_threshold_bytes=1) as client:
-        prepared = await client.prepare_update(
-            "wf", "change", args=[None, 2**63 - 1], wait_for="completed", wait_timeout_seconds=20,
-        )
-    record = json.loads(json.dumps(prepared.to_dict()))
-    stored = record["input"]["external_storage"]
-    payload = storage.get(stored["uri"])
-    assert len(payload) == stored["size_bytes"]
-    assert hashlib.sha256(payload).hexdigest() == stored["sha256"]
-    assert WRITER.open(payload.decode("ascii"), ProtectionContext(NAMESPACE, "update_input")) == [None, 2**63 - 1]
-    assert seen == []
-
-    reader = PayloadProtection({"test": bytes(range(32))})
-    async with protected_client(respond, configuration=reader) as new_client:
-        receipt = await new_client.send_prepared_command(PreparedPayloadCommand.from_dict(record))
-    assert receipt["result"] == {"success": True}
-    assert len(seen) == 1
-    assert seen[0] == {
-        "input": record["input"], "request_id": prepared.request_id,
-        "wait_for": "completed", "wait_timeout_seconds": 20,
-    }
 
 
 async def test_prepared_command_rejects_wrong_authority_and_nonprotected_records():

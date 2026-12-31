@@ -25,7 +25,6 @@ from durable_workflow.errors import (
     ExternalPayloadUnauthorized,
     ExternalPayloadUnavailable,
     ExternalPayloadUnsupported,
-    RuntimeCapabilityUnsupported,
     ServerError,
 )
 from durable_workflow.external_storage import (
@@ -1194,30 +1193,3 @@ async def test_legacy_provider_discovery_does_not_select_a_direct_adapter() -> N
     assert "blob" in seen_body["input"]
     assert "external_payload" not in seen_body["input"]
     assert "external_storage" not in seen_body["input"]
-
-
-@pytest.mark.asyncio
-async def test_runtime_requires_explicit_capability_for_direct_provider_references() -> None:
-    server = FakeRuntimePayloadServer()
-    client = runtime_client(server)
-    direct_reference = {
-        "codec": "avro",
-        "external_storage": {
-            "schema": "durable-workflow.v2.external-payload-reference.v1",
-            "uri": "s3://application-owned/payload",
-            "codec": "avro",
-            "size_bytes": 7,
-            "sha256": "0" * 64,
-        },
-    }
-    try:
-        with pytest.raises(RuntimeCapabilityUnsupported, match="runtime-mediated"):
-            await client._request(
-                "POST",
-                "/workflows",
-                json={"input": direct_reference},
-            )
-    finally:
-        await client.aclose()
-
-    assert server.requests == []
