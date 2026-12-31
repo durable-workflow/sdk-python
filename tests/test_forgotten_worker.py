@@ -241,6 +241,8 @@ async def test_a_worker_whose_id_another_process_registered_stops(
         runtime.taken = True
         with pytest.raises(DurableWorkflowError, match="another process has registered the worker ID 'fixed'"):
             await asyncio.wait_for(running, 5)
+        # The server may count a poll that was under way only now. A worker that goes on asks every 20 ms.
+        await asyncio.sleep(0.3)
         polled = runtime.answers.copy()
         await asyncio.sleep(0.3)
         assert runtime.answers == polled
