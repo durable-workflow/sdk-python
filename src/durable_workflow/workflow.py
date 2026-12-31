@@ -10331,6 +10331,8 @@ def _replay_state(
                         return _state(pending, record_before=current_call_sequence + ended)
                     result_cursor += ended
                     pending.extend(cmd[ended:])
+                    if (recording := _to_record_first(current_call_sequence + needed)) is not None:
+                        return recording
                     failed = next((value for value in vals if isinstance(value, ActivityFailed)), None)
                     if failed is not None:
                         try:

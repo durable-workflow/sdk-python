@@ -539,6 +539,7 @@ class ActivityHeartbeatUnavailable(ServerError):
 
 
 WORKFLOW_TASK_COMPLETION_BYTES = "workflow_task_completion_bytes"
+_FEWER_STEPS = "Start fewer steps at once, move some into child workflows, or continue as new"
 
 
 class WorkflowTaskCompletionTooLarge(ServerError):
@@ -548,8 +549,8 @@ class WorkflowTaskCompletionTooLarge(ServerError):
     payload limits (32 MiB by default) and refuses a larger one with ``413
     payload_too_large`` and ``limit_kind: workflow_task_completion_bytes``.
     The worker may re-encode the same commands once under a refreshed payload
-    policy. If the current policy still cannot fit the completion, the worker
-    fails the run with a ``structural_limit`` failure.
+    policy. If the completion still doesn't fit, the workflow task fails with
+    this message, and the run goes on once the workflow's code is corrected.
 
     :attr:`limit` is the Server's aggregate limit in bytes, when it reported
     one. :attr:`size` is the encoded request body the SDK sent, in bytes.
@@ -578,17 +579,12 @@ class WorkflowTaskCompletionTooLarge(ServerError):
         )
 
     def structural_limit_message(self) -> str:
-        """The failure message the worker records on the run.
-
-        It starts with ``Structural limit exceeded:``, which the Server
-        classifies as the ``structural_limit`` failure category.
-        """
+        """What the failed workflow task says: the size, the limit and what to change."""
         size = f"{self.size} bytes" if self.size is not None else "larger than the limit"
         limit = f"the server limit of {self.limit} bytes" if self.limit is not None else "the server limit"
         return (
-            f"Structural limit exceeded: {WORKFLOW_TASK_COMPLETION_BYTES}: the workflow task completion is "
-            f"{size}, over {limit}. Split the fan-out into smaller batches, move work into child workflows, "
-            "or continue-as-new; offload large payloads with external payload storage."
+            f"payload_too_large: the workflow task completion is {size}, over {limit}. {_FEWER_STEPS}, "
+            "or keep large payloads in external payload storage"
         )
 
 
@@ -612,10 +608,8 @@ class WorkflowTaskHistoryLimitExceeded(WorkflowTaskCompletionTooLarge):
     Server releases after 3.12.0 also name ``limit_kind``, the measured
     ``current_value`` and the ``configured_limit`` (.github#228).
 
-    Replaying the task produces the same commands, so like
-    :class:`WorkflowTaskCompletionTooLarge` this is not retryable: the worker
-    fails the run once with a ``structural_limit`` failure instead of
-    reporting a workflow-task failure, which would block replay.
+    Like :class:`WorkflowTaskCompletionTooLarge`, it fails the workflow task
+    and not the run, which goes on once the workflow's code is corrected.
 
     :attr:`limit_kind` is the Server's limit kind, or the refusal reason when
     the Server named none. :attr:`limit` is the configured limit and
@@ -650,10 +644,10 @@ class WorkflowTaskHistoryLimitExceeded(WorkflowTaskCompletionTooLarge):
         unit = _HISTORY_TRANSACTION_UNITS.get(self.limit_kind, "units")
         size = f"{self.size} {unit}" if self.size is not None else "more than the limit allows"
         limit = f"the server limit of {self.limit} {unit}" if self.limit is not None else "the server limit"
+        storage = ", or keep large payloads in external payload storage" if unit == "history bytes" else ""
         return (
-            f"Structural limit exceeded: {self.limit_kind}: the workflow task completion would write {size} "
-            f"in one history transaction, over {limit}. Split the fan-out into smaller batches, move work into "
-            "child workflows, or continue-as-new; offload large payloads with external payload storage."
+            f"{self.reason()}: the workflow task completion would write {size} in one history transaction, "
+            f"over {limit}. {_FEWER_STEPS}{storage}"
         )
 
 

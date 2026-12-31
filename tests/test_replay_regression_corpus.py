@@ -1162,17 +1162,13 @@ def _execute_completion_size_limit(inputs: Any) -> list[dict[str, Any]]:
         observed = []
         for request in requests:
             body = json.loads(request.content)
-            commands = body.get("commands", [])
-            observed.append({
-                "type": "workflow_task_request",
-                "route": request.url.path.rsplit("/", 1)[-1],
-                "command_types": [command["type"] for command in commands],
-                "non_retryable": [command.get("non_retryable", False) for command in commands],
-                "structural_limit": [
-                    command.get("message", "").startswith(f"Structural limit exceeded: {limit_kind}:")
-                    for command in commands
-                ],
-            })
+            step = {"type": "workflow_task_request", "route": request.url.path.rsplit("/", 1)[-1]}
+            if step["route"] == "fail":
+                step["failure_type"] = body["failure"]["type"]
+                step["names_the_limit"] = str(scenario["limit"]) in body["failure"]["message"]
+            else:
+                step["command_types"] = [command["type"] for command in body["commands"]]
+            observed.append(step)
         return observed
 
     return asyncio.run(run())
