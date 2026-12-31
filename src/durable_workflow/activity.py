@@ -150,7 +150,7 @@ def _readable_details(details: Any) -> Any:
 
 def heartbeat_too_large(problem: str = "the heartbeat exceeds the Server's payload limit") -> ActivityFailure:
     """Why a heartbeat isn't recorded. The next attempt would send the same."""
-    return ActivityFailure("ActivityHeartbeatTooLarge", problem, non_retryable=True)
+    return ActivityFailure("ActivityCodecError", problem, non_retryable=True)
 
 
 class ActivityContext:
@@ -256,11 +256,10 @@ class ActivityContext:
         Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
         ``ActivityCodecError`` before anything is sent if ``details`` can't be
         encoded, for example because of a ``NaN``, an object or more than 16
-        levels of dicts and lists, and with the
-        type ``ActivityHeartbeatTooLarge`` if they exceed the Server's payload
-        limit. The heartbeats of a local activity hold at most 512 KiB of
-        details in all. If the activity doesn't handle it, it fails without another
-        attempt.
+        levels of dicts and lists, or if they exceed the Server's payload
+        limit. The heartbeats of a local activity hold at most half of the
+        Server's limit for a completion in all, 16 MiB by default. If the
+        activity doesn't handle the error, it fails without another attempt.
 
         While payload protection is on, the heartbeat goes out without its
         ``details``, and the log says so once.

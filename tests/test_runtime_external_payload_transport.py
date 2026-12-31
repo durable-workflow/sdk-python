@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+import durable_workflow.client as client_module
 from durable_workflow import PayloadProtection, PreparedPayloadCommand, Replayer, Worker, activity, serializer, workflow
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import Client
@@ -227,8 +228,6 @@ def completion_cases() -> list[tuple[str, str, dict[str, Any], list[str | int]]]
     cases = [
         ("activity", "complete", {**activity, "result": envelope}, ["result"]),
         ("activity", "fail", {**activity, "failure": {"details": envelope}}, ["failure", "details"]),
-        ("query", "complete", {"lease_owner": "worker", "query_task_attempt": 2, "result_envelope": envelope},
-            ["result_envelope"]),
     ]
     for kind, field in [("complete_workflow", "result"), ("schedule_activity", "arguments"),
                         ("upsert_memo", "entries"), ("start_service_operation", "request_payload")]:
@@ -243,10 +242,6 @@ def completion_cases() -> list[tuple[str, str, dict[str, Any], list[str | int]]]
     cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
         "commands": [{"type": "start_service_operation", "request_payload": serializer.encode(["x" * 100])}]},
         ["commands", 0, "request_payload"]))
-    cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
-        "commands": [{"type": "record_side_effect", "workflow_stream": {"items": [
-            {"payload": envelope, "payload_codec": "avro"}]}}]},
-        ["commands", 0, "workflow_stream", "items", 0, "payload"]))
     return cases
 
 
@@ -765,7 +760,6 @@ async def test_client_start_and_result_use_runtime_credentials_without_provider_
             {"commands": [{"result": serializer.envelope("workflow" * 32)}]},
         ),
         (True, "/worker/activity-tasks/task-2/complete", {"result": serializer.envelope("activity" * 32)}),
-        (True, "/worker/query-tasks/task-3/complete", {"result_envelope": serializer.envelope("query-result" * 32)}),
         (
             True,
             "/worker/workflow-tasks/task-4/complete",
@@ -854,28 +848,150 @@ async def test_history_fetched_from_runtime_can_replay_offline() -> None:
     assert outcome.commands[0].result == "replayed"
 
 
-@pytest.mark.asyncio
-async def test_externalized_query_completion_does_not_duplicate_large_raw_result() -> None:
-    server = FakeRuntimePayloadServer()
-    client = runtime_client(server)
-    result = {"query": "x" * 128}
-    try:
-        await client.complete_query_task(
-            query_task_id="query-1",
-            lease_owner="worker-1",
-            query_task_attempt=1,
-            result=result,
-        )
-    finally:
-        await client.aclose()
+INLINE = serializer.envelope("x" * 200)
 
-    completion = next(
-        body
-        for method, path, body in server.requests
-        if method == "POST" and path == "/api/worker/query-tasks/query-1/complete"
-    )
-    assert completion["result"] is None
-    assert "external_payload" in completion["result_envelope"]
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("/worker/query-tasks/task/complete", {"result_envelope": INLINE}),
+    ("/worker/workflow-tasks/task/local-activities/checkpoint-group",
+     {"checkpoint_id": "group", "commands": [{"type": "prepare_local_activity", "arguments": INLINE}]}),
+    ("/worker/workflow-tasks/task/local-activities/outcome", {"report": {"outcome": "completed", "result": INLINE}}),
+    *[("/worker/workflow-tasks/task/complete", {"commands": [command]}) for command in (
+        {"type": "start_child_workflow", "arguments": INLINE},
+        {"type": "continue_as_new", "arguments": INLINE},
+        {"type": "signal_external_workflow", "arguments": INLINE},
+        {"type": "complete_update", "result": INLINE},
+        {"type": "record_side_effect", "workflow_stream": {"items": [{"payload": INLINE, "payload_codec": "avro"}]}},
+    )],
+])
+async def test_a_payload_stays_inline_where_the_server_takes_no_reference(path: str, body: dict[str, Any]) -> None:
+    server = FakeRuntimePayloadServer()
+    info = server.cluster_info()
+    server.cluster_info = lambda: info  # type: ignore[method-assign]
+    async with runtime_client(server) as client:
+        await client._request("POST", path, worker=True, json=body)
+        assert server.requests[-1][2] == body
+        assert server.upload_count == 0
+        # Above the Server's limit for one payload, storage wouldn't help.
+        info["limits"] = {"max_payload_bytes": 100}
+        await client._current_payload_transport()
+        with pytest.raises(ExternalPayloadOversized, match=r"of \d+ bytes is over the Server's limit of 100$"):
+            await client._request("POST", path, worker=True, json=body)
+
+
+@pytest.mark.parametrize("path", ["/worker/workflow-tasks/task/complete", "/worker/activity-tasks/task/complete"])
+async def test_what_fits_goes_inline_while_the_storage_is_away(path: str) -> None:
+    server = FakeRuntimePayloadServer()
+    info = server.cluster_info()
+    info["limits"] = {"max_payload_bytes": 300, "max_workflow_task_completion_bytes": 1000}
+    server.cluster_info = lambda: info  # type: ignore[method-assign]
+    uploads = 0
+    respond = server.handler
+
+    def away(request: httpx.Request) -> httpx.Response:
+        nonlocal uploads
+        if request.url.path == "/api/external-payloads/v1":
+            uploads += 1
+            return httpx.Response(503, json={"reason": "external_payload_unavailable", "retryable": True})
+        return respond(request)
+
+    def body(*sizes: int) -> dict[str, Any]:
+        return {"commands": [
+            {"type": "record_side_effect", "result": serializer.envelope("x" * size)["blob"]} for size in sizes
+        ]}
+
+    server.handler = away  # type: ignore[method-assign]
+    async with runtime_client(server, retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        await client._request("POST", path, worker=True, json=body(100, 120))
+        assert (server.requests[-1][2], uploads) == (body(100, 120), 1)
+        # Values above the inline limit wait for the storage, and so do those that don't fit together.
+        for sizes in ((400,), (200, 201, 202, 203)):
+            with pytest.raises(ExternalPayloadUnavailable):
+                await client._request("POST", path, worker=True, json=body(*sizes))
+        # The namespace says so itself, and nothing is tried.
+        info["namespace"]["external_payload_storage"]["status"] = "driver_unavailable"
+        await client._current_payload_transport()
+        uploads = 0
+        await client._request("POST", path, worker=True, json=body(100))
+        assert (server.requests[-1][2], uploads) == (body(100), 0)
+
+
+async def test_a_storage_that_hangs_costs_one_short_try(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = FakeRuntimePayloadServer()
+    info = server.cluster_info()
+    info["limits"] = {"max_payload_bytes": 300}
+    server.cluster_info = lambda: info  # type: ignore[method-assign]
+    tries: list[float] = []
+
+    async def hangs(*args: Any, **kwargs: Any) -> httpx.Response:
+        if args[1] != "/api/external-payloads/v1":
+            return await request(*args, **kwargs)
+        tries.append(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    assert client_module._OPTIONAL_UPLOAD_SECONDS <= 10
+    monkeypatch.setattr(client_module, "_OPTIONAL_UPLOAD_SECONDS", 0.05)
+    async with runtime_client(server) as client:
+        request = client._http.request
+        monkeypatch.setattr(client._http, "request", hangs)
+        body = {"commands": [
+            {"type": "record_side_effect", "result": serializer.envelope("x" * size)["blob"]}
+            for size in range(100, 120)
+        ]}
+        await client._request("POST", "/worker/workflow-tasks/task/complete", worker=True, json=body)
+        assert (server.requests[-1][2], len(tries)) == (body, 1)
+        # A value that has to be stored gets the storage's own time.
+        body["commands"].append({"type": "record_side_effect", "result": serializer.envelope("x" * 400)["blob"]})
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                client._request("POST", "/worker/workflow-tasks/task/complete", worker=True, json=body), 0.5,
+            )
+        assert len(tries) == 2
+
+
+@pytest.mark.parametrize("fits_alone", [False, True])
+async def test_a_refusal_reads_the_policy_again(fits_alone: bool) -> None:
+    """The storage may have been set up since the worker started. The request has to keep the limit as a whole."""
+    server = FakeRuntimePayloadServer(threshold_bytes=1000 if fits_alone else 1)
+    info = server.cluster_info()
+    info["limits"] = {"max_payload_bytes": 300 if fits_alone else 100}
+    assert len(serializer.envelope("x" * 200)["blob"]) < 300
+    storage = info["namespace"]["external_payload_storage"]
+    server.cluster_info = lambda: info  # type: ignore[method-assign]
+    for status, error in (
+        ("unconfigured", ExternalPayloadOversized), ("driver_unavailable", ExternalPayloadUnavailable),
+    ):
+        storage.update(configured=status != "unconfigured", enabled=status != "unconfigured", status=status)
+        async with runtime_client(server) as client:
+            async def complete() -> None:
+                await client.complete_activity_task(
+                    task_id="task", activity_attempt_id="attempt", lease_owner="worker", result="x" * 200,
+                )
+
+            with pytest.raises(error):
+                await complete()
+            info["namespace"]["external_payload_storage"] = {
+                **storage, "configured": True, "enabled": True, "status": "available",
+            }
+            await complete()
+            assert "external_payload" in server.requests[-1][2]["result"]
+            info["namespace"]["external_payload_storage"] = storage
+
+
+async def test_a_query_answer_above_the_servers_limit_is_not_sent() -> None:
+    server = FakeRuntimePayloadServer()
+    async with runtime_client(server) as client:
+        async def answer(size: int) -> None:
+            await client.complete_query_task(
+                query_task_id="query", lease_owner="worker", query_task_attempt=1, result="x" * size,
+            )
+
+        await answer(196_580)
+        assert set(server.requests[-1][2]) == {"lease_owner", "query_task_attempt", "result_envelope"}
+        with pytest.raises(ExternalPayloadOversized, match="the query's encoded result of 2621.. bytes is over"):
+            await answer(196_610)
+        assert len(server.requests) == 1
 
 
 @pytest.mark.asyncio

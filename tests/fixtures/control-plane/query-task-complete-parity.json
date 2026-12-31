@@ -39,10 +39,6 @@
     "request_body": {
       "lease_owner": "polyglot-worker-231",
       "query_task_attempt": 1,
-      "result": {
-        "status": "ready",
-        "open_items": 3
-      },
       "result_envelope": {
         "codec": "avro",
         "blob": "wwHioz3/VYAiNw4EDHN0YXR1cwoKcmVhZHkUb3Blbl9pdGVtcwQGAA=="

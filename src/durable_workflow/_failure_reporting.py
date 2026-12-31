@@ -30,6 +30,8 @@ STACK_BYTES = 128 * 1024
 DETAIL_BYTES = 64 * 1024
 QUERY_FAILURE_BYTES = 32 * 1024
 REQUEST_BYTES = 1024 * 1024
+#: A completion holds the results of other steps, too. Only its texts are bounded as a failure report.
+COMPLETION_BYTES = 32 * 1024 * 1024
 UNENCODABLE_DETAILS = object()
 _STACK_MARKER = "\n[truncated]"
 _OPTIONAL = ("details", "diagnostics", "runtime_diagnostics", "validation_errors")
@@ -520,7 +522,6 @@ def bound_failure_request(path: str, body: Any, limit: int = REQUEST_BYTES) -> A
     if not reports:
         return body
     query_failure = "/query-tasks/" in path and path.endswith("/fail")
-    limit = min(limit, REQUEST_BYTES)
     budget = min(STACK_BYTES, QUERY_FAILURE_BYTES) if query_failure else STACK_BYTES
     while True:
         result = _render_reports(body, reports, budget, limit)
@@ -552,7 +553,7 @@ def matches_recorded_failure_message(recorded: Any, message: str) -> bool:
 
 
 def normalize_local_failure(
-    command: dict[str, Any], *, lease_owner: str, workflow_task_attempt: int, limit: int = REQUEST_BYTES,
+    command: dict[str, Any], *, lease_owner: str, workflow_task_attempt: int, limit: int = COMPLETION_BYTES,
 ) -> dict[str, Any]:
     """Fit local diagnostics before the workflow sees its durable failure.
 

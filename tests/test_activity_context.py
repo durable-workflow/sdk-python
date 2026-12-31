@@ -319,4 +319,4 @@ async def test_a_heartbeat_that_the_server_refuses_as_too_large_fails_for_good()
     client.heartbeat_activity_task.side_effect = ServerError(413, {"reason": "payload_too_large", "limit": 2097152})
     with pytest.raises(ActivityFailure) as refused:
         await ActivityContext(info=_make_info(), client=client).heartbeat({"cursor": "x"})
-    assert (refused.value.failure_type, refused.value.non_retryable) == ("ActivityHeartbeatTooLarge", True)
+    assert (refused.value.failure_type, refused.value.non_retryable) == ("ActivityCodecError", True)
