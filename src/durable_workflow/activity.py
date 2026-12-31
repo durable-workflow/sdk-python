@@ -119,10 +119,24 @@ def heartbeat_details(client: Client, details: dict[str, Any] | None) -> dict[st
     return None
 
 
+#: How deep the details of a heartbeat nest, the details themselves included.
+#: They are plain JSON, and the Server refuses a request that nests much deeper.
+_HEARTBEAT_LEVELS = 16
+
+
+def _nests_deeper(value: Any, levels: int) -> bool:
+    if not isinstance(value, (dict, list)):
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return levels == 0 or any(_nests_deeper(item, levels - 1) for item in items)
+
+
 def _readable_details(details: Any) -> Any:
     """*details* as the next attempt reads them: they are JSON, within the limits of a payload."""
     try:
         details = to_payload_value(details)
+        if _nests_deeper(details, _HEARTBEAT_LEVELS):
+            raise ValueError(f"they nest more than {_HEARTBEAT_LEVELS} levels deep")
         serializer.encode(details, size_warning=None)
         json.dumps(details, allow_nan=False)
     except (RecursionError, TypeError, ValueError) as error:
@@ -134,11 +148,9 @@ def _readable_details(details: Any) -> Any:
     return details
 
 
-def heartbeat_too_large() -> ActivityFailure:
-    """Why the Server refused a heartbeat with ``413``. The next attempt would send the same."""
-    return ActivityFailure(
-        "ActivityHeartbeatTooLarge", "the heartbeat exceeds the Server's payload limit", non_retryable=True,
-    )
+def heartbeat_too_large(problem: str = "the heartbeat exceeds the Server's payload limit") -> ActivityFailure:
+    """Why a heartbeat isn't recorded. The next attempt would send the same."""
+    return ActivityFailure("ActivityHeartbeatTooLarge", problem, non_retryable=True)
 
 
 class ActivityContext:
@@ -243,9 +255,11 @@ class ActivityContext:
 
         Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
         ``ActivityCodecError`` before anything is sent if ``details`` can't be
-        encoded, for example because of a ``NaN`` or an object, and with the
+        encoded, for example because of a ``NaN``, an object or more than 16
+        levels of dicts and lists, and with the
         type ``ActivityHeartbeatTooLarge`` if they exceed the Server's payload
-        limit. If the activity doesn't handle it, it fails without another
+        limit. The heartbeats of a local activity hold at most 512 KiB of
+        details in all. If the activity doesn't handle it, it fails without another
         attempt.
 
         While payload protection is on, the heartbeat goes out without its

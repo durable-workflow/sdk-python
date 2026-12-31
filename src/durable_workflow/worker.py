@@ -3276,7 +3276,12 @@ class Worker:
         non_retryable_types = set(retry_policy.get("non_retryable_error_types", []))
         started_at = time.monotonic()
         attempts: list[dict[str, Any]] = []
-        total_heartbeats = 0
+        total_heartbeats = heartbeat_bytes = 0
+
+        def report_limit() -> int:
+            known_limit = getattr(self.client, "_failure_report_limit", None)
+            limit = known_limit() if callable(known_limit) else REQUEST_BYTES
+            return limit if type(limit) is int else REQUEST_BYTES
 
         def terminal_failure(
             status: str,
@@ -3295,14 +3300,11 @@ class Worker:
             }
             if timeout_kind is not None:
                 command.outcome["timeout_kind"] = timeout_kind
-            known_limit = getattr(self.client, "_failure_report_limit", None)
-            limit = known_limit() if callable(known_limit) else REQUEST_BYTES
-            if type(limit) is not int:
-                limit = REQUEST_BYTES
             try:
                 normalized = normalize_local_failure(
                     command.to_server_command(self.task_queue, payload_codec=payload_codec),
-                    lease_owner=self.worker_id, workflow_task_attempt=task["workflow_task_attempt"], limit=limit,
+                    lease_owner=self.worker_id, workflow_task_attempt=task["workflow_task_attempt"],
+                    limit=report_limit(),
                 )
             except FailureReportTooLarge as error:
                 raise LocalActivityExecutionAborted(
@@ -3368,7 +3370,7 @@ class Worker:
                 started: float = attempt_started_at,
                 boundary: Callable[[], None] = check_boundary,
             ) -> None:
-                nonlocal total_heartbeats
+                nonlocal total_heartbeats, heartbeat_bytes
                 boundary()
                 reports: list[dict[str, Any]] = state["heartbeats"]
                 if len(reports) >= _LOCAL_ACTIVITY_REPORT_LIMIT or total_heartbeats >= _LOCAL_ACTIVITY_REPORT_LIMIT:
@@ -3376,11 +3378,14 @@ class Worker:
                 if details is not None:
                     if not isinstance(details, dict):
                         raise _InvalidLocalActivityReport("local activity heartbeat details must be an object")
-                    try:
-                        serializer.encode(details, codec=payload_codec)
-                        json.dumps(details, allow_nan=False).encode("utf-8")
-                    except (TypeError, ValueError, UnicodeError) as exc:
-                        raise _InvalidLocalActivityReport("local activity heartbeat details are not portable") from exc
+                    # The report of the activity's failure holds them all, and has to fit.
+                    size = len(json.dumps(details))
+                    limit = report_limit() // 2
+                    if heartbeat_bytes + size > limit:
+                        raise heartbeat_too_large(
+                            f"the heartbeats of a local activity can't hold more than {limit} bytes in all"
+                        )
+                    heartbeat_bytes += size
                 try:
                     cancelled = await self._renew_local_workflow_lease(task)
                 except LocalActivityExecutionAborted:

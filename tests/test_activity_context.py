@@ -289,15 +289,15 @@ class TestWorkerActivityContext:
 
 def nested(levels: int) -> dict[str, Any]:
     value: Any = None
-    for _ in range(levels - 1):
+    for _ in range(levels - 1):  # the dict is a level, too
         value = [value]
     return {"cursor": value}
 
 
 @pytest.mark.parametrize("details", [
     {"cursor": object()}, {"cursor": float("nan")}, {"cursor": b"raw"}, {"cursor": 2**63}, {1: "one"},
-    {"cursor": (1, 2)}, nested(1100), {"cursor": [None] * 9},
-], ids=["object", "nan", "bytes", "integer", "key", "tuple", "nested", "many"])
+    {"cursor": (1, 2)}, nested(17), nested(1100), {"cursor": [None] * 9},
+], ids=["object", "nan", "bytes", "integer", "key", "tuple", "17 levels", "nested", "many"])
 async def test_details_that_the_next_attempt_could_not_read_are_never_sent(details: dict[Any, Any]) -> None:
     sent: list[Any] = []
 
@@ -310,7 +310,8 @@ async def test_details_that_the_next_attempt_could_not_read_are_never_sent(detai
             await ctx.heartbeat(details)
         assert (refused.value.failure_type, refused.value.non_retryable, sent) == ("ActivityCodecError", True, [])
         await ctx.heartbeat({"cursor": 1})
-    assert sent == [{"cursor": 1}]
+    await ctx.heartbeat(nested(16))
+    assert sent == [{"cursor": 1}, nested(16)]
 
 
 async def test_a_heartbeat_that_the_server_refuses_as_too_large_fails_for_good() -> None:
