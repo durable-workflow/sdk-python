@@ -1,4 +1,4 @@
-"""Source compatibility only; actual published producer/Worker proof is separate."""
+"""A redriven run keeps the time of its timers. `integration/test_redrive.py` does it with a Server."""
 
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ ORIGINAL_CLOCK = "2026-11-03T00:00:06.000000+00:00"
 
 
 def successor() -> dict[str, Any]:
-    # Reuse the immutable protocol sample without treating its Core provenance
-    # as a native installed receipt. Bind this synthetic unit to the prepared
-    # definition, whose source remains identical across all planned runs.
     document: dict[str, Any] = json.loads(FIXTURE.read_text())
     name = "tests.python-redrive-timer-clock"
     document["workflow"]["type"] = name
