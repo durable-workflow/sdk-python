@@ -657,6 +657,18 @@ def _activity_result_too_large_message(error: BaseException) -> str | None:
     return None
 
 
+#: Far below the 5,000 events that the Server writes for one completion or checkpoint by default.
+_MAX_UNRECORDED_EVENTS = 1_000
+
+
+def _events_of(command: Mapping[str, Any]) -> int:
+    """About how many events the command writes.
+
+    A local activity writes its schedule, and for each attempt the start, the heartbeats and the end.
+    """
+    return 1 + sum(2 + len(attempt.get("heartbeats") or ()) for attempt in command.get("attempts") or ())
+
+
 def _steps_of(commands: Sequence[Command]) -> int:
     """How many sequence numbers the commands take."""
     return sum(not isinstance(command, _ResolveConditionWait | CancelDurableOperation) for command in commands)
@@ -2644,6 +2656,7 @@ class Worker:
                             task, outcome, next_step, payload_codec, payload_protection,
                         )
                     except ServerError as error:
+                        ran_locally.commands = []  # The Server keeps them from a request that it refuses.
                         if error.status != 409 or error.reason() != "condition_wait_ended":
                             raise
                         raise _WorkflowClaimDeferred(
@@ -3395,6 +3408,7 @@ class Worker:
             attempt_state: dict[str, Any] = {
                 "last_heartbeat_at": attempt_started_at,
                 "heartbeats": heartbeats,
+                "heartbeat_sizes": [],
                 "lease_aborted": False,
             }
             attempt_id = hashlib.sha256("\0".join((
@@ -3440,8 +3454,11 @@ class Worker:
                 nonlocal total_heartbeats, heartbeat_bytes
                 boundary()
                 reports: list[dict[str, Any]] = state["heartbeats"]
-                if len(reports) >= _LOCAL_ACTIVITY_REPORT_LIMIT or total_heartbeats >= _LOCAL_ACTIVITY_REPORT_LIMIT:
-                    raise _InvalidLocalActivityReport("local activity heartbeat report limit exceeded")
+                sizes: list[int] = state["heartbeat_sizes"]
+                # The Server takes no more heartbeats than that. The newest one then takes the place of the attempt's
+                # last one, or is left out if earlier attempts had them all.
+                full = total_heartbeats >= _LOCAL_ACTIVITY_REPORT_LIMIT
+                size = 0
                 if details is not None:
                     if not isinstance(details, dict):
                         raise _InvalidLocalActivityReport("local activity heartbeat details must be an object")
@@ -3450,11 +3467,10 @@ class Worker:
                         raise heartbeat_too_large()
                     # One completion holds them all.
                     limit = report_limit() // 2
-                    if heartbeat_bytes + size > limit:
+                    if heartbeat_bytes - (sizes[-1] if full and sizes else 0) + size > limit:
                         raise heartbeat_too_large(
                             f"the heartbeats of a local activity can't hold more than {limit} bytes in all"
                         )
-                    heartbeat_bytes += size
                 try:
                     cancelled = await self._renew_local_workflow_lease(task)
                 except LocalActivityExecutionAborted:
@@ -3464,12 +3480,20 @@ class Worker:
                     raise ActivityCancelled("local activity cancelled")
                 now = time.monotonic()
                 elapsed_ms = max(0, round((now - started) * 1000))
+                state["last_heartbeat_at"] = now
+                if full:
+                    if not reports:
+                        return
+                    heartbeat_bytes -= sizes.pop()
+                    elapsed_ms = max(elapsed_ms, reports.pop()["elapsed_ms"])
+                    total_heartbeats -= 1
+                sizes.append(size)
+                heartbeat_bytes += size
                 reports.append({
                     "elapsed_ms": max(elapsed_ms, reports[-1]["elapsed_ms"] if reports else 0),
                     **({"details": details} if details is not None else {}),
                 })
                 total_heartbeats += 1
-                state["last_heartbeat_at"] = now
 
             try:
                 check_boundary()
@@ -3795,13 +3819,15 @@ class Worker:
             )
 
         def size_check() -> Callable[[list[Command]], bool]:
-            """Adds up the steps of one replay, and says whether they are more than one payload may have."""
-            size = 0
+            """Adds up the steps of one replay, and says whether they are more than one payload may have, or many."""
+            size = events = 0
 
             def is_large(steps: list[Command]) -> bool:
-                nonlocal size
-                size += len(json.dumps(serialize_commands(steps)))
-                return size > _payload_limit(self.client)
+                nonlocal size, events
+                commands = serialize_commands(steps)
+                size += len(json.dumps(commands))
+                events += sum(map(_events_of, commands))
+                return size > _payload_limit(self.client) or events > _MAX_UNRECORDED_EVENTS
 
             return is_large
 

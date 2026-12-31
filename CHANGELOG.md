@@ -29,10 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     couldn't report the result, so the activity ran again when its lease ended.
   - A heartbeat that is larger raises `ActivityFailure` with the type `ActivityCodecError`. The heartbeats of a local
     activity may have 16 MB together.
+  - A local activity can send any number of heartbeats. The Server takes 1,000 for all its attempts, and the 1,001st made
+    it fail for good. Now the newest one then takes the place of the attempt's last one.
   - A workflow task that reports a failure may have the Server's full 32 MB. The worker applied its limit of 1 MB for a
     failure report to the whole task, so a local activity that failed after one with a large result stopped the run.
-  - When a workflow task has done more than 2 MB that isn't recorded yet, the worker records it before the next local
-    activity runs, and goes on in the same task.
+  - When a workflow task has done more than 2 MB that isn't recorded yet, or its steps make more than 1,000 events, the
+    worker records it before the next local activity runs, and goes on in the same task. The Server writes at most 5,000
+    events at once by default.
   - A local activity doesn't run if its arguments, or a step before it, are too large. It couldn't be recorded and ran
     again with every try. Now the task fails first. Arguments that have to go to the storage are stored before the
     activity's code runs.

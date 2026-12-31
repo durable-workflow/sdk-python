@@ -31,6 +31,16 @@ async def text(size: int, fails: bool = False) -> str:
     return "x" * size
 
 
+@activity.defn(name="large.beats")
+async def beats() -> None:
+    """Beats 400 times in the first attempt, and 1,200 times in the others."""
+    attempt = activity.context().info.attempt_number
+    for at in range(400 if attempt == 1 else 1_200):
+        await activity.context().heartbeat({"at": at})
+    if attempt < 3:
+        raise ValueError("again")
+
+
 @activity.defn(name="large.length")
 async def length(taken: str) -> int:
     ran.append(len(taken))
@@ -49,6 +59,8 @@ class LargeValues:
         types = []
         if step == "side_effect":
             yield ctx.side_effect(lambda: "x" * 3_000_000)
+        elif step == "beats":
+            yield ctx.local_activity("large.beats", [], retry_policy={"max_attempts": 3})
         elif step == "stream":
             yield ctx.append_workflow_stream("output", [WorkflowStreamAppendItem(payload="x" * 3_000_000)])
         for _ in range(20 if takes else 0):
@@ -92,7 +104,7 @@ async def run(arguments: list[Any], history: list[dict[str, Any]] | None = None)
     async with Client("http://test", worker_token="worker", namespace="billing") as client:
         client._cluster_info = INFO
         client._http._transport = httpx.MockTransport(serve)
-        worker = Worker(client, task_queue="queue", workflows=[LargeValues], activities=[text, length])
+        worker = Worker(client, task_queue="queue", workflows=[LargeValues], activities=[text, length, beats])
         worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
         task = {
             "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
@@ -161,6 +173,20 @@ async def test_a_failed_task_records_what_ran_and_names_its_own_fault() -> None:
     path, body = await run([[10], 3_000_000])
     assert (path, body["failure"]["reason"], ran) == ("fail", "payload_encode_failed", [10])
     assert list(checkpoints.values()) == [["record_local_activity"]]
+
+
+async def test_many_steps_are_recorded_before_the_next_local_activity() -> None:
+    """The Server writes at most 5,000 events at once, and a local activity makes three."""
+    path, _ = await run([[1] * 1_000])
+    assert (path, len(ran), list(checkpoints.values())) == ("fail", 334, [["record_local_activity"] * 334])
+
+
+async def test_the_newest_of_too_many_heartbeats_is_kept() -> None:
+    """The Server takes 1,000 for all attempts together."""
+    path, body = await run([[], None, 0, "beats"])
+    attempts = body["commands"][0]["attempts"]
+    assert (path, [len(attempt["heartbeats"]) for attempt in attempts]) == ("complete", [400, 600, 0])
+    assert attempts[1]["heartbeats"][-1]["details"] == {"at": 1_199}
 
 
 async def test_any_other_value_fails_the_task() -> None:
