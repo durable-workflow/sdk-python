@@ -486,6 +486,9 @@ def _contains_direct_external_storage_envelope(value: object) -> bool:
 
 #: What the Server takes for the encoded result of an update or a query. A reference counts with its value's size.
 MAX_ANSWER_BYTES = 256 * 1024
+#: How long the uploads of a request may take together if everything also fits inline. The shortest lease of a workflow
+#: task lasts 10 seconds.
+_OPTIONAL_UPLOAD_SECONDS = 5.0
 #: These commands take their payload only inline.
 _INLINE_COMMANDS = frozenset({"start_child_workflow", "continue_as_new", "signal_external_workflow", "complete_update"})
 
@@ -518,14 +521,33 @@ class _RuntimeExternalPayloadTransport:
         return f"an encoded value of {size} bytes is over {whose} {limit}{advice}"
 
 
+def _blob_size(value: Any, slot: tuple[str | int, ...]) -> int:
+    for name in slot:
+        value = value[name]
+    blob = value.get("blob") if isinstance(value, dict) else value
+    return len(blob) if isinstance(blob, str) else 0
+
+
 class _Uploads(dict[tuple[str, str, int], RuntimeExternalPayloadReference]):
     """What one request has stored. *checks_only*: nothing is stored, and only the sizes are checked."""
 
     def __init__(self, *, checks_only: bool = False) -> None:
         super().__init__()
         self.checks_only = checks_only
-        #: The storage can't be reached, so this request doesn't try again.
+        #: A value couldn't be stored, so everything that fits goes inline without another try.
         self.away = False
+        #: A value has to be stored, because it doesn't fit inline.
+        self.needs_storage = False
+        self._deadline: float | None = None
+
+    def seconds_left(self) -> float | None:
+        """What is left for the uploads of a request that could go inline as a whole."""
+        if self.needs_storage:
+            return None
+        now = time.monotonic()
+        if self._deadline is None:
+            self._deadline = now + _OPTIONAL_UPLOAD_SECONDS
+        return max(0.0, self._deadline - now)
 
 
 class _PageTokens:
@@ -2760,13 +2782,14 @@ class Client:
             and _contains_inline_payload_envelope(request_json)
         ):
             async def store(transport: _RuntimeExternalPayloadTransport) -> Any:
-                uploaded = _Uploads()
+                inline = worker and ("/query-tasks/" in path or "/local-activities/" in path)
+                uploaded = await self._plan_uploads(request_json, transport, inline=inline)
                 stored = await self._externalize_runtime_payloads(
                     request_json,
                     worker=worker,
                     transport=transport,
                     uploaded=uploaded,
-                    inline=worker and ("/query-tasks/" in path or "/local-activities/" in path),
+                    inline=inline,
                     completion=(
                         _payload_completion_context(path, json, allow_prepared=transport.prepared_completion_context)
                         if worker and transport.completion_context else None
@@ -3057,9 +3080,18 @@ class Client:
     async def _check_payload_sizes(self, commands: list[dict[str, Any]]) -> None:
         """Raise :class:`ExternalPayloadOversized` for a value that the Server never takes. Nothing is stored."""
         if _contains_inline_payload_envelope(commands):
-            await self._under_payload_policy(lambda transport: self._externalize_runtime_payloads(
-                commands, worker=True, uploaded=_Uploads(checks_only=True), transport=transport,
-            ))
+            await self._under_payload_policy(lambda transport: self._plan_uploads(commands, transport))
+
+    async def _plan_uploads(
+        self, value: Any, transport: _RuntimeExternalPayloadTransport, *, inline: bool = False,
+    ) -> _Uploads:
+        """Check the size of every payload before the first one is stored."""
+        plan, uploads = _Uploads(checks_only=True), _Uploads()
+        await self._externalize_runtime_payloads(
+            value, worker=True, transport=transport, uploaded=plan, inline=inline,
+        )
+        uploads.needs_storage = plan.needs_storage
+        return uploads
 
     async def _current_payload_transport(self) -> _RuntimeExternalPayloadTransport | None:
         """Read the policy again. The storage may have been set up, or be available again, since."""
@@ -3259,7 +3291,8 @@ class Client:
         expected_namespace: str | None = None,
     ) -> dict[str, Any]:
         prepared = dict(body)
-        control_uploads = _Uploads()
+        uploads = _Uploads()
+        largest = max((_blob_size(body, slot) for slot in slots), default=0)
         for slot in slots:
             container: Any = prepared
             for name in slot[:-1]:
@@ -3281,9 +3314,11 @@ class Client:
                 ) -> Any:
                     if expected_namespace is not None and self.namespace != expected_namespace:
                         raise PayloadProtectionError("payload_authentication_failed")
+                    if protected_completion is not None:
+                        uploads.clear()
+                    uploads.needs_storage = transport.payload_limit is None or largest > transport.payload_limit
                     return await self._externalize_runtime_payloads(
-                        envelope, worker=worker, transport=transport,
-                        uploaded=_Uploads() if protected_completion is not None else control_uploads, slot=slot,
+                        envelope, worker=worker, transport=transport, uploaded=uploads, slot=slot,
                         completion=(
                             _payload_completion_context(path, body) if worker and transport.completion_context else None
                         ),
@@ -3355,6 +3390,7 @@ class Client:
                     raise ExternalPayloadUnavailable(
                         "runtime external payload storage is not available for this namespace"
                     )
+                uploaded.needs_storage = uploaded.needs_storage or not fits
                 if uploaded.checks_only:
                     return dict(value)
                 sha256 = hashlib.sha256(data).hexdigest()
@@ -3369,12 +3405,13 @@ class Client:
                             worker=worker,
                             transport=transport,
                             completion={**completion, "slot": list(slot)} if completion is not None else None,
-                            retry=not fits,
+                            once=fits,
+                            timeout=uploaded.seconds_left(),
                         )
-                    except ExternalPayloadUnavailable as error:
+                    except Exception as error:
                         if not fits:
                             raise
-                        log.warning("the external payload storage is away, so what fits goes inline: %s", error)
+                        log.warning("a payload couldn't be stored, so everything that fits goes inline: %s", error)
                         uploaded.away = True
                         return dict(value)
                     uploaded[identity] = reference
@@ -3416,7 +3453,8 @@ class Client:
         worker: bool,
         transport: _RuntimeExternalPayloadTransport,
         completion: dict[str, Any] | None = None,
-        retry: bool = True,
+        once: bool = False,
+        timeout: float | None = None,
     ) -> RuntimeExternalPayloadReference:
         headers = self._headers(worker=worker)
         headers.update({
@@ -3456,10 +3494,11 @@ class Client:
             return response
 
         try:
-            response = await self.retry_policy.execute(_do_request) if retry else await _do_request()
+            response = await (
+                asyncio.wait_for(_do_request(), timeout) if once
+                else self.retry_policy.execute(_do_request)
+            )
         except httpx.HTTPStatusError as exc:
-            if not retry and exc.response.status_code >= 500:
-                raise ExternalPayloadUnavailable(f"runtime external payload upload failed: {exc}") from exc
             self._raise_runtime_payload_response(exc.response)
             raise
         except httpx.TransportError as exc:

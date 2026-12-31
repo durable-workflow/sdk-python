@@ -291,7 +291,7 @@ async def test_final_budget_follows_runtime_externalization_of_other_commands() 
             await client.complete_workflow_task(
                 task_id="task", lease_owner="exact-owner", workflow_task_attempt=7, commands=commands,
             )
-        transformed.assert_awaited_once()
+        assert transformed.await_count == 2  # the sizes are checked before anything is stored
     assert len(requests) == 1
     assert len(requests[0].content) <= 2100
     body = json.loads(requests[0].content)

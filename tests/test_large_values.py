@@ -127,6 +127,11 @@ async def test_a_too_large_step_fails_the_task_before_a_local_activity_runs(step
     assert (path, body["failure"]["reason"], ran) == ("fail", "payload_encode_failed", [])
 
 
+async def test_a_local_activity_with_too_large_an_argument_never_runs() -> None:
+    path, body = await run([[], None, 3_000_000])
+    assert (path, body["failure"]["reason"], ran) == ("fail", "payload_encode_failed", [])
+
+
 async def test_large_arguments_are_recorded_before_the_next_local_activity() -> None:
     path, body = await run([[], None, 1_000_000])
     assert (path, len(ran)) == ("complete", 2)

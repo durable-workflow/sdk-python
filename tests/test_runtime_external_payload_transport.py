@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+import durable_workflow.client as client_module
 from durable_workflow import PayloadProtection, PreparedPayloadCommand, Replayer, Worker, activity, serializer, workflow
 from durable_workflow._payload_protection import ProtectionContext
 from durable_workflow.client import Client
@@ -913,6 +914,40 @@ async def test_what_fits_goes_inline_while_the_storage_is_away(path: str) -> Non
         uploads = 0
         await client._request("POST", path, worker=True, json=body(100))
         assert (server.requests[-1][2], uploads) == (body(100), 0)
+
+
+async def test_a_storage_that_hangs_costs_one_short_try(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = FakeRuntimePayloadServer()
+    info = server.cluster_info()
+    info["limits"] = {"max_payload_bytes": 300}
+    server.cluster_info = lambda: info  # type: ignore[method-assign]
+    tries: list[float] = []
+
+    async def hangs(*args: Any, **kwargs: Any) -> httpx.Response:
+        if args[1] != "/api/external-payloads/v1":
+            return await request(*args, **kwargs)
+        tries.append(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    assert client_module._OPTIONAL_UPLOAD_SECONDS <= 10
+    monkeypatch.setattr(client_module, "_OPTIONAL_UPLOAD_SECONDS", 0.05)
+    async with runtime_client(server) as client:
+        request = client._http.request
+        monkeypatch.setattr(client._http, "request", hangs)
+        body = {"commands": [
+            {"type": "record_side_effect", "result": serializer.envelope("x" * size)["blob"]}
+            for size in range(100, 120)
+        ]}
+        await client._request("POST", "/worker/workflow-tasks/task/complete", worker=True, json=body)
+        assert (server.requests[-1][2], len(tries)) == (body, 1)
+        # A value that has to be stored gets the storage's own time.
+        body["commands"].append({"type": "record_side_effect", "result": serializer.envelope("x" * 400)["blob"]})
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                client._request("POST", "/worker/workflow-tasks/task/complete", worker=True, json=body), 0.5,
+            )
+        assert len(tries) == 2
 
 
 async def test_a_refusal_reads_the_policy_again() -> None:

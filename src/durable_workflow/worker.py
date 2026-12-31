@@ -3044,6 +3044,10 @@ class Worker:
         }
         json.dumps(pre_execution, allow_nan=False).encode("utf-8")
         command.arguments_envelope = arguments_envelope
+        if (refusal := await _payload_refusal(self.client, arguments_envelope)) is not None:
+            raise LocalActivityExecutionAborted("the activity can't be recorded") from ExternalPayloadOversized(
+                f"the arguments of local activity {command.activity_type!r}: {refusal}",
+            )
 
         retry_policy = command.retry_policy or {}
         max_attempts = int(retry_policy.get("max_attempts", 1))
