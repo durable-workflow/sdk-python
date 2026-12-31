@@ -6,6 +6,7 @@ from contextlib import suppress
 from typing import Any
 
 from durable_workflow import WorkflowStreamAppendItem, workflow
+from durable_workflow.errors import ActivityFailed
 
 
 @workflow.defn(name="tests.replay.argument-nested-too-deeply")
@@ -25,3 +26,12 @@ class StreamItemWithoutAPayload:
         with suppress(TypeError):
             yield ctx.append_workflow_stream("orders", [WorkflowStreamAppendItem(payload=object())])
         return (yield ctx.schedule_activity("charge", []))
+
+
+@workflow.defn(name="tests.replay.heartbeats-too-large")
+class HeartbeatsTooLarge:
+    def run(self, ctx: workflow.WorkflowContext) -> Any:
+        try:
+            yield ctx.local_activity("copy", [])
+        except ActivityFailed as error:
+            return error.exception_type

@@ -149,7 +149,7 @@ from tests.test_worker import compatible_cluster_info
 from tests.test_worker_status import RecoveryWorkflow as StatusRecoveryWorkflow
 from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
 from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueAsNew
-from tests.unencodable_workflow import ArgumentNestedTooDeeply, StreamItemWithoutAPayload
+from tests.unencodable_workflow import ArgumentNestedTooDeeply, HeartbeatsTooLarge, StreamItemWithoutAPayload
 from tests.unnoticed_stop_workflow import UnnoticedStopWorkflow
 
 FIXTURE_SCHEMA = "durable-workflow.replay-regression/v1"
@@ -846,7 +846,7 @@ WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
 WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     ArgumentNestedTooDeeply, NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime,
-    StreamItemWithoutAPayload, TimerForTheRestOfTheCleanup,
+    HeartbeatsTooLarge, StreamItemWithoutAPayload, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,
     ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow, PatchAfterGroupWorkflow,
