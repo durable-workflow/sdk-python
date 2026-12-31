@@ -4,6 +4,21 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **A query and an update validation read the run's history like a workflow task**
+  ([server#2345](https://github.com/durable-workflow/server/issues/2345)): page by page, however large the history is.
+  With `sticky_cache_capacity`, a worker that still has the run reads only the events after the ones that it has.
+
+### Fixed
+
+- **A workflow task replays only the events that it was given.** If the run got a new event while the worker read the
+  history's pages, the workflow saw that event too early.
+- **A worker that can't read the whole history never answers a query or approves an update.** It reports the failure
+  as its own, and not as the validator's rejection.
+
 ## [2.68.0]
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the

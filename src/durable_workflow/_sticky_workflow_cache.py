@@ -17,6 +17,11 @@ def complete_history(history: list[dict[str, Any]]) -> bool:
     types = [event.get("event_type") for event in history[:2]]
     if types[0] != "WorkflowStarted" and types != ["StartAccepted", "WorkflowStarted"]:
         return False
+    return gapless(history)
+
+
+def gapless(history: list[dict[str, Any]]) -> bool:
+    """Whether the events are numbered 1, 2, 3 and so on."""
     return all(type(event.get("sequence")) is int and event["sequence"] == index
                for index, event in enumerate(history, 1))
 
@@ -64,6 +69,14 @@ class StickyWorkflowCache:
             return None
         self._entries.move_to_end(key)
         # Decoding isolates the retained snapshot from replay and handler mutation.
+        history: list[dict[str, Any]] = json.loads(entry.encoded)
+        return history
+
+    def peek(self, key: CacheKey) -> list[dict[str, Any]] | None:
+        """Like :meth:`lookup`, but changes nothing, so queries on another thread can call it."""
+        entry = self._entries.get(key)
+        if entry is None or entry.expires_at <= time.monotonic():
+            return None
         history: list[dict[str, Any]] = json.loads(entry.encoded)
         return history
 

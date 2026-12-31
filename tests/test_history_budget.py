@@ -152,7 +152,8 @@ def test_the_worker_records_the_claimed_tasks_figures() -> None:
         worker = Worker(AsyncMock(spec=Client), task_queue="budget", workflows=[BudgetReader])
         commands = await worker._run_workflow_task({
             "task_id": "task", "workflow_type": "tests.history-budget.reader", "workflow_task_attempt": 1,
-            "workflow_id": "budget-1", "run_id": "run-1", "history_events": [], "payload_codec": "avro",
+            "workflow_id": "budget-1", "run_id": "run-1", "payload_codec": "avro",
+            "history_events": [{"sequence": n, "event_type": "StartAccepted", "payload": {}} for n in range(1, 42)],
             "arguments": serializer.envelope([], codec="avro"), **TASK,
         })
         assert commands is not None

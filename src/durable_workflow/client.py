@@ -93,7 +93,12 @@ from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, r
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
 from ._waiting import LONGEST_OUTAGE_SECONDS, WaitingReads, WaitingRun, result_poll_delays
 from ._whole_numbers import whole, whole_policy
-from ._workflow_task_history import TURN_PROTOCOL, TrackedWorkflowTaskHistory, read_tracked_history
+from ._workflow_task_history import (
+    TURN_PROTOCOL,
+    TrackedWorkflowTaskHistory,
+    read_history_pages,
+    read_tracked_history,
+)
 from .env_config import client_options_from_env
 from .errors import (
     REQUEST_ID_AMBIGUOUS,
@@ -7991,34 +7996,35 @@ class Client:
                       "shield_parent": shield_parent},
             )
             token: str | None = CancellationScopeOpenReceipt.acknowledge(receipt, expected)
-            history: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            while token is not None:
-                if token in seen:
-                    raise ServerError(200, {"reason": "invalid_cancellation_scope_history_page"})
-                seen.add(token)
-                page = await self._request(
-                    "POST", path + "/history", worker=True, timeout=timeout_seconds,
-                    json={**authority, "next_history_page_token": token},
+            try:
+                history = await self._scope_history(
+                    token, task_id=task_id, lease_owner=lease_owner, attempt=workflow_task_attempt,
+                    timeout=lambda: timeout_seconds,
                 )
-                if (
-                    not isinstance(page, dict) or page.get("task_id") != task_id
-                    or type(page.get("workflow_task_attempt")) is not int
-                    or page["workflow_task_attempt"] != workflow_task_attempt
-                    or not isinstance(page.get("history_events"), list)
-                    or any(not isinstance(event, dict) for event in page["history_events"])
-                    or "next_history_page_token" not in page
-                    or (page["next_history_page_token"] is not None and (
-                        not isinstance(page["next_history_page_token"], str)
-                        or not page["next_history_page_token"].strip()
-                    ))
-                ):
-                    raise ServerError(200, {"reason": "invalid_cancellation_scope_history_page"})
-                history.extend(page["history_events"])
-                token = page["next_history_page_token"]
+            except ValueError as error:
+                raise ServerError(200, {"reason": "invalid_cancellation_scope_history_page"}) from error
             return CancellationScopeOpenReceipt.from_history(receipt, history, expected)
 
         return await asyncio.wait_for(prove(), timeout=timeout_seconds)
+
+    async def _scope_history(
+        self, token: str | None, *, task_id: str, lease_owner: str, attempt: int, timeout: Callable[[], float],
+    ) -> list[dict[str, Any]]:
+        """Read the history that proves what the Server recorded about a scope, from ``token`` on."""
+        async def fetch_page(token: str) -> Any:
+            page = await self._request(
+                "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, timeout=timeout(),
+                json={"lease_owner": lease_owner, "workflow_task_attempt": attempt, "next_history_page_token": token},
+            )
+            if (
+                not isinstance(page, dict) or page.get("task_id") != task_id
+                or type(page.get("workflow_task_attempt")) is not int or page["workflow_task_attempt"] != attempt
+                or "next_history_page_token" not in page
+            ):
+                raise ValueError("scope history page changes its original claim")
+            return page
+
+        return await read_history_pages([], token, fetch_page)
 
     async def checkpoint_cancellation_scope_prefix_on_claim(
         self,
@@ -8149,29 +8155,10 @@ class Client:
                 token: str | None = CancellationScopeDeliveryReceipt.acknowledge(
                     receipt, expected, delivering=committed,
                 )
-                history: list[dict[str, Any]] = []
-                seen: set[str] = set()
-                while token is not None:
-                    if token in seen:
-                        raise ValueError("scope history repeated its opaque cursor")
-                    seen.add(token)
-                    page = await self._request(
-                        "POST", path + "/history", worker=True, timeout=budget.remaining(),
-                        json={**authority, "next_history_page_token": token},
-                    )
-                    if (not isinstance(page, dict) or page.get("task_id") != task_id
-                        or type(page.get("workflow_task_attempt")) is not int
-                        or page["workflow_task_attempt"] != workflow_task_attempt
-                        or not isinstance(page.get("history_events"), list)
-                        or any(not isinstance(event, dict) for event in page["history_events"])
-                        or "next_history_page_token" not in page
-                        or (page["next_history_page_token"] is not None and (
-                            not isinstance(page["next_history_page_token"], str)
-                            or not page["next_history_page_token"].strip()
-                        ))):
-                        raise ValueError("scope history page changes its original claim or complete shape")
-                    history.extend(page["history_events"])
-                    token = page["next_history_page_token"]
+                history = await self._scope_history(
+                    token, task_id=task_id, lease_owner=lease_owner, attempt=workflow_task_attempt,
+                    timeout=budget.remaining,
+                )
                 proved = CancellationScopeDeliveryReceipt.from_history(
                     receipt, history, expected, delivering=committed,
                 )
@@ -8214,6 +8201,21 @@ class Client:
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, json=body,
             worker_protocol_version=worker_protocol_version,
+        )
+
+    async def observed_task_history(
+        self, kind: Literal["query", "update_validation"], task: Mapping[str, Any], next_history_page_token: str,
+    ) -> Any:
+        """Read one page of the history that a query or an update validation replays."""
+        routes = {
+            "query": ("query-tasks", "query_task_attempt"),
+            "update_validation": ("update-validation-tasks", "update_validation_attempt"),
+        }
+        route, attempt = routes[kind]
+        return await self._request(
+            "POST", f"/worker/{route}/{_path_segment(str(task[f'{kind}_task_id']))}/history", worker=True,
+            json={"lease_owner": task["lease_owner"], attempt: task[attempt],
+                  "next_history_page_token": next_history_page_token},
         )
 
     async def tracked_workflow_task_history(

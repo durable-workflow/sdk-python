@@ -1,0 +1,64 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "python-a-run-goes-on-while-its-history-is-read",
+  "protocol_version": "1.20",
+  "bindings": [
+    "python"
+  ],
+  "workflow": {
+    "type": "sdk.sticky-suffix",
+    "input": [
+      {
+        "cached_through": 4,
+        "after": 4,
+        "last": 7,
+        "suffix": [
+          5
+        ],
+        "next_from": 6,
+        "run_ends_at": 9
+      }
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "sticky_suffix_history",
+      "history_sequences": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "authoritative_fetch_tokens": [
+        "next"
+      ],
+      "hit": 1,
+      "forced_cold_replay": 0
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "sticky_suffix_history",
+        "history_sequences": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "authoritative_fetch_tokens": [
+          "next"
+        ],
+        "hit": 1,
+        "forced_cold_replay": 0
+      }
+    ]
+  }
+}

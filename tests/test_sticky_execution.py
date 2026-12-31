@@ -125,7 +125,7 @@ async def test_incomplete_cold_history_and_repeated_tokens_never_replay_partial_
     client = AsyncMock(spec=Client)
     worker = Worker(client, task_queue="q", sticky_cache_capacity=1)
     client.workflow_task_history.return_value = {"history_events": history()[2:], "next_history_page_token": None}
-    with pytest.raises(LocalActivityExecutionAborted, match="complete canonical"):
+    with pytest.raises(LocalActivityExecutionAborted, match="gap or doesn't reach its end"):
         await worker._load_workflow_claim_history(task(history()[4:]))
     client.workflow_task_history.return_value = {"history_events": history()[:2], "next_history_page_token": "repeat"}
     with pytest.raises(LocalActivityExecutionAborted, match="paging did not advance"):
