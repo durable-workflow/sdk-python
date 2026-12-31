@@ -2793,7 +2793,7 @@ class Client:
             and _contains_inline_payload_envelope(request_json)
         ):
             async def store(transport: _RuntimeExternalPayloadTransport) -> Any:
-                inline = worker and ("/query-tasks/" in path or "/local-activities/" in path)
+                inline = path.endswith("/items") or worker and ("/query-tasks/" in path or "/local-activities/" in path)
                 rest = _bytes_beside_result(path, request_json)
                 uploaded = await self._plan_uploads(request_json, transport, inline=inline, rest=rest)
                 stored = await self._externalize_runtime_payloads(
@@ -5487,7 +5487,10 @@ class Client:
         *,
         max_pending_items: int | None = None,
     ) -> WorkflowStreamAppendResult:
-        """Append typed items, using configured external storage when selected."""
+        """Append typed items. The whole request has the Server's limit for one payload, 2 MB by default.
+
+        An item stays inline, also with external payload storage.
+        """
         self._refuse_unprotected_payload_operation()
         if not items:
             raise ValueError("items must not be empty")
@@ -5495,17 +5498,14 @@ class Client:
         for item in items:
             wire_item: dict[str, Any] = {}
             if item.payload is not None or item.payload_reference is None:
-                envelope = self._payload_envelope(
+                wire_item["payload"] = serializer.envelope(
                     item.payload,
-                    kind="workflow_stream_item",
-                    workflow_id=workflow_id,
-                    run_id=run_id,
+                    size_warning=self.payload_size_warning_config,
+                    warning_context=self._payload_context(
+                        kind="workflow_stream_item", workflow_id=workflow_id, run_id=run_id,
+                    ),
                 )
-                wire_item["payload"] = envelope
                 wire_item["payload_codec"] = serializer.AVRO_CODEC
-                external_reference = envelope.get("external_storage")
-                if item.payload_reference is None and isinstance(external_reference, Mapping):
-                    wire_item["payload_reference"] = external_reference.get("uri")
             if item.payload_reference is not None:
                 wire_item["payload_reference"] = item.payload_reference
                 wire_item.setdefault("payload_codec", serializer.AVRO_CODEC)
