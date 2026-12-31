@@ -753,7 +753,6 @@ async def test_client_start_and_result_use_runtime_credentials_without_provider_
         (False, "/workflows/wf/query/state", {"input": serializer.envelope(["query" * 32])}),
         (False, "/workflows/wf/update/change", {"input": serializer.envelope(["update" * 32])}),
         (False, "/schedules", {"action": {"input": serializer.envelope(["schedule" * 32])}}),
-        (False, "/workflows/wf/runs/run-1/streams/items", {"payload": serializer.envelope("stream" * 32)}),
         (
             True,
             "/worker/workflow-tasks/task-1/complete",

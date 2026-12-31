@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Client.append_workflow_stream()` sends every item inline.** With external payload storage, it sent an item over the
+  storage's threshold as a reference, and the Server keeps the items of a stream inline. An append can have as many bytes as
+  one payload, 2 MB by default, and more raises an error that names the limit.
 - **A payload with too many values no longer stops a run for good**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
