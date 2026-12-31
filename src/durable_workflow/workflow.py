@@ -7905,6 +7905,14 @@ def _replay_state(
         if answered or reconstruction_only:
             return
         if isinstance(answer, CompleteUpdate) and access.requests:
+            if any(
+                prepared.boundary.sequence not in committed_scopes.deliveries
+                and prepared.boundary.sequence not in step_sequences
+                for prepared in committed_scopes.preparations.values()
+            ):
+                # The Server keeps the next step's place for a delivery that waits, so it can't record this
+                # request yet. The update stays open, and the task that brings the delivery answers it.
+                return
             update_answers.extend(replace(request, update_id=message.update_id) for request in access.requests)
             scope_requested = True
         update_answers.append(answer)

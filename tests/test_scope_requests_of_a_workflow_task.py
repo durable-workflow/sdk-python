@@ -316,6 +316,29 @@ async def test_an_unanswered_delivery_retries_the_task(phase: str, lost: Excepti
     assert_retried(client)
 
 
+async def test_a_task_ends_while_an_activity_of_its_cancelled_scope_stops() -> None:
+    value = recorded("open")
+    history = value["history"]
+    prepared = next(index for index, item in enumerate(history)
+                    if item["event_type"] == "CancellationScopeDeliveryPrepared")
+    worker, client = scope_worker(CancelledGroupWorkflow)
+    client.namespace = "default"
+    after = history[:prepared + 1]
+    intent = replay(value, after).cancellation_scope_delivery
+    assert intent is not None and intent.preparation is not None
+    client.cancellation_scope_boundary_on_claim.return_value = CancellationScopeDeliveryReceipt(
+        intent.preparation, None, tuple(after))
+    run = value["workflow"]
+    await worker._run_workflow_task({
+        **task(history[:prepared]), "workflow_type": run["type"], "workflow_id": run["workflow_id"],
+        "run_id": run["run_id"], "arguments": serializer.encode(run["input"], codec="avro"),
+    })
+    phases = [call.kwargs["phase"] for call in client.cancellation_scope_boundary_on_claim.await_args_list]
+    assert phases == ["prepare", "deliver"]
+    client.fail_workflow_task.assert_not_awaited()
+    assert client.complete_workflow_task.await_args.kwargs["commands"] == []
+
+
 @pytest.mark.parametrize("request_name", ["checkpoint", "open"])
 async def test_a_request_before_the_scope_is_repeated_while_the_lease_lasts(
     request_name: str, monkeypatch: pytest.MonkeyPatch,
