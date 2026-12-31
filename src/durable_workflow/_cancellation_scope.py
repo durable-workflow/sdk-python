@@ -274,23 +274,16 @@ def opened_scopes(history: Sequence[dict[str, Any]], run_id: str) -> frozenset[s
 def update_scope_requests(history: Sequence[dict[str, Any]]) -> dict[int, tuple[str, str]]:
     """Scope requests that update handlers made, as ``{sequence: (update_id, scope_id)}``.
 
-    A worker sends a handler's requests directly before that update's answer
-    (sdk-python#548), and all answers before what the workflow does next in
-    the same task. So a request belongs to the next ``UpdateCompleted`` of its
-    task. Without one it is the workflow's own. Replay leaves a handler's
-    requests out of its recorded steps, and its authored sequence skips them.
+    The Server records whose request it was: a handler's has the update's
+    identity, the workflow's own has none. Replay leaves a handler's requests
+    out of its recorded steps, and its authored sequence skips them.
     """
     requests: dict[int, tuple[str, str]] = {}
-    answered_next: dict[str, str] = {}
-    for event in reversed(history):
-        kind, task_id = event.get("event_type", event.get("type")), event.get("workflow_task_id")
+    for event in history:
         payload = event.get("payload")
-        if not isinstance(task_id, str) or not task_id or not isinstance(payload, dict):
+        if event.get("event_type", event.get("type")) != "ScopeCancellationRequested" or not isinstance(payload, dict):
             continue
-        if kind == "UpdateCompleted" and isinstance(payload.get("update_id"), str):
-            answered_next[task_id] = payload["update_id"]
-        elif kind == "ScopeCancellationRequested" and task_id in answered_next:
-            sequence, scope_id = payload.get("sequence"), payload.get("scope_id")
-            if type(sequence) is int and sequence > 0 and isinstance(scope_id, str):
-                requests[sequence] = (answered_next[task_id], scope_id)
-    return dict(sorted(requests.items()))
+        sequence, update_id, scope_id = payload.get("sequence"), payload.get("update_id"), payload.get("scope_id")
+        if type(sequence) is int and sequence > 0 and isinstance(update_id, str) and isinstance(scope_id, str):
+            requests[sequence] = (update_id, scope_id)
+    return requests

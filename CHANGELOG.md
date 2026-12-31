@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
+workers with this release. A worker doesn't start with an older Server and says which version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 is 3.82.0.
+```
+
 ### Fixed
 
 - **A payload with too many values no longer stops a run for good**
@@ -65,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a step that was never yielded, or any
   other mistake in the workflow, each new try ran the local activities of that task again. Now the worker records them
   first, with everything before them, and the next try fails at the same place without running them.
+
+- **A run no longer stands still after the workflow cancels its own scope in a task that answers an update**
+  ([#805](https://github.com/durable-workflow/sdk-python/issues/805)). If another scope opened in the same task, the
+  worker took the workflow's request for one of the update's handler, and every replay failed. Now history says whose
+  request it was. This needs Server 3.83.0.
 
 ### Changed
 

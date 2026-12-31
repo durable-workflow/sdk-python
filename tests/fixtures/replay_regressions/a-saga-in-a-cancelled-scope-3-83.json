@@ -1,12 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "a-saga-in-a-cancelled-scope",
+  "id": "a-saga-in-a-cancelled-scope-3-83",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.78.0 and the Python SDK after 2.64.0. An update cancelled the outer of two scopes while the saga waited, and the saga undid both steps.",
+  "supersedes": [
+    "a-saga-in-a-cancelled-scope"
+  ],
+  "description": "Live history from Server 3.78.0 and the Python SDK after 2.64.0. An update cancelled the outer of two scopes while the saga waited, and the saga undid both steps. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.replay.saga-in-a-scope",
     "input": [
@@ -868,7 +872,8 @@
           "last_dispatch_attempt_at": "2026-12-25T09:57:25.924000Z",
           "last_dispatched_at": "2026-12-25T09:57:25.924000Z",
           "lease_owner": "py-worker-dccbccecb2ba"
-        }
+        },
+        "update_id": "01MAPA4HS3G744C60QDZZ052C8"
       }
     },
     {

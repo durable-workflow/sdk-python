@@ -24,7 +24,7 @@ AFTER_AN_UPDATE = ("update", "patched")
 
 def recorded(shape: str) -> dict[str, Any]:
     folder = "replay_regressions" if shape in CORPUS else "cancelled_groups"
-    return json.loads((FIXTURES / folder / f"cancelled-group-{shape}-3-77.json").read_text())  # type: ignore[no-any-return]
+    return json.loads(next((FIXTURES / folder).glob(f"cancelled-group-{shape}-3-??.json")).read_text())  # type: ignore[no-any-return]
 
 
 def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.ReplayOutcome:

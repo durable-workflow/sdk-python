@@ -1,12 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "outer-scope-at-a-timer-of-the-inner-cleanup",
+  "id": "outer-scope-at-a-timer-of-the-inner-cleanup-3-83",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.78.0 and the Python SDK 2.64.0, whose run stood still because an outer scope was cancelled after the scope inside it (sdk-python#733). An update cancelled the outer scope at a timer in the cleanup of the inner one.",
+  "supersedes": [
+    "outer-scope-at-a-timer-of-the-inner-cleanup"
+  ],
+  "description": "Live history from Server 3.78.0 and the Python SDK 2.64.0, whose run stood still because an outer scope was cancelled after the scope inside it (sdk-python#733). An update cancelled the outer scope at a timer in the cleanup of the inner one. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.replay.outer-scope-after-inner",
     "input": [
@@ -812,7 +816,8 @@
           "last_dispatch_attempt_at": "2026-12-25T08:04:34.194000Z",
           "last_dispatched_at": "2026-12-25T08:04:34.194000Z",
           "lease_owner": "py-worker-0468e10c648c"
-        }
+        },
+        "update_id": "01MAP3NWRHATCQZ8XJ8GRJQHQM"
       }
     },
     {

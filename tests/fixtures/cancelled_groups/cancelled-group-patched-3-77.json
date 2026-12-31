@@ -430,7 +430,8 @@
           "last_dispatch_attempt_at": "2026-12-24T20:56:52.192000Z",
           "last_dispatched_at": "2026-12-24T20:56:52.192000Z",
           "lease_owner": "py-worker-ad96d710833b"
-        }
+        },
+        "update_id": "01MAMXF9PZJFHVF6Y7CPW5GSDG"
       }
     },
     {

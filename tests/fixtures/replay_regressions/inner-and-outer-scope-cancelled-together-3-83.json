@@ -1,12 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "inner-and-outer-scope-cancelled-together",
+  "id": "inner-and-outer-scope-cancelled-together-3-83",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
   ],
-  "description": "Live history from Server 3.78.0 and the Python SDK after 2.64.0 (sdk-python#733). One update cancelled an inner scope and the outer one, and the run completed. With 2.64.0 it failed.",
+  "supersedes": [
+    "inner-and-outer-scope-cancelled-together"
+  ],
+  "description": "Live history from Server 3.78.0 and the Python SDK after 2.64.0 (sdk-python#733). One update cancelled an inner scope and the outer one, and the run completed. With 2.64.0 it failed. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.replay.outer-scope-after-inner",
     "input": [
@@ -458,7 +462,8 @@
           "last_dispatch_attempt_at": "2026-12-25T08:05:00.012000Z",
           "last_dispatched_at": "2026-12-25T08:05:00.012000Z",
           "lease_owner": "py-worker-98026040b275"
-        }
+        },
+        "update_id": "01MAP3PNZBYJ1JGT8A9H6GYSFJ"
       }
     },
     {
@@ -543,7 +548,8 @@
           "last_dispatch_attempt_at": "2026-12-25T08:05:00.012000Z",
           "last_dispatched_at": "2026-12-25T08:05:00.012000Z",
           "lease_owner": "py-worker-98026040b275"
-        }
+        },
+        "update_id": "01MAP3PNZBYJ1JGT8A9H6GYSFJ"
       }
     },
     {

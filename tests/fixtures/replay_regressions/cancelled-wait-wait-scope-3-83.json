@@ -1,16 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "cancelled-wait-wait-scope-3-77",
+  "id": "cancelled-wait-wait-scope-3-83",
   "protocol_version": "1.20",
-  "fixture_revision": 2,
+  "fixture_revision": 3,
   "bindings": [
     "python"
   ],
   "supersedes": [
-    "cancelled-wait-wait-scope"
+    "cancelled-wait-wait-scope-3-77"
   ],
-  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. A scope is cancelled at a wait that follows a condition that already held.",
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. A scope is cancelled at a wait that follows a condition that already held. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.cancelled-wait",
     "input": [
@@ -508,7 +508,8 @@
           "last_dispatch_attempt_at": "2026-12-24T20:58:42.704000Z",
           "last_dispatched_at": "2026-12-24T20:58:42.704000Z",
           "lease_owner": "py-worker-de4b410b5da6"
-        }
+        },
+        "update_id": "01MAMXJNMF7GRPVYCHT29EGYVP"
       }
     },
     {

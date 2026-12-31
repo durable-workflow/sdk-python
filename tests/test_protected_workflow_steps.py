@@ -38,7 +38,7 @@ NAMESPACE = "protected-steps"
 PROTECTION = PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1")
 SEALING = NamespacePayloadProtection(PROTECTION, NAMESPACE)
 FIXTURES = Path(__file__).parent / "fixtures"
-RECORDING = FIXTURES / "recorded_runs" / "scope-goes-on.json"
+RECORDING = FIXTURES / "recorded_runs" / "scope-goes-on-3-83.json"
 
 
 def sealed(value: Any, kind: BoundaryKind) -> dict[str, str]:

@@ -17,9 +17,9 @@ from tests.recorded_workflows import Recorded
 from tests.test_recorded_runs import recorded
 
 #: The run read the member that had lost: both members have their results.
-LATE = ["handle-then-run-cancelled", "handle-then-scope-cancelled"]
+LATE = ["handle-then-run-cancelled", "handle-then-scope-cancelled-3-83"]
 #: It read the winner, and the timer was still open.
-EARLY = ["handle-then-run-cancelled-early", "handle-then-scope-cancelled-early"]
+EARLY = ["handle-then-run-cancelled-early", "handle-then-scope-cancelled-early-3-83"]
 
 
 def cold(name: str, change: str = "") -> ReplayOutcome:

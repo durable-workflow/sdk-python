@@ -23,7 +23,7 @@ CASES = ("timer-run", "timer-scope", "wait-run", "wait-scope", "after-scope", "w
 
 def recorded(case: str) -> dict[str, Any]:
     folder = "cancelled_waits" if case in {"timer-scope", "after-scope"} else "replay_regressions"
-    return json.loads((FIXTURES / folder / f"cancelled-wait-{case}-3-77.json").read_text())  # type: ignore[no-any-return]
+    return json.loads(next((FIXTURES / folder).glob(f"cancelled-wait-{case}-3-??.json")).read_text())  # type: ignore[no-any-return]
 
 
 def replay(value: dict[str, Any], events: list[dict[str, Any]]) -> workflow.ReplayOutcome:
