@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
 
+### Changed
+
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
+  long with it, out of the value. The Server refuses such a value, and names the attribute. An open run that recorded a
+  date without the space that its workflow writes can't go on: write the date without it.
+
 ## [2.71.0]
 
 ### Removed

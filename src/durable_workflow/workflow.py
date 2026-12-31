@@ -44,7 +44,6 @@ from . import (
     _applied_messages,
     _argument_comparison,
     _decided_selection,
-    _search_attributes,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -3898,10 +3897,9 @@ class WorkflowContext:
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
         """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
 
-        The Server records a text as written. Only a date, and a text that is
-        too long with the space around it, is sent without that space.
+        The Server records a text as written, with the space around it.
         """
-        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
+        return UpsertSearchAttributes(attributes=_as_it_is_now(attributes))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
