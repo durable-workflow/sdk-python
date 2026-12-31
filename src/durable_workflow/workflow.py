@@ -4280,6 +4280,14 @@ class ReplayOutcome:
 
 
 @dataclass(frozen=True)
+class _RecordedResult:
+    """A recorded result, which stays encoded until the workflow gets it. A run can have many large ones."""
+
+    event: Mapping[str, Any]
+    boundary: BoundaryKind
+
+
+@dataclass(frozen=True)
 class _ServiceCallDelivery:
     payload: Mapping[str, Any]
 
@@ -7053,16 +7061,19 @@ def _replay_state(
     resolved_results: list[Any] = []
     recorded_steps: list[_RecordedStep] = []
 
-    def _decode_recorded_result(event: Mapping[str, Any], boundary: BoundaryKind) -> Any:
-        """Decode a recorded activity, child or side-effect result, or fault the workflow task.
+    def _read(value: Any) -> Any:
+        """The value for the workflow. Decode a recorded activity, child or side-effect result, or fault the task.
 
         A recorded result this worker cannot decode, including an external
         object whose bytes no longer match the recorded reference, is a
         worker or storage incompatibility: the workflow task faults with
-        ``payload_type_mismatch`` at the row's history sequence before any
-        workflow code runs, and the run waits for a compatible worker or the
-        restored object (durable-workflow/.github#534).
+        ``payload_type_mismatch`` at the row's history sequence, and the run
+        waits for a compatible worker or the restored object
+        (durable-workflow/.github#534).
         """
+        if not isinstance(value, _RecordedResult):
+            return value
+        event = value.event
         payload = event.get("payload") or {}
         try:
             return _decode_history_result(
@@ -7070,7 +7081,7 @@ def _replay_state(
                 payload_codec,
                 external_storage=external_storage,
                 external_storage_cache=external_storage_cache,
-                protection=payload_protection.bind(boundary) if payload_protection else None,
+                protection=payload_protection.bind(value.boundary) if payload_protection else None,
             )
         except Exception as error:
             sequence = _workflow_sequence(payload) if isinstance(payload, Mapping) else None
@@ -7086,7 +7097,7 @@ def _replay_state(
         (selection terminal rows are not in ``recorded_steps``).
         """
         try:
-            return _typed_activity_result(command, value)
+            return _typed_activity_result(command, _read(value))
         except TypedValueError as error:
             index = history_index
             if index is None:
@@ -7563,7 +7574,7 @@ def _replay_state(
             if _workflow_sequence(payload) not in update_requests:
                 _append_resolved_result(None, "scope cancellation request", ev)
         elif etype == "ActivityCompleted":
-            _append_resolved_result(_decode_recorded_result(ev, "activity_result"), "activity", ev)
+            _append_resolved_result(_RecordedResult(ev, "activity_result"), "activity", ev)
         elif etype in ("ActivityFailed", "ActivityTimedOut", "ActivityCancelled"):
             _append_resolved_result(_activity_failed_from_payload(payload, event_type=etype), "activity", ev)
         elif etype in ("ActivityScheduled", "ActivityStarted"):
@@ -7650,7 +7661,7 @@ def _replay_state(
         elif etype in ("SideEffectRecorded", "ChildRunCompleted"):
             shape = "side effect" if etype == "SideEffectRecorded" else "child workflow"
             result_boundary: BoundaryKind = "side_effect_result" if etype == "SideEffectRecorded" else "workflow_result"
-            _append_resolved_result(_decode_recorded_result(ev, result_boundary), shape, ev)
+            _append_resolved_result(_RecordedResult(ev, result_boundary), shape, ev)
         elif etype in ("ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated"):
             _append_resolved_result(
                 _child_workflow_failed_from_payload(payload, etype),
@@ -9641,9 +9652,10 @@ def _replay_state(
         end = base + len(commands)
         for index in range(result_cursor, len(recorded_steps)):
             step = recorded_steps[index]
-            value = resolved_results[index]
-            if (step.workflow_sequence != end or step.shape != "side effect"
-                    or not isinstance(value, Mapping) or PARALLEL_FAILURE_DECISION not in value):
+            if step.workflow_sequence != end or step.shape != "side effect":
+                continue
+            value = _read(resolved_results[index])
+            if not isinstance(value, Mapping) or PARALLEL_FAILURE_DECISION not in value:
                 continue
             decision = value[PARALLEL_FAILURE_DECISION]
             member = decision.get("member_sequence") if isinstance(decision, Mapping) else None
@@ -10310,7 +10322,7 @@ def _replay_state(
                     if (recording := _to_record_first(current_call_sequence + ended)) is not None:
                         return recording
                     try:
-                        vals = [*resolved_results[result_cursor:], *_run_local_activities(
+                        vals = [*map(_read, resolved_results[result_cursor:]), *_run_local_activities(
                             cmd[ended:], current_call_sequence + needed,
                         )]
                     except LocalActivityCancelled:
@@ -10501,7 +10513,7 @@ def _replay_state(
             if isinstance(cmd, RecordSideEffect):
                 if result_cursor < len(resolved_results):
                     _assert_next_step_matches(cmd)
-                    next_value = resolved_results[result_cursor]
+                    next_value = _read(resolved_results[result_cursor])
                     if isinstance(cmd, RecordHistoryBudget):
                         next_value = _recorded_history_budget(next_value, recorded_steps, result_cursor)
                     result_cursor += 1
