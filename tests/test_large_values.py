@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import durable_workflow.worker as worker_module
 from durable_workflow import Client, Worker, WorkflowStreamAppendItem, activity, serializer, workflow
 from durable_workflow.errors import ActivityFailed
+from durable_workflow.worker import _WORKFLOW_TASK_REPORT, _WorkflowTaskReport
 from tests.applied_messages import applied
 from tests.test_runtime_external_payload_transport import FakeRuntimePayloadServer
 
@@ -20,6 +20,7 @@ INFO = FakeRuntimePayloadServer(threshold_bytes=2 * 1024 * 1024, max_payload_byt
 INFO["limits"] = {"max_payload_bytes": 2 * 1024 * 1024, "max_workflow_task_completion_bytes": 32 * 1024 * 1024}
 INFO["namespace"]["external_payload_storage"].update(configured=False, enabled=False, status="unconfigured")
 ran: list[int] = []
+checkpoints: dict[str, list[str]] = {}  # the types of the commands by checkpoint ID: the Server takes each one once
 
 
 @activity.defn(name="large.text")
@@ -28,6 +29,16 @@ async def text(size: int, fails: bool = False) -> str:
     if fails:
         raise ValueError("it broke")
     return "x" * size
+
+
+@activity.defn(name="large.beats")
+async def beats() -> None:
+    """Beats 400 times in the first attempt, and 1,200 times in the others."""
+    attempt = activity.context().info.attempt_number
+    for at in range(400 if attempt == 1 else 1_200):
+        await activity.context().heartbeat({"at": at})
+    if attempt < 3:
+        raise ValueError("again")
 
 
 @activity.defn(name="large.length")
@@ -48,6 +59,8 @@ class LargeValues:
         types = []
         if step == "side_effect":
             yield ctx.side_effect(lambda: "x" * 3_000_000)
+        elif step == "beats":
+            yield ctx.local_activity("large.beats", [], retry_policy={"max_attempts": 3})
         elif step == "stream":
             yield ctx.append_workflow_stream("output", [WorkflowStreamAppendItem(payload="x" * 3_000_000)])
         for _ in range(20 if takes else 0):
@@ -64,26 +77,45 @@ class LargeValues:
 
 
 async def run(arguments: list[Any], history: list[dict[str, Any]] | None = None) -> tuple[str, dict[str, Any]]:
-    """Runs one workflow task, and returns the last request of the worker about it."""
+    """Runs one workflow task, and returns the last request of the worker about it.
+
+    This Server takes checkpoints, but has no history with them, so the task fails after one.
+    """
     ran.clear()
+    checkpoints.clear()
     sent: list[tuple[str, dict[str, Any]]] = []
 
     def serve(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/cluster/info":
             return httpx.Response(200, json=INFO)
-        sent.append((request.url.path.rsplit("/", 1)[1], json.loads(request.content)))
+        route, body = request.url.path.rsplit("/", 1)[1], json.loads(request.content)
+        if route == "history":
+            return httpx.Response(404, json={"reason": "task_not_found"})
+        if route == "checkpoint":
+            checkpoints[body["checkpoint_id"]] = [command["type"] for command in body["commands"]]
+            return httpx.Response(200, json={
+                **{key: value for key, value in body.items() if key != "commands"},
+                "checkpointed": True, "reason": None, "task_id": "task", "workflow_run_id": "run",
+                "next_sequence": body["start_sequence"] + len(body["commands"]),
+            })
+        sent.append((route, body))
         return httpx.Response(200, json={"recorded": True, "outcome": "completed"})
 
     async with Client("http://test", worker_token="worker", namespace="billing") as client:
         client._cluster_info = INFO
         client._http._transport = httpx.MockTransport(serve)
-        worker = Worker(client, task_queue="queue", workflows=[LargeValues], activities=[text, length])
+        worker = Worker(client, task_queue="queue", workflows=[LargeValues], activities=[text, length, beats])
         worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        await worker._run_workflow_task({
+        task = {
             "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
             "workflow_type": "large.values", "history_events": history or [],
             "arguments": serializer.envelope(arguments), "payload_codec": "avro",
-        })
+        }
+        report = _WORKFLOW_TASK_REPORT.set(_WorkflowTaskReport(task))
+        try:
+            await worker._run_workflow_task(task)
+        finally:
+            _WORKFLOW_TASK_REPORT.reset(report)
     return sent[-1]
 
 
@@ -105,9 +137,8 @@ async def test_a_large_result_and_a_failure_fit_in_one_report() -> None:
 
 
 async def test_large_results_are_recorded_before_the_next_local_activity() -> None:
-    path, body = await run([[1_500_000] * 20])
-    assert (path, ran) == ("complete", [1_500_000] * 2)
-    assert [command["type"] for command in body["commands"]] == ["record_local_activity"] * 2
+    path, _ = await run([[1_500_000] * 20])
+    assert (path, ran, list(checkpoints.values())) == ("fail", [1_500_000] * 2, [["record_local_activity"] * 2])
 
 
 @pytest.mark.parametrize(("size", "kind"), [(196_580, "complete_update"), (196_610, "fail_update")])
@@ -134,17 +165,22 @@ async def test_a_local_activity_with_too_large_an_argument_never_runs() -> None:
 
 
 async def test_large_arguments_are_recorded_before_the_next_local_activity() -> None:
-    path, body = await run([[], None, 1_000_000])
-    assert (path, len(ran)) == ("complete", 2)
-    assert [command["type"] for command in body["commands"]] == ["record_local_activity"] * 2
+    path, _ = await run([[], None, 1_000_000])
+    assert (path, len(ran), list(checkpoints.values())) == ("fail", 2, [["record_local_activity"] * 2])
 
 
-async def test_each_local_activity_is_measured_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    measured: list[Any] = []
-    size = worker_module._local_activity_bytes
-    monkeypatch.setattr(worker_module, "_local_activity_bytes", lambda ran: measured.append(ran) or size(ran))
-    path, _ = await run([[1] * 30])
-    assert (path, len(ran), len(measured)) == ("complete", 30, 29)
+async def test_a_failed_task_records_what_ran_and_names_its_own_fault() -> None:
+    path, body = await run([[10], 3_000_000])
+    assert (path, body["failure"]["reason"], ran) == ("fail", "payload_encode_failed", [10])
+    assert list(checkpoints.values()) == [["record_local_activity"]]
+
+
+async def test_the_newest_of_too_many_heartbeats_is_kept() -> None:
+    """The Server takes 1,000 for all attempts together."""
+    path, body = await run([[], None, 0, "beats"])
+    attempts = body["commands"][0]["attempts"]
+    assert (path, [len(attempt["heartbeats"]) for attempt in attempts]) == ("complete", [400, 600, 0])
+    assert attempts[1]["heartbeats"][-1]["details"] == {"at": 1_199}
 
 
 async def test_any_other_value_fails_the_task() -> None:

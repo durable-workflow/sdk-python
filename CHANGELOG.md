@@ -36,12 +36,16 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
     couldn't report the result, so the activity ran again when its lease ended.
   - A heartbeat that is larger raises `ActivityFailure` with the type `ActivityCodecError`. The heartbeats of a local
     activity may have 16 MB together.
+  - A local activity can send any number of heartbeats. The Server takes 1,000 for all its attempts, and the 1,001st made
+    it fail for good. Now the newest one then takes the place of the attempt's last one.
   - A workflow task that reports a failure may have the Server's full 32 MB. The worker applied its limit of 1 MB for a
     failure report to the whole task, so a local activity that failed after one with a large result stopped the run.
-  - When the finished local activities of a workflow task have more than 2 MB together, the worker records them before
-    the workflow goes on.
+  - When a workflow task has done more than 2 MB that isn't recorded yet, or its steps make more than 1,000 events, the
+    worker records it before the next local activity runs, and goes on in the same task. The Server writes at most 5,000
+    events at once by default.
   - A local activity doesn't run if its arguments, or a step before it, are too large. It couldn't be recorded and ran
-    again with every try. Now the task fails first.
+    again with every try. Now the task fails first. Arguments that have to go to the storage are stored before the
+    activity's code runs.
   - An update whose answer is larger fails with the type `UpdateResultTooLarge`, and the run goes on.
   - The answer to a query had only half of the limit, because the worker sent it twice.
   - Any other value of the workflow fails the task with the reason `payload_encode_failed`, and the run goes on with
@@ -52,7 +56,8 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
   namespace's threshold.
 - **If a payload can't be stored, everything that fits inline goes inline.** Before, a payload over the namespace's
   threshold waited for the storage, and a local activity in the same workflow task ran again and again meanwhile. If all
-  payloads of a request fit inline, storing them may take 5 seconds.
+  payloads of a request fit inline, storing them may take 5 seconds. What ran before a larger payload is recorded without
+  it, and no local activity starts until it is stored.
 - **Storage that is set up or comes back while a worker runs is used at once.** The worker read the namespace's policy only
   once. Now it reads it again before it refuses a value.
 - **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails

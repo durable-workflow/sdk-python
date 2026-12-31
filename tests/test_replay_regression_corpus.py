@@ -1098,6 +1098,19 @@ def _execute_refused_workflow_task_request(inputs: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _execute_many_steps(inputs: Any) -> list[dict[str, Any]]:
+    """Call many local activities in one task, and return what the worker records before the next one runs."""
+    from tests import test_large_values
+
+    assert isinstance(inputs, list) and len(inputs) == 1 and isinstance(inputs[0], dict)
+    asyncio.run(test_large_values.run([[1] * inputs[0]["local_activities"]]))
+    return [
+        {"type": "workflow_task_request", "route": "checkpoint", "commands": len(kinds),
+         "command_types": sorted(set(kinds)), "ran": len(test_large_values.ran)}
+        for kinds in test_large_values.checkpoints.values()
+    ]
+
+
 def _execute_completion_size_limit(inputs: Any) -> list[dict[str, Any]]:
     """Answer a fan-out completion with Server 3.6.0's typed 413, or with the
     Server's history-transaction budget refusal (409), (.github#228) and report
@@ -1187,6 +1200,11 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
         return commands
     if workflow_type == "sdk.completion-size-limit":
         commands = _execute_completion_size_limit(workflow.get("input"))
+        _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
+        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
+        return commands
+    if workflow_type == "sdk.many-steps":
+        commands = _execute_many_steps(workflow.get("input"))
         _assert_matches(fixture["command_sequence"], commands, f"{fixture['id']}.command_sequence")
         _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
         return commands
@@ -1532,7 +1550,7 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
     if workflow.get("type") in {
         "sdk.query-task-dispatch", "sdk.generator-query-task-dispatch",
         "sdk.generator-side-effect-query-task-dispatch", "sdk.observed-worker-replay", "sdk.local-activity-backoff",
-        "sdk.sticky-suffix", "sdk.completion-size-limit", "sdk.refused-workflow-task-request",
+        "sdk.sticky-suffix", "sdk.completion-size-limit", "sdk.many-steps", "sdk.refused-workflow-task-request",
     }:
         _execute_fixture(fixture)
         return
