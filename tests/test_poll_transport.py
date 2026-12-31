@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -274,3 +274,73 @@ async def test_cancellation_closes_a_progressing_request_without_a_cutoff_warnin
             await request
         await asyncio.wait_for(events[1].wait(), timeout=1)
         assert "ended after" not in caplog.text
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["workflow", "activity", "query"])
+async def test_a_poll_keeps_its_request_id_until_it_is_answered(kind: str) -> None:
+    def lost(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("lost", request=request)
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    def answer(status: int, **body: Any) -> Callable[[httpx.Request], httpx.Response]:
+        return lambda request: httpx.Response(status, json={"task": None, **body})
+
+    # What the Server answers to each poll, and which of the IDs the poll has.
+    polls = [
+        (answer(200), 0),
+        (lost, 1),
+        (answer(503, reason="backend_unavailable"), 1),
+        (answer(429, reason="long_poll_capacity_exhausted"), 1),
+        (slow, 1), (slow, 1),  # One call of the client, which returns None.
+        (answer(200, poll_status="stale_worker_registration"), 1),
+        (answer(200), 1),
+        (answer(200), 2),
+        (lost, 3),
+        (answer(409, reason="poll_cached_task_expired"), 3),
+        (answer(200), 4),
+        (lost, 5),
+        (answer(200), 6),  # The worker has registered again.
+    ]
+    sent: list[str] = []
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["poll_request_id"])
+        return polls[len(sent) - 1][0](request)
+
+    async with Client("http://fixture", retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        await client._http.aclose()
+        client._http = httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve))
+        poll = getattr(client, f"poll_{kind}_task")
+        client._set_lease_registration_token("fixture-worker", "a" * 32)
+        while len(sent) < len(polls):
+            if len(sent) == len(polls) - 1:
+                client._set_lease_registration_token("fixture-worker", "b" * 32)
+            with suppress(httpx.ReadError, ServerError):
+                assert await poll(worker_id="fixture-worker", task_queue="fixture-queue", timeout=0) is None
+    assert [list(dict.fromkeys(sent)).index(poll_id) for poll_id in sent] == [number for _, number in polls]
+
+
+@pytest.mark.asyncio
+async def test_two_polls_at_the_same_time_never_share_an_id() -> None:
+    sent: list[str] = []
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["poll_request_id"])
+        if len(sent) == 1:
+            raise httpx.ReadError("lost", request=request)
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json={"task": None})
+
+    async with Client("http://fixture", retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        await client._http.aclose()
+        client._http = httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve))
+
+        def poll() -> Awaitable[Any]:
+            return client.poll_activity_task(worker_id="fixture-worker", task_queue="fixture-queue", timeout=0)
+
+        with pytest.raises(httpx.ReadError):
+            await poll()
+        await asyncio.gather(poll(), poll())
+    assert sent[1] == sent[0] != sent[2]

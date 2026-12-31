@@ -4,6 +4,15 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A task no longer waits until its lease ends when the answer of its poll got lost.** If the Server couldn't be reached
+  for a moment after that, the worker polled with a new request ID, and the Server held the task for the old one. Now
+  the next poll repeats the ID until an answer arrives, and gets the task at once
+  ([#824](https://github.com/durable-workflow/sdk-python/issues/824)).
+
 ## [2.69.0]
 
 ### Changed
