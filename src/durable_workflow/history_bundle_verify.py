@@ -767,8 +767,7 @@ def _check_integrity(
                     SEVERITY_ERROR,
                     (
                         f"integrity.checksum=[{checksum}] does not match recomputed sha256=[{recomputed_checksum}]. "
-                        "Bundle has been tampered with or canonicalization disagrees. Check a file that a Server "
-                        "before 3.77.1 exported with SDK 2.64.0."
+                        "Bundle has been tampered with or canonicalization disagrees."
                     ),
                     {"expected": recomputed_checksum, "observed": checksum},
                 )
