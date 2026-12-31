@@ -61,6 +61,7 @@ from tests.ended_workflow import EndedWorkflow
 from tests.failed_task_workflow import FailedTask
 from tests.fake_server import accepts_registration
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
+from tests.integration.test_an_unfit_signal import Typed as UnfitSignal
 from tests.integration.test_cancellation_scope_update import UPDATE as SCOPE_UPDATE
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
 from tests.integration.test_cancellation_scope_waits import WAITS as SCOPE_WAITS
@@ -637,6 +638,7 @@ WORKFLOW_TYPES["tests.parallel-cancel-remaining"] = CancelsParallelGroup
 WORKFLOW_TYPES["tests.parallel-settle"] = SettlesParallelGroup
 WORKFLOW_TYPES["tests.parallel-nested-list"] = NestedParallelGroup
 WORKFLOW_TYPES["tests.local-and-other-steps"] = LocalAndOtherSteps
+WORKFLOW_TYPES["unfit-typed"] = UnfitSignal
 WORKFLOW_TYPES["leaves-a-step-open"] = LeavesAStepOpen
 WORKFLOW_TYPES["cancels-its-scope"] = CancelsItsScope
 WORKFLOW_TYPES["tests.failed-task"] = FailedTask

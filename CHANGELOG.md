@@ -77,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
   ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
   answered after that cancellation, and other updates at once. This needs Server 3.83.0.
+- **A signal that doesn't fit no longer blocks its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  If a signal's arguments have the wrong number or type, or they can't be opened although the worker has the keys, every try
+  of the task failed, and the right signal afterwards didn't help. Now the Server withdraws the signal, and the run goes on
+  as if it hadn't come. The signature of the handler decides. The worker logs a warning with the signal's name and ID and
+  the reason, never the value. If a key or a stored object is missing, the run waits, as before.
+- **An encrypted query, update or signal can have any dictionary for a parameter of type `dict`.** An empty one, and one
+  with a key such as `"2024"`, was refused.
 
 ### Changed
 
