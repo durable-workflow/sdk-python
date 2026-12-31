@@ -11,6 +11,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._argument_comparison import differences
+from durable_workflow._avro_json_transport import normalize
 from durable_workflow._nesting import detached, maps_in
 from durable_workflow._typed_values import to_payload_value
 from durable_workflow._unyielded import step_origin
@@ -44,6 +45,7 @@ class Deepest:
             (yield ctx.local_activity("echo", [given])),
             (yield ctx.start_child_workflow("echo", [given], task_queue="queue")),
         ]
+        yield ctx.upsert_memo({"note": given})
         yield ctx.sleep(1)
         assert [depth(result) for result in results] == [LEVELS, LEVELS - 1, LEVELS - 1, LEVELS - 1]
         return results[0]
@@ -74,6 +76,14 @@ def test_a_deep_value_can_be_searched_and_compared() -> None:
     assert len([*maps_in(value)]) == LEVELS
     assert [*differences(value, nested(LEVELS))] == []
     assert [path for path, _, _ in differences(value, other)] == [".k"]
+
+
+def test_each_envelope_in_a_deep_answer_is_found() -> None:
+    answer = nested(LEVELS)
+    answer["k"]["k"] = {"envelope": {"codec": "avro-json", "value": {"value": None}}, "rest": answer["k"]["k"]}
+    found = normalize(answer)["k"]["k"]
+    assert found["envelope"] == {"codec": "avro", "blob": serializer.encode(None)}
+    assert depth(found["rest"]) == LEVELS - 2
 
 
 @pytest.mark.parametrize("kind", ["maps", "lists"])

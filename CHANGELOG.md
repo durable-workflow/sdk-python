@@ -4,6 +4,17 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Values with up to 1,024 nested lists and maps now work everywhere.** Above about 500 levels, a workflow that recorded
+  or returned such a value, or passed it on, stood still, because its task failed with `RecursionError` each time. The
+  client couldn't read such a run either. One level more is refused with a clear error: a client's call raises it, an
+  activity fails for good, and in a workflow only the task fails, so the run goes on once the code is corrected
+  ([#823](https://github.com/durable-workflow/sdk-python/issues/823)).
+  On Python 3.10 and 3.11, the client can still read only about 980 levels, because Python's own JSON reader stops there.
+
 ## [2.69.0]
 
 ### Changed

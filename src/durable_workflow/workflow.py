@@ -82,7 +82,7 @@ from ._history_export import (
     SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
     TRACKED_BUNDLE_SCHEMA_VERSION,
 )
-from ._nesting import detached
+from ._nesting import detached, maps_in
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
 from ._payload_protection import (
@@ -2032,16 +2032,10 @@ _MAX_MEMO_TOTAL_SIZE_BYTES = 65_536
 
 def _canonical_memo_value(value: Any) -> Any:
     value = serializer.to_avro_payload_value(value)
-    if isinstance(value, Mapping):
-        normalized: dict[str, Any] = {}
-        for key, nested in value.items():
-            if not isinstance(key, str):
-                raise ValueError("workflow memo map keys must be strings")
-            normalized[key] = _canonical_memo_value(nested)
-        return {key: normalized[key] for key in sorted(normalized)}
-    if isinstance(value, list):
-        return [_canonical_memo_value(item) for item in value]
-    serializer.encode(value, size_warning=None)
+    for item in maps_in(value):
+        entries = sorted(item.items())
+        item.clear()
+        item.update(entries)
     return value
 
 
@@ -2171,16 +2165,21 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
             raise ValueError("workflow memo keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$")
         try:
             canonical = _canonical_memo_value(value)
+            size = len(_memo_avro_bytes(canonical))
         except (TypeError, ValueError) as error:
             raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {error}") from error
-        if len(_memo_avro_bytes(canonical)) > _MAX_MEMO_VALUE_SIZE_BYTES:
+        if size > _MAX_MEMO_VALUE_SIZE_BYTES:
             raise ValueError(
                 f"workflow memo value {key!r} exceeds the {_MAX_MEMO_VALUE_SIZE_BYTES}-byte limit"
             )
         normalized[key] = canonical
 
     normalized = {key: normalized[key] for key in sorted(normalized)}
-    if len(_memo_avro_bytes(normalized)) > _MAX_MEMO_TOTAL_SIZE_BYTES:
+    try:
+        size = len(_memo_avro_bytes(normalized))
+    except ValueError as error:  # The map around the entries is one more level.
+        raise _unyielded.UnencodableValue(f"workflow memo: {error}") from error
+    if size > _MAX_MEMO_TOTAL_SIZE_BYTES:
         raise ValueError(
             f"workflow memo update exceeds the {_MAX_MEMO_TOTAL_SIZE_BYTES}-byte total limit"
         )

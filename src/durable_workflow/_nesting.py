@@ -31,14 +31,24 @@ def convert(value: Any, unfold: Callable[[Any], Any], max_depth: int) -> Any:
 
 def maps_in(value: Any) -> Iterator[dict[Any, Any]]:
     """Every dict in a JSON value."""
-    waiting = [value]
+    return (item for _, _, item in placed_maps([value]))
+
+
+def placed_maps(root: list[Any]) -> Iterator[tuple[Any, Any, dict[Any, Any]]]:
+    """Every dict in a JSON value, with the list or dict that holds it and its place there.
+
+    The caller can put something else into that place, which isn't searched then.
+    """
+    waiting: list[Any] = [root]
     while waiting:
-        value = waiting.pop()
-        if isinstance(value, dict):
-            yield value
-            waiting.extend(value.values())
-        elif isinstance(value, list):
-            waiting.extend(value)
+        container = waiting.pop()
+        for place, item in enumerate(container) if isinstance(container, list) else container.items():
+            if isinstance(item, dict):
+                yield container, place, item
+                if container[place] is not item:
+                    continue
+            if isinstance(item, list | dict):
+                waiting.append(item)
 
 
 def detached(value: Any) -> Any:

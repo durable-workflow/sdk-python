@@ -74,7 +74,7 @@ from ._failure_reporting import (
 )
 from ._history_export import PORTABLE_BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
 from ._metric_routes import route_for_metrics as _route_for_metrics
-from ._nesting import detached, maps_in
+from ._nesting import detached, maps_in, placed_maps
 from ._payload_protection import (
     PROTECTED_WORKFLOW_PAYLOADS,
     BoundaryKind,
@@ -2992,7 +2992,7 @@ class Client:
                         result, worker=worker, transport=transport, path=path, request_json=request_json,
                     )
             if self._payload_protection is None:
-                result = self._hydrate_result_envelopes(result)
+                self._hydrate_result_envelopes(result)
             if activity_poll and activity_authority is not None:
                 activity_authority.remaining()
             if query_authority is not None:
@@ -3622,70 +3622,56 @@ class Client:
         resolved: dict[tuple[str, str, int, str], str] | None = None,
         refuse_in_place: bool = False,
     ) -> Any:
-        if isinstance(value, dict):
-            if "external_payload" in value and refuse_in_place:
-                try:
-                    return await self._resolve_runtime_payloads(
-                        value, worker=worker, transport=transport, resolved=resolved,
-                    )
-                except ExternalPayloadIntegrityMismatch as error:
-                    # A workflow claim's recorded object no longer matches its
-                    # reference. Keep the claim and let replay fault the workflow
-                    # task at this event (.github#534) instead of failing the poll.
-                    return serializer.refused_external_payload(value, error.codec_error)
-            if "external_payload" in value:
-                if set(value) != {"codec", "external_payload"}:
-                    raise ExternalPayloadUnsupported(
-                        "runtime external payload envelope must contain exactly codec and external_payload"
-                    )
-                reference = RuntimeExternalPayloadReference.from_dict(
-                    value.get("external_payload")
+        """Replace each reference in a parsed answer by its payload, in place."""
+        root = [value]
+        for container, place, item in placed_maps(root):
+            if "external_payload" not in item:
+                continue
+            try:
+                container[place] = await self._resolve_runtime_payload(
+                    item, worker=worker, transport=transport, resolved=resolved,
                 )
-                if value.get("codec") != reference.codec:
-                    raise ExternalPayloadIntegrityMismatch(
-                        "runtime external payload envelope codec does not match its reference",
-                        reference_id=reference.reference_id,
-                    )
-                identity = (reference.reference_id, reference.codec, reference.size_bytes, reference.sha256)
-                if resolved is not None and identity in resolved:
-                    return {"codec": reference.codec, "blob": resolved[identity]}
-                data = await self._fetch_runtime_payload(
-                    reference,
-                    worker=worker,
-                    transport=transport,
-                )
-                try:
-                    blob = data.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise ExternalPayloadIntegrityMismatch(
-                        "runtime external payload bytes are not a UTF-8 payload blob",
-                        reference_id=reference.reference_id,
-                    ) from exc
-                if resolved is not None:
-                    resolved[identity] = blob
-                return {"codec": reference.codec, "blob": blob}
-            return {
-                key: await self._resolve_runtime_payloads(
-                    item,
-                    worker=worker,
-                    transport=transport,
-                    resolved=resolved,
-                    refuse_in_place=refuse_in_place,
-                )
-                for key, item in value.items()
-            }
-        if isinstance(value, list):
-            return [
-                await self._resolve_runtime_payloads(
-                    item,
-                    worker=worker,
-                    transport=transport,
-                    resolved=resolved,
-                    refuse_in_place=refuse_in_place,
-                )
-                for item in value
-            ]
-        return value
+            except ExternalPayloadIntegrityMismatch as error:
+                if not refuse_in_place:
+                    raise
+                # A workflow claim's recorded object no longer matches its
+                # reference. Keep the claim and let replay fault the workflow
+                # task at this event (.github#534) instead of failing the poll.
+                container[place] = serializer.refused_external_payload(item, error.codec_error)
+        return root[0]
+
+    async def _resolve_runtime_payload(
+        self,
+        envelope: dict[str, Any],
+        *,
+        worker: bool,
+        transport: _RuntimeExternalPayloadTransport,
+        resolved: dict[tuple[str, str, int, str], str] | None,
+    ) -> dict[str, Any]:
+        if set(envelope) != {"codec", "external_payload"}:
+            raise ExternalPayloadUnsupported(
+                "runtime external payload envelope must contain exactly codec and external_payload"
+            )
+        reference = RuntimeExternalPayloadReference.from_dict(envelope["external_payload"])
+        if envelope["codec"] != reference.codec:
+            raise ExternalPayloadIntegrityMismatch(
+                "runtime external payload envelope codec does not match its reference",
+                reference_id=reference.reference_id,
+            )
+        identity = (reference.reference_id, reference.codec, reference.size_bytes, reference.sha256)
+        if resolved is not None and identity in resolved:
+            return {"codec": reference.codec, "blob": resolved[identity]}
+        data = await self._fetch_runtime_payload(reference, worker=worker, transport=transport)
+        try:
+            blob = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ExternalPayloadIntegrityMismatch(
+                "runtime external payload bytes are not a UTF-8 payload blob",
+                reference_id=reference.reference_id,
+            ) from exc
+        if resolved is not None:
+            resolved[identity] = blob
+        return {"codec": reference.codec, "blob": blob}
 
     async def _fetch_runtime_payload(
         self,
@@ -3795,30 +3781,20 @@ class Client:
             body = response.text
         _raise_for_status(response.status_code, body, context="external_payload")
 
-    def _hydrate_result_envelopes(self, value: Any) -> Any:
-        if isinstance(value, dict):
-            hydrated = {
-                key: self._hydrate_result_envelopes(item)
-                for key, item in value.items()
-            }
-            result_envelope = hydrated.get("result_envelope")
+    def _hydrate_result_envelopes(self, answer: Any) -> None:
+        """Put the decoded value beside each result envelope of a parsed answer."""
+        for item in [*maps_in(answer)]:
+            envelope = item.get("result_envelope")
             if (
-                hydrated.get("result") is None
-                and isinstance(result_envelope, dict)
-                and (
-                    "blob" in result_envelope
-                    or "external_storage" in result_envelope
-                )
+                item.get("result") is None
+                and isinstance(envelope, dict)
+                and ("blob" in envelope or "external_storage" in envelope)
             ):
-                hydrated["result"] = serializer.decode_envelope(
-                    result_envelope,
+                item["result"] = serializer.decode_envelope(
+                    envelope,
                     external_storage=self.external_storage,
                     external_storage_cache=self.external_storage_cache,
                 )
-            return hydrated
-        if isinstance(value, list):
-            return [self._hydrate_result_envelopes(item) for item in value]
-        return value
 
     async def _request_bridge_outcome(self, path: str, *, json: Any = None, context: str = "") -> dict[str, Any]:
         start = time.perf_counter()
