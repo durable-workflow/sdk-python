@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A workflow task replays only the events that it was given.** If the run got a new event while the worker read the
   history's pages, the workflow saw that event too early.
+  The same goes for the history that the worker reads again after a checkpoint or a cancellation in the middle of a task.
 - **A worker that can't read the whole history never answers a query or approves an update.** It reports the failure
   as its own, and not as the validator's rejection.
 
