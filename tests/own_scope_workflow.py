@@ -18,6 +18,7 @@ class CancelsItsScope:
     def __init__(self) -> None:
         self.asked = 0
         self.scopes: list[str] = []
+        self.named: dict[str, str] = {}
 
     @workflow.update("ask")
     def ask(self, value: int) -> int:
@@ -25,6 +26,11 @@ class CancelsItsScope:
         for scope_id in reversed(self.scopes):
             self.ctx.request_scope_cancellation(scope_id, "asked")
         return self.asked
+
+    @workflow.update("cancel")
+    def cancel(self, which: str) -> str:
+        self.ctx.request_scope_cancellation(self.named[which], "stop")
+        return "asked"
 
     def run(self, ctx: workflow.WorkflowContext, then: str) -> Any:
         self.ctx = ctx
@@ -42,6 +48,26 @@ class CancelsItsScope:
                 yield from ctx.cancellation_scope(waits)
             yield ctx.start_timer(60)
 
+        def leaves_a_child(scope: workflow.CancellationScope) -> Any:
+            self.named["inner"] = scope.scope_id
+            child = ctx.start_child_workflow(
+                "slow", [60], task_queue=f"{ctx.workflow_id}-child", cancellation_policy="wait_cancellation_completed")
+            yield ctx.select([child, ctx.start_timer(1)])
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(3)
+            yield ctx.start_timer(60)
+
+        def around(scope: workflow.CancellationScope) -> Any:
+            self.named["outer"] = scope.scope_id
+            try:
+                yield from ctx.cancellation_scope(leaves_a_child)
+            except CancellationScopeCancelled:
+                yield ctx.start_timer(60)
+
+        if then == "child":
+            with contextlib.suppress(CancellationScopeCancelled):
+                yield from ctx.cancellation_scope(around)
+            return [(yield ctx.schedule_activity("step", ["after"])), self.asked]
         if then == "handler":
             try:
                 yield from ctx.cancellation_scope(waits)

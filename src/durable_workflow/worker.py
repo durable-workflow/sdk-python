@@ -2691,6 +2691,11 @@ class Worker:
                         return outcome, history
                     if receipt.preparation.context != scope_intent.context:
                         raise LocalActivityExecutionAborted("scope receipt changes its selected original request")
+                    if prepared is not None and receipt.delivery is None:
+                        # The activity's stop wakes this run, as a child's close does.
+                        log.info("workflow task %s waits until the activities of scope %s have stopped",
+                                 task["task_id"], key)
+                        return outcome, history
                     history = list(receipt.history)
                     scope_claims[key] = (receipt, prepared is not None)
                     continue
@@ -2804,7 +2809,6 @@ class Worker:
                 "cleanup time is over. The run goes on with Durable Workflow Server 3.79.0 or later",
             ) from error
         except (TimeoutError, asyncio.TimeoutError) as error:
-            # An activity in the scope hasn't stopped yet. Another task asks again.
             raise CancellationScopeBudgetExceeded("the scope's delivery got no answer in time") from error
 
     async def _refresh_prepared_local_history(
