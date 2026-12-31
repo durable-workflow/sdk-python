@@ -141,7 +141,14 @@ from ._workflow_turn_replay import (
     undeclared_staged_patch_behind,
     validated_patch_ids,
 )
-from .activity import ActivityContext, ActivityInfo, ActivityRetryInfo, _set_context, heartbeat_details
+from .activity import (
+    ActivityContext,
+    ActivityInfo,
+    ActivityRetryInfo,
+    _set_context,
+    heartbeat_details,
+    heartbeat_too_large,
+)
 from .cancellation import CancellationContext
 from .client import (
     DEFAULT_SDK_VERSION,
@@ -4302,6 +4309,8 @@ class Worker:
                         or reply.get("cancel_requested") is not False):
                     raise _RemoteActivityExecutionAborted("remote activity heartbeat lost its ownership fence")
             except Exception as error:
+                if _payload_too_large(error):
+                    raise heartbeat_too_large() from error
                 if not _unanswered(error):
                     raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
                 log.warning("a heartbeat of remote activity %s was lost: %s", info.task_id, error)

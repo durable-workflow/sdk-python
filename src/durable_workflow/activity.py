@@ -134,6 +134,13 @@ def _readable_details(details: Any) -> Any:
     return details
 
 
+def heartbeat_too_large() -> ActivityFailure:
+    """Why the Server refused a heartbeat with ``413``. The next attempt would send the same."""
+    return ActivityFailure(
+        "ActivityHeartbeatTooLarge", "the heartbeat exceeds the Server's payload limit", non_retryable=True,
+    )
+
+
 class ActivityContext:
     """Per-attempt activity context exposed by :func:`durable_workflow.activity.context`."""
 
@@ -236,8 +243,10 @@ class ActivityContext:
 
         Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
         ``ActivityCodecError`` before anything is sent if ``details`` can't be
-        encoded, for example because of a ``NaN`` or an object. If the
-        activity doesn't handle it, it fails without another attempt.
+        encoded, for example because of a ``NaN`` or an object, and with the
+        type ``ActivityHeartbeatTooLarge`` if they exceed the Server's payload
+        limit. If the activity doesn't handle it, it fails without another
+        attempt.
 
         While payload protection is on, the heartbeat goes out without its
         ``details``, and the log says so once.
@@ -265,12 +274,14 @@ class ActivityContext:
             )
         except Exception as error:
             # The worker's classification; imported here because worker imports this module.
-            from .worker import _transient_runtime_error
+            from .worker import _payload_too_large, _transient_runtime_error
 
             # Not retried here: the activity decides whether to keep working
             # through an outage. Definitive refusals keep their own errors.
             if _transient_runtime_error(error):
                 raise ActivityHeartbeatUnavailable(self._info.task_id, error) from error
+            if _payload_too_large(error):
+                raise heartbeat_too_large() from error
             raise
         if isinstance(resp, dict) and resp.get("cancel_requested"):
             self._cancel_requested = True

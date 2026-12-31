@@ -8,7 +8,7 @@ import pytest
 from durable_workflow import activity, serializer
 from durable_workflow.activity import ActivityContext, ActivityInfo, _set_context
 from durable_workflow.client import Client
-from durable_workflow.errors import ActivityCancelled, ActivityFailure, NonRetryableError
+from durable_workflow.errors import ActivityCancelled, ActivityFailure, NonRetryableError, ServerError
 from durable_workflow.worker import Worker
 from tests.fake_server import accepts_registration
 
@@ -311,3 +311,11 @@ async def test_details_that_the_next_attempt_could_not_read_are_never_sent(detai
         assert (refused.value.failure_type, refused.value.non_retryable, sent) == ("ActivityCodecError", True, [])
         await ctx.heartbeat({"cursor": 1})
     assert sent == [{"cursor": 1}]
+
+
+async def test_a_heartbeat_that_the_server_refuses_as_too_large_fails_for_good() -> None:
+    client = AsyncMock()
+    client.heartbeat_activity_task.side_effect = ServerError(413, {"reason": "payload_too_large", "limit": 2097152})
+    with pytest.raises(ActivityFailure) as refused:
+        await ActivityContext(info=_make_info(), client=client).heartbeat({"cursor": "x"})
+    assert (refused.value.failure_type, refused.value.non_retryable) == ("ActivityHeartbeatTooLarge", True)

@@ -21,8 +21,8 @@ from durable_workflow._activity_process import (
     CallbackSpawnTimeout,
     SupervisedCallback,
 )
-from durable_workflow.activity import ActivityInfo
-from durable_workflow.errors import NonRetryableError
+from durable_workflow.activity import ActivityInfo, heartbeat_too_large
+from durable_workflow.errors import ActivityFailure, NonRetryableError
 from durable_workflow.interceptors import ActivityHandler, ActivityInterceptorContext, PassthroughWorkerInterceptor
 
 
@@ -41,6 +41,17 @@ def typed_result(value: bytes) -> dict[str, Any]:
 async def authored_heartbeat() -> bytes:
     await activity.context().heartbeat({"progress": [0.5, None]})
     return b"result"
+
+
+async def refused_heartbeat(handles: bool) -> str:
+    try:
+        await activity.context().heartbeat({"progress": "large"})
+    except ActivityFailure as failure:
+        if not handles:
+            raise
+        await activity.context().heartbeat({"progress": "small"})
+        return failure.failure_type
+    return "nothing was refused"
 
 
 def authored_sync_heartbeat() -> bytes:
@@ -353,3 +364,26 @@ async def test_concurrent_cooperative_spawns_on_one_cpu_all_report_ready() -> No
     assert [outcome.value["bytes"] for outcome in outcomes] == [bytes([index]) for index in range(8)]
     assert all(callback.stopped for callback in callbacks)
     assert elapsed < DEFAULT_SPAWN_READINESS_TIMEOUT
+
+
+@pytest.mark.parametrize("handles", [True, False])
+async def test_a_heartbeat_that_is_too_large_is_refused_in_the_activity(handles: bool) -> None:
+    recorded: list[Any] = []
+
+    async def heartbeat(details: dict[str, Any] | None) -> None:
+        if details == {"progress": "large"}:
+            raise heartbeat_too_large()
+        recorded.append(details)
+
+    callback = SupervisedCallback(invocation(refused_heartbeat, handles))
+    try:
+        await callback.start()
+        outcome = await callback.result(heartbeat)
+    finally:
+        await callback.close()
+    if handles:
+        assert outcome.failure is None
+        assert (outcome.value, recorded) == ("ActivityHeartbeatTooLarge", [{"progress": "small"}])
+    else:
+        assert outcome.failure is not None
+        assert (outcome.failure.failure_type, outcome.failure.non_retryable) == ("ActivityHeartbeatTooLarge", True)
