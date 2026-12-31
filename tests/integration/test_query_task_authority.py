@@ -1,16 +1,13 @@
-"""Actual query authority with a locally configured, isolated Server.
+"""How long a query may take, with the Server of ``docker-compose.test.yml``, which gives it four seconds.
 
-Run with DW_QUERY_TASK_TIMEOUT=4 on Server and
-DURABLE_WORKFLOW_QUERY_AUTHORITY_QUALIFICATION=1 on pytest. The token must be
-allowed to create disposable namespaces. Payload delay is injected after real
-HTTP response headers; responses, claims and bytes are not rewritten.
+The payload's delay is injected after real HTTP response headers; responses,
+claims and bytes are not rewritten.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 import uuid
 from datetime import datetime
@@ -22,11 +19,6 @@ import pytest
 from durable_workflow import Client, Worker, workflow
 from durable_workflow.errors import QueryFailed
 from durable_workflow.external_storage import ExternalPayloadCache
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("DURABLE_WORKFLOW_QUERY_AUTHORITY_QUALIFICATION") != "1",
-    reason="requires an isolated query-authority Server with a four-second original query budget",
-)
 
 
 @workflow.defn(name="tests.query-authority.http")
