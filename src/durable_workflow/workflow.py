@@ -8726,13 +8726,14 @@ def _replay_state(
         return recorded
 
     def _to_accept_first(
-        next_sequence: int, can_be_refused: Callable[[Command], bool],
+        next_sequence: int, can_be_refused: Callable[[Command], bool], since: int = 0,
     ) -> _ReplayState | None:
         """The steps up to the last one that the Server can refuse, to record before the task runs more code.
 
         If the Server refused them only with the task's completion, each next try would run that code again.
         """
-        last = max((index for index, command in enumerate(pending) if can_be_refused(command)), default=-1)
+        new = enumerate(pending[since:], since)
+        last = max((index for index, command in new if can_be_refused(command)), default=-1)
         if local_activity_executor is None or last < 0:
             return None
         # The end of a condition and the cancellation of a race's member are no steps of their own.
@@ -8747,7 +8748,8 @@ def _replay_state(
         So no completion grows too large, and no local activity runs behind a value that can't be recorded yet.
         """
         nonlocal measured
-        if (recording := _to_accept_first(next_sequence, _can_be_refused)) is not None:
+        # The steps up to `measured` were in front of the last local activity, too.
+        if (recording := _to_accept_first(next_sequence, _can_be_refused, since=measured)) is not None:
             return recording
         new, measured = pending[measured:], len(pending)
         return _state(pending, record_before=next_sequence) if new and is_large is not None and is_large(new) else None
