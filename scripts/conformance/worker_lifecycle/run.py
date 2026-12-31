@@ -36,7 +36,7 @@ RELEASES = ROOT / ".github" / "release-candidates"
 DEPENDENCIES = ROOT / "scripts" / "release" / "cross_release_replay" / "requirements.txt"
 SERVER_VERSION, SERVER_INDEX = "3.83.0", "3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe"
 SERVER_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{SERVER_INDEX}"
-# The Python 3.12.16 image already pinned in tests/fixtures/published-activity-acceptance.json.
+# Python 3.12.16.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
                 "935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df")
 # A short activity lease keeps the lease-expiry cells under a minute. Native
