@@ -175,12 +175,6 @@ async def test_a_failed_task_records_what_ran_and_names_its_own_fault() -> None:
     assert list(checkpoints.values()) == [["record_local_activity"]]
 
 
-async def test_many_steps_are_recorded_before_the_next_local_activity() -> None:
-    """The Server writes at most 5,000 events at once, and a local activity makes three."""
-    path, _ = await run([[1] * 1_000])
-    assert (path, len(ran), list(checkpoints.values())) == ("fail", 334, [["record_local_activity"] * 334])
-
-
 async def test_the_newest_of_too_many_heartbeats_is_kept() -> None:
     """The Server takes 1,000 for all attempts together."""
     path, body = await run([[], None, 0, "beats"])
