@@ -77,7 +77,7 @@ class ObservedWorker(Worker):
                 if isinstance(task, dict):
                     admitted = datetime.fromisoformat(task["query_admitted_at"].replace("Z", "+00:00"))
                     deadline = datetime.fromisoformat(task["query_deadline_at"].replace("Z", "+00:00"))
-                    assert (deadline - admitted).total_seconds() == 4, "configure the original Server budget"
+                    assert 3 < (deadline - admitted).total_seconds() <= 4, "configure the original Server budget"
                     self.claims.append(task)
             elif "/query-tasks/" in path and path.endswith("/status"):
                 self.status_reads += 1

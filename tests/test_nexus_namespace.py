@@ -95,7 +95,7 @@ async def test_cross_namespace_payload_discovery_upload_and_admission_use_target
 
 
 @pytest.mark.asyncio
-async def test_target_scope_discards_caller_discovery_payload_cache_and_provider():
+async def test_target_scope_discards_caller_discovery_and_payload_cache():
     client = Client("https://runtime.example", namespace="tenant-b", token="shared-token")
     client._cluster_info = {"namespace": {"name": "tenant-b"}}
     client._runtime_external_payload_transport_resolved = True
@@ -105,7 +105,6 @@ async def test_target_scope_discards_caller_discovery_payload_cache_and_provider
     assert target._cluster_info is None
     assert target._cluster_info_lock is not client._cluster_info_lock
     assert not target._runtime_external_payload_transport_resolved
-    assert target.external_storage is None
     assert target.external_storage_cache is not client.external_storage_cache
     await client.aclose()
 

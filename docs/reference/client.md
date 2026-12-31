@@ -81,8 +81,7 @@ client = Client("https://workflow.example.internal", tls_context=context)
 The synchronous `durable_workflow.sync.Client` accepts the same option. Worker
 query clients and Nexus namespace views reuse the context. Control and worker
 requests, including runtime-owned external payload upload and fetch, use the
-same configured transport. Separately configured storage drivers own their
-storage-service transports.
+same configured transport.
 
 An explicit context replaces httpx's default root selection. It does not
 automatically add public roots: the example above keeps them by loading

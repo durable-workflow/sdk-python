@@ -135,7 +135,6 @@ from .errors import (
     payload_codec_error,
     validate_signal_name,
 )
-from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .history_bundle_verify import _verified_portable_replay_body
 from .nexus import NexusOperationResult, stable_nexus_idempotency_key
 from .worker_session import WorkerSessionOptions
@@ -655,149 +654,6 @@ def _payload_warning_context(
     return context
 
 
-def _should_use_external_storage(
-    external_storage: ExternalStorageDriver | None,
-    external_storage_threshold_bytes: int | None,
-) -> bool:
-    return external_storage is not None and external_storage_threshold_bytes is not None
-
-
-def _payload_envelope(
-    value: Any,
-    *,
-    payload_codec: str,
-    size_warning: serializer.PayloadSizeWarningConfig | None,
-    warning_context: PayloadWarningContext,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_threshold_bytes: int | None = None,
-    protection: BoundPayloadProtection | None = None,
-) -> dict[str, Any]:
-    if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
-        assert external_storage is not None
-        assert external_storage_threshold_bytes is not None
-        return serializer.external_storage_envelope(
-            value,
-            external_storage=external_storage,
-            threshold_bytes=external_storage_threshold_bytes,
-            codec=payload_codec,
-            size_warning=size_warning,
-            warning_context=warning_context,
-            protection=protection,
-        )
-    return serializer.envelope(
-        value,
-        codec=payload_codec,
-        size_warning=size_warning,
-        warning_context=warning_context,
-        protection=protection,
-    )
-
-
-def _payload_envelopes(
-    values: Sequence[Any],
-    *,
-    payload_codec: str,
-    size_warning: serializer.PayloadSizeWarningConfig | None,
-    warning_contexts: Sequence[PayloadWarningContext],
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_threshold_bytes: int | None = None,
-) -> list[dict[str, Any]]:
-    if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
-        assert external_storage is not None
-        assert external_storage_threshold_bytes is not None
-        return serializer.external_storage_envelope_many(
-            values,
-            external_storage=external_storage,
-            threshold_bytes=external_storage_threshold_bytes,
-            codec=payload_codec,
-            size_warning=size_warning,
-            warning_context=warning_contexts,
-        )
-    return serializer.envelope_many(
-        values,
-        codec=payload_codec,
-        size_warning=size_warning,
-        warning_context=warning_contexts,
-    )
-
-
-def _payload_blob_or_external_envelope(
-    value: Any,
-    *,
-    payload_codec: str,
-    size_warning: serializer.PayloadSizeWarningConfig | None,
-    warning_context: PayloadWarningContext,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_threshold_bytes: int | None = None,
-    protection: BoundPayloadProtection | None = None,
-) -> str | dict[str, Any]:
-    if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
-        assert external_storage is not None
-        assert external_storage_threshold_bytes is not None
-        envelope = serializer.external_storage_envelope(
-            value,
-            external_storage=external_storage,
-            threshold_bytes=external_storage_threshold_bytes,
-            codec=payload_codec,
-            size_warning=size_warning,
-            warning_context=warning_context,
-            protection=protection,
-        )
-        if "external_storage" in envelope:
-            return envelope
-        blob = envelope.get("blob")
-        return blob if isinstance(blob, str) else str(blob)
-
-    return serializer.encode(
-        value,
-        codec=payload_codec,
-        size_warning=size_warning,
-        warning_context=warning_context,
-        protection=protection,
-    )
-
-
-def _payload_blobs_or_external_envelopes(
-    values: Sequence[Any],
-    *,
-    payload_codec: str,
-    size_warning: serializer.PayloadSizeWarningConfig | None,
-    warning_contexts: Sequence[PayloadWarningContext],
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_threshold_bytes: int | None = None,
-) -> list[str | dict[str, Any]]:
-    if _should_use_external_storage(external_storage, external_storage_threshold_bytes):
-        assert external_storage is not None
-        assert external_storage_threshold_bytes is not None
-        envelopes = serializer.external_storage_envelope_many(
-            values,
-            external_storage=external_storage,
-            threshold_bytes=external_storage_threshold_bytes,
-            codec=payload_codec,
-            size_warning=size_warning,
-            warning_context=warning_contexts,
-        )
-        payloads: list[str | dict[str, Any]] = []
-        for envelope in envelopes:
-            if "external_storage" in envelope:
-                payloads.append(envelope)
-                continue
-            blob = envelope.get("blob")
-            payloads.append(blob if isinstance(blob, str) else str(blob))
-        return payloads
-
-    encoded_payloads: list[str | dict[str, Any]] = []
-    encoded_payloads.extend(
-        serializer.encode_many(
-            values,
-            codec=payload_codec,
-            size_warning=size_warning,
-            warning_context=warning_contexts,
-        )
-    )
-    return encoded_payloads
-
-
 @dataclass
 class ChildWorkflowRetryPolicy(ActivityRetryPolicy):
     """Retry policy applied to one started child workflow call.
@@ -883,8 +739,6 @@ class ScheduleActivity:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         self._validate_cancellation_policy()
         self._validate_timeouts()
@@ -892,9 +746,9 @@ class ScheduleActivity:
         command: dict[str, Any] = {
             "type": "schedule_activity",
             "activity_type": self.activity_type,
-            "arguments": _payload_envelope(
+            "arguments": serializer.envelope(
                 self.arguments,
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=_payload_warning_context(
                     warning_context,
@@ -902,8 +756,6 @@ class ScheduleActivity:
                     task_queue=self.queue or task_queue,
                     activity_name=self.activity_type,
                 ),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
             "queue": self.queue or task_queue,
         }
@@ -1214,22 +1066,18 @@ class CompleteWorkflow:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         return {
             "type": "complete_workflow",
-            "result": _payload_envelope(
+            "result": serializer.envelope(
                 to_payload_value(self.result),
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=_payload_warning_context(
                     warning_context,
                     kind="workflow_result",
                     task_queue=task_queue,
                 ),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
 
@@ -1290,23 +1138,19 @@ class CompleteUpdate:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         return {
             "type": "complete_update",
             "update_id": self.update_id,
-            "result": _payload_envelope(
+            "result": serializer.envelope(
                 to_payload_value(self.result),
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=_payload_warning_context(
                     warning_context,
                     kind="update_result",
                     task_queue=task_queue,
                 ),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
 
@@ -1328,8 +1172,6 @@ class FailUpdate:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         cmd: dict[str, Any] = {
             "type": "fail_update",
@@ -1365,25 +1207,21 @@ class ContinueAsNew:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         cmd: dict[str, Any] = {"type": "continue_as_new"}
         if self.target_build is not None:
             cmd["target_build"] = self.target_build
         if self.workflow_type is not None:
             cmd["workflow_type"] = self.workflow_type
-        cmd["arguments"] = _payload_envelope(
+        cmd["arguments"] = serializer.envelope(
             to_payload_values(list(self.arguments)),
-            payload_codec=payload_codec,
+            codec=payload_codec,
             size_warning=size_warning,
             warning_context=_payload_warning_context(
                 warning_context,
                 kind="continue_as_new_input",
                 task_queue=self.task_queue or task_queue,
             ),
-            external_storage=external_storage,
-            external_storage_threshold_bytes=external_storage_threshold_bytes,
         )
         cmd["queue"] = self.task_queue or task_queue
         return cmd
@@ -1418,22 +1256,18 @@ class RecordSideEffect:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
-        command = {
+        command: dict[str, Any] = {
             "type": "record_side_effect",
-            "result": _payload_blob_or_external_envelope(
+            "result": serializer.encode(
                 self.result,
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=_payload_warning_context(
                     warning_context,
                     kind="side_effect_result",
                     task_queue=task_queue,
                 ),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
         if self.workflow_stream is not None:
@@ -1655,25 +1489,21 @@ class StartChildWorkflow:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         self._validate_timeouts()
 
         cmd: dict[str, Any] = {
             "type": "start_child_workflow",
             "workflow_type": self.workflow_type,
-            "arguments": _payload_envelope(
+            "arguments": serializer.envelope(
                 self.arguments,
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=_payload_warning_context(
                     warning_context,
                     kind="child_workflow_input",
                     task_queue=self.task_queue or task_queue,
                 ),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
         if self.task_queue is not None:
@@ -1746,8 +1576,6 @@ class NexusServiceCall:
         payload_codec: str = serializer.AVRO_CODEC,
         size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
         warning_context: PayloadWarningContext = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         codec = self.payload_codec or payload_codec
         metadata = {
@@ -1765,11 +1593,9 @@ class NexusServiceCall:
             "service_name": self.service_name,
             "operation_name": self.operation_name,
             "payload_codec": codec,
-            "request_payload": _payload_blob_or_external_envelope(
-                self.arguments, payload_codec=codec, size_warning=size_warning,
+            "request_payload": serializer.encode(
+                self.arguments, codec=codec, size_warning=size_warning,
                 warning_context=_payload_warning_context(warning_context, kind="nexus_input", task_queue=task_queue),
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
             "metadata": metadata,
             **{key: value for key, value in {
@@ -2566,8 +2392,6 @@ def commands_to_server_commands(
     payload_codec: str = serializer.AVRO_CODEC,
     size_warning: serializer.PayloadSizeWarningConfig | None = serializer.DEFAULT_PAYLOAD_SIZE_WARNING,
     warning_context: PayloadWarningContext = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_threshold_bytes: int | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
 ) -> list[dict[str, Any]]:
     """Encode the next commands at the admission boundary, outside workflow replay."""
@@ -2724,8 +2548,7 @@ def commands_to_server_commands(
         if isinstance(command, NexusServiceCall):
             server_commands.append(command.to_server_command(
                 task_queue, payload_codec=payload_codec, size_warning=size_warning,
-                warning_context=warning_context, external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
+                warning_context=warning_context,
             ))
             continue
 
@@ -2743,45 +2566,37 @@ def commands_to_server_commands(
                 server_command.pop("reason", None)
         for index, key, value, context in envelope_jobs:
             _, boundary = PROTECTED_WORKFLOW_PAYLOADS[server_commands[index]["type"]]
-            server_commands[index][key] = _payload_envelope(
+            server_commands[index][key] = serializer.envelope(
                 value,
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=context,
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
                 protection=payload_protection.bind(boundary),
             )
         for index, key, value, context in encode_jobs:
-            server_commands[index][key] = _payload_blob_or_external_envelope(
+            server_commands[index][key] = serializer.encode(
                 value,
-                payload_codec=payload_codec,
+                codec=payload_codec,
                 size_warning=size_warning,
                 warning_context=context,
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
                 protection=payload_protection.bind("side_effect_result"),
             )
     elif envelope_jobs:
-        envelopes = _payload_envelopes(
+        envelopes = serializer.envelope_many(
             [value for _, _, value, _ in envelope_jobs],
-            payload_codec=payload_codec,
+            codec=payload_codec,
             size_warning=size_warning,
-            warning_contexts=[context for _, _, _, context in envelope_jobs],
-            external_storage=external_storage,
-            external_storage_threshold_bytes=external_storage_threshold_bytes,
+            warning_context=[context for _, _, _, context in envelope_jobs],
         )
         for (index, key, _, _), envelope_value in zip(envelope_jobs, envelopes, strict=True):
             server_commands[index][key] = envelope_value
 
     if payload_protection is None and encode_jobs:
-        blobs = _payload_blobs_or_external_envelopes(
+        blobs = serializer.encode_many(
             [value for _, _, value, _ in encode_jobs],
-            payload_codec=payload_codec,
+            codec=payload_codec,
             size_warning=size_warning,
-            warning_contexts=[context for _, _, _, context in encode_jobs],
-            external_storage=external_storage,
-            external_storage_threshold_bytes=external_storage_threshold_bytes,
+            warning_context=[context for _, _, _, context in encode_jobs],
         )
         for (index, key, _, _), blob in zip(encode_jobs, blobs, strict=True):
             server_commands[index][key] = blob
@@ -3127,8 +2942,6 @@ class WorkflowContext:
         workflow_id: str = "",
         run_id: str = "",
         current_time: datetime | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_cache: ExternalPayloadCache | None = None,
         workflow_command_id: str | None = None,
         cancel_requested: bool = False,
             _allow_wall_clock: bool = True,
@@ -3173,8 +2986,6 @@ class WorkflowContext:
         self._message_stream_waits: dict[str, int] = {}
         #: The streams whose names stand in the run's history.
         self._recorded_message_streams: set[str] = set()
-        self._external_storage = external_storage
-        self._external_storage_cache = external_storage_cache
         self._workflow_stream_command_counter = 0
         self._schedule_origin: ScheduleOrigin | None = None
         self.logger = _ReplayLogger(_REPLAY_LOGGER)
@@ -3425,8 +3236,6 @@ class WorkflowContext:
         try:
             values = serializer.decode_envelope(
                 dict(payload_envelope),
-                external_storage=self._external_storage,
-                external_storage_cache=self._external_storage_cache,
             )
         except (TypeError, ValueError):
             return
@@ -4277,10 +4086,7 @@ class _RecordedResult:
 class _ServiceCallDelivery:
     payload: Mapping[str, Any]
 
-    def result(
-        self, command: NexusServiceCall, *, external_storage: ExternalStorageDriver | None,
-        external_storage_cache: ExternalPayloadCache | None,
-    ) -> NexusOperationResult:
+    def result(self, command: NexusServiceCall) -> NexusOperationResult:
         surface = self.payload.get("service_call")
         surface = dict(surface) if isinstance(surface, Mapping) else dict(self.payload)
         response = self.payload.get("response_payload")
@@ -4289,7 +4095,6 @@ class _ServiceCallDelivery:
         if response is not None:
             surface["result"] = serializer.decode_envelope(
                 response, codec=self.payload.get("payload_codec", serializer.AVRO_CODEC),
-                external_storage=external_storage, external_storage_cache=external_storage_cache,
             )
         if not surface.get("message"):
             surface["message"] = self.payload.get("message") or surface.get("failure_message")
@@ -4375,8 +4180,6 @@ class Replayer:
         workflow_id: str | None = None,
         run_id: str = "",
         payload_codec: str | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_cache: ExternalPayloadCache | None = None,
         cancel_requested: bool = False,
         record_parallel_failure_order: bool = False,
         signing_key: str | None = None,
@@ -4419,29 +4222,27 @@ class Replayer:
             protection = self._payload_protection.bind("workflow_input") if self._payload_protection else None
             if portable_arguments is not None:
                 decoded = serializer.decode_envelope(
-                    portable_arguments, codec=payload_codec, external_storage=external_storage,
-                    external_storage_cache=external_storage_cache, protection=protection,
+                    portable_arguments, codec=payload_codec,
+                    protection=protection,
                 )
                 if not isinstance(decoded, list):
                     raise ValueError("Portable history export workflow arguments must be a list")
                 replay_input = decoded
             else:
                 replay_input = _start_input_from_history(
-                    events, payload_codec=payload_codec, external_storage=external_storage,
-                    external_storage_cache=external_storage_cache, protection=protection,
+                    events, payload_codec=payload_codec,
+                    protection=protection,
                 )
                 if not replay_input and protection is None and isinstance(history, Mapping):
                     # A continue-as-new successor's WorkflowStarted carries no
                     # input; its export keeps the arguments in payloads.
                     exported = _export_arguments(
-                        history, payload_codec=payload_codec, external_storage=external_storage,
-                        external_storage_cache=external_storage_cache,
+                        history, payload_codec=payload_codec,
                     )
                     if exported is not None:
                         replay_input = exported
         argument_check = _argument_comparison.ArgumentCheck(
             _argument_comparison.fail_test, signals=True, accepted=self._accepted_arguments,
-            external_storage=external_storage, external_storage_cache=external_storage_cache,
             payload_protection=self._payload_protection,
         )
         outcome = replay(
@@ -4452,8 +4253,6 @@ class Replayer:
             workflow_id=workflow_id,
             run_id=run_id,
             payload_codec=payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
             payload_protection=self._payload_protection,
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
@@ -4591,8 +4390,6 @@ def _decode_history_result(
     payload: dict[str, Any],
     fallback_codec: str | None,
     *,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> Any:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
@@ -4601,8 +4398,6 @@ def _decode_history_result(
     return serializer.decode_envelope(
         value,
         codec=codec,
-        external_storage=external_storage,
-        external_storage_cache=external_storage_cache,
         protection=protection,
     )
 
@@ -4619,8 +4414,6 @@ def _decode_signal_args(
     payload: dict[str, Any],
     fallback_codec: str | None,
     *,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
@@ -4636,8 +4429,6 @@ def _decode_signal_args(
     decoded = serializer.decode_envelope(
         raw,
         codec=codec,
-        external_storage=external_storage,
-        external_storage_cache=external_storage_cache,
         protection=protection,
     )
     if isinstance(decoded, list):
@@ -4649,8 +4440,6 @@ def _decode_update_args(
     payload: dict[str, Any],
     fallback_codec: str | None,
     *,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     codec = _validated_replay_payload_codec(payload, fallback_codec)
@@ -4662,8 +4451,6 @@ def _decode_update_args(
     decoded = serializer.decode_envelope(
         raw,
         codec=codec,
-        external_storage=external_storage,
-        external_storage_cache=external_storage_cache,
         protection=protection,
     )
     if isinstance(decoded, list):
@@ -4756,8 +4543,6 @@ def _export_arguments(
     history: Mapping[str, Any],
     *,
     payload_codec: str | None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
 ) -> list[Any] | None:
     """The run's arguments from a history export's ``payloads`` section, or ``None``.
 
@@ -4777,7 +4562,7 @@ def _export_arguments(
     replay_codec = _validated_replay_payload_codec({"payload_codec": codec}, payload_codec)
     if isinstance(data, Mapping) and "codec" in data:
         decoded = serializer.decode_envelope(
-            data, external_storage=external_storage, external_storage_cache=external_storage_cache,
+            data,
         )
     elif isinstance(data, str):
         decoded = serializer.decode(data, codec=replay_codec)
@@ -4803,8 +4588,6 @@ def _start_input_from_history(
     events: Iterable[dict[str, Any]],
     *,
     payload_codec: str | None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     for event in events:
@@ -4829,14 +4612,12 @@ def _start_input_from_history(
                 continue
             if protection is not None:
                 decoded = serializer.decode_envelope(
-                    raw, codec=codec, external_storage=external_storage,
-                    external_storage_cache=external_storage_cache, protection=protection,
+                    raw, codec=codec,
+                    protection=protection,
                 )
             elif isinstance(raw, Mapping) and "codec" in raw:
                 decoded = serializer.decode_envelope(
                     raw,
-                    external_storage=external_storage,
-                    external_storage_cache=external_storage_cache,
                 )
             elif isinstance(raw, str):
                 decoded = serializer.decode(raw, codec=codec)
@@ -4872,8 +4653,6 @@ def _decode_receiver_args(
     workflow_id: str | None,
     run_id: str,
     payload_codec: str | None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
     log: bool = True,
 ) -> list[Any]:
@@ -4889,15 +4668,11 @@ def _decode_receiver_args(
             return _decode_signal_args(
                 dict(payload),
                 payload_codec,
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
                 protection=payload_protection.bind("signal_input") if payload_protection else None,
             )
         return _decode_update_args(
             dict(payload),
             payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
             protection=payload_protection.bind("update_input") if payload_protection else None,
         )
     except Exception as exc:
@@ -4954,8 +4729,6 @@ def replay(
     run_id: str = "",
     workflow_command_id: str | None = None,
     payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
@@ -4997,8 +4770,6 @@ def replay(
         run_id=run_id,
         workflow_command_id=workflow_command_id,
         payload_codec=payload_codec,
-        external_storage=external_storage,
-        external_storage_cache=external_storage_cache,
         payload_protection=payload_protection,
         cancel_requested=cancel_requested,
         cancellation_request=cancellation_request,
@@ -5067,8 +4838,6 @@ def _prepare_query_state(
     workflow_id: str | None = None,
     run_id: str = "",
     payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
     run_started_at: datetime | None = None,
 ) -> Callable[[], Any]:
@@ -5083,8 +4852,6 @@ def _prepare_query_state(
             workflow_id=workflow_id,
             run_id=run_id,
             payload_codec=payload_codec,
-            external_storage=external_storage,
-            external_storage_cache=external_storage_cache,
             payload_protection=payload_protection,
             stop_at_uncommitted_cancellation=True,
             run_started_at=run_started_at,
@@ -5142,8 +4909,6 @@ def query_state(
     workflow_id: str | None = None,
     run_id: str = "",
     payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     run_started_at: datetime | None = None,
 ) -> Any:
     """Replay workflow state and invoke a query, normalizing handler failures.
@@ -5154,7 +4919,6 @@ def query_state(
     result = _prepare_query_state(
         workflow_cls, history_events, start_input, query_name, args,
         workflow_id=workflow_id, run_id=run_id, payload_codec=payload_codec,
-        external_storage=external_storage, external_storage_cache=external_storage_cache,
         run_started_at=run_started_at,
     )()
     try:
@@ -5169,8 +4933,6 @@ class _UpdateValidationReplayOptions:
     workflow_id: str | None = None
     run_id: str = ""
     payload_codec: str | None = None
-    external_storage: ExternalStorageDriver | None = None
-    external_storage_cache: ExternalPayloadCache | None = None
     payload_protection: NamespacePayloadProtection | None = None
     run_started_at: datetime | None = None
 
@@ -5185,8 +4947,6 @@ def validate_update(
     workflow_id: str | None = None,
     run_id: str = "",
     payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
 ) -> Any:
     """Replay and invoke a validator synchronously, refusing asynchronous results."""
     from .errors import UpdateRejected
@@ -5195,7 +4955,6 @@ def validate_update(
         workflow_cls, history_events, start_input, update_name, args,
         replay_options=_UpdateValidationReplayOptions(
             workflow_id=workflow_id, run_id=run_id, payload_codec=payload_codec,
-            external_storage=external_storage, external_storage_cache=external_storage_cache,
         ),
     )()
     try:
@@ -5232,8 +4991,6 @@ def _prepare_update_validation(
             workflow_id=replay_options.workflow_id,
             run_id=replay_options.run_id,
             payload_codec=replay_options.payload_codec,
-            external_storage=replay_options.external_storage,
-            external_storage_cache=replay_options.external_storage_cache,
             payload_protection=replay_options.payload_protection,
             run_started_at=replay_options.run_started_at,
         )
@@ -6466,8 +6223,6 @@ def _replay_state(
     run_id: str = "",
     workflow_command_id: str | None = None,
     payload_codec: str | None = None,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
@@ -6804,8 +6559,6 @@ def _replay_state(
         workflow_id=workflow_id or "",
         run_id=run_id,
         current_time=workflow_start_time,
-        external_storage=external_storage,
-        external_storage_cache=external_storage_cache,
         workflow_command_id=workflow_command_id,
         cancel_requested=cancel_requested,
         _allow_wall_clock=not events,
@@ -6836,8 +6589,6 @@ def _replay_state(
                 workflow_id=workflow_id,
                 run_id=run_id,
                 payload_codec=payload_codec,
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
                 payload_protection=payload_protection,
                 log=log,
             )
@@ -7021,8 +6772,6 @@ def _replay_state(
             return _decode_history_result(
                 payload,
                 payload_codec,
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
                 protection=payload_protection.bind(value.boundary) if payload_protection else None,
             )
         except Exception as error:
@@ -7851,8 +7600,6 @@ def _replay_state(
                     workflow_id=workflow_id,
                     run_id=run_id,
                     payload_codec=payload_codec,
-                    external_storage=external_storage,
-                    external_storage_cache=external_storage_cache,
                     payload_protection=payload_protection,
                 ))
             except (WorkflowPayloadDecodeError, TypedValueError) as error:
@@ -8882,7 +8629,6 @@ def _replay_state(
         recorded = {step.workflow_sequence: step for step in _unconsumed_recorded_steps()}
         check = _argument_comparison.ArgumentCheck(
             lambda change: None, accepted=argument_check.accepted if argument_check else frozenset(),
-            external_storage=external_storage, external_storage_cache=external_storage_cache,
             payload_protection=payload_protection,
         )
         for sequence, leaf in enumerate(leaves, authored_sequence):
@@ -10371,7 +10117,7 @@ def _replay_state(
                     result_cursor += 1
                     try:
                         next_value = recorded_value.result(
-                            cmd, external_storage=external_storage, external_storage_cache=external_storage_cache,
+                            cmd,
                         )
                     except NexusOperationFailed as exc:
                         try:

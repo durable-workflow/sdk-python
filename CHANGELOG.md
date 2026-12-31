@@ -8,10 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **Storage drivers for S3, Google Cloud Storage, Azure and a local directory.** With `Client(external_storage=…)`, the
+  SDK stored a large value itself and sent an `external_storage` reference. The Server refuses such a reference: with a
+  large argument or result, a run stood still, and a start failed with `ExternalPayloadUnsupported`.
+  - **What to do instead:** let the Server store large values, as in
+    [Large values](https://python.durable-workflow.com/guides/values/#large-values). It's a setting of the namespace, and
+    the SDK needs none. Take `external_storage` and `external_storage_threshold_bytes` out of your code.
+  - These arguments are gone: `external_storage` and `external_storage_threshold_bytes` of `Client`,
+    `Client.complete_activity_task()`, `Client.complete_query_task()`, `Worker`, `commands_to_server_commands()` and
+    `to_server_command()`; `external_storage` and `external_storage_cache` of `Replayer.replay()`, `workflow.replay()`,
+    `query_state()`, `validate_update()`, `WorkflowContext`, `InvocableActivityHandler`, `serializer.decode_envelope()`
+    and `serializer.decode_envelopes()`; `external_storage_cache` of `Worker`. `external_storage_cache` of `Client` stays.
+  - These names are gone: `ExternalStorageDriver`, `LocalFilesystemExternalStorage`, `S3ExternalStorage`,
+    `GCSExternalStorage`, `AzureBlobExternalStorage`, `external_storage_driver_from_policy`, `ExternalPayloadReference`,
+    `EXTERNAL_PAYLOAD_REFERENCE_SCHEMA`, `store_external_payload`, `fetch_external_payload`, `delete_external_payload`,
+    `external_storage_envelope`, `serializer.external_storage_envelope_many` and the exception
+    `RuntimeCapabilityUnsupported`.
+  - If a history still has an `external_storage` reference, the SDK says so in the error: it can't read the value.
 - **`payload_reference` of `WorkflowStreamAppendItem` and `WorkflowStreamItem`**
   ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)). Server 3.84.0 refuses a
   reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
   kept a reference of your own in this field, put it into `payload`, too.
+
+### Fixed
+
+- **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
+  own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
+  failed with a `KeyError`.
 
 ## [2.71.0]
 

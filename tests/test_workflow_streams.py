@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -11,7 +10,6 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow.client import Client, WorkflowStreamAppendItem
 from durable_workflow.errors import ExternalPayloadOversized
-from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     RecordSideEffect,
     WorkflowContext,
@@ -134,26 +132,6 @@ async def test_subscription_cancel_event_cancels_bounded_long_poll() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await request
-    await client.aclose()
-
-
-@pytest.mark.asyncio
-async def test_an_item_stays_inline_with_external_storage(tmp_path: Path) -> None:
-    client = Client(
-        "http://localhost:8080", token="token",
-        external_storage=LocalFilesystemExternalStorage(tmp_path), external_storage_threshold_bytes=1,
-    )
-    client._request = AsyncMock(
-        return_value={
-            "stream": {"stream_name": "output", "status": "open"}, "accepted_offsets": [0], "accepted": 1, "deduped": 0,
-        }
-    )
-
-    await client.append_workflow_stream("wf", "run", "output", [WorkflowStreamAppendItem({"message": "one"})])
-
-    assert client._request.await_args.kwargs["json"]["items"] == [
-        {"payload": serializer.envelope({"message": "one"}), "payload_codec": "avro"}
-    ]
     await client.aclose()
 
 

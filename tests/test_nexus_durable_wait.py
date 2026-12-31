@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import NexusOperationFailed, NonDeterministicReplayError, WorkflowCancelled
-from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     CompleteWorkflow,
     NexusServiceCall,
@@ -226,16 +224,3 @@ def test_pending_call_refuses_changed_target() -> None:
     started["payload"]["service_call"]["target_namespace"] = "another-tenant"
     with pytest.raises(NonDeterministicReplayError, match="nexus_target_namespace_changed"):
         replay(DurableNexusCaller, [started], [], workflow_id="caller", run_id="caller-run")
-
-
-def test_external_result_survives_cold_replay(tmp_path: Path) -> None:
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    expected = {"greeting": "hello world" * 100}
-    terminal = _service_event("ServiceCallCompleted", "completed")
-    terminal["payload"]["response_payload"] = serializer.external_storage_envelope(
-        expected, external_storage=storage, threshold_bytes=1, codec="avro",
-    )
-    outcome = replay(DurableNexusCaller, [_service_event("ServiceCallStarted", "started"), terminal], [],
-                     workflow_id="caller", run_id="caller-run", external_storage=storage)
-    assert isinstance(outcome.commands[0], CompleteWorkflow)
-    assert outcome.commands[0].result == expected
