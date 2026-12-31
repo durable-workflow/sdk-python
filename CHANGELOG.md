@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
   limits, those of `set_avro_decode_limits()` included. A value of the workflow's code fails the workflow task, and the run
-  goes on with corrected code. A client's call raises `AvroDecodeLimitExceeded`.
+  goes on with corrected code. A client's call raises `AvroDecodeLimitExceeded`. The limit of 1,024 levels
+  holds in the encoder, too, also in a program that has raised Python's recursion limit.
 - **An activity whose result can't be encoded fails with `ActivityCodecError`.** The worker only logged a warning, so the
   Server started the activity again when its lease had ended.
 - **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails

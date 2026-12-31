@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import random
+import sys
 import time
 import tracemalloc
 from pathlib import Path
@@ -265,6 +266,21 @@ class TestEncoder:
             assert _avro.decode(_avro.encode([[1]])) == [[1]]
             with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 2 levels"):
                 _avro.encode([[[]]])
+
+    @pytest.mark.parametrize("wrap", [lambda value: [value], lambda value: {"in": value}], ids=["lists", "maps"])
+    def test_the_default_depth_does_not_need_the_recursion_limit(self, wrap: Any) -> None:
+        value: Any = None
+        for _ in range(1024):
+            value = wrap(value)
+        before = sys.getrecursionlimit()
+        sys.setrecursionlimit(5000)
+        try:
+            encoded = _avro.encode(value)
+            with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 1024 levels"):
+                _avro.encode(wrap(value))
+        finally:
+            sys.setrecursionlimit(before)
+        _avro.decode(encoded)
 
 
 class TestOptions:
