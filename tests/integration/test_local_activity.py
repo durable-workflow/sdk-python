@@ -232,7 +232,8 @@ async def test_local_activity_runtime_external_payloads_survive_cold_replay(
 
                     async def capture_completion(*args: Any, **kwargs: Any) -> Any:
                         result = await original_externalize(*args, **kwargs)
-                        if isinstance(result, dict) and "commands" in result:
+                        sizes_only = kwargs["uploaded"].checks_only
+                        if not sizes_only and isinstance(result, dict) and "commands" in result:
                             completed_bodies.append(result)
                         return result
 
