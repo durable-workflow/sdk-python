@@ -290,28 +290,22 @@ def finished(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**row, "sequence": number} for number, row in enumerate(rows, start=1)]
 
 
-class FixtureStorage:
-    """``fixture://`` external storage whose object can be corrupted and restored."""
-
-    def __init__(self, entry: dict[str, Any], state: str) -> None:
-        self.objects = {entry["history"][4]["payload"]["external_storage"]["uri"]:
-                        entry["external_object"][state].encode("utf-8")}
-        self.fetches = 0
-
-    def put(self, data: bytes, *, sha256: str, codec: str) -> str:  # pragma: no cover - read-only fixture
-        raise AssertionError("the fixture store is read-only")
-
-    def get(self, uri: str) -> bytes:
-        self.fetches += 1
-        return self.objects[uri]
-
-    def delete(self, uri: str) -> None:  # pragma: no cover - read-only fixture
-        raise AssertionError("the fixture store is read-only")
+def stored(entry: dict[str, Any], events: list[dict[str, Any]], state: str) -> list[dict[str, Any]]:
+    """The events as the client hands them on: with the stored object, or with the error that its check found."""
+    if "external_object" not in entry:
+        return events
+    reference = entry["history"][4]["payload"]["external_storage"]
+    blob = entry["external_object"][state]
+    matches = hashlib.sha256(blob.encode()).hexdigest() == reference["sha256"]
+    result = {"codec": "avro", "blob": blob} if matches else serializer.refused_external_payload(
+        {"codec": "avro", "external_payload": {}}, "external_payload_sha256_mismatch",
+    )
+    return [{**row, "payload": {**row["payload"], "result": result}} if row["sequence"] == 5 else row for row in events]
 
 
 async def run_task(entry: dict[str, Any], workflow_cls: type, events: list[dict[str, Any]], *, task_id: str,
-                   attempt: int, worker_id: str, storage: FixtureStorage | None = None,
-                   protected: bool = False, update_id: str | None = None) -> list[httpx.Request]:
+                   attempt: int, worker_id: str, protected: bool = False,
+                   update_id: str | None = None) -> list[httpx.Request]:
     requests: list[httpx.Request] = []
     options: dict[str, Any] = {"payload_protection": PROTECTION} if protected else {}
     async with Client("http://test", worker_token="worker", namespace=NAMESPACE, **options) as client:
@@ -319,8 +313,7 @@ async def run_task(entry: dict[str, Any], workflow_cls: type, events: list[dict[
         client._http._transport = httpx.MockTransport(
             lambda request: requests.append(request) or httpx.Response(200, json={"recorded": True}),
         )
-        runner = Worker(client, task_queue="decode", worker_id=worker_id, workflows=[workflow_cls],
-                        external_storage=storage)
+        runner = Worker(client, task_queue="decode", worker_id=worker_id, workflows=[workflow_cls])
         task: dict[str, Any] = {
             "task_id": task_id, "workflow_task_attempt": attempt, "workflow_id": "decode-recovery",
             "run_id": "decode-run", "namespace": NAMESPACE, "workflow_type": workflow_cls.__workflow_name__,
@@ -383,16 +376,12 @@ def assert_progress(request: httpx.Request, task_id: str) -> None:
                                  "type": "WorkflowTaskWaitingForHistory"}
 
 
-def faulting_setup(entry: dict[str, Any]) -> tuple[type, FixtureStorage | None]:
-    if "external_object" in entry:
-        return make_workflow(entry, "map"), FixtureStorage(entry, "before_repair")
-    return make_workflow(entry, entry["binding"]["incompatible_kind"]), None
+def faulting_setup(entry: dict[str, Any]) -> type:
+    return make_workflow(entry, "map" if "external_object" in entry else entry["binding"]["incompatible_kind"])
 
 
-def repaired_setup(entry: dict[str, Any]) -> tuple[type, FixtureStorage | None]:
-    if "external_object" in entry:
-        return make_workflow(entry, "map"), FixtureStorage(entry, "after_repair")
-    return make_workflow(entry, entry["binding"]["compatible_kind"]), None
+def repaired_setup(entry: dict[str, Any]) -> type:
+    return make_workflow(entry, "map" if "external_object" in entry else entry["binding"]["compatible_kind"])
 
 
 def test_the_vendored_corpus_is_the_pinned_five_case_baseline() -> None:
@@ -428,18 +417,18 @@ async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_ru
     recorded = delivered(entry, full)
 
     # 0. The compatible producer accepts the recorded prefix, so the bytes and shape are valid.
-    producer, producer_storage = repaired_setup(entry)
-    (accepted,) = await run_task(entry, producer, copy.deepcopy(recorded), task_id="task-producer", attempt=1,
-                                 worker_id=f"producer-{next(_WORKER_IDS)}", storage=producer_storage)
+    sound = stored(entry, recorded, "after_repair")
+    (accepted,) = await run_task(entry, repaired_setup(entry), copy.deepcopy(sound), task_id="task-producer",
+                                 attempt=1, worker_id=f"producer-{next(_WORKER_IDS)}")
     assert_progress(accepted, "task-producer")
 
     # 1. Two valid attempts with the incompatible worker or the corrupt object fault, fenced to their claim.
-    faulting, storage = faulting_setup(entry)
+    faulting = faulting_setup(entry)
+    recorded = stored(entry, recorded, "before_repair")
     before = copy.deepcopy(recorded)
     for attempt in (1, 2):
         owner = f"incompatible-{attempt}-{next(_WORKER_IDS)}"
-        (fault,) = await run_task(entry, faulting, recorded, task_id="task-1", attempt=attempt, worker_id=owner,
-                                  storage=storage)
+        (fault,) = await run_task(entry, faulting, recorded, task_id="task-1", attempt=attempt, worker_id=owner)
         assert fault.url.path.endswith("/worker/workflow-tasks/task-1/fail")
         report = json.loads(fault.content)
         assert (report["lease_owner"], report["workflow_task_attempt"]) == (owner, attempt)
@@ -458,20 +447,18 @@ async def test_the_case_faults_fenced_twice_and_the_repair_completes_the_same_ru
     # The committed prefix is unchanged and no workflow callback observed the fault.
     assert recorded == before
     assert CAUGHT[faulting.__workflow_name__] == []
-    if storage is not None:
-        assert storage.fetches == 2
 
     # 2. The compatible worker or the restored object resumes the re-delivered task.
-    repaired, repaired_storage = repaired_setup(entry)
+    repaired = repaired_setup(entry)
     replacement = f"replacement-{next(_WORKER_IDS)}"
-    (resumed,) = await run_task(entry, repaired, recorded, task_id="task-1", attempt=3, worker_id=replacement,
-                                storage=repaired_storage)
+    before = copy.deepcopy(sound)
+    (resumed,) = await run_task(entry, repaired, sound, task_id="task-1", attempt=3, worker_id=replacement)
     assert_progress(resumed, "task-1")
-    assert recorded == before
+    assert sound == before
 
     # 3. The same run completes with the recorded payload bytes.
-    (final,) = await run_task(entry, repaired, finished(full), task_id="task-2", attempt=1, worker_id=replacement,
-                              storage=repaired_storage)
+    (final,) = await run_task(entry, repaired, finished(stored(entry, full, "after_repair")), task_id="task-2",
+                              attempt=1, worker_id=replacement)
     (complete,) = json.loads(final.content)["commands"]
     assert complete["type"] == "complete_workflow"
     recovered = entry["repair"]["recovered_payload"]
@@ -484,7 +471,7 @@ async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str)
     pytest.importorskip("nacl.bindings")
     entry = case(case_id)
     recorded = delivered(entry, adapter_history(entry, protected=True))
-    faulting, _ = faulting_setup(entry)
+    faulting = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-p", attempt=1, worker_id="protected",
                               protected=True)
     failure = json.loads(fault.content)["failure"]
@@ -492,7 +479,7 @@ async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str)
     assert failure["message"] == expected_message(entry)
     value_free(entry, fault.content.decode())
     assert failure["stack_trace"].endswith("the protected value is not shown")
-    repaired, _ = repaired_setup(entry)
+    repaired = repaired_setup(entry)
     (resumed,) = await run_task(entry, repaired, recorded, task_id="task-p", attempt=2, worker_id="protected-fixed",
                                 protected=True)
     assert_progress(resumed, "task-p")
@@ -501,10 +488,10 @@ async def test_protected_faults_carry_the_codec_error_and_no_value(case_id: str)
 @pytest.mark.parametrize("case_id", RECOVERED)
 def test_replay_raises_the_fault_with_its_codec_error(case_id: str) -> None:
     entry = case(case_id)
-    recorded = delivered(entry, adapter_history(entry))
-    faulting, storage = faulting_setup(entry)
+    recorded = stored(entry, delivered(entry, adapter_history(entry)), "before_repair")
+    faulting = faulting_setup(entry)
     with pytest.raises(PayloadTypeMismatch) as raised:
-        replay(faulting, recorded, [], payload_codec="avro", external_storage=storage)
+        replay(faulting, recorded, [], payload_codec="avro")
     failure = entry["expected_fault"]["failure"]
     assert (raised.value.reason, raised.value.history_sequence, raised.value.codec_error) == (
         failure["reason"], failure["sequence"], failure["codec_error"],
@@ -521,54 +508,42 @@ def test_replay_raises_the_fault_with_its_codec_error(case_id: str) -> None:
 @pytest.mark.parametrize("case_id", ["activity_result", "external_payload"])
 async def test_a_claimed_update_task_faults_with_the_same_normalized_failure(case_id: str) -> None:
     entry = case(case_id)
-    recorded = delivered(entry, adapter_history(entry))
-    faulting, storage = faulting_setup(entry)
+    recorded = stored(entry, delivered(entry, adapter_history(entry)), "before_repair")
+    faulting = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-u", attempt=1, worker_id="updater",
-                              storage=storage, update_id="update-1")
+                              update_id="update-1")
     assert fault.url.path.endswith("/workflow-tasks/task-u/fail")
     failure = json.loads(fault.content)["failure"]
     assert {key: failure[key] for key in ("reason", "sequence", "codec_error")} == entry["expected_fault"]["failure"]
     assert failure["message"] == expected_message(entry)
 
 
-def tampered_reference(entry: dict[str, Any], **changes: Any) -> list[dict[str, Any]]:
-    events = adapter_history(entry)
-    completed = events[4]["payload"]["result"]
-    events[4]["payload"]["result"] = {**completed, "external_storage": {**completed["external_storage"], **changes}}
-    return events[:5]
-
-
-@pytest.mark.parametrize(("stored", "codec_error"), [
-    # One byte short of the recorded size.
-    ("wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=", "external_payload_size_mismatch"),
-    # Avro-framed, size- and hash-matched bytes that are not a valid frame.
-    (None, "invalid_payload_framing"),
+@pytest.mark.parametrize(("result", "codec_error"), [
+    # The object is shorter than its reference says.
+    (serializer.refused_external_payload({"codec": "avro", "external_payload": {}}, "external_payload_size_mismatch"),
+     "external_payload_size_mismatch"),
+    # The object is as its reference says, but no value: "not avro".
+    ({"codec": "avro", "blob": "bm90IGF2cm8="}, "invalid_payload_framing"),
+    # A reference to a bucket, which no current Server records.
+    ({"codec": "avro", "external_storage": {"uri": "s3://payloads/secret-key"}}, "external_payload_unsupported"),
 ])
-async def test_other_external_and_framing_failures_name_their_own_code(stored: str | None, codec_error: str) -> None:
+async def test_other_external_and_framing_failures_name_their_own_code(result: Any, codec_error: str) -> None:
     entry = case("external_payload")
-    workflow_cls, storage = repaired_setup(entry)
-    assert storage is not None
     events = adapter_history(entry)[:5]
-    if stored is None:
-        broken = b"bm90IGF2cm8="  # base64 of "not avro"
-        uri = entry["history"][4]["payload"]["external_storage"]["uri"]
-        storage.objects[uri] = broken
-        events = tampered_reference(entry, sha256=hashlib.sha256(broken).hexdigest(), size_bytes=len(broken))
-    else:
-        storage.objects[next(iter(storage.objects))] = stored.encode()
-    (fault,) = await run_task(entry, workflow_cls, events, task_id="task-c", attempt=1, worker_id="codes",
-                              storage=storage)
+    events[4]["payload"]["result"] = result
+    (fault,) = await run_task(entry, repaired_setup(entry), events, task_id="task-c", attempt=1, worker_id="codes")
     failure = json.loads(fault.content)["failure"]
     assert (failure["reason"], failure["sequence"], failure["codec_error"]) == ("payload_type_mismatch", 5, codec_error)
     assert not [marker for marker in NATIVE_REPLAY_BLOCK_MARKERS if marker in scanned_text(failure)]
     value_free(entry, failure["message"])
+    assert "secret-key" not in fault.content.decode()
 
 
 async def test_a_child_result_that_does_not_decode_faults_at_its_sequence() -> None:
     entry = case("child_result")
     events = [row for row in adapter_history(entry) if row["sequence"] <= 5]
     events[4]["payload"] = {**events[4]["payload"], "result": {"codec": "avro", "blob": "bm90IGF2cm8="}}
-    workflow_cls, _ = repaired_setup(entry)
+    workflow_cls = repaired_setup(entry)
     (fault,) = await run_task(entry, workflow_cls, events, task_id="task-d", attempt=1, worker_id="framing")
     failure = json.loads(fault.content)["failure"]
     assert (failure["reason"], failure["sequence"], failure["codec_error"]) == (
@@ -685,10 +660,10 @@ async def test_a_runtime_reference_that_fails_verification_faults_at_its_event(c
 async def observe_corpus_case(case_id: str) -> dict[str, Any]:
     """Regression-corpus runner: the worker's report for one shared case at its fault checkpoint."""
     entry = case(case_id)
-    recorded = delivered(entry, adapter_history(entry))
-    faulting, storage = faulting_setup(entry)
+    recorded = stored(entry, delivered(entry, adapter_history(entry)), "before_repair")
+    faulting = faulting_setup(entry)
     (fault,) = await run_task(entry, faulting, recorded, task_id="task-corpus", attempt=1,
-                              worker_id=f"corpus-{case_id}-{next(_WORKER_IDS)}", storage=storage)
+                              worker_id=f"corpus-{case_id}-{next(_WORKER_IDS)}")
     failure = json.loads(fault.content)["failure"]
     return {"endpoint": fault.url.path.rsplit("/", 1)[-1], "type": failure["type"], "reason": failure["reason"],
             "sequence": failure.get("sequence"), "codec_error": failure.get("codec_error"),

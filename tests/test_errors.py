@@ -9,7 +9,6 @@ from durable_workflow.errors import (
     InvalidArgument,
     NamespaceNotFound,
     QueryFailed,
-    RuntimeCapabilityUnsupported,
     RuntimeDiscoveryUnavailable,
     ServerError,
     SignalFailed,
@@ -343,19 +342,6 @@ class TestRuntimeCapabilityErrors:
             == "worker_protocol.server_capabilities.query_tasks"
         )
         assert error.cause is cause
-
-    def test_unsupported_error_retains_discovered_values(self) -> None:
-        error = RuntimeCapabilityUnsupported(
-            "Client.update_workflow",
-            "update.wait_for=validated",
-            "select a discovered stage",
-            supported_values=("accepted", "completed"),
-        )
-
-        assert isinstance(error, DurableWorkflowError)
-        assert error.operation == "Client.update_workflow"
-        assert error.capability == "update.wait_for=validated"
-        assert error.supported_values == ("accepted", "completed")
 
 
 class TestCancellationContract:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -9,7 +8,6 @@ import pytest
 from durable_workflow import serializer, workflow
 from durable_workflow._command_contract import workflow_command_contract
 from durable_workflow.client import Client
-from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.worker import MESSAGE_STREAMS_CAPABILITY
 from durable_workflow.workflow import (
     MESSAGE_STREAM_CURSOR_SCHEMA,
@@ -149,24 +147,6 @@ def test_replay_preserves_typed_avro_arguments_across_worker_replacement() -> No
     assert isinstance(replacement_worker.commands[-1].result[0][2][1], int)  # type: ignore[union-attr]
     assert isinstance(replacement_worker.commands[-1].result[0][2][2], float)  # type: ignore[union-attr]
     assert MESSAGE_STREAMS_CAPABILITY == "message_streams"
-
-
-def test_replay_resolves_reference_backed_message_payload_without_changing_identity(tmp_path: Path) -> None:
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    payload_envelope = serializer.external_storage_envelope(
-        [b"bytes", 7, 7.0],
-        external_storage=storage,
-        threshold_bytes=1,
-        codec=serializer.AVRO_CODEC,
-    )
-    outcome = replay(
-        MessageStreamWorkflow,
-        applied([_message("message-1", 1, [], payload_envelope=payload_envelope)]),
-        [],
-        external_storage=storage,
-    )
-
-    assert outcome.commands[-1].result == [["message-1", 1, [b"bytes", 7, 7.0]]]  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio

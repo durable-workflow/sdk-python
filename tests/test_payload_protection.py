@@ -13,7 +13,6 @@ from fastavro import parse_schema, schemaless_reader, schemaless_writer
 from durable_workflow import _avro, _payload_protection, serializer
 from durable_workflow._payload_protection import BoundPayloadProtection, PayloadProtection, ProtectionContext
 from durable_workflow.errors import PayloadProtectionError
-from durable_workflow.external_storage import ExternalPayloadIntegrityError, LocalFilesystemExternalStorage
 
 nacl_bindings = pytest.importorskip("nacl.bindings")
 
@@ -142,31 +141,12 @@ def test_protected_base64_and_datum_have_no_trailing_bytes():
             reader.open(malformed, CONTEXT)
 
 
-def test_size_and_integrity_cover_canonical_base64_before_external_decrypt(tmp_path, monkeypatch):
-    monkeypatch.setattr(_payload_protection.secrets, "token_bytes", lambda size: NONCE[:size])
-    writer = BoundPayloadProtection(PayloadProtection({KEY_ID: KEY}, active_key_id=KEY_ID), CONTEXT)
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    value = VECTOR["value_json"]
-    inline = serializer.external_storage_envelope(
-        value, external_storage=storage, threshold_bytes=len(EXPECTED), protection=writer,
-    )
-    assert inline == {"codec": "avro", "blob": EXPECTED}
-    external = serializer.external_storage_envelope(
-        value, external_storage=storage, threshold_bytes=len(EXPECTED) - 1, protection=writer,
-    )
-    reference = external["external_storage"]
-    assert reference["size_bytes"] == VECTOR["external_object_ascii_bytes"]
-    assert reference["sha256"] == VECTOR["external_object_sha256"]
-    assert storage.get(reference["uri"]) == EXPECTED.encode("ascii")
-    assert serializer.decode_envelope(external, external_storage=storage, protection=writer) == value
-
-    without_key = BoundPayloadProtection(PayloadProtection({}), CONTEXT)
-    wrong_hash = external | {"external_storage": reference | {"sha256": "0" * 64}}
-    with pytest.raises(ExternalPayloadIntegrityError, match="hash does not match"):
-        serializer.decode_envelope(wrong_hash, external_storage=storage, protection=without_key)
-    ambiguous = external | {"blob": EXPECTED}
+def test_an_envelope_with_two_values_is_refused():
+    protection = BoundPayloadProtection(PayloadProtection({KEY_ID: KEY}, active_key_id=KEY_ID), CONTEXT)
     with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
-        serializer.decode_envelope(ambiguous, external_storage=storage, protection=writer)
+        serializer.decode_envelope(
+            {"codec": "avro", "blob": EXPECTED, "external_payload": {}}, protection=protection,
+        )
 
 
 def test_envelope_batch_preserves_order_and_rejects_unencoded_cleartext_null():
