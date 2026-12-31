@@ -835,15 +835,24 @@ async def test_history_fetched_from_runtime_can_replay_offline() -> None:
 INLINE = serializer.envelope("x" * 200)
 
 
+async def test_what_a_workflow_passes_on_goes_by_reference() -> None:
+    server = FakeRuntimePayloadServer()
+    kinds = ["start_child_workflow", "continue_as_new", "signal_external_workflow"]
+    async with runtime_client(server) as client:
+        await client._request(
+            "POST", "/worker/workflow-tasks/task/complete", worker=True,
+            json={"commands": [{"type": kind, "arguments": serializer.envelope(kind * 20)} for kind in kinds]},
+        )
+    assert ["external_payload" in command["arguments"] for command in server.requests[-1][2]["commands"]] == [True] * 3
+    assert server.upload_count == 3
+
+
 @pytest.mark.parametrize(("path", "body"), [
     ("/worker/query-tasks/task/complete", {"result_envelope": INLINE}),
     ("/worker/workflow-tasks/task/local-activities/checkpoint-group",
      {"checkpoint_id": "group", "commands": [{"type": "prepare_local_activity", "arguments": INLINE}]}),
     ("/worker/workflow-tasks/task/local-activities/outcome", {"report": {"outcome": "completed", "result": INLINE}}),
     *[("/worker/workflow-tasks/task/complete", {"commands": [command]}) for command in (
-        {"type": "start_child_workflow", "arguments": INLINE},
-        {"type": "continue_as_new", "arguments": INLINE},
-        {"type": "signal_external_workflow", "arguments": INLINE},
         {"type": "complete_update", "result": INLINE},
         {"type": "record_side_effect", "workflow_stream": {"items": [{"payload": INLINE, "payload_codec": "avro"}]}},
     )],

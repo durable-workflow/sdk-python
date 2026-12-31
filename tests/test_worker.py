@@ -1065,7 +1065,7 @@ class TestWorkerRegistration:
         mock_client.get_cluster_info.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("version", ["3.83.0", "3.84.0", "3.100.0", "4.0.0", "3.84.0-rc.1", "0.0.0"])
+    @pytest.mark.parametrize("version", ["3.84.0", "3.85.0", "3.100.0", "4.0.0", "3.85.0-rc.1", "0.0.0"])
     async def test_register_accepts_the_minimum_server_or_a_later_one(
         self, mock_client: AsyncMock, version: str,
     ) -> None:
@@ -1076,7 +1076,7 @@ class TestWorkerRegistration:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("info", "found"), [
-        ({"version": "3.82.0"}, "is 3.82.0."),
+        ({"version": "3.83.0"}, "is 3.83.0."),
         ({"version": "3.76.0"}, "is 3.76.0."),
         ({"version": "2.99.9"}, "is 2.99.9."),
         ({"version": "latest"}, "didn't say which version it is."),
@@ -1092,7 +1092,7 @@ class TestWorkerRegistration:
         with pytest.raises(RuntimeError) as refused:
             await asyncio.wait_for(worker.run(), timeout=5)
         assert str(refused.value) == (
-            "This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 " + found
+            "This SDK needs Durable Workflow Server 3.84.0 or later. The Server at http://localhost:8080 " + found
         )
         mock_client.get_cluster_info.assert_awaited_once()
         mock_client.register_worker.assert_not_called()
