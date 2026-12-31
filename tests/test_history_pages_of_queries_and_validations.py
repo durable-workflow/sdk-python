@@ -85,6 +85,7 @@ def reader(kind: str, first: dict[str, Any], pages: dict[str, dict[str, Any]], *
     pytest.param(page(history()), {}, {}, [], id="one page"),
     pytest.param(page(history(1, 3), "p2"), {"p2": page(history(4, 5), "p3"), "p3": page(history(6))}, {}, ["p2", "p3"],
                  id="three pages"),
+    pytest.param(page(history(1, 3), "p2"), {"p2": page(history(4, 9))}, {}, ["p2"], id="the run goes on meanwhile"),
     pytest.param(page(history(5, 6), "p2"), {"p2": page(history(7))}, {"after": 4, "kept": 4}, ["p2"],
                  id="the worker has the first events"),
     pytest.param(page([]), {}, {"after": 7, "kept": 7}, [], id="the worker has every event"),

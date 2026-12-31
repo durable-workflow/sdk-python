@@ -1036,7 +1036,8 @@ def _execute_local_activity_backoff(inputs: Any) -> dict[str, Any]:
 
 def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
     """Feed sticky_history_suffix v1 answers (server#1017) to the real worker over a warm
-    cache and report what it replays and which authoritative pages it fetched."""
+    cache and report what it replays and which authoritative pages it fetched. A scenario
+    with ``next_from`` has a second page: the run went on to ``run_ends_at`` meanwhile."""
     assert isinstance(inputs, list) and inputs and all(isinstance(item, dict) for item in inputs)
 
     def events(sequences: list[int]) -> list[dict[str, Any]]:
@@ -1047,8 +1048,9 @@ def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
     async def run(scenario: dict[str, Any]) -> dict[str, Any]:
         last = scenario["last"]
         client = AsyncMock(spec=Client)
+        page = range(scenario.get("next_from", 1), scenario.get("run_ends_at", last) + 1)
         client.workflow_task_history.return_value = {
-            "history_events": events(list(range(1, last + 1))), "next_history_page_token": None,
+            "history_events": events(list(page)), "next_history_page_token": None,
         }
         worker = Worker(client, task_queue="queue", worker_id="holder", build_id="build", sticky_cache_capacity=1)
         assert worker._sticky_cache.remember(
@@ -1057,8 +1059,8 @@ def _execute_sticky_suffix(inputs: Any) -> list[dict[str, Any]]:
         history = await worker._load_workflow_claim_history({
             "task_id": "task", "workflow_id": "workflow", "run_id": "run", "workflow_task_attempt": 1,
             "sticky_replay_mode": "sticky_hit_expected", "history_events": events(scenario["suffix"]),
-            "history_after_sequence": scenario["after"], "history_last_sequence": last,
-            "next_history_page_token": None,
+            "history_after_sequence": scenario["after"], "history_last_sequence": last, "last_history_sequence": last,
+            "next_history_page_token": "next" if "next_from" in scenario else None,
         })
         metrics = worker.sticky_cache_metrics()
         return {
