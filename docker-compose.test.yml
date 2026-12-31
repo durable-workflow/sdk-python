@@ -22,6 +22,10 @@ services:
       DW_AUTH_DRIVER: token
       DW_AUTH_TOKEN: "test-token"
       DW_WORKFLOW_TASK_TIMEOUT: 10
+      # Low limits, so that the tests reach them within seconds.
+      DW_QUERY_TASK_TIMEOUT: 4
+      DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD: 40
+      DW_V2_HISTORY_EVENT_WARNING_THRESHOLD: 20
     # The native image has no curl; bash's /dev/tcp reads /api/ready.
     healthcheck:
       test:

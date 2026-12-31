@@ -249,7 +249,7 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python
-      - run: pip install -e '.[dev]'
+      - run: pip install -e '.[dev,protection]'
         working-directory: sdk-python
       - name: Configure isolated Docker project
         working-directory: sdk-python

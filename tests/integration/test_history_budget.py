@@ -1,24 +1,15 @@
 """``WorkflowContext.history_budget()`` through native Server (sdk-python#599).
 
-Opt-in with ``DURABLE_WORKFLOW_HISTORY_BUDGET_QUALIFICATION=1`` against a
-native Server 3.71.0 or later started with
-``DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD=40`` and
-``DW_V2_HISTORY_EVENT_WARNING_THRESHOLD=20``, so a run reaches both
-thresholds in seconds. A loop reads the budget each second and continues as
-new when Native recommends it; the successor returns every reading.
-
-With ``DURABLE_WORKFLOW_HISTORY_BUDGET_EVIDENCE=<file>`` the test also writes
-both runs' history exports and the figures of every workflow task the worker
-claimed, the evidence the replay fixtures are cut from.
+The Server of ``docker-compose.test.yml`` has low thresholds (40 events, and a
+warning at 20), so a run reaches both in seconds. A loop reads the budget each
+second and continues as new when the Server recommends it; the successor returns
+every reading.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import uuid
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,27 +19,16 @@ from durable_workflow.workflow import CompleteWorkflow
 from tests.history_budget_workflows import NativeHistoryBudgetLoop
 from tests.worker_observation import stop_and_drain
 
-BUDGET_FIELDS = (
-    "total_history_events", "last_history_sequence", "history_size_bytes", "history_fan_out",
-    "continue_as_new_recommended", "history_budget_pressure", "history_budget_pressure_dimensions",
-)
-
-
-@pytest.fixture
-def qualification() -> None:
-    if os.environ.get("DURABLE_WORKFLOW_HISTORY_BUDGET_QUALIFICATION") != "1":
-        pytest.skip("needs native Server with lowered history budget thresholds; see the module docstring")
-
 
 async def test_the_budget_drives_continue_as_new_and_replays_from_history(
-    server_url: str, server_token: str, qualification: None, monkeypatch: pytest.MonkeyPatch,
+    server_url: str, server_token: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue = f"history-budget-{uuid.uuid4().hex[:10]}"
-    claims: list[dict[str, Any]] = []
+    runs: list[Any] = []
     original = Worker._run_workflow_task
 
     async def observe(self: Worker, task: dict[str, Any]) -> Any:
-        claims.append({"run_id": task.get("run_id"), **{key: task[key] for key in BUDGET_FIELDS if key in task}})
+        runs.append(task["run_id"])
         return await original(self, task)
 
     monkeypatch.setattr(Worker, "_run_workflow_task", observe)
@@ -76,7 +56,6 @@ async def test_the_budget_drives_continue_as_new_and_replays_from_history(
         assert all(reading["event_count"] < 20 for reading in first_run if reading["pressure"] == "ok")
         assert successor["pressure"] == "ok" and successor["event_count"] < counts[0] + 10
 
-        runs = [claim["run_id"] for claim in claims]
         first_run_id = runs[0]
         successor_run_id = next(run_id for run_id in runs if run_id != first_run_id)
         first_export = await client.export_history(queue, first_run_id)
@@ -87,11 +66,3 @@ async def test_the_budget_drives_continue_as_new_and_replays_from_history(
         assert cold.commands == []
         finished = Replayer(workflows=[NativeHistoryBudgetLoop]).replay(successor_export)
         assert finished.commands == [CompleteWorkflow(readings)]
-
-    evidence = os.environ.get("DURABLE_WORKFLOW_HISTORY_BUDGET_EVIDENCE")
-    if evidence:
-        Path(evidence).write_text(json.dumps({
-            "workflow_id": queue, "first_run_id": first_run_id, "successor_run_id": successor_run_id,
-            "readings": readings, "claims": claims,
-            "first_export": first_export, "successor_export": successor_export,
-        }, indent=1, default=str))

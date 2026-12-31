@@ -1,9 +1,4 @@
-"""Workflow code signals another workflow through an installed Server (.github#223).
-
-The delivery scenarios need a Server that advertises ``signal_external_workflow``
-(native Server, server#1134) and skip otherwise. The capability-gate scenario
-needs a Server that does not advertise it and skips otherwise.
-"""
+"""Workflow code signals another workflow through an installed Server (.github#223)."""
 
 from __future__ import annotations
 

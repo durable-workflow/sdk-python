@@ -1,8 +1,4 @@
-"""A parent names its child workflow through an installed Server (sdk-python#600).
-
-Needs a Server that advertises ``child_workflow_explicit_id`` (native Server)
-and skips otherwise.
-"""
+"""A parent names its child workflow through an installed Server (sdk-python#600)."""
 
 from __future__ import annotations
 
