@@ -1,7 +1,6 @@
 """An input that leaves a race's condition false doesn't decide the race (sdk-python#710).
 
-Its wait is opened once and stays open. Set ``DURABLE_WORKFLOW_SERVER_URL``
-to Server 3.77.0 or later.
+Its wait is opened once and stays open.
 """
 
 from __future__ import annotations

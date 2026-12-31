@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -60,24 +59,10 @@ async def test_a_cleanup_goes_on_after_its_time(server_url: str, server_token: s
 
 
 @pytest.mark.parametrize("phase", ["prepare", "deliver"])
-async def test_a_late_delivery(
-    server_url: str, server_token: str, phase: str, caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_a_late_delivery(server_url: str, server_token: str, phase: str) -> None:
     async with LateClient(server_url, token=server_token, namespace="default") as client:
         client.late = phase
-        protocol = (await client.get_cluster_info())["worker_protocol"]
-        scopes = protocol["server_capabilities"]["cancellation_scopes"]
-        with caplog.at_level(logging.WARNING, logger="durable_workflow"):
-            async with running(client, ScopeCancelledLate, 1) as handle:
-                if scopes.get("late_delivery") is True:
-                    result = await handle.result(timeout=60)
-                    assert result["noted"] == "order-1 noted"
-                    assert 0 <= result["left"] <= 1
-                    return
-                for _ in range(100):
-                    if "the scope's cleanup time is over" in caplog.text:
-                        break
-                    await asyncio.sleep(0.2)
-                assert "the scope's cleanup time is over" in caplog.text
-                assert (await handle.describe()).status in ("running", "waiting", "pending")
-                await handle.terminate(reason="the Server takes no late delivery")
+        async with running(client, ScopeCancelledLate, 1) as handle:
+            result = await handle.result(timeout=60)
+    assert result["noted"] == "order-1 noted"
+    assert 0 <= result["left"] <= 1

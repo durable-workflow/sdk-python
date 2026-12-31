@@ -2334,8 +2334,8 @@ class RequestScopeCancellation:
 class CancellationScope:
     """A durable cancellation scope opened by :meth:`WorkflowContext.cancellation_scope`.
 
-    Activities, timers, child workflows and, on Native 3.63.0 and later,
-    condition waits started while the scope's body runs belong to it.
+    Activities, timers, child workflows and condition waits started while the
+    scope's body runs belong to it.
     ``yield scope.cancel(reason)`` asks Server to cancel them; the workflow
     itself keeps running.
     """
@@ -3039,15 +3039,11 @@ class WorkflowContext:
         of its parent (or of the run) does not reach, for cleanup work. A scope
         opened inside ``cancellation_shield()`` is always opened like that.
 
-        A condition wait joins the scope when the Server lists
-        ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
-        and later); its timeout joins with it. Otherwise the workflow
-        task fails, as for a local activity in a scope.
+        A condition wait joins the scope, and its timeout joins with it. With a
+        local activity in a scope, the workflow task fails.
 
-        A scoped activity may use the ``abandon`` policy when the Server lists
-        ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 and
-        later); otherwise the workflow task fails. The
-        scope's cancellation leaves it running. Awaiting its selection handle
+        The scope's cancellation leaves an activity with the ``abandon`` policy
+        running. Awaiting its selection handle
         after the delivery returns a result recorded before the delivery, and
         otherwise raises the scoped cancellation.
 

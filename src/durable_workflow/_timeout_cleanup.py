@@ -51,7 +51,7 @@ def validate_allowance(
     ``None`` asks for no allowance. Otherwise it is a whole number of seconds
     from 1 to :data:`MAX_ALLOWANCE_SECONDS`, the start must set an execution or
     run timeout to reserve the time from, and it must be shorter than each
-    timeout that is set (Native 3.71.0 ``timeout_cleanup::admission_error``).
+    timeout that is set (the Server's ``timeout_cleanup::admission_error``).
     Raises :class:`ValueError` before anything is sent.
     """
     if allowance is None:

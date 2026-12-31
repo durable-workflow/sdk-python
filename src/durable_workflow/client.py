@@ -191,47 +191,22 @@ _RUNTIME_EXTERNAL_PAYLOAD_FETCH_PATH_TEMPLATE = (
 )
 _RUNTIME_EXTERNAL_PAYLOAD_ERROR_BODY_LIMIT = 64 * 1024
 _PAYLOAD_COMPLETION_SCHEMA = "durable-workflow.v2.payload-completion-context.v1"
-_PREPARED_PAYLOAD_COMPLETION_SCHEMA = "durable-workflow.v2.payload-completion-context.v2"
 _PAYLOAD_COMPLETION_HEADER = "X-Durable-Workflow-Payload-Completion"
 
 
-def _payload_completion_context(path: str, body: Any, *, allow_prepared: bool = False) -> dict[str, Any] | None:
-    prepared = re.fullmatch(
-        r"/worker/workflow-tasks/([^/]+)/local-activities/(?:(checkpoint|checkpoint-group|prepare|recover)|([^/]+)/outcome)",
-        path.split("?")[0],
-    )
-    if allow_prepared and prepared is not None and isinstance(body, dict):
-        task_id, operation, activity_attempt_id = prepared.groups()
-        operation = operation or "outcome"
-        identity = ({"checkpoint_id": body.get("checkpoint_id")} if operation in {"checkpoint", "checkpoint-group"}
-                    else {"activity_attempt_id": unquote(activity_attempt_id)} if activity_attempt_id is not None
-                    else {"sequence": body.get("sequence")})
-        value = next(iter(identity.values()))
-        owner, attempt = body.get("lease_owner"), body.get("workflow_task_attempt")
-        identity_valid = (type(value) is int and value > 0) if operation in {"prepare", "recover"} \
-            else isinstance(value, str) and bool(value.strip())
-        if (not isinstance(owner, str) or not owner.strip() or type(attempt) is not int or attempt < 1
-                or not identity_valid):
-            return None
-        return {"schema": _PREPARED_PAYLOAD_COMPLETION_SCHEMA, "kind": "workflow", "task_id": unquote(task_id),
-                "attempt": attempt, "lease_owner": owner,
-                "operation": "local_activity_group_checkpoint" if operation == "checkpoint-group"
-                else "local_activity_" + operation, **identity}
-    match = re.fullmatch(r"/worker/(activity|workflow|query)-tasks/([^/]+)/(complete|fail)", path.split("?")[0])
+def _payload_completion_context(path: str, body: Any) -> dict[str, Any] | None:
+    """What lets a running activity store its result while the Server's storage is draining.
+
+    The Server refuses every other upload then, so other requests don't have one.
+    """
+    match = re.fullmatch(r"/worker/activity-tasks/([^/]+)/complete", path)
     if match is None or not isinstance(body, dict):
         return None
-    kind, task_id, operation = match.groups()
-    attempt = body.get("activity_attempt_id" if kind == "activity" else f"{kind}_task_attempt")
-    owner = body.get("lease_owner")
-    if not isinstance(owner, str) or not owner:
+    attempt, owner = body.get("activity_attempt_id"), body.get("lease_owner")
+    if not isinstance(attempt, str) or not attempt or not isinstance(owner, str) or not owner:
         return None
-    if kind == "activity":
-        if not isinstance(attempt, str) or not attempt:
-            return None
-    elif type(attempt) is not int or attempt < 1:
-        return None
-    return {"schema": _PAYLOAD_COMPLETION_SCHEMA, "kind": kind, "task_id": unquote(task_id),
-            "attempt": attempt, "lease_owner": owner, "operation": operation}
+    return {"schema": _PAYLOAD_COMPLETION_SCHEMA, "kind": "activity", "task_id": unquote(match[1]),
+            "attempt": attempt, "lease_owner": owner, "operation": "complete"}
 
 
 def _default_sdk_version() -> str:
@@ -477,8 +452,6 @@ class _RuntimeExternalPayloadTransport:
     max_payload_bytes: int
     request_timeout_seconds: float
     status: str
-    completion_context: bool = False
-    prepared_completion_context: bool = False
     #: What the Server takes inline as one payload, if it says so.
     payload_limit: int | None = None
     #: The namespace has no storage, so every payload goes inline.
@@ -748,7 +721,7 @@ def _workflow_timeout_maxima(
     execution: int | None | _NamespaceActivityDeadline,
     run: int | None | _NamespaceActivityDeadline,
 ) -> None:
-    """Add the namespace workflow timeout maxima that were given (Native 3.51.0+)."""
+    """Add the namespace workflow timeout maxima that were given."""
     for field, value in (
         ("max_workflow_execution_timeout_seconds", execution),
         ("max_workflow_run_timeout_seconds", run),
@@ -2261,8 +2234,7 @@ class Client:
     stays binary: start input (including signal-with-start's ``input``),
     query arguments, schedules, protected payloads, external references,
     side-effect and local activity results (workflow code has already read
-    them in process, and a server up to Native 3.56.0 stores Avro JSON maps
-    in UTF-8 key order) and any payload that is not one plain inline Value.
+    them in process) and any payload that is not one plain inline Value.
     If the answering Server
     refuses the codec with ``422 unsupported_payload_codec`` (a rolling
     deploy or rollback), the client resends the same request once as binary
@@ -2270,9 +2242,7 @@ class Client:
     `get_cluster_info()` refreshes discovery. A
     :class:`~durable_workflow.Worker` that uses this client also asks for Avro
     JSON workflow-task responses when the Server advertises
-    ``avro_json_workflow_task_responses_v2`` (version 2: maps in stored
-    order). It never lists ``avro_json_workflow_task_responses_v1``: a Server
-    that advertises only v1 stores Avro JSON maps in UTF-8 key order. Every
+    ``avro_json_workflow_task_responses_v2``, whose maps are in stored order. Every
     Avro JSON payload in an answer is converted to binary, with each map's
     entries in the order they arrived, before the SDK reads it, so history
     and replay see the stored bytes. Strict JSON-only mode is not exposed:
@@ -2742,8 +2712,7 @@ class Client:
                     uploaded=uploaded,
                     inline=inline,
                     completion=(
-                        _payload_completion_context(path, json, allow_prepared=transport.prepared_completion_context)
-                        if worker and transport.completion_context else None
+                        _payload_completion_context(path, json) if worker else None
                     ),
                 )
                 if (
@@ -3095,33 +3064,11 @@ class Client:
             if isinstance(namespace, dict)
             else None
         )
-        capabilities = info.get("worker_protocol")
-        capabilities = (
-            capabilities.get("server_capabilities")
-            if isinstance(capabilities, dict)
-            else None
-        )
-        advertised = (
-            capabilities.get("runtime_external_payload_transport") is True
-            if isinstance(capabilities, dict)
-            else False
-        )
-
         if not isinstance(policy, dict):
             self._runtime_external_payload_transport_resolved = True
             return None
         manifest = policy.get("transport")
-        if not advertised and not (
-            isinstance(manifest, dict)
-            and manifest.get("schema") == _RUNTIME_EXTERNAL_PAYLOAD_TRANSPORT_SCHEMA
-        ):
-            self._runtime_external_payload_transport_resolved = True
-            return None
-        if not isinstance(manifest, dict):
-            raise ExternalPayloadUnsupported(
-                "runtime external payload capability is missing its transport manifest"
-            )
-        if manifest.get("schema") != _RUNTIME_EXTERNAL_PAYLOAD_TRANSPORT_SCHEMA:
+        if not isinstance(manifest, dict) or manifest.get("schema") != _RUNTIME_EXTERNAL_PAYLOAD_TRANSPORT_SCHEMA:
             raise ExternalPayloadUnsupported(
                 "runtime external payload transport schema is unsupported"
             )
@@ -3181,17 +3128,11 @@ class Client:
         status = policy.get("status")
         server_limits = info.get("limits")
         payload_limit = server_limits.get("max_payload_bytes") if isinstance(server_limits, dict) else None
-        completion = upload.get("completion_context")
         transport = _RuntimeExternalPayloadTransport(
             threshold_bytes=threshold_bytes,
             max_payload_bytes=max_payload_bytes,
             request_timeout_seconds=float(request_timeout_seconds),
             status=status if isinstance(status, str) else "unknown",
-            completion_context=isinstance(completion, dict)
-            and completion.get("schema") == _PAYLOAD_COMPLETION_SCHEMA
-            and completion.get("header") == _PAYLOAD_COMPLETION_HEADER,
-            prepared_completion_context=isinstance(completion, dict)
-            and completion.get("prepared_schema") == _PREPARED_PAYLOAD_COMPLETION_SCHEMA,
             payload_limit=payload_limit if type(payload_limit) is int else None,
             inline=status in ("unconfigured", "disabled"),
         )
@@ -3237,7 +3178,7 @@ class Client:
                     return await self._externalize_runtime_payloads(
                         envelope, worker=worker, transport=transport, uploaded=uploads, slot=slot,
                         completion=(
-                            _payload_completion_context(path, body) if worker and transport.completion_context else None
+                            _payload_completion_context(path, body) if worker else None
                         ),
                     )
 
@@ -4092,8 +4033,8 @@ class Client:
         """Create a namespace with an optional Native remote activity deadline.
 
         Pass a positive number of seconds for the default attempt deadline or
-        ``None`` to use the Server default of 3,600 seconds (Native 3.35.0+).
-        The workflow timeout maxima (Native 3.51.0+) supply an omitted execution
+        ``None`` to use the Server default of 3,600 seconds.
+        The workflow timeout maxima supply an omitted execution
         or run timeout for new starts and clamp a larger one.
         """
         body: dict[str, Any] = {"name": name, "description": description, "retention_days": retention_days}
@@ -4130,8 +4071,8 @@ class Client:
         """Update namespace metadata. Only provided fields are sent.
 
         Pass a positive number of seconds for the default remote activity
-        attempt deadline or ``None`` to restore 3,600 seconds (Native 3.35.0+).
-        Each workflow timeout maximum (Native 3.51.0+) is set by a number of
+        attempt deadline or ``None`` to restore 3,600 seconds.
+        Each workflow timeout maximum is set by a number of
         seconds, cleared by ``None`` and left unchanged when omitted.
         """
         body: dict[str, Any] = {}

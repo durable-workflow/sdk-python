@@ -1,4 +1,4 @@
-"""Scoped condition waits and selection-handle delivery on Native 3.63.0 and later (sdk-python#563)."""
+"""Scoped condition waits and selection-handle delivery (sdk-python#563)."""
 
 from __future__ import annotations
 
