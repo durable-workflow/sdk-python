@@ -34,9 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
-  own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
-  failed with a `KeyError`.
 - **A local activity ran again and again behind a step that the Server refuses**
   ([durable-workflow/.github#1089](https://github.com/durable-workflow/.github/issues/1089)), for example behind a search
   attribute that is too long. The worker ran it before the Server had seen the step, and the refusal left no record of it.
@@ -44,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attribute, memo or similar step in front of it. Local activities in a row, also with side effects and patches between
   them, need no more requests than before.
 - **A refused list with local activities now says why.** The Server's reason was left out of the failed workflow task.
+- **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
+  own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
+  failed with a `KeyError`.
 - **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
   before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
   the Server answers.
