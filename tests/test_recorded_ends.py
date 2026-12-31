@@ -75,19 +75,50 @@ def test_a_result_instead_of_a_continue_as_new_is_reported() -> None:
         replay_history_file(ends(**{"continue": "done"}), FILES / "continue.json")
 
 
-@pytest.mark.parametrize(("step", "name"), [
-    (lambda ctx: ctx.wait_condition(lambda: True), "condition wait"),
-    (lambda ctx: ctx.upsert_search_attributes({"Stage": "done"}), "search attributes upsert"),
-])
-def test_a_new_step_before_the_same_end_is_reported(step: Any, name: str) -> None:
-    @workflow.defn(name="ends")
-    class Ends:
-        def run(self, ctx: workflow.WorkflowContext, how: str) -> Any:
-            yield step(ctx)
-            return "done"
+def with_a_step(step: Any) -> type:
+    """The recorded workflow with one more step before its end."""
 
-    with pytest.raises(NonDeterministicReplayError, match=f"now takes another step .{name}., but this run completed"):
-        replay_history_file(Ends, FILES / "complete.json")
+    @workflow.defn(name="ends")
+    class Ends(ends()):  # type: ignore[misc]
+        def run(self, ctx: workflow.WorkflowContext, how: str) -> Any:
+            yield from step(ctx)
+            return (yield from super().run(ctx, how))
+
+    return Ends
+
+
+def condition(ctx: workflow.WorkflowContext) -> Any:
+    yield ctx.wait_condition(lambda: True)
+
+
+def side_effect(ctx: workflow.WorkflowContext) -> Any:
+    yield ctx.side_effect(lambda: 1)
+
+
+def search_attribute(ctx: workflow.WorkflowContext) -> Any:
+    yield ctx.upsert_search_attributes({"Stage": "done"})
+
+
+def patch(ctx: workflow.WorkflowContext) -> Any:
+    if (yield ctx.patched("later")):
+        yield ctx.sleep(5)
+
+
+@pytest.mark.parametrize("file", ["complete", "fail", "continue"])
+@pytest.mark.parametrize("step", [condition, side_effect, search_attribute])
+def test_a_new_step_before_the_same_end_is_reported(file: str, step: Any) -> None:
+    with pytest.raises(NonDeterministicReplayError):
+        replay_history_file(with_a_step(step), FILES / f"{file}.json")
+
+
+def test_the_new_step_is_named() -> None:
+    with pytest.raises(NonDeterministicReplayError, match="takes another step .condition wait., but this run"):
+        replay_history_file(with_a_step(condition), FILES / "complete.json")
+
+
+@pytest.mark.parametrize("file", ["complete", "fail", "continue"])
+def test_a_new_patch_takes_the_old_code(file: str) -> None:
+    replay_history_file(with_a_step(patch), FILES / f"{file}.json")
 
 
 def closed(event_type: str, **payload: Any) -> list[dict[str, Any]]:
