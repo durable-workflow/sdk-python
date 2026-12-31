@@ -43,6 +43,13 @@ start with an older one, and says why. Its runs wait until a worker can start.
 
 ### Fixed
 
+- **A local activity ran again and again behind a step that the Server refuses**
+  ([durable-workflow/.github#1089](https://github.com/durable-workflow/.github/issues/1089)), for example behind a search
+  attribute that is too long. The worker ran it before the Server had seen the step, and the refusal left no record of it.
+  Now the Server accepts such a step first. This costs two more requests for each local activity with a new search
+  attribute, memo or similar step in front of it. Local activities in a row, also with side effects and patches between
+  them, need no more requests than before.
+- **A refused list with local activities now says why.** The Server's reason was left out of the failed workflow task.
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.

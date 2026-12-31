@@ -862,6 +862,14 @@ _WORKFLOW_TASK_REPORT: contextvars.ContextVar[_WorkflowTaskReport | None] = cont
 )
 
 
+def _refusal(error: ServerError | InvalidArgument) -> str:
+    """Why the Server refused a request, in the same words for each try. Its answer can hold the time.
+
+    The Server shows a failure at the run once it has repeated with the same text.
+    """
+    return str(error) if isinstance(error, InvalidArgument) else error.reason() or f"HTTP {error.status}"
+
+
 class _ServerLink:
     """What one worker logs about a Server that it can't reach (.github#954).
 
@@ -1904,7 +1912,9 @@ class Worker:
         delivery_attempts = 0
         scope_claims: dict[str, tuple[CancellationScopeDeliveryReceipt | None, bool]] = {}
         ran_locally = RanLocally() if ran_locally is None else ran_locally
-        for _ in range(1000):
+        passes = 0
+        while passes < 1000:
+            passes += 1
             ran_locally.commands = []  # History has them now.
             state = read_cancellation_history(
                 history, run_id=task.get("run_id", ""), observation=task.get("cancellation_request"),
@@ -1960,6 +1970,7 @@ class Worker:
                     if committed_prefix is None:
                         return outcome, history
                     history = committed_prefix
+                    passes = 0  # The history has grown, so the task gets on.
                     continue
                 if outcome.cancellation_scope_delivery is not None:
                     scope_intent = outcome.cancellation_scope_delivery
@@ -2192,11 +2203,11 @@ class Worker:
             return refreshed
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise
-        except ServerError as error:
-            if error.reason() == "cancellation_requested":
+        except (ServerError, InvalidArgument) as error:
+            if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"prepared local activity operation was refused: {error.reason() or error.status}",
+                f"the Server refused a local activity of this workflow task: {_refusal(error)}",
             ) from error
         except Exception as error:
             raise LocalActivityExecutionAborted(
@@ -2456,9 +2467,9 @@ class Worker:
                     "joined group member lacks its canonical cancellation fence",
                 ) from None
             raise
-        except ServerError as error:
+        except (ServerError, InvalidArgument) as error:
             await self._join_prepared_group(executions, members, task)
-            if error.reason() == "cancellation_requested":
+            if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
                 # No group process can start until all admissions have validated.
                 for runner, _ in members:
                     try:
@@ -2467,7 +2478,7 @@ class Worker:
                         await runner.acknowledge_stop()
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"prepared group operation was refused: {error.reason() or 'unknown'}",
+                f"the Server refused a list with local activities in this workflow task: {_refusal(error)}",
             ) from error
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise

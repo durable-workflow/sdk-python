@@ -12,7 +12,7 @@ import pytest
 from durable_workflow import activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedCancellationObserved
 from durable_workflow.client import Client
-from durable_workflow.errors import NonDeterministicReplayError, ServerError, WorkflowCancelled
+from durable_workflow.errors import InvalidArgument, NonDeterministicReplayError, ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
@@ -303,6 +303,22 @@ async def test_incomplete_admission_never_spawns_or_publishes_application_work(
     assert not any(name == "outcome" for name, _ in fixture.trace)
     fixture.client.complete_workflow_task.assert_not_awaited()
     assert fixture.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
+
+
+@pytest.mark.parametrize(("refusal", "reason"), [
+    (InvalidArgument("The activity type must not be empty."), "The activity type must not be empty."),
+    (ServerError(409, {"reason": "invalid_checkpoint", "server_time": "2026-12-31T22:31:37Z"}), "invalid_checkpoint"),
+])
+async def test_a_refused_group_reports_the_reason_of_the_server_and_runs_nothing(
+    tmp_path: Path, refusal: Exception, reason: str,
+) -> None:
+    fixture = server(tmp_path)
+    worker = await fixture.worker()
+    fixture.client.prepared_local_activity_operation.side_effect = refusal
+    assert await worker._run_workflow_task(fixture.task()) is None
+    assert all(not marker.exists() for marker in fixture.markers)
+    message = fixture.client.fail_workflow_task.await_args.kwargs["message"]
+    assert message == f"the Server refused a list with local activities in this workflow task: {reason}"
 
 
 @pytest.mark.parametrize("failure", ["lost_outcome", "omit_second_outcome"])

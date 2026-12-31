@@ -84,6 +84,7 @@ from tests.scoped_children_workflows import ScopeWithTwoChildren
 from tests.shielded_refund_workflows import RefundsInAShield
 from tests.shielded_scope_workflow import ShieldedScopeWorkflow
 from tests.step_after_scope_workflow import StepAfterScopeWorkflow
+from tests.step_before_a_local_activity_workflow import StepBeforeALocalActivity
 from tests.steps_before_workflow import StepsBeforeWorkflow
 from tests.stopping_workflows import OrderWhileAWorkerStops
 from tests.test_cancelled_timer_handle import ReawaitCancelledTimerHandle
@@ -526,6 +527,7 @@ class ForgottenYieldWorkflow(RestartedWorkerWorkflow):
 
 
 WORKFLOWS = [
+    StepBeforeALocalActivity,
     ForgottenYieldWorkflow,
     CompletedByAnotherWorkerWorkflow,
     ActivityDuringOutageWorkflow,
