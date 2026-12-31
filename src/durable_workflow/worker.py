@@ -35,7 +35,7 @@ import time
 import traceback
 import types
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import wraps
@@ -237,12 +237,11 @@ from .workflow import (
     FailWorkflow,
     LocalActivityCancelled,
     LocalActivityExecutionAborted,
-    LocalActivityPostponed,
     PreparedLocalActivityCall,
+    RanLocally,
     RecordLocalActivity,
     ReplayOutcome,
     RequestScopeCancellation,
-    WaitCondition,
     WorkflowClaimLost,
     _fail_update_from_exception,
     _prepare_query_state,
@@ -658,6 +657,11 @@ def _activity_result_too_large_message(error: BaseException) -> str | None:
     return None
 
 
+def _steps_of(commands: Sequence[Command]) -> int:
+    """How many sequence numbers the commands take."""
+    return sum(not isinstance(command, _ResolveConditionWait | CancelDurableOperation) for command in commands)
+
+
 def _payload_limit(client: Any) -> int:
     """How many bytes the Server takes as one inline payload."""
     limits = (getattr(client, "_cluster_info", None) or {}).get("limits")
@@ -678,13 +682,6 @@ async def _payload_refusal(client: Client, envelope: Mapping[str, Any]) -> str |
     except Exception as error:  # noqa: BLE001 - the activity has run, so what is known decides
         log.warning("could not read the payload policy again: %s", _poll_error_summary(error))
     return transport.refusal(len(blob))
-
-
-def _local_activity_bytes(command: Command) -> int:
-    """About how much room a local activity that ran takes in its task's completion."""
-    if not isinstance(command, RecordLocalActivity) or command.outcome is None:
-        return 0
-    return len(json.dumps([command.arguments_envelope, command.result_envelope, command.outcome]))
 
 
 def _encoding_error(value: Any, codec: str) -> Exception | None:
@@ -863,8 +860,7 @@ class _WorkflowTaskReport:
     task: Mapping[str, Any]
     fault: tuple[str, int | None] | None = None
     completed: bool = False
-    # The commands up to the last local activity that ran in this task, and the function that records them.
-    ran_locally: list[Command] = dataclasses.field(default_factory=list)
+    # Records the steps up to the last local activity that ran in this task.
     record_ran_locally: Callable[[], Awaitable[None]] | None = None
 
 
@@ -2586,8 +2582,8 @@ class Worker:
         self, cls: type, task: dict[str, Any], history: list[dict[str, Any]], start_input: list[Any],
         *, payload_codec: str | None, execute_local: Callable[[Any], Any],
         payload_protection: NamespacePayloadProtection | None = None,
-        ran_locally: list[Command] | None = None,
-        check_before_local: Callable[[list[Command]], None] | None = None,
+        ran_locally: RanLocally | None = None,
+        size_check: Callable[[], Callable[[list[Command]], bool]] | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         observation = task.get("cancellation_request")
         if observation is not None:
@@ -2595,9 +2591,9 @@ class Worker:
             history = await self._refresh_cancellation_history(task, observed)
         delivery_attempts = 0
         scope_claims: dict[str, tuple[CancellationScopeDeliveryReceipt | None, bool]] = {}
-        ran_locally = [] if ran_locally is None else ran_locally
+        ran_locally = RanLocally() if ran_locally is None else ran_locally
         for _ in range(1000):
-            ran_locally.clear()  # History has them now.
+            ran_locally.commands = []  # History has them now.
             snapshot = task.get("_tracked_turn_history")
             tracked_turns = (
                 WorkflowTurnReplay(snapshot, task, self._supported_patch_ids or ())
@@ -2622,7 +2618,7 @@ class Worker:
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
-                    ran_locally=ran_locally, check_before_local=check_before_local,
+                    ran_locally=ran_locally, is_large=size_check() if size_check is not None else None,
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
@@ -2913,10 +2909,45 @@ class Worker:
         would wait forever (sdk-python#638). ``None`` means that these commands
         belong to a completion, whose own follow-up task goes on.
         """
-        commands = list(outcome.commands)[:100]
-        if len(outcome.commands) > 100 and isinstance(commands[-1], WaitCondition):
-            # Its end is the next command, and the two stay together.
-            del commands[-1]
+        start = next_sequence - _steps_of(outcome.commands)
+        try:
+            token = await self._checkpoint_steps(task, outcome.commands, start, payload_codec, payload_protection)
+        except ExternalPayloadError as error:
+            raise LocalActivityExecutionAborted(f"the steps so far can't be recorded: {error}") from error
+        if token is None:
+            return None
+        history = await _claim_request(self._load_workflow_claim_history(task, first_page_token=token))
+        recorded = {event.get("payload", {}).get("sequence") for event in history}
+        if any(sequence not in recorded for sequence in range(start, next_sequence)):
+            raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
+        return history
+
+    async def _record_ran_locally(
+        self, task: dict[str, Any], ran: RanLocally, payload_codec: str | None,
+        payload_protection: NamespacePayloadProtection | None,
+    ) -> None:
+        """Checkpoint the local activities of a task that fails, with every step before them.
+
+        If a value can't be sent, that is what comes before it.
+        """
+        start = ran.next_sequence - _steps_of(ran.commands)
+        for end in range(len(ran.commands), 0, -1):
+            if not isinstance(ran.commands[end - 1], RecordLocalActivity):
+                continue
+            try:
+                await self._checkpoint_steps(task, ran.commands[:end], start, payload_codec, payload_protection)
+                return
+            except Exception as error:
+                log.warning("workflow task %s failed, and what its local activities did couldn't be recorded: %s",
+                            task["task_id"], error)
+                if not isinstance(error, ExternalPayloadError):
+                    return
+
+    async def _checkpoint_steps(
+        self, task: dict[str, Any], commands: Sequence[Command], start: int, payload_codec: str | None,
+        payload_protection: NamespacePayloadProtection | None,
+    ) -> str | None:
+        """Commit the steps on this task's claim, and return the token for the history with them."""
         wire = commands_to_server_commands(
             commands, self.task_queue,
             payload_codec=_command_payload_codec(_validate_payload_codec(payload_codec) or serializer.AVRO_CODEC),
@@ -2925,9 +2956,6 @@ class Worker:
             external_storage=self.external_storage,
             external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             payload_protection=payload_protection,
-        )
-        start = next_sequence - sum(
-            not isinstance(command, (_ResolveConditionWait, CancelDurableOperation)) for command in outcome.commands
         )
         if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
@@ -2945,13 +2973,7 @@ class Worker:
                 raise undeclared from error
             raise
         token = receipt.get("history_refresh_page_token")
-        history = await _claim_request(self._load_workflow_claim_history(
-            task, first_page_token=token if isinstance(token, str) and token.strip() else "MA==",
-        ))
-        recorded = {event.get("payload", {}).get("sequence") for event in history}
-        if any(sequence not in recorded for sequence in range(start, start + sum(map(_takes_sequence, wire)))):
-            raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
-        return history
+        return token if isinstance(token, str) and token.strip() else "MA=="
 
     async def _checkpoint_prepared_group(
         self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int,
@@ -3308,6 +3330,12 @@ class Worker:
             raise LocalActivityExecutionAborted("the activity can't be recorded") from ExternalPayloadOversized(
                 f"the arguments of local activity {command.activity_type!r}: {refusal}",
             )
+        if len(arguments_envelope.get("blob") or "") > _payload_limit(self.client):
+            # Stored before the code runs, or the activity couldn't be recorded while the storage is away.
+            try:
+                command.arguments_envelope = await self.client._store_payload(arguments_envelope)
+            except ExternalPayloadError as error:
+                raise LocalActivityExecutionAborted(f"the activity's arguments couldn't be stored: {error}") from error
 
         retry_policy = command.retry_policy or {}
         max_attempts = int(retry_policy.get("max_attempts", 1))
@@ -3732,16 +3760,7 @@ class Worker:
 
         loop = asyncio.get_running_loop()
 
-        measured = unrecorded_bytes = 0  # how many of `ran_locally` are counted, and their size
-
         def execute_local(command: RecordLocalActivity | list[RecordLocalActivity]) -> Any:
-            nonlocal measured, unrecorded_bytes
-            if not ran_locally:
-                measured = unrecorded_bytes = 0
-            unrecorded_bytes += sum(map(_local_activity_bytes, ran_locally[measured:]))
-            measured = len(ran_locally)
-            if unrecorded_bytes > _payload_limit(self.client):
-                raise LocalActivityPostponed("what has run is recorded first, so that no completion grows too large")
             future = asyncio.run_coroutine_threadsafe(
                 self._execute_local_group(task, command, payload_codec=command_codec) if isinstance(command, list)
                 else self._execute_local_activity(task, command, payload_codec=command_codec),
@@ -3775,30 +3794,26 @@ class Worker:
                 payload_protection=payload_protection,
             )
 
-        ran_locally: list[Command] = []
+        def size_check() -> Callable[[list[Command]], bool]:
+            """Adds up the steps of one replay, and says whether they are more than one payload may have."""
+            size = 0
 
-        def check_before_local(steps: list[Command]) -> None:
-            steps = [step for step in steps if not isinstance(step, RecordLocalActivity)]
-            if not steps:
-                return
-            check = self.client._check_payload_sizes(serialize_commands(steps))
-            try:
-                asyncio.run_coroutine_threadsafe(check, loop).result()
-            except ExternalPayloadOversized as error:
-                raise LocalActivityExecutionAborted("a step before the local activity is too large") from error
+            def is_large(steps: list[Command]) -> bool:
+                nonlocal size
+                size += len(json.dumps(serialize_commands(steps)))
+                return size > _payload_limit(self.client)
 
-        async def record_ran_locally() -> None:
-            await self._complete_workflow_task_with_retry(
-                task_id=task_id, attempt=attempt, commands=serialize_commands(ran_locally),
-                lease_expires_at=task.get("lease_expires_at"), payload_protection=payload_protection,
-            )
+            return is_large
 
+        ran_locally = RanLocally()
         if (dispatch := _WORKFLOW_TASK_REPORT.get()) is not None:
-            dispatch.ran_locally, dispatch.record_ran_locally = ran_locally, record_ran_locally
+            dispatch.record_ran_locally = functools.partial(
+                self._record_ran_locally, task, ran_locally, codec, payload_protection,
+            )
         try:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
-                ran_locally=ran_locally, check_before_local=check_before_local, payload_protection=payload_protection,
+                ran_locally=ran_locally, size_check=size_check, payload_protection=payload_protection,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3972,10 +3987,11 @@ class Worker:
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
             if not isinstance(e, WorkflowTaskCompletionTooLarge):
-                ran_locally.clear()  # The Server keeps them from a completion that it refuses.
-            if _is_storage_admission_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge) and not ran_locally:
+                ran_locally.commands = []  # The Server keeps them from a completion that it refuses.
+            too_large = isinstance(e, WorkflowTaskCompletionTooLarge)
+            if _is_storage_admission_error(e) or too_large and not ran_locally.commands:
                 return None
-            if _should_fail_workflow_task_after_completion_error(e) or isinstance(e, WorkflowTaskCompletionTooLarge):
+            if _should_fail_workflow_task_after_completion_error(e) or too_large:
                 await self._report_workflow_task_after_completion_error(task_id, attempt, e)
                 return None
         return commands
@@ -5524,21 +5540,16 @@ class Worker:
     async def _fail_workflow_task(self, **report: Any) -> Any:
         """Report a workflow-task failure and note its fence for the run's backoff.
 
-        If local activities ran in the task, their outcomes are recorded instead. Each new try would run them
-        again otherwise (durable-workflow/.github#1052). The next task comes to the same fault, and reports it.
+        If local activities ran in the task, their outcomes are recorded first. Each new try would run them
+        again otherwise (durable-workflow/.github#1052).
 
         A waiting-for-history acknowledgement is not a fault. A report that
         raises is not noted: the Server keeps the task leased until it expires.
         """
         dispatch = _WORKFLOW_TASK_REPORT.get()
-        if dispatch is not None and dispatch.ran_locally and dispatch.record_ran_locally is not None:
+        if dispatch is not None and dispatch.record_ran_locally is not None:
             record, dispatch.record_ran_locally = dispatch.record_ran_locally, None
-            try:
-                await record()
-                return None
-            except Exception as error:
-                log.warning("workflow task %s failed, and what its local activities did couldn't be recorded: %s",
-                            report["task_id"], error)
+            await record()
         response = await self._send_while_leased(
             report["task_id"], "failure report",
             lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,

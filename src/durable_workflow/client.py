@@ -3089,10 +3089,12 @@ class Client:
                 raise
             return await encode(current)
 
-    async def _check_payload_sizes(self, commands: list[dict[str, Any]]) -> None:
-        """Raise :class:`ExternalPayloadOversized` for a value that the Server never takes. Nothing is stored."""
-        if _contains_inline_payload_envelope(commands):
-            await self._under_payload_policy(lambda transport: self._plan_uploads(commands, transport))
+    async def _store_payload(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        """Store a worker's payload that doesn't fit inline, and return its reference."""
+        stored = await self._under_payload_policy(lambda transport: self._externalize_runtime_payloads(
+            envelope, worker=True, transport=transport, uploaded=_Uploads(),
+        ))
+        return envelope if stored is None else stored
 
     async def _plan_uploads(
         self, value: Any, transport: _RuntimeExternalPayloadTransport, *, inline: bool = False, rest: int = 0,
@@ -8027,7 +8029,7 @@ class Client:
         workflow_task_attempt: int,
         start_sequence: int,
         commands: list[dict[str, Any]],
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> dict[str, Any]:
         """Commit a workflow task's earlier steps before it opens or cancels a scope.
@@ -8048,24 +8050,21 @@ class Client:
             if self.namespace != expected_namespace:
                 raise PayloadProtectionError("payload_authentication_failed")
         checkpoint_id = checkpoint_identity(task_id, lease_owner, workflow_task_attempt, start_sequence, commands)
-        receipt = await asyncio.wait_for(
-            self._request(
-                "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/cancellation-scopes/checkpoint",
-                worker=True, timeout=timeout_seconds,
-                json={
-                    "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
-                    "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
-                    "checkpoint_local_activities": True,
-                    "commands": [
-                        self._with_observability_context(command)
-                        if command.get("type") == "start_child_workflow" else command
-                        for command in commands
-                    ] if self._observability_capability else commands,
-                },
-                protected_payload_slots=slots, protected_completion=_protected_completion,
-                expected_namespace=expected_namespace,
-            ),
-            timeout=timeout_seconds,
+        receipt = await self._request(
+            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/cancellation-scopes/checkpoint",
+            worker=True, timeout=timeout_seconds,
+            json={
+                "lease_owner": lease_owner, "workflow_task_attempt": workflow_task_attempt,
+                "checkpoint_id": checkpoint_id, "start_sequence": start_sequence,
+                "checkpoint_local_activities": True,
+                "commands": [
+                    self._with_observability_context(command)
+                    if command.get("type") == "start_child_workflow" else command
+                    for command in commands
+                ] if self._observability_capability else commands,
+            },
+            protected_payload_slots=slots, protected_completion=_protected_completion,
+            expected_namespace=expected_namespace,
         )
         expected = {
             "checkpointed": True, "reason": None, "task_id": task_id, "workflow_run_id": run_id,

@@ -31,10 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     activity may have 16 MB together.
   - A workflow task that reports a failure may have the Server's full 32 MB. The worker applied its limit of 1 MB for a
     failure report to the whole task, so a local activity that failed after one with a large result stopped the run.
-  - When the finished local activities of a workflow task have more than 2 MB together, the worker records them before
-    the workflow goes on.
+  - When a workflow task has done more than 2 MB that isn't recorded yet, the worker records it before the next local
+    activity runs, and goes on in the same task.
   - A local activity doesn't run if its arguments, or a step before it, are too large. It couldn't be recorded and ran
-    again with every try. Now the task fails first.
+    again with every try. Now the task fails first. Arguments that have to go to the storage are stored before the
+    activity's code runs.
   - An update whose answer is larger fails with the type `UpdateResultTooLarge`, and the run goes on.
   - The answer to a query had only half of the limit, because the worker sent it twice.
   - Any other value of the workflow fails the task with the reason `payload_encode_failed`, and the run goes on with
@@ -45,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace's threshold.
 - **If a payload can't be stored, everything that fits inline goes inline.** Before, a payload over the namespace's
   threshold waited for the storage, and a local activity in the same workflow task ran again and again meanwhile. If all
-  payloads of a request fit inline, storing them may take 5 seconds.
+  payloads of a request fit inline, storing them may take 5 seconds. What ran before a larger payload is recorded without
+  it, and no local activity starts until it is stored.
 - **Storage that is set up or comes back while a worker runs is used at once.** The worker read the namespace's policy only
   once. Now it reads it again before it refuses a value.
 - **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails

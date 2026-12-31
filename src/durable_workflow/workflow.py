@@ -1128,8 +1128,12 @@ class LocalActivityCancelled(LocalActivityExecutionAborted):
     """The run was cancelled, and the local activity didn't start, or stopped because of it."""
 
 
-class LocalActivityPostponed(LocalActivityExecutionAborted):
-    """The local activity didn't start. What ran before it is recorded first, and the next task goes on."""
+@dataclass
+class RanLocally:
+    """The steps of a task up to the last local activity that ran in it, also if the replay then fails."""
+
+    commands: list[Command] = field(default_factory=list)
+    next_sequence: int = 0
 
 
 def _canonical_local_retry_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -4959,8 +4963,8 @@ def replay(
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
-    ran_locally: list[Command] | None = None,
-    check_before_local: Callable[[list[Command]], None] | None = None,
+    ran_locally: RanLocally | None = None,
+    is_large: Callable[[list[Command]], bool] | None = None,
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
@@ -4978,8 +4982,8 @@ def replay(
     always follows a marker already present in history.
 
     ``ran_locally`` receives the commands up to the last local activity that ran, also if the replay then fails.
-    ``check_before_local`` receives the new commands before one runs. It can't be recorded without them, so it
-    doesn't run if the callback raises :class:`LocalActivityExecutionAborted`.
+    ``is_large`` receives the commands that it hasn't seen yet, before a local activity runs, and says whether all
+    of them have to be recorded first.
 
     ``task_started_at`` is the workflow task's ``started_at``: the workflow's
     time after a condition that became true in this task. Without it, that is
@@ -5008,7 +5012,7 @@ def replay(
         cancellation_request=cancellation_request,
         local_activity_executor=local_activity_executor,
         ran_locally=ran_locally,
-        check_before_local=check_before_local,
+        is_large=is_large,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
         run_started_at=run_started_at,
@@ -6486,8 +6490,8 @@ def _replay_state(
     cancel_requested: bool = False,
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
-    ran_locally: list[Command] | None = None,
-    check_before_local: Callable[[list[Command]], None] | None = None,
+    ran_locally: RanLocally | None = None,
+    is_large: Callable[[list[Command]], bool] | None = None,
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
     record_parallel_failure_order: bool = False,
@@ -8081,7 +8085,7 @@ def _replay_state(
     next_value: Any = None
     first = True
     pending: list[Command] = []
-    checked = 0
+    measured = 0
     advanced_cmd: Any = None
     version_decisions: dict[str, int] = {}
     # Whether this run raises an all-group's first recorded member failure
@@ -9027,12 +9031,19 @@ def _replay_state(
         )
         return _state(pending[:last + 1], record_before=next_sequence - behind)
 
-    def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
-        nonlocal checked
+    def _to_record_first(next_sequence: int) -> _ReplayState | None:
+        """What to record before the task runs a local activity: also everything, once it's large.
+
+        So no completion grows too large, and no local activity runs behind a value that can't be recorded yet.
+        """
+        nonlocal measured
+        if (recording := _ends_to_record(next_sequence)) is not None:
+            return recording
+        new, measured = pending[measured:], len(pending)
+        return _state(pending, record_before=next_sequence) if new and is_large is not None and is_large(new) else None
+
+    def _run_local_activities(commands: list[RecordLocalActivity], next_sequence: int) -> list[Any]:
         assert local_activity_executor is not None
-        if check_before_local is not None:
-            check_before_local(pending[checked:])
-            checked = len(pending)
         for command in commands:
             # The Server takes a group and a policy only for prepared ones.
             command.cancellation_policy = None
@@ -9044,7 +9055,8 @@ def _replay_state(
         if any(command.outcome is None or command.arguments_envelope is None for command in commands):
             raise ValueError("local activity executor did not produce a durable outcome")
         if ran_locally is not None:
-            ran_locally[:] = map(_snapshot_command, (*pending, *commands))
+            ran_locally.commands = [_snapshot_command(command) for command in (*pending, *commands)]
+            ran_locally.next_sequence = next_sequence
         return list(results)
 
     def _prepared_call(command: RecordLocalActivity, sequence: int) -> PreparedLocalActivityCall:
@@ -10249,14 +10261,16 @@ def _replay_state(
                     if local_activity_executor is None:
                         pending.extend(cmd[ended:])
                         return _state(pending)
-                    if (recording := _ends_to_record(current_call_sequence + ended)) is not None:
+                    if (recording := _to_record_first(current_call_sequence + ended)) is not None:
                         return recording
                     try:
-                        vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
-                    except (LocalActivityCancelled, LocalActivityPostponed):
+                        vals = [*resolved_results[result_cursor:], *_run_local_activities(
+                            cmd[ended:], current_call_sequence + needed,
+                        )]
+                    except LocalActivityCancelled:
                         if not pending:
                             raise
-                        return _state(pending)
+                        return _state(pending, record_before=current_call_sequence + ended)
                     result_cursor += ended
                     pending.extend(cmd[ended:])
                     failed = next((value for value in vals if isinstance(value, ActivityFailed)), None)
@@ -10583,15 +10597,15 @@ def _replay_state(
                         return _state(pending, record_before=current_call_sequence)
                     return _state([], _prepared_call(cmd, current_call_sequence))
                 if isinstance(cmd, RecordLocalActivity) and local_activity_executor is not None:
-                    if (recording := _ends_to_record(current_call_sequence)) is not None:
+                    if (recording := _to_record_first(current_call_sequence)) is not None:
                         return recording
                     try:
-                        local_result, = _run_local_activities([cmd])
-                    except (LocalActivityCancelled, LocalActivityPostponed):
+                        local_result, = _run_local_activities([cmd], current_call_sequence + 1)
+                    except LocalActivityCancelled:
                         if not pending:
                             raise
-                        # What ended before is recorded first, and the next task delivers the cancellation.
-                        return _state(pending)
+                        # What ended before is recorded first, and then the cancellation is delivered.
+                        return _state(pending, record_before=current_call_sequence)
                     pending.append(cmd)
                     if isinstance(local_result, ActivityFailed):
                         try:
