@@ -81,7 +81,7 @@ def test_one_level_more_is_refused(kind: str) -> None:
     value = nested(LEVELS + 1, kind)
     with pytest.raises(ValueError, match="nesting exceeds 1024 levels"):
         serializer.encode(value)
-    for walk in (to_payload_value, serializer.to_avro_payload_value):
+    for walk in (to_payload_value, serializer.to_avro_payload_value, step_origin):
         with pytest.raises(RecursionError, match="more than 1024 nested lists and maps"):
             walk(value)
 
@@ -89,13 +89,13 @@ def test_one_level_more_is_refused(kind: str) -> None:
 def test_a_value_inside_itself_is_refused() -> None:
     value: list[Any] = []
     value += [value, value]
-    assert step_origin(value) is None
     copy = detached(value)
     assert copy[0] is copy
     with pytest.raises(ValueError, match="nesting exceeds"):
         serializer.encode(value)
-    with pytest.raises(RecursionError):
-        to_payload_value(value)
+    for walk in (to_payload_value, step_origin):
+        with pytest.raises(RecursionError):
+            walk(value)
 
 
 class Size(Enum):

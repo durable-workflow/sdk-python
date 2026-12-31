@@ -52,7 +52,7 @@ class Flow:
 @pytest.mark.parametrize("ignores", [False, True])
 @pytest.mark.parametrize("name", STEPS)
 def test_a_step_with_a_value_nested_too_deeply_fails_the_task(name: str, ignores: bool) -> None:
-    with pytest.raises(UnencodableValue, match="nested too deeply"):
+    with pytest.raises(UnencodableValue, match="nested too deeply|nesting exceeds 1024 levels"):
         replay(Flow, [], [STEPS[name], nested(), ignores])
 
 
