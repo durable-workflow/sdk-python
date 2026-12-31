@@ -175,9 +175,9 @@ message, send it with a client that has no protection, or end the workflow first
 The supported values include workflow and ordinary activity arguments and
 results, durable side-effect results, and application signal, update, and
 worker-backed query payloads. Child and continue-as-new runs inherit
-protection. An external payload storage driver receives already-encrypted
-bytes. Server, its database, and operator tools can hold or display the
-protected envelope and its public key ID without access to the key.
+protection. The Server, its database, its storage for large values and operator
+tools can hold or display the protected envelope and its public key ID without
+access to the key.
 
 **Five steps aren't covered: local activities, signals to other workflows, Nexus operations,
 writing to a workflow stream and reading from a message stream.** With protection on, such a step ends the workflow, and compensation for earlier

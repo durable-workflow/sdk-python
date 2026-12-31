@@ -378,8 +378,8 @@ async def test_waiting_for_history_is_not_a_fault() -> None:
                                          failure_type="WorkflowTaskWaitingForHistory")
         assert report.fault is None
         await worker._fail_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,
-                                         message="m", failure_type="RuntimeCapabilityUnsupported")
-        assert report.fault == ("RuntimeCapabilityUnsupported", None)
+                                         message="m", failure_type="RuntimeDiscoveryUnavailable")
+        assert report.fault == ("RuntimeDiscoveryUnavailable", None)
     finally:
         _WORKFLOW_TASK_REPORT.reset(token)
 

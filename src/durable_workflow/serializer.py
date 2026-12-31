@@ -37,14 +37,7 @@ from ._avro import AvroDecodeLimits as AvroDecodeLimits
 from ._nesting import convert
 from ._payload_protection import BoundPayloadProtection
 from .errors import ExternalPayloadUnsupported, PayloadProtectionError
-from .external_storage import (
-    ExternalPayloadCache,
-    ExternalPayloadIntegrityError,
-    ExternalPayloadReference,
-    ExternalStorageDriver,
-    fetch_external_payload,
-    store_external_payload,
-)
+from .external_storage import ExternalPayloadIntegrityError
 
 AVRO_CODEC = "avro"
 SUPPORTED_CODECS = (AVRO_CODEC,)
@@ -310,83 +303,6 @@ def envelope(
     }
 
 
-def external_storage_envelope(
-    value: Any,
-    *,
-    external_storage: ExternalStorageDriver,
-    threshold_bytes: int,
-    codec: str = AVRO_CODEC,
-    size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
-    warning_context: PayloadSizeWarningContext | Mapping[str, Any] | None = None,
-    protection: BoundPayloadProtection | None = None,
-) -> dict[str, Any]:
-    """Wrap a value in a normal envelope or an external-payload reference.
-
-    Payloads whose encoded UTF-8 size is greater than *threshold_bytes* are
-    stored through *external_storage* and represented as ``{codec,
-    external_storage}`` so workflow history carries a stable reference instead
-    of the large payload bytes.
-    """
-    if threshold_bytes < 1:
-        raise ValueError("external storage threshold must be at least 1 byte")
-
-    blob = encode(
-        value,
-        codec=codec,
-        size_warning=size_warning,
-        warning_context=warning_context,
-        protection=protection,
-    )
-    data = blob.encode("utf-8")
-    if len(data) <= threshold_bytes:
-        return {"codec": codec, "blob": blob}
-
-    reference = store_external_payload(external_storage, data, codec=codec)
-    return {
-        "codec": codec,
-        "external_storage": reference.to_dict(),
-    }
-
-
-def external_storage_envelope_many(
-    values: Sequence[Any],
-    *,
-    external_storage: ExternalStorageDriver,
-    threshold_bytes: int,
-    codec: str = AVRO_CODEC,
-    size_warning: PayloadSizeWarningConfig | None = DEFAULT_PAYLOAD_SIZE_WARNING,
-    warning_context: PayloadWarningContexts = None,
-    protection: BoundPayloadProtection | None = None,
-) -> list[dict[str, Any]]:
-    """Wrap several values, offloading payloads above *threshold_bytes*."""
-    if threshold_bytes < 1:
-        raise ValueError("external storage threshold must be at least 1 byte")
-
-    contexts = _warning_contexts_for_values(values, warning_context)
-    blobs = encode_many(
-        values,
-        codec=codec,
-        size_warning=size_warning,
-        warning_context=contexts,
-        protection=protection,
-    )
-    envelopes: list[dict[str, Any]] = []
-    for blob in blobs:
-        data = blob.encode("utf-8")
-        if len(data) <= threshold_bytes:
-            envelopes.append({"codec": codec, "blob": blob})
-            continue
-
-        reference = store_external_payload(external_storage, data, codec=codec)
-        envelopes.append(
-            {
-                "codec": codec,
-                "external_storage": reference.to_dict(),
-            }
-        )
-    return envelopes
-
-
 def envelope_many(
     values: Sequence[Any],
     codec: str = AVRO_CODEC,
@@ -500,16 +416,14 @@ def decode_envelope(
     value: Any,
     codec: str | None = None,
     *,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> Any:
     """Decode a value that may be a ``{codec, blob}`` envelope or a raw blob.
 
     When *value* is an envelope, its inner ``codec`` takes precedence over
     the *codec* argument.  When *value* is a raw blob, *codec* selects the
-    decoder. Untagged raw durable payload blobs are rejected. External payload
-    references require an *external_storage* driver and verify size/hash before decode.
+    decoder. Untagged raw durable payload blobs are rejected. A value in the
+    Server's storage has to be fetched before: `Client` does that.
     """
     if protection is not None and not isinstance(value, (dict, str)):
         raise PayloadProtectionError("payload_protection_required")
@@ -522,20 +436,10 @@ def decode_envelope(
     if isinstance(value, dict) and "codec" in value and "blob" in value:
         return decode(value["blob"], codec=value["codec"], protection=protection)
     if isinstance(value, dict) and "external_storage" in value:
-        if external_storage is None:
-            raise ValueError("external payload reference requires an external storage driver")
-        reference = ExternalPayloadReference.from_dict(value["external_storage"])
-        envelope_codec = value.get("codec")
-        if envelope_codec is not None and envelope_codec != reference.codec:
-            raise ValueError("external payload reference codec does not match envelope codec")
-        data = fetch_external_payload(external_storage, reference, cache=external_storage_cache)
-        try:
-            blob = data.decode("ascii" if protection is not None else "utf-8")
-        except UnicodeDecodeError:
-            if protection is None:
-                raise
-            raise PayloadProtectionError("payload_envelope_unsupported") from None
-        return decode(blob, codec=reference.codec, protection=protection)
+        raise ValueError(
+            "external_payload_unsupported: the value is an external_storage reference to a bucket or a directory. "
+            "This SDK only reads large values from the Server's own storage"
+        )
     if isinstance(value, dict) and "external_payload" in value:
         refusal = value.get(_REFUSED_EXTERNAL_PAYLOAD)
         if refusal in _EXTERNAL_PAYLOAD_REFUSALS:
@@ -563,20 +467,16 @@ def decode_envelopes(
     values: Sequence[Any],
     codec: str | None = None,
     *,
-    external_storage: ExternalStorageDriver | None = None,
-    external_storage_cache: ExternalPayloadCache | None = None,
     protection: BoundPayloadProtection | None = None,
 ) -> list[Any]:
     """Decode several raw blobs or ``{codec, blob}`` envelopes in order."""
-    if protection is not None or external_storage is not None or any(
+    if protection is not None or any(
         isinstance(value, dict) and ("external_storage" in value or "external_payload" in value) for value in values
     ):
         return [
             decode_envelope(
                 value,
                 codec=codec,
-                external_storage=external_storage,
-                external_storage_cache=external_storage_cache,
                 protection=protection,
             )
             for value in values

@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
-from urllib.parse import urlsplit
 
 from ._payload_protection import BoundaryKind, check_protected_frame
 from .errors import PayloadProtectionError
-from .external_storage import ExternalPayloadReference, RuntimeExternalPayloadReference
+from .external_storage import RuntimeExternalPayloadReference
 from .serializer import AVRO_CODEC
 
 PreparedOperation = Literal["signal", "update", "signal-with-start"]
-_ProtectedInput = str | ExternalPayloadReference | RuntimeExternalPayloadReference
+_ProtectedInput = str | RuntimeExternalPayloadReference
 _SCHEMA = "durable-workflow.prepared-payload-command.v1"
 _FIELDS = frozenset({
     "schema", "operation", "namespace", "boundary_kind", "workflow_id", "name", "request_id",
@@ -35,10 +34,6 @@ def _parse_prepared_input(envelope: object) -> _ProtectedInput:
         return envelope["blob"]
     if set(envelope) == {"codec", "external_payload"}:
         return RuntimeExternalPayloadReference.from_dict(envelope["external_payload"])
-    if set(envelope) == {"codec", "external_storage"}:
-        reference = ExternalPayloadReference.from_dict(envelope["external_storage"])
-        if type(reference.size_bytes) is int and reference.to_dict() == envelope["external_storage"]:
-            return reference
     raise PayloadProtectionError("payload_envelope_unsupported")
 
 
@@ -117,13 +112,6 @@ class PreparedPayloadCommand:
     def _validate_input(value: _ProtectedInput | None) -> None:
         if isinstance(value, str):
             check_protected_frame(value)
-        elif isinstance(value, ExternalPayloadReference):
-            uri = urlsplit(value.uri)
-            if (
-                not uri.scheme or not uri.path.startswith("/") or uri.username is not None
-                or any(marker in value.uri for marker in ("?", "#"))
-            ):
-                raise ValueError("prepared payload references require a stable URI without embedded credentials")
         elif not isinstance(value, RuntimeExternalPayloadReference):
             raise PayloadProtectionError("payload_envelope_unsupported")
 
@@ -144,8 +132,6 @@ class PreparedPayloadCommand:
     def _envelope(value: _ProtectedInput) -> dict[str, Any]:
         if isinstance(value, str):
             return {"codec": AVRO_CODEC, "blob": value}
-        if isinstance(value, ExternalPayloadReference):
-            return {"codec": AVRO_CODEC, "external_storage": value.to_dict()}
         return {"codec": AVRO_CODEC, "external_payload": value.to_dict()}
 
     def _start_options(self) -> dict[str, Any]:

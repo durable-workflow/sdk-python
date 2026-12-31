@@ -22,7 +22,6 @@ from .errors import ChangedArgumentsError
 
 if TYPE_CHECKING:
     from ._payload_protection import NamespacePayloadProtection
-    from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 
 _log = logging.getLogger("durable_workflow.worker")
 
@@ -141,8 +140,6 @@ class ArgumentCheck:
     signals: bool = False
     #: Activity types and signal names whose arguments may change.
     accepted: frozenset[str] = frozenset()
-    external_storage: ExternalStorageDriver | None = None
-    external_storage_cache: ExternalPayloadCache | None = None
     payload_protection: NamespacePayloadProtection | None = None
     #: The changes that this replay met and nobody accepted, by step.
     changed: dict[int, ChangedArguments] = field(default_factory=dict)
@@ -195,8 +192,7 @@ class ArgumentCheck:
     ) -> None:
         try:
             old = serializer.decode_envelope(
-                envelope, codec=serializer.AVRO_CODEC, external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
+                envelope, codec=serializer.AVRO_CODEC,
                 protection=self.payload_protection.bind(protection_boundary) if self.payload_protection else None,
             )
             new = as_recorded(arguments)
@@ -242,8 +238,8 @@ class ChangedArgumentsSetting:
         self._lock = threading.Lock()
 
     def check(
-        self, workflow_id: str, run_id: str, *, external_storage: ExternalStorageDriver | None,
-        external_storage_cache: ExternalPayloadCache | None, payload_protection: NamespacePayloadProtection | None,
+        self, workflow_id: str, run_id: str, *,
+        payload_protection: NamespacePayloadProtection | None,
     ) -> ArgumentCheck | None:
         """The check for one replay, or ``None`` if the worker doesn't compare."""
         if self.value == "off":
@@ -258,8 +254,8 @@ class ChangedArgumentsSetting:
                 )
 
         return ArgumentCheck(
-            block_run if self.value == "block" else warn, external_storage=external_storage,
-            external_storage_cache=external_storage_cache, payload_protection=payload_protection,
+            block_run if self.value == "block" else warn,
+            payload_protection=payload_protection,
         )
 
     def _first(self, run_id: str, sequence: int) -> bool:

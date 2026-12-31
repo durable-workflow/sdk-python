@@ -181,12 +181,7 @@ from .errors import (
     WorkflowTaskCompletionTooLarge,
     connection_problem,
 )
-from .external_storage import (
-    ExternalPayloadCache,
-    ExternalStorageDriver,
-    _unsupported_payload_codec,
-    store_external_payload,
-)
+from .external_storage import _unsupported_payload_codec
 from .interceptors import (
     ActivityInterceptorContext,
     QueryTaskInterceptorContext,
@@ -1235,9 +1230,6 @@ class Worker:
         heartbeat_interval: float = 60.0,
         metrics: MetricsRecorder | None = None,
         interceptors: Iterable[WorkerInterceptor] = (),
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
-        external_storage_cache: ExternalPayloadCache | None = None,
         record_parallel_failure_order: bool | None = None,
         refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
         changed_arguments: str = "off",
@@ -1420,33 +1412,6 @@ class Worker:
         configured_metrics = metrics if metrics is not None else getattr(client, "metrics", NOOP_METRICS)
         self.metrics: MetricsRecorder = configured_metrics if configured_metrics is not None else NOOP_METRICS
         self.interceptors = tuple(interceptors)
-        self.external_storage = (
-            external_storage
-            if external_storage is not None
-            else getattr(client, "external_storage", None)
-        )
-        if external_storage_threshold_bytes is not None and external_storage_threshold_bytes < 1:
-            raise ValueError("external_storage_threshold_bytes must be at least 1 when provided")
-        client_external_storage_threshold_bytes = getattr(client, "external_storage_threshold_bytes", None)
-        self.external_storage_threshold_bytes = (
-            external_storage_threshold_bytes
-            if external_storage_threshold_bytes is not None
-            else (
-                client_external_storage_threshold_bytes
-                if isinstance(client_external_storage_threshold_bytes, int)
-                else None
-            )
-        )
-        client_external_storage_cache = getattr(client, "external_storage_cache", None)
-        self.external_storage_cache = (
-            external_storage_cache
-            if external_storage_cache is not None
-            else (
-                client_external_storage_cache
-                if client_external_storage_cache is not None
-                else ExternalPayloadCache()
-            )
-        )
 
     def _record_poll_metrics(self, task_kind: str, outcome: str, duration: float) -> None:
         tags = {"task_kind": task_kind, "task_queue": self.task_queue, "outcome": outcome}
@@ -1475,14 +1440,6 @@ class Worker:
         if config is None or isinstance(config, serializer.PayloadSizeWarningConfig):
             return config
         return serializer.DEFAULT_PAYLOAD_SIZE_WARNING
-
-    def _external_storage_completion_kwargs(self) -> dict[str, Any]:
-        if self.external_storage is None or self.external_storage_threshold_bytes is None:
-            return {}
-        return {
-            "external_storage": self.external_storage,
-            "external_storage_threshold_bytes": self.external_storage_threshold_bytes,
-        }
 
     def _workflow_payload_warning_context(
         self,
@@ -1976,8 +1933,7 @@ class Worker:
                     workflow_command_id=(
                         _string_or_none(task.get("workflow_command_id")) or _string_or_none(task.get("task_id"))
                     ),
-                    payload_codec=payload_codec, external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
+                    payload_codec=payload_codec,
                     payload_protection=payload_protection,
                     cancel_requested=bool(task.get("cancel_requested", False)) and state.request is None,
                     cancellation_request=task.get("cancellation_request"), local_activity_executor=execute_local,
@@ -2322,8 +2278,6 @@ class Worker:
             payload_codec=_command_payload_codec(_validate_payload_codec(payload_codec) or serializer.AVRO_CODEC),
             size_warning=self._payload_size_warning_config(),
             warning_context=self._workflow_payload_warning_context(task, kind="workflow_command"),
-            external_storage=self.external_storage,
-            external_storage_threshold_bytes=self.external_storage_threshold_bytes,
             payload_protection=payload_protection,
         )
         if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
@@ -2557,17 +2511,6 @@ class Worker:
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
 
-    def _maybe_externalize_local_payload(self, envelope: dict[str, str]) -> dict[str, Any]:
-        storage = self.external_storage
-        threshold = self.external_storage_threshold_bytes
-        if storage is None or threshold is None:
-            return envelope
-        data = envelope["blob"].encode("utf-8")
-        if len(data) <= threshold:
-            return envelope
-        reference = store_external_payload(storage, data, codec=envelope["codec"])
-        return {"codec": envelope["codec"], "external_storage": reference.to_dict()}
-
     async def _wait_local_retry_backoff(self, task: dict[str, Any], seconds: float, *, shielded: bool = False) -> None:
         """Wait a local retry backoff while keeping the workflow task leased.
 
@@ -2673,8 +2616,7 @@ class Worker:
         payload_codec: str,
         in_group: bool = False,
     ) -> Any:
-        inline_arguments = serializer.envelope(command.arguments, codec=payload_codec)
-        arguments_envelope = self._maybe_externalize_local_payload(inline_arguments)
+        arguments_envelope = serializer.envelope(command.arguments, codec=payload_codec)
         pre_execution = {
             "type": "record_local_activity",
             "activity_type": command.activity_type,
@@ -2761,7 +2703,7 @@ class Worker:
                 str(task["task_id"]),
                 command.activity_type,
                 str(attempt_number),
-                inline_arguments["blob"],
+                arguments_envelope["blob"],
             )).encode("utf-8")).hexdigest()
 
             def check_boundary(
@@ -2879,16 +2821,12 @@ class Worker:
                     return terminal_failure("failed", message, exception_type, non_retryable=True)
 
                 try:
-                    inline_result = serializer.envelope(result, codec=payload_codec)
+                    command.result_envelope = serializer.envelope(result, codec=payload_codec)
                 except Exception:
                     return refuse_result(
                         "local activity result could not be encoded with the avro payload codec",
                         "InvalidLocalActivityReport",
                     )
-                try:
-                    command.result_envelope = self._maybe_externalize_local_payload(inline_result)
-                except Exception as exc:
-                    raise LocalActivityExecutionAborted("local activity result upload failed before commit") from exc
                 if (refusal := await _payload_refusal(self.client, command.result_envelope)) is not None:
                     return refuse_result(f"the activity's result is too large: {refusal}", ACTIVITY_RESULT_TOO_LARGE)
                 command.outcome = {"outcome": "completed", "attempts": attempts}
@@ -2997,7 +2935,6 @@ class Worker:
     ) -> _argument_comparison.ArgumentCheck | None:
         return self._changed_arguments.check(
             str(task.get("workflow_id") or ""), str(task.get("run_id") or ""),
-            external_storage=self.external_storage, external_storage_cache=self.external_storage_cache,
             payload_protection=payload_protection,
         )
 
@@ -3060,8 +2997,6 @@ class Worker:
             decoded = serializer.decode_envelope(
                 raw_args,
                 codec=codec,
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
                 protection=payload_protection.bind("workflow_input") if payload_protection else None,
             )
             if decoded is not None:
@@ -3142,8 +3077,6 @@ class Worker:
                     kind="workflow_command",
                     update_name=update_name,
                 ),
-                external_storage=self.external_storage,
-                external_storage_threshold_bytes=self.external_storage_threshold_bytes,
                 payload_protection=payload_protection,
             )
 
@@ -3925,7 +3858,7 @@ class Worker:
             result = to_payload_value(result)
         except (RecursionError, TypeError, ValueError) as error:
             return await self._refuse_activity_result(task_id, attempt_id, error)
-        completion_options = self._external_storage_completion_kwargs()
+        completion_options: dict[str, Any] = {}
         protected_completion = None
         if payload_protection is not None:
             log.info("completing activity task %s (%s)", task_id, activity_type)
@@ -4064,8 +3997,7 @@ class Worker:
                 raise PayloadProtectionError("payload_envelope_unsupported")
             codec = _validate_payload_codec(codec)
             args = serializer.decode_envelope(
-                task.get("arguments"), codec=codec, external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
+                task.get("arguments"), codec=codec,
                 protection=payload_protection.bind("activity_input") if payload_protection else None,
             ) or []
         except (ValueError, TypeError) as error:
@@ -4551,8 +4483,6 @@ class Worker:
                 workflow_id=task.get("workflow_id"),
                 run_id=task.get("run_id", ""),
                 payload_codec=codec,
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
                 payload_protection=payload_protection,
                 run_started_at=replay_clock.entry(task),
             )
@@ -4603,7 +4533,7 @@ class Worker:
             return "failed"
 
         try:
-            completion_options = self._external_storage_completion_kwargs()
+            completion_options: dict[str, Any] = {}
             if payload_protection is not None:
                 completion_options["_protected_completion"] = _ProtectedWorkerCompletion(payload_protection.namespace)
             await authority.run(lambda: client.complete_query_task(
@@ -4667,8 +4597,6 @@ class Worker:
             decoded = serializer.decode_envelope(
                 raw,
                 codec=codec,
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
                 protection=protection,
             )
         except Exception:
@@ -5344,8 +5272,6 @@ class Worker:
                         workflow_id=task.get("workflow_id"),
                         run_id=task.get("run_id", ""),
                         payload_codec=codec,
-                        external_storage=self.external_storage,
-                        external_storage_cache=self.external_storage_cache,
                         payload_protection=payload_protection,
                         run_started_at=replay_clock.entry(task),
                     ),
@@ -5472,9 +5398,6 @@ class Worker:
             ),
             payload_size_warnings=warning_config is not None,
             failure_report_limit_bytes=self.client.failure_report_limit_bytes,
-            external_storage=self.external_storage,
-            external_storage_threshold_bytes=self.external_storage_threshold_bytes,
-            external_storage_cache=self.external_storage_cache,
             payload_protection=self.client._payload_protection,
             telemetry=self.client.telemetry,
             avro_json=self.client.avro_json,

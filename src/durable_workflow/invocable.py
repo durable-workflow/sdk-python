@@ -22,7 +22,6 @@ from ._failure_reporting import (
 )
 from ._typed_values import to_payload_value
 from .errors import ActivityCancelled
-from .external_storage import ExternalPayloadCache, ExternalStorageDriver
 from .external_task_input import ExternalTaskInput, parse_external_task_input
 from .external_task_result import (
     EXTERNAL_TASK_RESULT_MEDIA_TYPE,
@@ -50,16 +49,12 @@ class InvocableActivityHandler:
         *,
         carrier: str = "python-invocable",
         result_codec: str = serializer.AVRO_CODEC,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_cache: ExternalPayloadCache | None = None,
     ) -> None:
         if result_codec not in serializer.SUPPORTED_CODECS:
             raise ValueError(f"unsupported invocable result codec {result_codec!r}")
         self.handlers = dict(handlers)
         self.carrier = carrier
         self.result_codec = result_codec
-        self.external_storage = external_storage
-        self.external_storage_cache = external_storage_cache
 
     async def handle(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
@@ -199,8 +194,6 @@ class InvocableActivityHandler:
         decoded = serializer.decode_envelope(
             raw_args,
             codec=self._input_codec(task_input),
-            external_storage=self.external_storage,
-            external_storage_cache=self.external_storage_cache,
         )
         if decoded is None:
             return []
