@@ -663,9 +663,11 @@ async def test_what_ended_before_a_cancelled_local_activity_is_recorded(began: b
     worker = await server.worker(workflows=[TwoLocals], activities=[work])
     task = claimed_task(observed=False)
     task.update(workflow_type="worker-cancellation-two-locals", arguments=serializer.envelope([], codec="avro"))
-    commands = await worker._run_workflow_task(task)
+    checkpoint = server.client.checkpoint_cancellation_scope_prefix_on_claim
+    checkpoint.side_effect = ServerError(409, {"reason": "task_not_leased"})
+    assert await worker._run_workflow_task(task) is None
     assert ran == (["first", "second"] if began else ["first"])
-    assert commands is not None
+    commands = checkpoint.await_args.kwargs["commands"]
     assert [command["type"] for command in commands] == ["record_local_activity"]
     assert serializer.decode_envelope(commands[0]["result"], codec="avro") == "first"
     server.client.deliver_workflow_cancellation.assert_not_awaited()
