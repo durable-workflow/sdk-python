@@ -326,9 +326,8 @@ async def test_encrypted_activity_input_that_fails_to_decode_never_shows_the_pla
 
 async def test_protected_activity_result_encode_failure_sends_no_plaintext() -> None:
     requests = await protected_activity_requests(opaque_result, sealed([], "activity_input"))
-    # The result cannot be encoded, so nothing is published for the attempt (its
-    # lease expires); in particular no body carries the value.
-    assert not [r for r in requests if r.url.path.endswith(("/complete", "/fail"))]
+    (report,) = [r for r in requests if r.url.path.endswith(("/complete", "/fail"))]
+    assert json.loads(report.content)["failure"]["type"] == "ActivityCodecError"
     assert all(SECRET not in request.content.decode() for request in requests)
 
 
