@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+import durable_workflow.worker as worker_module
 from durable_workflow import Client, Worker, WorkflowStreamAppendItem, activity, serializer, workflow
 from durable_workflow.errors import ActivityFailed
 from tests.applied_messages import applied
@@ -136,6 +137,14 @@ async def test_large_arguments_are_recorded_before_the_next_local_activity() -> 
     path, body = await run([[], None, 1_000_000])
     assert (path, len(ran)) == ("complete", 2)
     assert [command["type"] for command in body["commands"]] == ["record_local_activity"] * 2
+
+
+async def test_each_local_activity_is_measured_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    measured: list[Any] = []
+    size = worker_module._local_activity_bytes
+    monkeypatch.setattr(worker_module, "_local_activity_bytes", lambda ran: measured.append(ran) or size(ran))
+    path, _ = await run([[1] * 30])
+    assert (path, len(ran), len(measured)) == ("complete", 30, 29)
 
 
 async def test_any_other_value_fails_the_task() -> None:

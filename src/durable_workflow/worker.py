@@ -3732,8 +3732,15 @@ class Worker:
 
         loop = asyncio.get_running_loop()
 
+        measured = unrecorded_bytes = 0  # how many of `ran_locally` are counted, and their size
+
         def execute_local(command: RecordLocalActivity | list[RecordLocalActivity]) -> Any:
-            if sum(map(_local_activity_bytes, ran_locally)) > _payload_limit(self.client):
+            nonlocal measured, unrecorded_bytes
+            if not ran_locally:
+                measured = unrecorded_bytes = 0
+            unrecorded_bytes += sum(map(_local_activity_bytes, ran_locally[measured:]))
+            measured = len(ran_locally)
+            if unrecorded_bytes > _payload_limit(self.client):
                 raise LocalActivityPostponed("what has run is recorded first, so that no completion grows too large")
             future = asyncio.run_coroutine_threadsafe(
                 self._execute_local_group(task, command, payload_codec=command_codec) if isinstance(command, list)
