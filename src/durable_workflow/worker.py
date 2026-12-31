@@ -1968,15 +1968,13 @@ class Worker:
         last = task.get("history_last_sequence", task.get("last_history_sequence"))
         if after:
             if kept and mode == "sticky_hit_expected" and kept[-1].get("sequence") == after:
-                history = (await read_history_pages(kept + events, token, fetch_page))[:last]
+                history = await read_history_pages(kept + events, token, fetch_page, last=last)
                 if gapless(history) and len(history) == last:
                     return history, True
             events, token = [], HISTORY_START
         elif mode in _REPLAY_MODES_OF_A_KEPT_RUN and not complete_history(events):
             events, token = [], HISTORY_START
-        history = await read_history_pages(events, token, fetch_page)
-        if type(last) is int:
-            history = history[:last]  # the run may have gone on since the claim
+        history = await read_history_pages(events, token, fetch_page, last=last)
         if (token is not None or last is not None) and (
             not gapless(history) or last not in (None, len(history))
         ):

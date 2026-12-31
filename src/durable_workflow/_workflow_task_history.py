@@ -185,11 +185,14 @@ def read_observation_history(
 
 
 async def read_history_pages(
-    events: list[dict[str, Any]], token: Any, fetch_page: Callable[[str], Awaitable[Any]],
+    events: list[dict[str, Any]], token: Any, fetch_page: Callable[[str], Awaitable[Any]], *, last: Any = None,
 ) -> list[dict[str, Any]]:
-    """Add the pages from ``token`` on to ``events``, until there is no token."""
+    """Add the pages from ``token`` on to ``events``, until there is no token.
+
+    With ``last``, the claim's last event, it stops there: the run may have gone on since.
+    """
     seen: set[str] = set()
-    while token is not None:
+    while token is not None and (last is None or len(events) < last):
         if not isinstance(token, str) or not token.strip() or token in seen:
             raise ValueError("workflow history paging did not advance its opaque token")
         seen.add(token)
@@ -200,7 +203,7 @@ async def read_history_pages(
             raise ValueError("workflow history page contains a malformed event")
         events.extend(page["history_events"])
         token = page.get("next_history_page_token")
-    return events
+    return events[:last]
 
 
 async def read_tracked_history(
