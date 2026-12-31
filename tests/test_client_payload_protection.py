@@ -304,7 +304,7 @@ async def test_unsupported_calls_refuse_before_transport():
     async with protected_client(unexpected_request) as client:
         for call in (
             client.append_message_stream("wf", "stream", "msg"),
-            client.append_workflow_stream("wf", "r1", "stream", [WorkflowStreamAppendItem(payload_reference="uri")]),
+            client.append_workflow_stream("wf", "r1", "stream", [WorkflowStreamAppendItem("value")]),
             client.subscribe_workflow_stream("wf", "r1", "stream"),
             client.start_activity(activity_type="work", task_queue="q"),
             client.send_webhook_bridge_event("alert", action="signal", idempotency_key="id-1", target={}),

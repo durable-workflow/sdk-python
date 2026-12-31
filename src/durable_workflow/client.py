@@ -651,10 +651,9 @@ class WorkflowStreamDescription:
 
 @dataclass
 class WorkflowStreamAppendItem:
-    """One value or external payload reference to append to a stream."""
+    """One value to append to a stream."""
 
     payload: Any = None
-    payload_reference: str | None = None
     item_type: str | None = None
     content_type: str | None = None
     idempotency_key: str | None = None
@@ -667,7 +666,6 @@ class WorkflowStreamItem:
     offset: int
     payload: Any = None
     payload_envelope: Mapping[str, Any] | None = None
-    payload_reference: str | None = None
     payload_codec: str | None = None
     idempotency_key: str | None = None
     item_type: str | None = None
@@ -5378,29 +5376,13 @@ class Client:
                 continue
             envelope = raw_item.get("payload")
             payload = envelope
-            payload_reference = raw_item.get("payload_reference")
-            if isinstance(envelope, Mapping) and (
-                "blob" in envelope or "external_storage" in envelope
-            ):
-                if "external_storage" not in envelope or self.external_storage is not None:
-                    payload = serializer.decode_envelope(
-                        envelope,
-                        external_storage=self.external_storage,
-                        external_storage_cache=self.external_storage_cache,
-                    )
-                else:
-                    payload = None
-                external_reference = envelope.get("external_storage")
-                if payload_reference is None and isinstance(external_reference, Mapping):
-                    payload_reference = external_reference.get("uri")
+            if isinstance(envelope, Mapping) and "blob" in envelope:
+                payload = serializer.decode_envelope(envelope)
             items.append(
                 WorkflowStreamItem(
                     offset=int(raw_item.get("offset", 0)),
                     payload=payload,
                     payload_envelope=envelope if isinstance(envelope, Mapping) else None,
-                    payload_reference=(
-                        str(payload_reference) if payload_reference is not None else None
-                    ),
                     payload_codec=raw_item.get("payload_codec"),
                     idempotency_key=raw_item.get("idempotency_key"),
                     item_type=raw_item.get("item_type"),
@@ -5466,19 +5448,16 @@ class Client:
             raise ValueError("items must not be empty")
         body_items: list[dict[str, Any]] = []
         for item in items:
-            wire_item: dict[str, Any] = {}
-            if item.payload is not None or item.payload_reference is None:
-                wire_item["payload"] = serializer.envelope(
+            wire_item: dict[str, Any] = {
+                "payload": serializer.envelope(
                     item.payload,
                     size_warning=self.payload_size_warning_config,
                     warning_context=self._payload_context(
                         kind="workflow_stream_item", workflow_id=workflow_id, run_id=run_id,
                     ),
-                )
-                wire_item["payload_codec"] = serializer.AVRO_CODEC
-            if item.payload_reference is not None:
-                wire_item["payload_reference"] = item.payload_reference
-                wire_item.setdefault("payload_codec", serializer.AVRO_CODEC)
+                ),
+                "payload_codec": serializer.AVRO_CODEC,
+            }
             if item.idempotency_key is not None:
                 wire_item["idempotency_key"] = item.idempotency_key
             if item.item_type is not None:
