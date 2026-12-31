@@ -1372,13 +1372,19 @@ class TestWorkflowTaskExecution:
     @pytest.mark.asyncio
     async def test_a_task_that_fails_records_the_local_activities_that_ran(self, mock_client: AsyncMock) -> None:
         worker = self._local_worker(mock_client, LocalUnencodableWorkflow)
+        sent: list[str] = []
+        checkpoint = mock_client.checkpoint_cancellation_scope_prefix_on_claim
+        checkpoint.side_effect = lambda **_request: sent.append("checkpoint") or {}
+        mock_client.fail_workflow_task.side_effect = lambda **_request: sent.append("fail") or {}
         assert await worker._dispatch_workflow_task(self._local_task("local-unencodable-wf")) is None
-        commands = mock_client.complete_workflow_task.await_args.kwargs["commands"]
-        assert [(command["type"], command["outcome"]) for command in commands] == [
+        assert sent == ["checkpoint", "fail"]
+        request = checkpoint.await_args.kwargs
+        assert [(command["type"], command["outcome"]) for command in request["commands"]] == [
             ("record_local_activity", "completed"),
         ]
-        mock_client.complete_workflow_task.assert_awaited_once()
-        mock_client.fail_workflow_task.assert_not_awaited()
+        assert (request["run_id"], request["start_sequence"]) == ("local-run", 1)
+        assert mock_client.fail_workflow_task.await_args.kwargs["failure_type"] == "TypeError"
+        mock_client.complete_workflow_task.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_server_keeps_the_local_activities_of_a_completion_that_it_refuses(
@@ -1401,7 +1407,7 @@ class TestWorkflowTaskExecution:
     @staticmethod
     def _local_task(workflow_type: str) -> dict[str, Any]:
         return {
-            "task_id": "local-task", "workflow_type": workflow_type, "workflow_task_attempt": 1,
+            "task_id": "local-task", "run_id": "local-run", "workflow_type": workflow_type, "workflow_task_attempt": 1,
             "history_events": [], "arguments": serializer.encode(["Ada"], codec="avro"), "payload_codec": "avro",
         }
 
