@@ -3389,10 +3389,11 @@ class Client:
                 data = value["blob"].encode("utf-8")
                 if (refusal := transport.refusal(len(data), rest=uploaded.rest, inline=inline)) is not None:
                     raise ExternalPayloadOversized(refusal)
-                fits = transport.payload_limit is not None and len(data) + uploaded.rest <= transport.payload_limit
+                too_large = transport.payload_limit is not None and len(data) + uploaded.rest > transport.payload_limit
+                fits = transport.payload_limit is not None and not too_large
                 if (
                     inline or transport.inline or len(data) > transport.max_payload_bytes
-                    or len(data) <= transport.threshold_bytes and (fits or not uploaded.rest)
+                    or len(data) <= transport.threshold_bytes and not too_large
                 ):
                     return dict(value)
                 if fits and (uploaded.away or transport.status != "available"):
