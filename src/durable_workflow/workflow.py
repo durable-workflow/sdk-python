@@ -120,7 +120,6 @@ from .errors import (
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
-    RunOfAnEarlierRelease,
     SagaCompensationFailed,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -5276,27 +5275,6 @@ PARALLEL_FAILURE_DECISION = "durable_workflow.parallel_failure_decision"
 PARALLEL_FAILURE_ORDER_MARKER = "durable_workflow.parallel_failure_order"
 
 
-#: Fields that Server 3.76 wrote into these events, and that later ones don't have.
-_ONLY_BEFORE_3_77 = {
-    "ConditionWaitOpened": "condition_wait_occurrence_id", "SignalApplied": "value", "UpdateAccepted": "ordering_state",
-}
-
-
-def _began_before_3_77(events: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether an earlier Server recorded a wait or a message of this run. Other steps look the same."""
-    applied = False
-    for event in events:
-        kind, payload = _history_event_type(event), event.get("payload") or {}
-        applied = applied or kind == "SignalApplied"
-        if payload.get(_ONLY_BEFORE_3_77.get(kind or "")) is not None or (
-            # A stream's message was read before the Server recorded it as applied.
-            kind == "MessageCursorAdvanced" and not applied
-            and isinstance(stream := payload.get("stream_key"), str) and not stream.startswith("instance:")
-        ):
-            return True
-    return False
-
-
 def _settled_at_close(event: Any, closed_at: datetime | None) -> bool:
     """Whether this is an activity cancellation recorded by its run's close."""
     if not isinstance(event, Mapping) or _history_event_type(event) != "ActivityCancelled":
@@ -6291,8 +6269,6 @@ def _replay_state(
     # past it. Every history reader below sees the activity as still open.
     closed_at = _closed_by_the_server_at(retained_events)
     events = [event for event in retained_events if not _settled_at_close(event, closed_at)]
-    if _began_before_3_77(events):
-        raise RunOfAnEarlierRelease
     # Scope requests an update handler made are not workflow code's steps,
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)

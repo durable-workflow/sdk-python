@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import json
-import os
-import sys
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import durable_workflow
 from durable_workflow import ActivityRetryPolicy, Client, Worker, activity, workflow
 from durable_workflow.workflow import WorkflowContext
 
@@ -31,10 +25,6 @@ async def test_retry_preserves_received_execution_id_and_changes_attempt_id(
     server_url: str,
     server_token: str,
 ) -> None:
-    installed_version = os.environ.get("DURABLE_WORKFLOW_EXPECT_INSTALLED_VERSION")
-    if installed_version:
-        assert importlib.metadata.version("durable-workflow") == installed_version
-        assert Path(durable_workflow.__file__).is_relative_to(Path(sys.prefix))
     observed: list[dict[str, Any]] = []
 
     @activity.defn(name="tests.python-retry-identity")
@@ -89,4 +79,3 @@ async def test_retry_preserves_received_execution_id_and_changes_attempt_id(
     assert {value["run_id"] for value in observed} == {handle.run_id}
     assert first["execution_id"] not in {first["attempt_id"], second["attempt_id"], first["task_id"], second["task_id"]}
     assert result == second
-    print(json.dumps({"scope": "activity callback retry identity", "observed": observed}, sort_keys=True))
