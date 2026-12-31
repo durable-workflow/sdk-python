@@ -272,9 +272,11 @@ def main() -> int:
     old_payload = _old_encode(JSON_SAMPLE)
     typed_blob = _avro.encode(SAMPLE)
     typed_payload = base64.b64decode(typed_blob)
-    typed_schema = _avro._load_avro_schema()
-    typed_datum = _avro._to_datum(SAMPLE, _avro.DEFAULT_MAX_DEPTH)
+    typed_schema = parse_schema(json.loads(_avro.VALUE_SCHEMA_JSON))
     typed_datum_payload = typed_payload[10:]
+    typed_datum = schemaless_reader(
+        io.BytesIO(typed_datum_payload), typed_schema, typed_schema, return_record_name=True
+    )
 
     def direct_typed_encode() -> bytes:
         stream = io.BytesIO()
