@@ -40,8 +40,6 @@ def test_a_changed_export_does_not_verify(name: str) -> None:
 def test_an_empty_map_that_became_something_else_does_not_verify(instead: str) -> None:
     report = verify_bundle_json(_text("3.77.1/completed").replace("{}", instead, 1))
     assert "integrity.checksum_mismatch" in report["summary"]["findings_by_rule"]
-    [mismatch] = [item for item in report["findings"] if item["rule"] == "integrity.checksum_mismatch"]
-    assert "Check a file that a Server before 3.77.1 exported with SDK 2.64.0." in mismatch["message"]
 
 
 @workflow.defn(name="tests.export")

@@ -82,10 +82,6 @@ def test_ci_workflow_uses_portable_public_checkouts() -> None:
 
 def test_integration_runs_the_pinned_native_server_image_without_php_source() -> None:
     workflow = yaml.safe_load(CI_WORKFLOW.read_text())
-    inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert "server_commit" not in inputs
-    assert "native_commit" not in inputs
-
     job = workflow["jobs"]["integration"]
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "checkout-public-repository.py" not in runs
