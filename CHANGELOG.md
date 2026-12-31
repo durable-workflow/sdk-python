@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
+start with an older one, and says why. Its runs wait until a worker can start.
+
+### Changed
+
+- **A workflow can pass on large values.** With external payload storage, the arguments of a child workflow, of
+  `continue_as_new()` and of a signal to another workflow may now have more than 2 MB. Until now, they failed the
+  workflow task ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)).
+
 ### Removed
 
 - **Storage drivers for S3, Google Cloud Storage, Azure and a local directory.** With `Client(external_storage=…)`, the
@@ -34,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A local activity ran again and again behind a step that the Server refuses**
+  ([durable-workflow/.github#1089](https://github.com/durable-workflow/.github/issues/1089)), for example behind a search
+  attribute that is too long. The worker ran it before the Server had seen the step, and the refusal left no record of it.
+  Now the Server accepts such a step first. This costs two more requests for each local activity with a new search
+  attribute, memo or similar step in front of it. Local activities in a row, also with side effects and patches between
+  them, need no more requests than before.
+- **A refused list with local activities now says why.** The Server's reason was left out of the failed workflow task.
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
