@@ -361,20 +361,6 @@ class TestWorkflowTaskCompletionErrorClassification:
 
 class TestWorkerRegistration:
     @pytest.mark.asyncio
-    async def test_staged_registration_offers_turns_and_patches(self, mock_client: AsyncMock) -> None:
-        worker = Worker(mock_client, task_queue="q1", worker_id="w-test",
-                        workflows=[TestWorkflow], supported_patch_ids=["rate"])
-        await worker._register()
-        assert worker._workflow_protocol_options() == {"worker_protocol_version": "1.24"}
-        mock_client.register_worker.assert_awaited_once()
-        sent = mock_client.register_worker.call_args.kwargs
-        assert sent["supported_patch_ids"] == ["rate"]
-        assert all(
-            sent["capability_manifest"][name] == {"supported": True, "minimum_protocol_version": "1.24"}
-            for name in ("workflow_task_turns", "staged_workflow_patches")
-        )
-
-    @pytest.mark.asyncio
     async def test_register(self, mock_client: AsyncMock) -> None:
         worker = Worker(
             mock_client,

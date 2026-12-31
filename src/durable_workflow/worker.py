@@ -44,7 +44,6 @@ from typing import (
     Concatenate,
     Literal,
     ParamSpec,
-    TypedDict,
     TypeVar,
 )
 
@@ -53,7 +52,6 @@ import httpx
 from . import (
     _activity_delivery,
     _argument_comparison,
-    _behavior_flags,
     _clock_warning,
     _continue_as_new,
     _parallel_group_policy,
@@ -125,18 +123,7 @@ from ._unyielded import StepNeverYielded
 from ._waiting import WaitingReads, WaitingRun
 from ._workflow_task_history import (
     HISTORY_START,
-    TURN_CAPABILITIES,
-    TURN_PROTOCOL,
-    TrackedWorkflowTaskHistory,
     read_history_pages,
-    read_observation_history,
-)
-from ._workflow_turn_replay import (
-    UndeclaredStagedWorkflowPatch,
-    UnsupportedStagedWorkflowPatch,
-    WorkflowTurnReplay,
-    undeclared_staged_patch_behind,
-    validated_patch_ids,
 )
 from .activity import (
     ActivityContext,
@@ -185,7 +172,6 @@ from .errors import (
     TypedValueError,
     Unauthorized,
     UnfitSignal,
-    UnsupportedSdkBehaviorFlag,
     UpdateHandlerUnavailable,
     UpdateRejected,
     UpdateValidationFailed,
@@ -1213,10 +1199,6 @@ _CANCELLATION_CAPABILITIES = (
 )
 
 
-class _WorkflowProtocolOptions(TypedDict, total=False):
-    worker_protocol_version: str
-
-
 _REPLAY_MODES_OF_A_KEPT_RUN = frozenset({"sticky_hit_expected", "forced_cold_replay"})
 
 
@@ -1256,7 +1238,6 @@ class Worker:
         external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
         record_parallel_failure_order: bool | None = None,
-        supported_patch_ids: Iterable[str] | None = None,
         refused_token_timeout: float = _refused_token.DEFAULT_REFUSED_TOKEN_TIMEOUT_SECONDS,
         changed_arguments: str = "off",
         activity_processes: bool = False,
@@ -1271,13 +1252,6 @@ class Worker:
         worker on the task queue to SDK 2.21.0 or later. Set ``False`` to keep
         recording off. Workers on 2.21.0 and later follow a marker that a run
         already recorded regardless of the setting.
-
-        Supply staged patch IDs through ``supported_patch_ids`` to register
-        support for those decisions. If workflow code reaches a patch that is
-        staged on the task queue and ``supported_patch_ids`` does not list it,
-        the workflow task fails with a refusal naming the patch ID and
-        ``supported_patch_ids``, and the run waits until a declaring worker
-        handles it.
 
         ``refused_token_timeout`` is how many seconds the running worker keeps
         trying while the Server refuses one kind of its requests with 401 or
@@ -1314,8 +1288,6 @@ class Worker:
         self._registration_refused = False
         self._said_started = False
         self._server_link = _ServerLink()
-        self._supported_patch_ids = None if supported_patch_ids is None else validated_patch_ids(supported_patch_ids)
-        self._staged_patch_ids = frozenset(self._supported_patch_ids or ())
         self.record_parallel_failure_order = _record_parallel_failure_order(record_parallel_failure_order)
         self.task_queue = task_queue
         self.workflows: dict[str, type] = {}
@@ -1642,15 +1614,10 @@ class Worker:
                 **({name: {
                     "supported": True, "minimum_protocol_version": "1.20", "implementation": implementation,
                 } for name, implementation in _PREPARED_LOCAL_CAPABILITIES.items()} if self.workflows else {}),
-                **({name: {"supported": True, "minimum_protocol_version": TURN_PROTOCOL}
-                    for name in (*TURN_CAPABILITIES, _behavior_flags.CAPABILITY)}
-                   if self._supported_patch_ids is not None else {}),
             },
             task_slots=self._current_task_slots(),
             process_metrics=self._current_process_metrics(),
         )
-        if self._supported_patch_ids is not None:
-            registration["supported_patch_ids"] = list(self._supported_patch_ids)
         ack = await self.client.register_worker(**registration)
         # Producers send failure.causes only under the advertised v1 descriptor.
         self._failure_cause_bounds = cause_chain_bounds(
@@ -1690,78 +1657,6 @@ class Worker:
         tokens = getattr(self.client, "_lease_registration_tokens", None)
         if isinstance(tokens, dict) and token is not None and tokens.get(self.worker_id) == token:
             self._set_client_lease_token(None)
-
-    def _workflow_protocol_options(self) -> _WorkflowProtocolOptions:
-        return {"worker_protocol_version": TURN_PROTOCOL} if self._supported_patch_ids is not None else {}
-
-    def _validation_protocol_options(self) -> dict[str, Any]:
-        if self._supported_patch_ids is not None and self._registration_token is not None:
-            return {"registration_token": self._registration_token}
-        return {}
-
-    def _observation_turns(
-        self, task: dict[str, Any], task_id: str, attempt: int,
-    ) -> WorkflowTurnReplay | None:
-        if "workflow_task_turns" not in task and "workflow_task_turn_inputs" not in task:
-            return None
-        if self._supported_patch_ids is None:
-            raise ValueError("Tracked workflow observations require a negotiated staged registration")
-        history = task.get("history_events")
-        if not isinstance(history, list):
-            raise ValueError("Tracked workflow observations require the original event stream")
-        snapshot = read_observation_history(task, task_id=task_id, attempt=attempt, events=history)
-        return WorkflowTurnReplay(snapshot, None, self._supported_patch_ids or ())
-
-    async def _release_workflow_patch(
-        self, kind: Literal["workflow", "query", "update_validation"], task: dict[str, Any],
-        task_id: str, attempt: int, error: UnsupportedStagedWorkflowPatch, *, client: Client | None = None,
-    ) -> bool:
-        if task.get("lease_owner") != self.worker_id or self._registration_token is None:
-            log.warning("staged patch release for %s lacks this worker's claim fence", task_id)
-            return False
-        try:
-            acknowledged = await (client or self.client)._release_unsupported_workflow_patch(
-                kind=kind, task_id=task_id, lease_owner=self.worker_id, attempt=attempt,
-                registration_token=self._registration_token, change_id=error.change_id,
-                recorded_version=error.recorded_version, run_id=task.get("run_id"),
-            )
-        except Exception as transport_error:
-            log.warning("staged patch release for %s failed: %s", task_id, _poll_error_summary(transport_error))
-            return False
-        if not acknowledged:
-            log.warning("staged patch release for %s lacks a matching acknowledgement", task_id)
-        return acknowledged
-
-    async def _release_behavior_flag(
-        self, task: dict[str, Any], task_id: str, attempt: int, error: UnsupportedSdkBehaviorFlag,
-    ) -> bool:
-        """Release a claim whose effective flag this SDK does not know (sdk-python#516).
-
-        Nothing ran. The Server keeps the turn and its retry budget, and a
-        worker that knows the flag resumes it. An unconfirmed release is left
-        to the lease; it never becomes an ordinary task failure.
-        """
-        snapshot = task.get("_tracked_turn_history")
-        if (
-            self._supported_patch_ids is None or task.get("lease_owner") != self.worker_id
-            or self._registration_token is None or not isinstance(snapshot, TrackedWorkflowTaskHistory)
-        ):
-            log.warning("SDK behavior flag release for %s lacks this worker's reader claim fence", task_id)
-            return False
-        turn = snapshot.current_turn.turn_sequence
-        log.info("releasing workflow task %s at logical turn %d: %s", task_id, turn, error)
-        try:
-            acknowledged = await self.client._release_unsupported_sdk_behavior_flag(
-                task_id=task_id, lease_owner=self.worker_id, attempt=attempt,
-                registration_token=self._registration_token, flag_id=error.flag_id, turn_sequence=turn,
-                run_id=task.get("run_id"),
-            )
-        except Exception as transport_error:
-            log.warning("SDK behavior flag release for %s failed: %s", task_id, _poll_error_summary(transport_error))
-            return False
-        if not acknowledged:
-            log.warning("SDK behavior flag release for %s lacks a matching acknowledgement", task_id)
-        return acknowledged
 
     @_protected_diagnostics_scope
     async def _run_workflow_task(self, task: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -1927,30 +1822,6 @@ class Worker:
     async def _load_workflow_claim_history(
         self, task: dict[str, Any], *, first_page_token: str | None = None,
     ) -> list[dict[str, Any]]:
-        if "workflow_task_turn" in task:
-            if self._supported_patch_ids is None:
-                raise LocalActivityExecutionAborted("Tracked workflow claims require a negotiated registration")
-            prefix: list[dict[str, Any]] = []
-            key = self._sticky_cache_key(task)
-            after = task.get("history_after_sequence", 0)
-            if first_page_token is None and type(after) is int and after > 0:
-                cached = self._sticky_cache.lookup(key) if key is not None else None
-                if cached is None or len(cached) != after:
-                    first_page_token = self._tracked_refresh_token(task)
-                    self._sticky_cache.record_replay(hit=False, forced=True)
-                else:
-                    prefix = cached
-            try:
-                snapshot = await self._while_leased(task, "history request", functools.partial(
-                    self.client.tracked_workflow_task_history,
-                    task, cached_prefix=prefix, refresh_page_token=first_page_token,
-                ))
-                if prefix:
-                    self._sticky_cache.record_replay(hit=True)
-            except ActivityFailureCauseReaderRequired as error:
-                raise _cause_reader_required(task) from error
-            task["_tracked_turn_history"] = snapshot
-            return list(snapshot.events)
         fetch_page = functools.partial(self._workflow_history_page, task)
         key = self._sticky_cache_key(task)
         try:
@@ -1968,13 +1839,6 @@ class Worker:
                 hit=hit, forced=not hit and (suffix or task.get("sticky_replay_mode") in _REPLAY_MODES_OF_A_KEPT_RUN),
             )
         return history
-
-    @staticmethod
-    def _tracked_refresh_token(task: dict[str, Any]) -> str:
-        refresh = task.get("history_refresh_page_token")
-        # Native accepts the start cursor for a fresh, full snapshot of the
-        # same leased turn at protocol 1.24.
-        return refresh if isinstance(refresh, str) and refresh else HISTORY_START
 
     @staticmethod
     async def _read_whole_history(
@@ -2095,11 +1959,6 @@ class Worker:
         ran_locally = RanLocally() if ran_locally is None else ran_locally
         for _ in range(1000):
             ran_locally.commands = []  # History has them now.
-            snapshot = task.get("_tracked_turn_history")
-            tracked_turns = (
-                WorkflowTurnReplay(snapshot, task, self._supported_patch_ids or ())
-                if isinstance(snapshot, TrackedWorkflowTaskHistory) else None
-            )
             state = read_cancellation_history(
                 history, run_id=task.get("run_id", ""), observation=task.get("cancellation_request"),
             )
@@ -2123,8 +1982,6 @@ class Worker:
                     record_parallel_failure_order=self.record_parallel_failure_order,
                     task_started_at=_string_or_none(task.get("started_at")),
                     run_started_at=replay_clock.entry(task),
-                    tracked_turns=tracked_turns,
-                    staged_patch_ids=self._staged_patch_ids,
                     history_budget_task=task,
                     argument_check=self._argument_check(task, payload_protection),
                 )
@@ -2469,19 +2326,14 @@ class Worker:
         if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
         for part in _checkpoint_parts(wire, _payload_limit(self.client)):
-            try:
-                receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
-                    self.client.checkpoint_cancellation_scope_prefix_on_claim,
-                    task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-                    workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=part,
-                    _protected_completion=(
-                        _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
-                    ),
-                )))
-            except ServerError as error:
-                if (undeclared := undeclared_staged_patch_behind(error, part, self._staged_patch_ids)) is not None:
-                    raise undeclared from error
-                raise
+            receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
+                self.client.checkpoint_cancellation_scope_prefix_on_claim,
+                task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=part,
+                _protected_completion=(
+                    _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+                ),
+            )))
             start += sum(map(_takes_sequence, part))
         token = receipt.get("history_refresh_page_token")
         return token if isinstance(token, str) and token.strip() else HISTORY_START
@@ -2495,16 +2347,11 @@ class Worker:
         if start < 1:
             raise LocalActivityExecutionAborted("prepared checkpoint has no authored sequence range")
         checkpoint = checkpoint_identity(task_id, self.worker_id, epoch, start, commands)
-        try:
-            receipt = await self.client.prepared_local_activity_operation(
-                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
-                operation="checkpoint-group",
-                body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
-            )
-        except ServerError as error:
-            if (undeclared := undeclared_staged_patch_behind(error, commands, self._staged_patch_ids)) is not None:
-                raise undeclared from error
-            raise
+        receipt = await self.client.prepared_local_activity_operation(
+            task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
+            operation="checkpoint-group",
+            body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
+        )
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -3323,12 +3170,6 @@ class Worker:
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
             return None
-        except UnsupportedStagedWorkflowPatch as error:
-            await self._release_workflow_patch("workflow", task, task_id, attempt, error)
-            return None
-        except UnsupportedSdkBehaviorFlag as error:
-            await self._release_behavior_flag(task, task_id, attempt, error)
-            return None
         except LocalActivityExecutionAborted as e:
             oversized = e.__cause__ if isinstance(e.__cause__, ExternalPayloadOversized) else None
             await self._give_up_workflow_task(task_id, attempt, oversized or e)
@@ -3351,7 +3192,6 @@ class Worker:
             CancelledScopeLoop,
             RunOfAnEarlierRelease,
             StepNeverYielded,
-            UndeclaredStagedWorkflowPatch,
         ) as e:
             await self._fail_refused_step(task_id, attempt, e)
             return None
@@ -3455,9 +3295,6 @@ class Worker:
         except Exception as e:
             if _registration_unknown(e):
                 raise
-            if (undeclared := undeclared_staged_patch_behind(e, commands, self._staged_patch_ids)) is not None:
-                await self._fail_refused_step(task_id, attempt, undeclared)
-                return None
             if (
                 isinstance(e, ServerError)
                 and e.status == 409
@@ -3596,7 +3433,6 @@ class Worker:
                     message_stream_cursors=message_stream_cursors,
                     message_stream_waits=message_stream_waits,
                     **completion_kwargs,
-                    **self._workflow_protocol_options(),
                 ))
                 report = _WORKFLOW_TASK_REPORT.get()
                 if report is not None:
@@ -4678,7 +4514,6 @@ class Worker:
 
         try:
             await self._load_observed_history(task, "query", client=client)
-            tracked_turns = self._observation_turns(task, query_task_id, attempt)
             history = task["history_events"]
             payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
@@ -4716,8 +4551,6 @@ class Worker:
                 external_storage=self.external_storage,
                 external_storage_cache=self.external_storage_cache,
                 payload_protection=payload_protection,
-                tracked_turns=tracked_turns,
-                staged_patch_ids=self._staged_patch_ids,
                 run_started_at=replay_clock.entry(task),
             )
             await authority.confirm()
@@ -4728,17 +4561,6 @@ class Worker:
             result = await authority.run(execute)
         except QueryTaskAuthorityLost:
             raise
-        except UnsupportedStagedWorkflowPatch as error:
-            released = await authority.run(
-                functools.partial(self._release_workflow_patch, "query", task, query_task_id, attempt,
-                                  error, client=client),
-                observe=False, confirm_after=False,
-            )
-            return "released" if released else "expired"
-        except UnsupportedSdkBehaviorFlag as error:
-            # Refused before any workflow code; the run's lease is untouched.
-            await fail_query_task(str(error), reason=error.reason, failure_type=type(error).__name__)
-            return "failed"
         except CommandArgumentsError:
             await fail_query_task(
                 "Protected query argument validation failed.",
@@ -4904,13 +4726,9 @@ class Worker:
         log.error("workflow task %s will be retried: this worker can't run the workflow's next step: %s",
                   task_id, error)
         try:
-            extra: dict[str, Any] = {}
-            if isinstance(error, UndeclaredStagedWorkflowPatch):
-                extra["failure_reason"] = error.reason
             await self._fail_workflow_task(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                 message=str(error), failure_type=type(error).__name__,
-                **extra,
             )
         except Exception as failure:
             log.warning("failed to report a refused workflow step: %s", failure)
@@ -4957,7 +4775,7 @@ class Worker:
         response = await self._send_while_leased(
             report["task_id"], "failure report",
             lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,
-            lambda: self.client.fail_workflow_task(**report, **self._workflow_protocol_options()),
+            lambda: self.client.fail_workflow_task(**report),
         )
         # Without its unfit signal, the run goes on at once.
         if dispatch is not None and report.get("failure_type") not in {
@@ -5155,7 +4973,6 @@ class Worker:
                     build_id=self.build_id,
                     task_kinds=self._workflow_poll_task_kinds(),
                     history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
-                    **self._workflow_protocol_options(),
                 )
             except asyncio.CancelledError:
                 self._status.request_abandoned("workflow_poll")
@@ -5486,7 +5303,6 @@ class Worker:
             codec = _validate_payload_codec(task.get("payload_codec"))
             payload_protection = self._task_payload_protection(task)
             await self._load_observed_history(task, "update_validation")
-            tracked_turns = self._observation_turns(task, task_id, attempt)
             history = task["history_events"]
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),
@@ -5528,8 +5344,6 @@ class Worker:
                         external_storage=self.external_storage,
                         external_storage_cache=self.external_storage_cache,
                         payload_protection=payload_protection,
-                        tracked_turns=tracked_turns,
-                        staged_patch_ids=self._staged_patch_ids,
                         run_started_at=replay_clock.entry(task),
                     ),
                 )
@@ -5543,12 +5357,6 @@ class Worker:
                     )
         except CommandArgumentsError as error:
             return await reject("invalid_update_arguments", error)
-        except UnsupportedStagedWorkflowPatch as error:
-            released = await self._release_workflow_patch("update_validation", task, task_id, attempt, error)
-            return "released" if released else "expired"
-        except UnsupportedSdkBehaviorFlag as error:
-            # Refused before any validator runs, so the update is not admitted.
-            return await reject(error.reason, error)
         except UpdateValidationFailed as error:
             return await reject("update_validation_worker_failed", error)
         except PayloadProtectionError as error:
@@ -5567,7 +5375,6 @@ class Worker:
                 update_validation_task_id=task_id,
                 lease_owner=self.worker_id,
                 update_validation_attempt=attempt,
-                **self._validation_protocol_options(),
             )
         except ServerError as exc:
             if exc.reason() in _UPDATE_VALIDATION_FINAL_REJECTION_REASONS:
@@ -5606,7 +5413,6 @@ class Worker:
                 failure_type=failure_type,
                 stack_trace=stack_trace,
                 validation_errors=validation_errors,
-                **self._validation_protocol_options(),
             )
         except ServerError as exc:
             if exc.reason() in _UPDATE_VALIDATION_FINAL_REJECTION_REASONS:
@@ -6308,7 +6114,6 @@ class Worker:
                         build_id=self.build_id,
                         task_kinds=self._workflow_poll_task_kinds(),
                         history_page_size=WORKFLOW_HISTORY_PAGE_SIZE,
-                        **self._workflow_protocol_options(),
                     )
                 except BaseException as error:
                     self._release_workflow_capacity()

@@ -72,7 +72,7 @@ from ._failure_reporting import (
     encoded_json,
     prepare_failure_request,
 )
-from ._history_export import PORTABLE_BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
+from ._history_export import PORTABLE_BUNDLE_SCHEMA
 from ._metric_routes import route_for_metrics as _route_for_metrics
 from ._nesting import detached, maps_in, placed_maps
 from ._payload_protection import (
@@ -95,12 +95,7 @@ from ._response_limit import ACCEPT_ENCODING, DEFAULT_MAX_RESPONSE_BODY_BYTES, r
 from ._typed_values import decode_payload_value, to_payload_values, validate_annotation
 from ._waiting import LONGEST_OUTAGE_SECONDS, WaitingReads, WaitingRun, result_poll_delays
 from ._whole_numbers import whole, whole_policy
-from ._workflow_task_history import (
-    TURN_PROTOCOL,
-    TrackedWorkflowTaskHistory,
-    read_history_pages,
-    read_tracked_history,
-)
+from ._workflow_task_history import read_history_pages
 from .env_config import client_options_from_env
 from .errors import (
     REQUEST_ID_AMBIGUOUS,
@@ -5178,7 +5173,7 @@ class Client:
                 return
 
     async def export_history(self, workflow_id: str, run_id: str, *, schema_version: int | None = None) -> Any:
-        """Export one run's history. Request revision 3 to include recorded task turns.
+        """Export one run's history. ``schema_version=2`` asks for exactly that revision.
 
         A run that retains activity failure causes is exported only as the
         portable envelope; this raises :class:`PortableHistoryExportRequired`
@@ -5187,8 +5182,8 @@ class Client:
         path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export"
         if schema_version is None:
             return await self._request("GET", path, context=workflow_id)
-        if type(schema_version) is not int or schema_version not in (2, TRACKED_BUNDLE_SCHEMA_VERSION):
-            raise ValueError("History export schema_version must be 2 or 3")
+        if type(schema_version) is not int or schema_version != 2:
+            raise ValueError("History export schema_version must be 2")
         bundle = await self._request("GET", f"{path}?schema_version={schema_version}", context=workflow_id)
         version = bundle.get("schema_version") if isinstance(bundle, dict) else None
         if type(version) is not int or version != schema_version:
@@ -7258,7 +7253,6 @@ class Client:
         task_slots: dict[str, int] | None = None,
         process_metrics: dict[str, Any] | None = None,
         heartbeat_interval_seconds: int | None = None,
-        supported_patch_ids: Sequence[str] | None = None,
     ) -> Any:
         """Register this process with the server as a worker for ``task_queue``.
 
@@ -7322,8 +7316,6 @@ class Client:
             body["process_metrics"] = process_metrics
         if heartbeat_interval_seconds is not None:
             body["heartbeat_interval_seconds"] = heartbeat_interval_seconds
-        if supported_patch_ids is not None:
-            body["supported_patch_ids"] = list(supported_patch_ids)
         ack = await self._request("POST", "/worker/register", worker=True, json=body)
         # Remember the registration token for this worker's later lease
         # requests, so low-level callers prove
@@ -7553,7 +7545,6 @@ class Client:
         history_page_size: int | None = None,
         poll_request_id: str | None = None,
         task_kinds: Sequence[str] | None = None,
-        worker_protocol_version: str | None = None,
     ) -> dict[str, Any]:
         """Long-poll for the next workflow task on ``task_queue``.
 
@@ -7606,7 +7597,6 @@ class Client:
                     worker=True,
                     json=body,
                     timeout=http_timeout,
-                    worker_protocol_version=worker_protocol_version,
                 )
             except httpx.TimeoutException:
                 continue
@@ -7625,7 +7615,6 @@ class Client:
         history_page_size: int | None = None,
         poll_request_id: str | None = None,
         task_kinds: Sequence[str] | None = None,
-        worker_protocol_version: str | None = None,
     ) -> Any:
         """Long-poll for the next workflow task on ``task_queue``.
 
@@ -7642,7 +7631,6 @@ class Client:
             history_page_size=history_page_size,
             poll_request_id=poll_request_id,
             task_kinds=task_kinds,
-            **({"worker_protocol_version": worker_protocol_version} if worker_protocol_version is not None else {}),
         )
 
         return data.get("task")
@@ -7658,7 +7646,6 @@ class Client:
         message_stream_waits: list[dict[str, Any]] | None = None,
         sticky_cache: dict[str, Any] | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
-        worker_protocol_version: str | None = None,
     ) -> Any:
         """Report successful execution of a workflow task with its emitted commands.
 
@@ -7687,7 +7674,6 @@ class Client:
                 workflow_task_attempt=workflow_task_attempt,
                 message="Workflow task waiting for scheduled history.",
                 failure_type="WorkflowTaskWaitingForHistory",
-                worker_protocol_version=worker_protocol_version,
             )
 
         continuation_protocol = None
@@ -7718,7 +7704,7 @@ class Client:
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/complete", worker=True, json=body,
             context="task_completion",
-            worker_protocol_version=worker_protocol_version or continuation_protocol,
+            worker_protocol_version=continuation_protocol,
             protected_payload_slots=protected_slots,
             protected_completion=_protected_completion,
             expected_namespace=expected_namespace,
@@ -7736,7 +7722,6 @@ class Client:
         failure_reason: str | None = None,
         failure_sequence: int | None = None,
         failure_codec_error: str | None = None,
-        worker_protocol_version: str | None = None,
     ) -> Any:
         """Report a workflow task failure without closing the run.
 
@@ -7773,7 +7758,7 @@ class Client:
         }
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/fail", worker=True, json=body,
-            worker_protocol_version=worker_protocol_version or continuation_protocol,
+            worker_protocol_version=continuation_protocol,
         )
 
     async def heartbeat_workflow_task(
@@ -7792,68 +7777,6 @@ class Client:
                 "lease_owner": lease_owner,
                 "workflow_task_attempt": workflow_task_attempt,
             },
-        )
-
-    async def _release_unsupported_workflow_patch(
-        self, *, kind: Literal["workflow", "query", "update_validation"], task_id: str,
-        lease_owner: str, attempt: int, registration_token: str,
-        change_id: str, recorded_version: int, run_id: str | None = None,
-    ) -> bool:
-        family, action, id_field, attempt_field = {
-            "workflow": ("workflow-tasks", "fail", "task_id", "workflow_task_attempt"),
-            "query": ("query-tasks", "fail", "query_task_id", "query_task_attempt"),
-            "update_validation": (
-                "update-validation-tasks", "reject", "update_validation_task_id", "update_validation_attempt",
-            ),
-        }[kind]
-        receipt = await self._request(
-            "POST", f"/worker/{family}/{_path_segment(task_id)}/{action}", worker=True,
-            worker_protocol_version=TURN_PROTOCOL if kind == "workflow" else None,
-            json={
-                "lease_owner": lease_owner,
-                attempt_field: attempt,
-                "registration_token": registration_token,
-                "failure": {
-                    "type": "worker_incompatibility",
-                    "message": "Worker lacks support for this patch.",
-                    "reason": "unsupported_workflow_patch",
-                    "change_id": change_id,
-                    "recorded_version": recorded_version,
-                },
-            },
-        )
-        return (
-            isinstance(receipt, dict) and receipt.get(id_field) == task_id and receipt.get(attempt_field) == attempt
-            and receipt.get("outcome") == "released" and receipt.get("recorded") is True
-            and receipt.get("reason") == "unsupported_workflow_patch"
-            and (kind != "workflow" or receipt.get("run_id") == run_id)
-        )
-
-    async def _release_unsupported_sdk_behavior_flag(
-        self, *, task_id: str, lease_owner: str, attempt: int, registration_token: str,
-        flag_id: str, turn_sequence: int, run_id: str | None,
-    ) -> bool:
-        """Release a workflow claim whose effective SDK behaviour flag is unknown.
-
-        Worker protocol 1.24 (sdk-python#516). The report carries no
-        ``failure``, so the Server consumes no application retry and keeps
-        the turn for a worker that knows the flag.
-        """
-        receipt = await self._request(
-            "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/fail", worker=True,
-            worker_protocol_version=TURN_PROTOCOL,
-            json={
-                "lease_owner": lease_owner,
-                "workflow_task_attempt": attempt,
-                "registration_token": registration_token,
-                "sdk_behavior_flag_incompatibility": {"flag_id": flag_id, "turn_sequence": turn_sequence},
-            },
-        )
-        return (
-            isinstance(receipt, dict) and receipt.get("task_id") == task_id
-            and receipt.get("run_id") == run_id and receipt.get("workflow_task_attempt") == attempt
-            and receipt.get("outcome") == "released" and receipt.get("recorded") is True
-            and receipt.get("reason") == "unsupported_sdk_behavior_flag"
         )
 
     async def deliver_workflow_cancellation(
@@ -8162,7 +8085,6 @@ class Client:
         page_token: str | None = None,
         lease_owner: str,
         workflow_task_attempt: int,
-        worker_protocol_version: str | None = None,
     ) -> Any:
         """Page through extra history events while the worker is executing a long task.
 
@@ -8183,7 +8105,6 @@ class Client:
         }
         return await self._request(
             "POST", f"/worker/workflow-tasks/{_path_segment(task_id)}/history", worker=True, json=body,
-            worker_protocol_version=worker_protocol_version,
         )
 
     async def observed_task_history(
@@ -8199,36 +8120,6 @@ class Client:
             "POST", f"/worker/{route}/{_path_segment(str(task[f'{kind}_task_id']))}/history", worker=True,
             json={"lease_owner": task["lease_owner"], attempt: task[attempt],
                   "next_history_page_token": next_history_page_token},
-        )
-
-    async def tracked_workflow_task_history(
-        self,
-        claim: Mapping[str, Any],
-        *,
-        cached_prefix: Sequence[dict[str, Any]] = (),
-        refresh_page_token: str | None = None,
-    ) -> TrackedWorkflowTaskHistory:
-        """Read the complete event and turn streams for a negotiated protocol 1.24 claim.
-
-        Supply the retained prefix for a sticky suffix. A refresh token starts
-        a fresh snapshot for the same attempt and returns the full event stream.
-        """
-        claim = dict(claim)
-        owner = claim.get("lease_owner")
-        if not isinstance(owner, str) or not owner:
-            raise ValueError("Tracked workflow history requires the claim's lease owner")
-
-        async def fetch_page(token: str) -> Any:
-            return await self.workflow_task_history(
-                task_id=claim["task_id"],
-                next_history_page_token=token,
-                lease_owner=owner,
-                workflow_task_attempt=claim["workflow_task_attempt"],
-                worker_protocol_version=TURN_PROTOCOL,
-            )
-
-        return await read_tracked_history(
-            claim, fetch_page, cached_prefix=cached_prefix, refresh_page_token=refresh_page_token,
         )
 
     async def _query_delivery_authority(self, task: dict[str, Any], request: Any) -> QueryTaskAuthority:
@@ -8413,7 +8304,6 @@ class Client:
         update_validation_task_id: str,
         lease_owner: str,
         update_validation_attempt: int,
-        registration_token: str | None = None,
     ) -> Any:
         """Approve one leased update validation task."""
         return await self._request(
@@ -8423,7 +8313,6 @@ class Client:
             json={
                 "lease_owner": lease_owner,
                 "update_validation_attempt": update_validation_attempt,
-                **({"registration_token": registration_token} if registration_token is not None else {}),
             },
         )
 
@@ -8438,7 +8327,6 @@ class Client:
         failure_type: str | None = None,
         stack_trace: str | None = None,
         validation_errors: dict[str, Any] | None = None,
-        registration_token: str | None = None,
     ) -> Any:
         """Return a typed validator rejection or validation execution failure."""
         failure: dict[str, Any] = {"message": message, "reason": reason}
@@ -8456,7 +8344,6 @@ class Client:
                 "lease_owner": lease_owner,
                 "update_validation_attempt": update_validation_attempt,
                 "failure": failure,
-                **({"registration_token": registration_token} if registration_token is not None else {}),
             },
         )
 

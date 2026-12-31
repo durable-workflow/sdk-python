@@ -787,19 +787,19 @@ class TestWorkflowHandleControlPlane:
     @pytest.mark.asyncio
     async def test_export_selects_revision_for_the_explicit_run(self, client: Client) -> None:
         handle = WorkflowHandle(client, workflow_id="wf-1", run_id="r1")
-        response = _mock_response(200, {"schema_version": 3, "workflow_task_turns": []})
+        response = _mock_response(200, {"schema_version": 2})
         with patch.object(client._http, "request", new_callable=AsyncMock, return_value=response) as request:
-            assert await handle.export_history(schema_version=3) == response.json()
-        assert request.call_args.args[:2] == ("GET", "/api/workflows/wf-1/runs/r1/history/export?schema_version=3")
+            assert await handle.export_history(schema_version=2) == response.json()
+        assert request.call_args.args[:2] == ("GET", "/api/workflows/wf-1/runs/r1/history/export?schema_version=2")
 
     @pytest.mark.asyncio
     async def test_explicit_export_refuses_a_different_revision(self, client: Client) -> None:
-        response = _mock_response(200, {"schema_version": 2})
+        response = _mock_response(200, {"schema_version": 1})
         with (
             patch.object(client._http, "request", new_callable=AsyncMock, return_value=response),
-            pytest.raises(DurableWorkflowError, match="did not return history export schema version 3"),
+            pytest.raises(DurableWorkflowError, match="did not return history export schema version 2"),
         ):
-            await client.export_history("wf-1", "r1", schema_version=3)
+            await client.export_history("wf-1", "r1", schema_version=2)
 
     @pytest.mark.asyncio
     async def test_history_page_token_is_encoded(self, client: Client) -> None:

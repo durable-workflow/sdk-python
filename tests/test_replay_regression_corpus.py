@@ -23,14 +23,12 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._history_export import PORTABLE_BUNDLE_SCHEMA
-from durable_workflow._workflow_turn_replay import UndeclaredStagedWorkflowPatch
 from durable_workflow.client import PROTOCOL_VERSION, Client, WorkflowExecution, WorkflowStreamAppendItem
 from durable_workflow.errors import (
     DurableWorkflowError,
     NonDeterministicReplayError,
     PayloadTypeMismatch,
     ServerError,
-    UnsupportedSdkBehaviorFlag,
     WorkflowCancelled,
     WorkflowPayloadDecodeError,
 )
@@ -42,7 +40,6 @@ from durable_workflow.workflow import (
     WorkflowContext,
     commands_to_server_commands,
     query_state,
-    replay,
 )
 from tests.already_true_wait_workflow import AlreadyTrueWaitWorkflow
 from tests.awaited_loser_workflow import AwaitedLoserWorkflow
@@ -139,12 +136,6 @@ from tests.test_replay_clock import (
 from tests.test_replay_verify import ReorderedWorkflow
 from tests.test_run_closed_settlement_replay import AllFailureClosedWorkflow, SelectionLoserAtCloseWorkflow
 from tests.test_signal_external_workflow import SenderWorkflow as ExternalSignalSenderWorkflow
-from tests.test_staged_workflow_turn_replay import (
-    DecisionWorkflow,
-    PatchAfterGroupWorkflow,
-    TurnTailWorkflow,
-    claim_replay,
-)
 from tests.test_typed_values import CatchesMismatchWorkflow, TypedActivityResultsWorkflow
 from tests.test_typed_workflow_values import TypedTerminalResult
 from tests.test_worker import compatible_cluster_info
@@ -587,8 +578,6 @@ WORKFLOWS = [
     PatchInsertionWorkflow,
     MixedPatchHelpersWorkflow,
     RepeatedPatchWorkflow,
-    DecisionWorkflow,
-    TurnTailWorkflow,
     PendingOperation,
     RecoveredWorkflow,
     FailoverCompletionWorkflow,
@@ -645,20 +634,16 @@ WORKFLOW_TYPES["tests.failed-task"] = FailedTask
 WORKFLOW_TYPES["portable-activity-causes"] = PortableActivityCauses
 
 
-BEHAVIOR_FLAG_TIMER_RUNS: list[None] = []
-
-
-@workflow.defn(name="tests.behavior-flags.timer")
-class BehaviorFlagTimer:
-    """The two-turn workflow the SDK behaviour flag fixtures were recorded with (sdk-python#516)."""
-
+@workflow.defn(name="tests.recorded-staged-patches")
+class RecordedStagedPatches:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-        BEHAVIOR_FLAG_TIMER_RUNS.append(None)
-        yield ctx.start_timer(1)
-        return "done"
+        switched_on = yield ctx.patched("switched-on")
+        switched_off = yield ctx.patched("switched-off")
+        charged = yield ctx.schedule_activity("charge", [])
+        return [switched_on, switched_off, charged]
 
 
-WORKFLOW_TYPES["tests.behavior-flags.timer"] = BehaviorFlagTimer
+WORKFLOW_TYPES["tests.recorded-staged-patches"] = RecordedStagedPatches
 
 
 @workflow.defn(name="conformance.failure.causes.workflow")
@@ -858,7 +843,7 @@ WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
     HeartbeatsTooLarge, ResultTooLarge, StreamItemWithoutAPayload, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,
-    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow, PatchAfterGroupWorkflow,
+    ReawaitCancelledTimerHandle, LongFailureWorkflow, ScopeBeforeFirstTaskWorkflow,
     MessageStreamWorkflow,
 )})
 
@@ -1372,18 +1357,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     if fixture.get("history_budget_claim") is True:
         return _execute_history_budget_claim(fixture)
 
-    tracked = fixture.get("tracked_claim")
-    if isinstance(tracked, dict):
-        assert start_input is not None
-        claim = {**tracked["claim"], "history_events": history}
-        cursor = asyncio.run(claim_replay(claim, tuple(tracked["supported_patch_ids"])))
-        outcome = replay(
-            WORKFLOW_TYPES[workflow_type], history, start_input, tracked_turns=cursor,
-        )
-        commands = _command_documents(outcome.commands)
-        _assert_matches(fixture["expected"], {"command_sequence": commands}, f"{fixture['id']}.expected")
-        return commands
-
     if workflow.get("worker_default_parallel_failure_order") is True:
         async def run_first_task() -> list[dict[str, Any]]:
             client = AsyncMock(spec=Client)
@@ -1430,7 +1403,6 @@ def _execute_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
             run_id=workflow.get("run_id", ""),
             payload_codec=("json" if payload_codec is None else payload_codec),
             record_parallel_failure_order=workflow.get("record_parallel_failure_order") is True,
-            staged_patch_ids=tuple(workflow.get("staged_patch_ids", [])),
         )
         commands = _command_documents(outcome.commands)
         message_stream_cursors = outcome.message_stream_cursors
@@ -1569,22 +1541,6 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
         if expected_replay_error.get("type") == "LocalActivityExecutionAborted":
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
-            return
-        if expected_replay_error.get("type") == "UndeclaredStagedWorkflowPatch":
-            with pytest.raises(UndeclaredStagedWorkflowPatch, match=message) as undeclared:
-                _execute_fixture(fixture)
-            assert undeclared.value.reason == expected_replay_error["reason"]
-            assert list(undeclared.value.change_ids) == expected_replay_error["change_ids"]
-            return
-        if expected_replay_error.get("type") == "UnsupportedSdkBehaviorFlag":
-            # Refused before any workflow code runs (sdk-python#516).
-            runs = len(BEHAVIOR_FLAG_TIMER_RUNS)
-            with pytest.raises(UnsupportedSdkBehaviorFlag, match=message) as unsupported:
-                _execute_fixture(fixture)
-            assert len(BEHAVIOR_FLAG_TIMER_RUNS) == runs
-            assert unsupported.value.reason == "unsupported_sdk_behavior_flag"
-            assert unsupported.value.flag_id == expected_replay_error["flag_id"]
-            assert unsupported.value.turn_sequence == expected_replay_error["turn_sequence"]
             return
         if expected_replay_error.get("type") == "PayloadTypeMismatch":
             with pytest.raises(PayloadTypeMismatch, match=message) as mismatch:
