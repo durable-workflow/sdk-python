@@ -1917,7 +1917,9 @@ class Worker:
         delivery_attempts = 0
         scope_claims: dict[str, tuple[CancellationScopeDeliveryReceipt | None, bool]] = {}
         ran_locally = RanLocally() if ran_locally is None else ran_locally
-        for _ in range(1000):
+        passes = 0
+        while passes < 1000:
+            passes += 1
             ran_locally.commands = []  # History has them now.
             state = read_cancellation_history(
                 history, run_id=task.get("run_id", ""), observation=task.get("cancellation_request"),
@@ -1973,6 +1975,7 @@ class Worker:
                     if committed_prefix is None:
                         return outcome, history
                     history = committed_prefix
+                    passes = 0  # The history has grown, so the task gets on.
                     continue
                 if outcome.cancellation_scope_delivery is not None:
                     scope_intent = outcome.cancellation_scope_delivery

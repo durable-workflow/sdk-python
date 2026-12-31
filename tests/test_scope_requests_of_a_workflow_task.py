@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from durable_workflow import activity, serializer, workflow
+from durable_workflow import WorkflowStreamAppendItem, activity, serializer, workflow
 from durable_workflow._cancellation_scope_history import (
     CancellationScopeBudgetExceeded,
     CancellationScopeDeliveryReceipt,
@@ -163,6 +163,54 @@ async def test_the_end_of_a_condition_that_can_be_refused_is_recorded_before_cod
         request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
         assert request["start_sequence"] == 2
         assert request["commands"] == [{"type": "resolve_condition_wait", "sequence": 1}]
+
+
+@workflow.defn(name="tests.step-before-a-local-activity")
+class StepBeforeALocalActivity:
+    def run(self, ctx: Any, step: str) -> Any:
+        yield ctx.local_activity("tests.counted", [])
+        yield STEPS[step](ctx)
+        yield ctx.local_activity("tests.counted", [])
+        return "done"
+
+
+STEPS: dict[str, Callable[[Any], Any]] = {
+    "search attribute": lambda ctx: ctx.upsert_search_attributes({"Stage": "x"}),
+    "memo": lambda ctx: ctx.upsert_memo({"stage": "x"}),
+    "condition": lambda ctx: ctx.wait_condition(lambda: True, key="ready"),
+    "stream": lambda ctx: ctx.append_workflow_stream("out", [WorkflowStreamAppendItem("x")]),
+    "patch with a space": lambda ctx: ctx.patched("fix "),
+    "side effect": lambda ctx: ctx.side_effect(lambda: 1),
+    "patch": lambda ctx: ctx.patched("fix"),
+    "history budget": lambda ctx: ctx.history_budget(),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+async def test_no_local_activity_runs_behind_a_step_that_the_server_can_refuse(
+    monkeypatch: pytest.MonkeyPatch, step: str,
+) -> None:
+    RAN.clear()
+    worker, client = scope_worker(StepBeforeALocalActivity)
+    worker.activities["tests.counted"] = counted
+    monkeypatch.setattr(worker, "_renew_local_workflow_lease", AsyncMock(return_value=False))
+    refusal = ServerError(422, {"reason": "validation_failed", "message": "not this one"})
+    client.checkpoint_cancellation_scope_prefix_on_claim.side_effect = refusal
+    history = [started()]
+    histories(worker, monkeypatch, history)
+    await worker._run_workflow_task({
+        **task(history), "workflow_type": "tests.step-before-a-local-activity",
+        "arguments": serializer.encode([step], codec="avro"),
+    })
+    if step in ("side effect", "patch", "history budget"):
+        client.checkpoint_cancellation_scope_prefix_on_claim.assert_not_called()
+        assert len(RAN) == 2
+        return
+    assert len(RAN) == 1
+    request = client.checkpoint_cancellation_scope_prefix_on_claim.call_args.kwargs
+    assert (request["start_sequence"], request["commands"][0]["type"]) == (1, "record_local_activity")
+    client.complete_workflow_task.assert_not_called()
+    assert "not this one" in client.fail_workflow_task.call_args.kwargs["message"]
 
 
 async def test_cancelling_the_loser_of_a_race_does_not_count_as_a_step(monkeypatch: pytest.MonkeyPatch) -> None:

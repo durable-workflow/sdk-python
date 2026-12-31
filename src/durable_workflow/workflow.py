@@ -74,7 +74,7 @@ from ._cooperative_cancellation import (
     CancellationRequest,
     read_cancellation_history,
 )
-from ._failure_reporting import exception_message, matches_recorded_failure_message
+from ._failure_reporting import _BLANK_CHARACTERS, exception_message, matches_recorded_failure_message
 from ._history_export import (
     BUNDLE_SCHEMA,
     PORTABLE_BUNDLE_SCHEMA,
@@ -190,6 +190,24 @@ def _without_scope_reason(
     return replace(
         context, reason=None,
         scope_origin=replace(origin, root_context=replace(origin.root_context, reason=None)),
+    )
+
+
+def _ends_a_contested_wait(command: Command) -> bool:
+    return isinstance(command, _ResolveConditionWait) and command.contested
+
+
+def _can_be_refused(command: Command) -> bool:
+    """Whether the Server can refuse the step for what is in it.
+
+    It takes the others, or the SDK itself has checked them. A change ID is only refused with a space at an end.
+    """
+    if isinstance(command, RecordSideEffect):
+        return command.workflow_stream is not None
+    if isinstance(command, RecordVersionMarker):
+        return command.change_id != command.change_id.strip(_BLANK_CHARACTERS)
+    return _ends_a_contested_wait(command) or not isinstance(
+        command, RecordLocalActivity | _ResolveConditionWait | CancelDurableOperation,
     )
 
 
@@ -8707,16 +8725,14 @@ def _replay_state(
         } or None
         return recorded
 
-    def _ends_to_record(next_sequence: int) -> _ReplayState | None:
-        """What to record before the task runs a local activity or a side effect, if that is needed.
+    def _to_accept_first(
+        next_sequence: int, can_be_refused: Callable[[Command], bool],
+    ) -> _ReplayState | None:
+        """The steps up to the last one that the Server can refuse, to record before the task runs more code.
 
-        If the Server refused the end of a condition only with the task's completion,
-        the next task would run that code a second time.
+        If the Server refused them only with the task's completion, each next try would run that code again.
         """
-        last = max((
-            index for index, command in enumerate(pending)
-            if isinstance(command, _ResolveConditionWait) and command.contested
-        ), default=-1)
+        last = max((index for index, command in enumerate(pending) if can_be_refused(command)), default=-1)
         if local_activity_executor is None or last < 0:
             return None
         # The end of a condition and the cancellation of a race's member are no steps of their own.
@@ -8726,12 +8742,12 @@ def _replay_state(
         return _state(pending[:last + 1], record_before=next_sequence - behind)
 
     def _to_record_first(next_sequence: int) -> _ReplayState | None:
-        """What to record before the task runs a local activity: also everything, once it's large.
+        """What to record before the task runs a local activity: what can be refused, and everything once it's large.
 
         So no completion grows too large, and no local activity runs behind a value that can't be recorded yet.
         """
         nonlocal measured
-        if (recording := _ends_to_record(next_sequence)) is not None:
+        if (recording := _to_accept_first(next_sequence, _can_be_refused)) is not None:
             return recording
         new, measured = pending[measured:], len(pending)
         return _state(pending, record_before=next_sequence) if new and is_large is not None and is_large(new) else None
@@ -10164,7 +10180,7 @@ def _replay_state(
                     # execute its callback. Only a workflow task may do that.
                     pending.append(cmd)
                     return _state(pending)
-                if (recording := _ends_to_record(current_call_sequence)) is not None:
+                if (recording := _to_accept_first(current_call_sequence, _ends_a_contested_wait)) is not None:
                     return recording
                 if cmd._effect is not None:
                     try:
