@@ -38,8 +38,8 @@ from ._failure_reporting import (
     require_matching_arguments,
 )
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
-from .activity import ActivityContext, ActivityInfo, _set_context
-from .errors import ActivityCancelled
+from .activity import ActivityContext, ActivityInfo, _set_context, heartbeat_too_large
+from .errors import ActivityCancelled, ActivityFailure
 from .interceptors import ActivityInterceptorContext, WorkerInterceptor
 
 # An activity in its own process is two spawn-context interpreters (supervisor, then
@@ -202,8 +202,11 @@ def _callback(directory: str, channel: socket.socket) -> None:
         with heartbeat_lock:
             _write_payload(directory, "heartbeat", details)
             channel.sendall(b"H")
-            if channel.recv(1) != b"Y":
-                raise ActivityCancelled()
+            answer = channel.recv(1)
+        if answer == b"N":
+            raise heartbeat_too_large()
+        if answer != b"Y":
+            raise ActivityCancelled()
 
     async def heartbeat(details: dict[str, Any] | None) -> None:
         await asyncio.to_thread(heartbeat_request, details)
@@ -435,8 +438,12 @@ class SupervisedCallback:
         while True:
             message = await self._receive()
             if message == b"H":
-                await heartbeat(_read_payload(self.directory, "heartbeat"))
-                await self._send(b"Y")
+                try:
+                    await heartbeat(_read_payload(self.directory, "heartbeat"))
+                    answer = b"Y"
+                except ActivityFailure:
+                    answer = b"N"  # the only failure of a heartbeat that the activity may handle
+                await self._send(answer)
             elif message == b"D":
                 outcome = _read_payload(self.directory, "outcome")
                 if not isinstance(outcome, CallbackOutcome):

@@ -18,9 +18,10 @@ from typing import Any
 
 from . import serializer
 from ._activity_process import CallbackOutcome, CallbackProcessLost, failed_outcome, release_when_stopped
+from .activity import heartbeat_too_large
 from .cancellation import CancellationContext
 from .client import Client
-from .errors import ActivityCancelled
+from .errors import ActivityCancelled, ServerError
 from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
 
 _STOP_TIMEOUT = 5.0
@@ -358,7 +359,12 @@ class PreparedLocalRunner:
                 await self.control()
 
         async def heartbeat(details: dict[str, Any] | None) -> None:
-            await self.control(details, heartbeat=True)
+            try:
+                await self.control(details, heartbeat=True)
+            except ServerError as error:
+                if error.status == 413:
+                    raise heartbeat_too_large() from error
+                raise
 
         try:
             await self.control()

@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds in the encoder, too, also in a program that has raised Python's recursion limit.
 - **An activity whose result can't be encoded fails with `ActivityCodecError`.** The worker only logged a warning, so the
   Server started the activity again when its lease had ended.
+- **A heartbeat whose details can't be encoded raises `ActivityFailure` with the type `ActivityCodecError`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), before anything is sent. The activity ran again
+  without end before, because the error was an ordinary one, such as a `ValueError` for a `NaN`. Now it fails for good, or
+  goes on if it handles the error. Details nest at most 16 levels and otherwise have the types and limits of a payload,
+  without `bytes`. A tuple and a key that is no string are refused, because the next attempt read a list and a string in
+  their place.
+- **An activity whose heartbeat is above the Server's payload limit fails with `ActivityHeartbeatTooLarge`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
+  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
+  failure didn't fit into its report, and the run stood still.
 - **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails
   the task**, as for every other step. The items were dropped without a word.
 - **A value that is nested too deeply, or can't be in a memo, no longer ends a run**
