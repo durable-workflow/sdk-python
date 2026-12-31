@@ -4158,7 +4158,7 @@ class TestQueryTasks:
             body = mock.call_args.kwargs["json"]
             assert body["lease_owner"] == "w1"
             assert body["query_task_attempt"] == 2
-            assert body["result"] == {"ok": True}
+            assert "result" not in body
             assert body["result_envelope"]["codec"] == "avro"
             assert serializer.decode_envelope(body["result_envelope"]) == {"ok": True}
 
