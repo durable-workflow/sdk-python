@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import random
+import sys
 import time
 import tracemalloc
 from pathlib import Path
@@ -240,6 +241,46 @@ class TestDepth:
         assert _avro.decode(_avro.encode(7), limits=limits) == 7
         with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 1 levels"):
             _avro.decode(_avro.encode([[1]]), limits=limits)
+
+
+class TestEncoder:
+    """The encoder writes nothing that its own limits don't let the decoder read (.github#1058)."""
+
+    @pytest.mark.parametrize("value", [[None] * 9, {f"k{i}": None for i in range(5)}, [[None] * 4] * 2])
+    def test_one_value_too_many_is_refused(self, value: Any) -> None:
+        count = 11 if isinstance(value, dict) or isinstance(value[0], list) else 10
+        with serializer.avro_decode_limits(AvroDecodeLimits(max_values=count)):
+            assert _avro.decode(_avro.encode(value)) == value
+        with (
+            serializer.avro_decode_limits(AvroDecodeLimits(max_values=count - 1)),
+            pytest.raises(AvroDecodeLimitExceeded, match=f"holds more than {count - 1} values"),
+        ):
+            _avro.encode(value)
+
+    def test_the_default_limit(self) -> None:
+        with pytest.raises(AvroDecodeLimitExceeded, match="holds more than 1048576 values"):
+            _avro.encode([None] * 1_048_576)
+
+    def test_a_lowered_depth(self) -> None:
+        with serializer.avro_decode_limits(AvroDecodeLimits(max_depth=2)):
+            assert _avro.decode(_avro.encode([[1]])) == [[1]]
+            with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 2 levels"):
+                _avro.encode([[[]]])
+
+    @pytest.mark.parametrize("wrap", [lambda value: [value], lambda value: {"in": value}], ids=["lists", "maps"])
+    def test_the_default_depth_does_not_need_the_recursion_limit(self, wrap: Any) -> None:
+        value: Any = None
+        for _ in range(1024):
+            value = wrap(value)
+        before = sys.getrecursionlimit()
+        sys.setrecursionlimit(5000)
+        try:
+            encoded = _avro.encode(value)
+            with pytest.raises(ValueError, match=f"{DEPTH_REFUSAL} 1024 levels"):
+                _avro.encode(wrap(value))
+        finally:
+            sys.setrecursionlimit(before)
+        _avro.decode(encoded)
 
 
 class TestOptions:

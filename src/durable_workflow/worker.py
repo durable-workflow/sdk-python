@@ -646,6 +646,15 @@ def _activity_result_too_large_message(error: BaseException) -> str | None:
     return None
 
 
+def _encoding_error(value: Any, codec: str) -> Exception | None:
+    """Why no payload can hold *value*, or ``None`` if one can."""
+    try:
+        serializer.encode(value, codec=codec, size_warning=None)
+    except (RecursionError, TypeError, ValueError) as error:
+        return error
+    return None
+
+
 def _payload_too_large(error: BaseException) -> bool:
     """A ``413 payload_too_large`` request-size refusal (refused before processing)."""
     return (isinstance(error, ServerError) and error.status == 413 and isinstance(error.body, Mapping)
@@ -4531,7 +4540,10 @@ class Worker:
         finally:
             _set_context(None)
 
-        result = to_payload_value(result)
+        try:
+            result = to_payload_value(result)
+        except (RecursionError, TypeError, ValueError) as error:
+            return await self._refuse_activity_result(task_id, attempt_id, error)
         completion_options = self._external_storage_completion_kwargs()
         protected_completion = None
         if payload_protection is not None:
@@ -4585,9 +4597,23 @@ class Worker:
                     non_retryable=True,
                 )
                 return "failed_non_retryable"
+            unencodable = _encoding_error(result, result_codec)
+            if unencodable is not None:
+                return await self._refuse_activity_result(task_id, attempt_id, unencodable)
             log.warning("failed to complete activity task %s: %s", task_id, e)
             return "complete_error"
         return "completed"
+
+    async def _refuse_activity_result(self, task_id: str, attempt_id: str, error: Exception) -> str:
+        """Fail an activity whose result no payload can hold. Another attempt would return such a value again."""
+        reason = "it's nested too deeply" if isinstance(error, RecursionError) else str(error)
+        log.error("the result of activity task %s can't be encoded: %s", task_id, reason)
+        await self._report_activity_task_failure(
+            task_id, attempt_id, "unencodable activity result",
+            message=f"the activity's result can't be encoded: {reason}",
+            failure_type="ActivityCodecError", failure_class="ActivityCodecError", non_retryable=True,
+        )
+        return "failed_non_retryable"
 
     async def _handle_activity_exception(self, task_id: str, attempt_id: str, error: Exception) -> str:
         if _is_storage_admission_error(error):

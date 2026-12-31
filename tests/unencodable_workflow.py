@@ -1,11 +1,11 @@
-"""A workflow that goes on after an argument that can't be encoded."""
+"""Workflows that go on after a value that can't be encoded."""
 
 from __future__ import annotations
 
 from contextlib import suppress
 from typing import Any
 
-from durable_workflow import workflow
+from durable_workflow import WorkflowStreamAppendItem, workflow
 
 
 @workflow.defn(name="tests.replay.argument-nested-too-deeply")
@@ -16,4 +16,12 @@ class ArgumentNestedTooDeeply:
             order = {"of": order}
         with suppress(RecursionError, ValueError):
             yield ctx.schedule_activity("charge", [order])
+        return (yield ctx.schedule_activity("charge", []))
+
+
+@workflow.defn(name="tests.replay.stream-item-without-a-payload")
+class StreamItemWithoutAPayload:
+    def run(self, ctx: workflow.WorkflowContext) -> Any:
+        with suppress(TypeError):
+            yield ctx.append_workflow_stream("orders", [WorkflowStreamAppendItem(payload=object())])
         return (yield ctx.schedule_activity("charge", []))

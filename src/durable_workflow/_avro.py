@@ -63,7 +63,7 @@ _unpack_double = struct.Struct("<d").unpack_from
 
 @dataclass(frozen=True)
 class AvroDecodeLimits:
-    """Limits the binary Avro decoder enforces on every payload.
+    """Limits the binary Avro decoder enforces on every payload, and the encoder too.
 
     ``max_values`` caps the decoded values in one payload: the top-level
     value, each array item, and each map entry's key and value count as one
@@ -160,13 +160,19 @@ def encode_many(values: list[Any]) -> list[str]:
         ) from exc
 
     schema = _load_avro_schema()
+    limits = get_decode_limits()
     encoded: list[str] = []
     for value in values:
         buffer = io.BytesIO()
         buffer.write(SINGLE_OBJECT_MAGIC)
         buffer.write(VALUE_SCHEMA_FINGERPRINT)
-        schemaless_writer(buffer, schema, _to_datum(value))
-        encoded.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+        schemaless_writer(buffer, schema, _to_datum(value, limits.max_depth))
+        raw = buffer.getvalue()
+        # Every value and map key takes at least one byte, so most payloads needn't be counted.
+        # No worker can read one with more values, and in a run's history it would stop the run.
+        if len(raw) - 10 > limits.max_values:
+            _read_datum(raw, 10, limits.max_values, limits.max_depth)
+        encoded.append(base64.b64encode(raw).decode("ascii"))
     return encoded
 
 
@@ -282,9 +288,7 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
             pos += length
         elif branch in (_ARRAY, _MAP):
             if len(stack) >= max_depth:
-                raise ValueError(
-                    f"invalid_payload_framing: Avro Value nesting exceeds {max_depth} levels."
-                )
+                raise _nesting_exceeded(max_depth)
             value = {} if branch == _MAP else []
         else:
             raise ValueError("invalid_payload_framing: unknown named Value branch.")
@@ -333,7 +337,7 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
                 if values > max_values:
                     raise AvroDecodeLimitExceeded(
                         "avro_value_limit_exceeded",
-                        f"the Avro payload declares more than {max_values} values.",
+                        f"the Avro payload holds more than {max_values} values.",
                         limit=max_values,
                     )
                 frame[2] = count
@@ -349,7 +353,14 @@ def _read_datum_unchecked(data: bytes, pos: int, max_values: int, max_depth: int
     return root
 
 
-def _to_datum(value: Any) -> dict[str, Any]:
+def _nesting_exceeded(max_depth: int) -> ValueError:
+    return ValueError(f"invalid_payload_framing: Avro Value nesting exceeds {max_depth} levels.")
+
+
+def _to_datum(value: Any, max_depth: int, depth: int = 0) -> dict[str, Any]:
+    """The Avro datum of *value*, which is inside *depth* arrays and maps."""
+    if depth == max_depth and isinstance(value, list | dict):
+        raise _nesting_exceeded(max_depth)
     if value is None:
         return {"value": None}
     if isinstance(value, bool):
@@ -397,7 +408,7 @@ def _to_datum(value: Any) -> dict[str, Any]:
         return {
             "value": (
                 "durable_workflow.protocol.ArrayValue",
-                {"items": [_to_datum(item) for item in value]},
+                {"items": [_to_datum(item, max_depth, depth + 1) for item in value]},
             )
         }
     if isinstance(value, dict):
@@ -408,7 +419,7 @@ def _to_datum(value: Any) -> dict[str, Any]:
                     "invalid_map_key: Avro Value maps require string keys; "
                     "keys are never stringified."
                 )
-            entries[key] = _to_datum(item)
+            entries[key] = _to_datum(item, max_depth, depth + 1)
         return {
             "value": (
                 "durable_workflow.protocol.MapValue",
