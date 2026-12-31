@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import serializer, workflow
+from durable_workflow import WorkflowStreamAppendItem, serializer, workflow
 from durable_workflow._unyielded import StepNeverYielded
 from durable_workflow.errors import WorkflowCancelled
 from durable_workflow.workflow import (
@@ -41,6 +41,21 @@ def dropped_at_the_end(self: Any, ctx: WorkflowContext) -> Any:
     yield ctx.sleep(5)
     ctx.start_child_workflow("invoice", [])
     return "done"
+
+
+def dropped_stream_append(self: Any, ctx: WorkflowContext) -> Any:
+    ctx.append_workflow_stream("output", [WorkflowStreamAppendItem(payload="a line")])
+    yield ctx.sleep(5)
+
+
+def dropped_stream_close(self: Any, ctx: WorkflowContext) -> Any:
+    ctx.close_workflow_stream("output")
+    yield ctx.sleep(5)
+
+
+def dropped_stream_error(self: Any, ctx: WorkflowContext) -> Any:
+    ctx.error_workflow_stream("output", "it fails")
+    yield ctx.sleep(5)
 
 
 def assigned_and_never_read(self: Any, ctx: WorkflowContext) -> Any:
@@ -96,6 +111,9 @@ def caught_condition(self: Any, ctx: WorkflowContext) -> Any:
 FORGOTTEN = [
     (dropped, STARTED, "ctx.schedule_activity('greet') was never yielded"),
     (dropped_at_the_end, TIMER_FIRED, "ctx.start_child_workflow('invoice') was never yielded"),
+    (dropped_stream_append, STARTED, "ctx.append_workflow_stream('output') was never yielded"),
+    (dropped_stream_close, STARTED, "ctx.close_workflow_stream('output') was never yielded"),
+    (dropped_stream_error, STARTED, "ctx.error_workflow_stream('output') was never yielded"),
     (assigned_and_never_read, TIMER_FIRED, "ctx.schedule_activity('sum') was never yielded"),
     (dropped_before_an_error, TIMER_FIRED, "ctx.sleep(...) was never yielded"),
     (returned, TIMER_FIRED, "ctx.schedule_activity('greet') was never yielded"),

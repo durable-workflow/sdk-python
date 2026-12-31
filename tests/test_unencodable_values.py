@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import workflow
+from durable_workflow import WorkflowStreamAppendItem, workflow
 from durable_workflow._unyielded import UnencodableValue
 from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, replay
 
@@ -31,6 +31,7 @@ STEPS: dict[str, Callable[[WorkflowContext, Any], Any]] = {
     "service operation": lambda ctx, bad: ctx.call_nexus_service("pay", "invoices", "create", [bad]),
     "continue as new": lambda ctx, bad: ctx.continue_as_new(bad),
     "memo": lambda ctx, bad: ctx.upsert_memo({"note": bad}),
+    "stream": lambda ctx, bad: ctx.append_workflow_stream("output", [WorkflowStreamAppendItem(payload=bad)]),
     "group": lambda ctx, bad: [ctx.schedule_activity("step", [1]), ctx.schedule_activity("step", [bad])],
     "race": lambda ctx, bad: ctx.select({"step": ctx.schedule_activity("step", [bad]), "timer": ctx.sleep(1)}),
 }
@@ -60,6 +61,13 @@ def test_a_step_with_a_value_nested_too_deeply_fails_the_task(name: str, ignores
 def test_a_memo_with_a_value_that_avro_does_not_know_fails_the_task(bad: Any, ignores: bool) -> None:
     with pytest.raises(UnencodableValue, match="memo value 'note'"):
         replay(Flow, [], [STEPS["memo"], bad, ignores])
+
+
+@pytest.mark.parametrize("bad", [object(), 2**63, float("nan")])
+@pytest.mark.parametrize("ignores", [False, True])
+def test_a_stream_item_that_avro_does_not_know_fails_the_task(bad: Any, ignores: bool) -> None:
+    with pytest.raises(UnencodableValue, match="item 0"):
+        replay(Flow, [], [STEPS["stream"], bad, ignores])
 
 
 def test_the_failed_call_never_takes_the_record_of_the_next_step() -> None:

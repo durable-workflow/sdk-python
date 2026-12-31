@@ -427,7 +427,14 @@ async def test_the_log_shows_why_the_server_refused_the_registration(caplog: pyt
     assert line.endswith(f"reason='worker_sdk_too_old': {sentence}")
 
 
-@pytest.mark.parametrize("value", [object(), float("nan"), 2**63, [None] * 9])
+def nested() -> Any:
+    value = None
+    for _ in range(1100):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("value", [object(), float("nan"), 2**63, [None] * 9, nested()], ids=type)
 async def test_a_result_that_no_payload_can_hold_fails_the_activity(
     monkeypatch: pytest.MonkeyPatch, value: Any,
 ) -> None:

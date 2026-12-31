@@ -3733,6 +3733,7 @@ class WorkflowContext:
         budget = self._task_history_budget or HistoryBudget._from_task({}, ())
         return RecordHistoryBudget(result=None, _effect=budget._to_record)
 
+    @_unyielded.step
     def append_workflow_stream(
         self,
         stream_name: str,
@@ -3761,7 +3762,10 @@ class WorkflowContext:
                 raise TypeError("workflow stream items must be WorkflowStreamAppendItem instances")
             wire_item: dict[str, Any] = {}
             if item.payload is not None or item.payload_reference is None:
-                wire_item["payload"] = serializer.envelope(item.payload)
+                try:
+                    wire_item["payload"] = serializer.envelope(item.payload)
+                except (TypeError, ValueError) as error:
+                    raise _unyielded.UnencodableValue(f"item {item_index}: {error}") from error
                 wire_item["payload_codec"] = serializer.AVRO_CODEC
             if item.payload_reference is not None:
                 wire_item["payload_reference"] = item.payload_reference
@@ -3786,6 +3790,7 @@ class WorkflowContext:
             directive["max_pending_items"] = max_pending_items
         return RecordSideEffect(result=None, workflow_stream=directive)
 
+    @_unyielded.step
     def close_workflow_stream(
         self,
         stream_name: str,
@@ -3799,6 +3804,7 @@ class WorkflowContext:
             retention_seconds=retention_seconds,
         )
 
+    @_unyielded.step
     def error_workflow_stream(
         self,
         stream_name: str,

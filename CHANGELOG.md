@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   goes on with corrected code. A client's call raises `AvroDecodeLimitExceeded`.
 - **An activity whose result can't be encoded fails with `ActivityCodecError`.** The worker only logged a warning, so the
   Server started the activity again when its lease had ended.
+- **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails
+  the task**, as for every other step. The items were dropped without a word.
 - **A value that is nested too deeply, or can't be in a memo, no longer ends a run**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). With such a value in a step's arguments, in a
-  memo or in the workflow's own result, the run failed for good. A workflow that handled the error went on without the
-  step. That is a mistake in the code, so now the workflow task fails and names the step, whatever the workflow does with
+  memo or in the workflow's own result, or with any value that can't be encoded in a stream item, the run failed for
+  good. A workflow that handled the error went on without the step. That is a mistake in the code, so now the workflow task fails and names the step, whatever the workflow does with
   the error, and the run goes on with corrected code.
 - **`scope.cancel()` reaches every step that was started in the scope**
   ([#785](https://github.com/durable-workflow/sdk-python/issues/785),
