@@ -422,7 +422,6 @@ async def test_worker_query_result_uses_avro_external_storage_threshold(tmp_path
         await client.aclose()
 
     assert outcome == "completed"
-    assert requests[0]["result"] == f"{message}!"
     result_envelope = requests[0]["result_envelope"]
     assert isinstance(result_envelope, dict)
     assert result_envelope["codec"] == "avro"

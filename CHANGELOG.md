@@ -26,10 +26,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   goes on if it handles the error. Details nest at most 16 levels and otherwise have the types and limits of a payload,
   without `bytes`. A tuple and a key that is no string are refused, because the next attempt read a list and a string in
   their place.
-- **An activity whose heartbeat is above the Server's payload limit fails with `ActivityHeartbeatTooLarge`**
-  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
-  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
-  failure didn't fit into its report, and the run stood still.
+- **A value that is too large no longer stops a run** ([.github#1060](https://github.com/durable-workflow/.github/issues/1060)).
+  The Server takes 2 MB for one encoded value by default, and 262,144 bytes for the answer to an update or a query. The
+  errors name the size and the limit, and mention external payload storage where it helps.
+  - An activity whose result is larger fails once with `ActivityResultTooLarge`, a local one too. Before, the worker
+    couldn't report the result, so the activity ran again when its lease ended.
+  - A heartbeat that is larger raises `ActivityFailure` with the type `ActivityCodecError`. The heartbeats of a local
+    activity may have 16 MB together.
+  - A workflow task that reports a failure may have the Server's full 32 MB. The worker applied its limit of 1 MB for a
+    failure report to the whole task, so a local activity that failed after one with a large result stopped the run.
+  - When the finished local activities of a workflow task have more than 2 MB together, the worker records them before
+    the workflow goes on.
+  - A step that is too large fails the task before a local activity after it runs. Such an activity couldn't be recorded
+    and ran again with every try.
+  - An update whose answer is larger fails with the type `UpdateResultTooLarge`, and the run goes on.
+  - The answer to a query had only half of the limit, because the worker sent it twice.
+  - Any other value of the workflow fails the task with the reason `payload_encode_failed`, and the run goes on with
+    corrected code.
+- **With external payload storage, runs no longer stand still** where the Server takes a payload only inline: the arguments
+  of child workflows, of continue-as-new and of signals to other runs, stream items, the answers to updates and queries, and
+  the arguments and results of local activities in a group or a scope. The worker stored them if they were over the
+  namespace's threshold.
+- **While the external payload storage is away, everything that fits inline goes inline.** Before, a payload over the
+  namespace's threshold waited for the storage. A local activity in the same workflow task ran again and again meanwhile.
+- **Storage that is set up or comes back while a worker runs is used at once.** The worker read the namespace's policy only
+  once. Now it reads it again before it refuses a value.
 - **A forgotten `yield` before `ctx.append_workflow_stream()`, `close_workflow_stream()` or `error_workflow_stream()` fails
   the task**, as for every other step. The items were dropped without a word.
 - **A value that is nested too deeply, or can't be in a memo, no longer ends a run**

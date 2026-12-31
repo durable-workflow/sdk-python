@@ -277,7 +277,7 @@ async def test_final_budget_follows_runtime_externalization_of_other_commands() 
         ]
 
         async def externalize(body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-            client._cluster_info = {"limits": {"max_payload_bytes": 2100}}
+            client._cluster_info = {"limits": {"max_workflow_task_completion_bytes": 2100}}
             return {**body, "commands": [
                 {"type": "upsert_memo", "memo": serializer.envelope({"small": "transformed payload"})},
                 body["commands"][1],

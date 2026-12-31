@@ -1194,8 +1194,8 @@ class TestWorkflowTaskExecution:
 
         @activity.defn(name="local.echo")
         async def heavy(name: str) -> str:
-            for _ in range(3):
-                await activity.context().heartbeat({"progress": "x" * 200_000})
+            for _ in range(20):
+                await activity.context().heartbeat({"progress": "x" * 1_000_000})
             return name
 
         worker = Worker(
@@ -1209,8 +1209,8 @@ class TestWorkflowTaskExecution:
 
         assert commands is not None
         assert commands[0]["outcome"] == "failed"
-        assert (commands[0]["exception_type"], commands[0]["non_retryable"]) == ("ActivityHeartbeatTooLarge", True)
-        assert len(commands[0]["attempts"][0]["heartbeats"]) == 2
+        assert (commands[0]["exception_type"], commands[0]["non_retryable"]) == ("ActivityCodecError", True)
+        assert len(commands[0]["attempts"][0]["heartbeats"]) == 16
 
     @pytest.mark.asyncio
     async def test_local_activity_runs_in_workflow_worker_and_records_heartbeats(

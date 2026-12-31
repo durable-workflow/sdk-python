@@ -1132,6 +1132,10 @@ class LocalActivityCancelled(LocalActivityExecutionAborted):
     """The run was cancelled, and the local activity didn't start, or stopped because of it."""
 
 
+class LocalActivityPostponed(LocalActivityExecutionAborted):
+    """The local activity didn't start. What ran before it is recorded first, and the next task goes on."""
+
+
 def _canonical_local_retry_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(policy, Mapping):
         raise TypeError("local activity retry_policy must be an object")
@@ -4977,6 +4981,7 @@ def replay(
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
     ran_locally: list[Command] | None = None,
+    check_before_local: Callable[[list[Command]], None] | None = None,
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
@@ -4994,6 +4999,8 @@ def replay(
     always follows a marker already present in history.
 
     ``ran_locally`` receives the commands up to the last local activity that ran, also if the replay then fails.
+    ``check_before_local`` receives the new commands before one runs. It can't be recorded without them, so it
+    doesn't run if the callback raises :class:`LocalActivityExecutionAborted`.
 
     ``task_started_at`` is the workflow task's ``started_at``: the workflow's
     time after a condition that became true in this task. Without it, that is
@@ -5022,6 +5029,7 @@ def replay(
         cancellation_request=cancellation_request,
         local_activity_executor=local_activity_executor,
         ran_locally=ran_locally,
+        check_before_local=check_before_local,
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
         run_started_at=run_started_at,
@@ -6500,6 +6508,7 @@ def _replay_state(
     cancellation_request: Mapping[str, Any] | None = None,
     local_activity_executor: Callable[[Any], Any] | None = None,
     ran_locally: list[Command] | None = None,
+    check_before_local: Callable[[list[Command]], None] | None = None,
     stop_at_uncommitted_cancellation: bool = False,
     reconstruction_only: bool = False,
     record_parallel_failure_order: bool = False,
@@ -8114,6 +8123,7 @@ def _replay_state(
     next_value: Any = None
     first = True
     pending: list[Command] = []
+    checked = 0
     advanced_cmd: Any = None
     version_decisions: dict[str, int] = {}
     # Whether this run raises an all-group's first recorded member failure
@@ -9060,7 +9070,11 @@ def _replay_state(
         return _state(pending[:last + 1], record_before=next_sequence - behind)
 
     def _run_local_activities(commands: list[RecordLocalActivity]) -> list[Any]:
+        nonlocal checked
         assert local_activity_executor is not None
+        if check_before_local is not None:
+            check_before_local(pending[checked:])
+            checked = len(pending)
         for command in commands:
             # The Server takes a group and a policy only for prepared ones.
             command.cancellation_policy = None
@@ -10281,7 +10295,7 @@ def _replay_state(
                         return recording
                     try:
                         vals = [*resolved_results[result_cursor:], *_run_local_activities(cmd[ended:])]
-                    except LocalActivityCancelled:
+                    except (LocalActivityCancelled, LocalActivityPostponed):
                         if not pending:
                             raise
                         return _state(pending)
@@ -10615,7 +10629,7 @@ def _replay_state(
                         return recording
                     try:
                         local_result, = _run_local_activities([cmd])
-                    except LocalActivityCancelled:
+                    except (LocalActivityCancelled, LocalActivityPostponed):
                         if not pending:
                             raise
                         # What ended before is recorded first, and the next task delivers the cancellation.

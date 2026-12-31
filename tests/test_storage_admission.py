@@ -481,7 +481,7 @@ async def test_shutdown_interrupts_pressure_without_another_mutation(monkeypatch
     assert calls == 1
 
 
-@pytest.mark.parametrize("kind", ["activity", "query", "workflow"])
+@pytest.mark.parametrize("kind", ["activity", "workflow"])
 @pytest.mark.parametrize("late_upload_refusal", [False, True])
 async def test_runtime_payload_upload_and_acknowledgement_are_not_repeated(
     kind: str, retry_sleeps: list[float], late_upload_refusal: bool,
@@ -512,10 +512,6 @@ async def test_runtime_payload_upload_and_acknowledgement_are_not_repeated(
             if kind == "activity":
                 await client.complete_activity_task(
                     task_id="task", activity_attempt_id="attempt-7", lease_owner="worker", result="payload" * 30,
-                )
-            elif kind == "query":
-                await client.complete_query_task(
-                    query_task_id="task", query_task_attempt=7, lease_owner="worker", result="payload" * 30,
                 )
             else:
                 await client.complete_workflow_task(
