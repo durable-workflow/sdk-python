@@ -45,7 +45,6 @@ from . import (
     _argument_comparison,
     _decided_selection,
     _recorded_end,
-    _search_attributes,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -2334,8 +2333,8 @@ class RequestScopeCancellation:
 class CancellationScope:
     """A durable cancellation scope opened by :meth:`WorkflowContext.cancellation_scope`.
 
-    Activities, timers, child workflows and, on Native 3.63.0 and later,
-    condition waits started while the scope's body runs belong to it.
+    Activities, timers, child workflows and condition waits started while the
+    scope's body runs belong to it.
     ``yield scope.cancel(reason)`` asks Server to cancel them; the workflow
     itself keeps running.
     """
@@ -3039,15 +3038,11 @@ class WorkflowContext:
         of its parent (or of the run) does not reach, for cleanup work. A scope
         opened inside ``cancellation_shield()`` is always opened like that.
 
-        A condition wait joins the scope when the Server lists
-        ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
-        and later); its timeout joins with it. Otherwise the workflow
-        task fails, as for a local activity in a scope.
+        A condition wait joins the scope, and its timeout joins with it. With a
+        local activity in a scope, the workflow task fails.
 
-        A scoped activity may use the ``abandon`` policy when the Server lists
-        ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 and
-        later); otherwise the workflow task fails. The
-        scope's cancellation leaves it running. Awaiting its selection handle
+        The scope's cancellation leaves an activity with the ``abandon`` policy
+        running. Awaiting its selection handle
         after the delivery returns a result recorded before the delivery, and
         otherwise raises the scoped cancellation.
 
@@ -3902,10 +3897,12 @@ class WorkflowContext:
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
         """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
 
-        The Server records a text as written. Only a date, and a text that is
-        too long with the space around it, is sent without that space.
+        The Server records a text as written, with the space around it. It takes 2,048 bytes
+        for a text, 255 for a keyword or a list item, and names of 1 to 64 letters, digits
+        and underscores with a letter first. If it refuses an attribute, the run waits, its
+        description says why under ``task_attention``, and it goes on with corrected code.
         """
-        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
+        return UpsertSearchAttributes(attributes=_as_it_is_now(attributes))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:

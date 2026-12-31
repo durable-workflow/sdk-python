@@ -1,8 +1,7 @@
 """Conditions and messages against a Server, with a cold worker for every task that follows.
 
 The workflows are those of the recorded runs, so each live run is also compared
-with what a replay of its exported history gives. Set
-``DURABLE_WORKFLOW_SERVER_URL`` to Server 3.77.0 or later.
+with what a replay of its exported history gives.
 """
 
 from __future__ import annotations

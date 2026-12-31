@@ -148,7 +148,7 @@ async def test_the_fault_is_fenced_to_the_claimed_attempt(attempt: int) -> None:
     assert body["failure"]["reason"] == "payload_type_mismatch"
 
 
-# Native 3.33.2 treats a workflow-task failure whose type or message contains one
+# The Server treats a workflow-task failure whose type or message contains one
 # of these markers as a replay block that waits for operator repair
 # (server rust/src/runtime/task_failures.rs at ba3a28c2, blocks_replay). The
 # payload_type_mismatch fault must stay an ordinary retry so a compatible worker

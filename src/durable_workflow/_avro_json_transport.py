@@ -51,11 +51,8 @@ UPDATE_INPUT = "avro_json_update_input_v1"
 MESSAGE_STREAM_INPUT = "avro_json_message_stream_input_v1"
 ACTIVITY_WORKER_INPUT = "avro_json_activity_worker_input_v1"
 WORKFLOW_WORKER_INPUT = "avro_json_workflow_worker_input_v1"
-# The W2 response profile, version 2 only (server#1794). Version 2 promises
-# maps in stored order, and a server that advertises it keeps the writer's
-# map order on Avro JSON input too. A server that advertises only
-# ``avro_json_workflow_task_responses_v1`` is Native 3.56.0 or older, whose
-# Avro JSON input is stored in UTF-8 key order, so this SDK never lists v1.
+# The W2 response profile. Version 2 promises maps in stored order (server#1794);
+# version 1, which the Server still offers beside it, doesn't.
 WORKFLOW_TASK_RESPONSES = "avro_json_workflow_task_responses_v2"
 WORKFLOW_TASK_RESPONSES_VERSION = 2
 # Avro JSON arguments on provisional activity polls, version 2 only, for the
@@ -70,11 +67,8 @@ DEFAULT_PAYLOAD_LIMIT = 2 * 1024 * 1024
 # Payload members of each workflow command type (workflow-worker admission v1).
 # Workflow command members sent as Avro JSON. A value the workflow code has
 # already read in process stays binary: a side-effect result, a local
-# activity's result and an activity continuation's own result. Native up to
-# 3.56.0 stored Avro JSON input with maps in UTF-8 key order, and the ingress
-# descriptors do not say whether the answering server sorts, so a cold replay
-# could read such a value in a different key order than the first execution
-# did. Binary keeps the SDK's own bytes on every server.
+# activity's result and an activity continuation's own result. So a cold replay
+# reads the very bytes that the first execution read.
 COMMAND_PAYLOAD_MEMBERS: Mapping[str, tuple[str, ...]] = {
     "complete_workflow": ("result",),
     "schedule_activity": ("arguments",),

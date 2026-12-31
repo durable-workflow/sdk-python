@@ -1,6 +1,6 @@
 """Starts that reserve timeout-cleanup time, through an installed Server (sdk-python#599).
 
-Needs native Server 3.71.0 or later. Each start sets ``timeout_cleanup_seconds``:
+Each start sets ``timeout_cleanup_seconds``:
 with no worker that advertises timeout cleanup, Native refuses it and starts
 nothing; with a cooperative worker, workflow code runs its cleanup before the
 run closes as timed out.

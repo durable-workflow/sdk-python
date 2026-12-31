@@ -1,4 +1,4 @@
-"""Native 3.51.0 namespace maxima for new workflow execution and run timeouts."""
+"""Namespace maxima for new workflow execution and run timeouts."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch

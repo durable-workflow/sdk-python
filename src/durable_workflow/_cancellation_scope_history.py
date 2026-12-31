@@ -586,7 +586,7 @@ class ScopeBoundary:
     authority_deadline: datetime
     event: dict[str, Any]
     cleanup_ends_at: datetime | None = None
-    """The end of the cleanup time. Only a delivery on Server 3.79.0 or later has it."""
+    """The end of the cleanup time. Only the delivery has it."""
 
 
 @dataclass(frozen=True)
