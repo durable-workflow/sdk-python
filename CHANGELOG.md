@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Now the Server accepts such a step first. This costs two more requests for each local activity with a new search
   attribute, memo or similar step in front of it. Local activities in a row, also with side effects and patches between
   them, need no more requests than before.
+- **A refused list with local activities now says why.** The Server's reason was left out of the failed workflow task.
 
 ## [2.71.0]
 

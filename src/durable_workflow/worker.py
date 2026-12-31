@@ -2215,11 +2215,11 @@ class Worker:
             return refreshed
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise
-        except ServerError as error:
-            if error.reason() == "cancellation_requested":
+        except (ServerError, InvalidArgument) as error:
+            if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"prepared local activity operation was refused: {error.reason() or error.status}",
+                f"the Server refused a local activity of this workflow task: {error}",
             ) from error
         except Exception as error:
             raise LocalActivityExecutionAborted(
@@ -2479,9 +2479,9 @@ class Worker:
                     "joined group member lacks its canonical cancellation fence",
                 ) from None
             raise
-        except ServerError as error:
+        except (ServerError, InvalidArgument) as error:
             await self._join_prepared_group(executions, members, task)
-            if error.reason() == "cancellation_requested":
+            if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
                 # No group process can start until all admissions have validated.
                 for runner, _ in members:
                     try:
@@ -2490,7 +2490,7 @@ class Worker:
                         await runner.acknowledge_stop()
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"prepared group operation was refused: {error.reason() or 'unknown'}",
+                f"the Server refused a list with local activities in this workflow task: {error}",
             ) from error
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise
