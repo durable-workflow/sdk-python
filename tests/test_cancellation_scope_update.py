@@ -26,7 +26,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
 
 
 def fixture(name: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / f"cancellation-scope-update-{name}-3-77.json").read_text(encoding="utf-8"))
+    return json.loads((FIXTURES / f"cancellation-scope-update-{name}-3-83.json").read_text(encoding="utf-8"))
 
 
 CANCEL = fixture("cancel")
@@ -138,12 +138,12 @@ def test_an_update_requests_the_scope_the_run_waits_in_with_its_completion() -> 
     request, answer = sent = apply(ScopeUpdateWorkflow, history, update_id_of(history))
     assert isinstance(answer, CompleteUpdate)
     assert answer.result == SCOPE_ID
-    assert request == RequestScopeCancellation(SCOPE_ID, "the customer cancelled", 30)
+    assert request == RequestScopeCancellation(SCOPE_ID, "the customer cancelled", 30, update_id_of(history))
     wire = workflow.commands_to_server_commands(sent, "queue", size_warning=None)
     assert [command["type"] for command in wire] == ["request_scope_cancellation", "complete_update"]
     assert wire[0] == {
         "type": "request_scope_cancellation", "scope_id": SCOPE_ID, "reason": "the customer cancelled",
-        "cleanup_timeout_seconds": 30,
+        "cleanup_timeout_seconds": 30, "update_id": update_id_of(history),
     }
 
 
@@ -169,7 +169,10 @@ def test_requests_keep_their_order() -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", ["twice"])
     *requests, outcome = apply(ProbeWorkflow, history, "probe-update")
     assert isinstance(outcome, CompleteUpdate)
-    assert requests == [RequestScopeCancellation(SCOPE_ID, "first"), RequestScopeCancellation(SCOPE_ID)]
+    assert requests == [
+        RequestScopeCancellation(SCOPE_ID, "first", update_id="probe-update"),
+        RequestScopeCancellation(SCOPE_ID, update_id="probe-update"),
+    ]
 
 
 @pytest.mark.parametrize("misuse", ["read", "request"])
@@ -204,20 +207,13 @@ def test_the_waited_scope_follows_the_latest_open_operation() -> None:
     assert waited_scope(history[:2], RUN_ID) is None
 
 
-def test_requests_are_classified_by_the_update_task_that_recorded_them() -> None:
+def test_history_says_whose_request_it_was() -> None:
     history = deepcopy(CANCEL["history"])
-    request = next(event for event in history if event["event_type"] == "ScopeCancellationRequested")
     assert update_scope_requests(history) == {3: (update_id_of(history), SCOPE_ID)}
-    request["workflow_task_id"] = None
+    # Without the update's identity it's the workflow's own, though the update's answer follows in the same task.
+    request = next(event for event in history if event["event_type"] == "ScopeCancellationRequested")
+    del request["payload"]["update_id"]
     assert update_scope_requests(history) == {}
-    # A request in a task that answered no update is the workflow's own.
-    request["workflow_task_id"] = history[2]["workflow_task_id"]
-    assert update_scope_requests(history) == {}
-    # So is one behind the answer: the workflow went on in the same task.
-    request["workflow_task_id"] = next(
-        event for event in history if event["event_type"] == "UpdateCompleted")["workflow_task_id"]
-    history.remove(request)
-    assert update_scope_requests([*history, request]) == {}
 
 
 def replay(
@@ -241,7 +237,8 @@ def test_replay_skips_the_update_request_and_continues_after_the_scope() -> None
 
 def test_replay_fails_when_history_does_not_tie_the_request_to_the_update() -> None:
     history = deepcopy(CANCEL["history"])
-    next(event for event in history if event["event_type"] == "ScopeCancellationRequested")["workflow_task_id"] = None
+    request = next(event for event in history if event["event_type"] == "ScopeCancellationRequested")
+    del request["payload"]["update_id"]
     with pytest.raises(NonDeterministicReplayError):
         replay(ScopeUpdateWorkflow, history)
 
@@ -252,7 +249,7 @@ def test_a_later_update_claim_replays_the_recorded_request() -> None:
     request, outcome = apply(ScopeUpdateWorkflow, history, "update-two")
     assert isinstance(outcome, CompleteUpdate)
     assert outcome.result == SCOPE_ID
-    assert request == RequestScopeCancellation(SCOPE_ID, "again", 30)
+    assert request == RequestScopeCancellation(SCOPE_ID, "again", 30, "update-two")
 
 
 def test_a_failed_update_replays_and_the_scope_keeps_running() -> None:

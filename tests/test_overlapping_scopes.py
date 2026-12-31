@@ -29,9 +29,9 @@ def replay(value: dict[str, Any], history: list[dict[str, Any]]) -> workflow.Rep
 
 
 @pytest.mark.parametrize(("name", "kind"), [
-    ("outer-scope-after-the-inner-by-an-update", "timer"),
+    ("outer-scope-after-the-inner-by-an-update-3-83", "timer"),
     ("outer-scope-after-the-inner-with-the-run", "activity"),
-    ("outer-scope-at-a-timer-of-the-inner-cleanup", "timer"),
+    ("outer-scope-at-a-timer-of-the-inner-cleanup-3-83", "timer"),
 ])
 def test_a_run_that_stood_still_delivers_the_outer_cancellation_where_it_was_prepared(name: str, kind: str) -> None:
     value = recorded(name)
@@ -45,8 +45,8 @@ def test_a_run_that_stood_still_delivers_the_outer_cancellation_where_it_was_pre
 
 
 @pytest.mark.parametrize("name", [
-    "outer-scope-in-the-inner-cleanup",
-    "inner-and-outer-scope-cancelled-together",
+    "outer-scope-in-the-inner-cleanup-3-83",
+    "inner-and-outer-scope-cancelled-together-3-83",
     "run-cancelled-in-the-inner-cleanup-with-one-delivery",
 ])
 def test_the_run_replays_from_every_workflow_task(name: str) -> None:
@@ -60,7 +60,7 @@ def test_the_run_replays_from_every_workflow_task(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", [
-    "outer-scope-in-the-inner-cleanup", "inner-and-outer-scope-cancelled-together",
+    "outer-scope-in-the-inner-cleanup-3-83", "inner-and-outer-scope-cancelled-together-3-83",
 ])
 def test_a_timer_in_the_inner_cleanup_names_the_inner_delivery_or_none(name: str) -> None:
     """The Server takes no proof by the outer delivery for a scope that has a cancellation of its own."""

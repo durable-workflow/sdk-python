@@ -1,16 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "a-shielded-scope-is-cancelled",
+  "id": "a-shielded-scope-is-cancelled-3-83",
   "protocol_version": "1.20",
-  "fixture_revision": 2,
+  "fixture_revision": 3,
   "bindings": [
     "python"
   ],
   "supersedes": [
-    "shielded-scope-request-stuck"
+    "a-shielded-scope-is-cancelled"
   ],
-  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. The scope inside a shield is cancelled by an update.",
+  "description": "Live history from Server 3.77.1 and the Python SDK 2.64.0. The scope inside a shield is cancelled by an update. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "tests.shielded-scope",
     "input": [
@@ -431,7 +431,8 @@
           "last_dispatch_attempt_at": "2026-12-24T20:56:44.003000Z",
           "last_dispatched_at": "2026-12-24T20:56:44.003000Z",
           "lease_owner": "py-worker-9aacb3cc2689"
-        }
+        },
+        "update_id": "01MAMXF1Q2R7M0TJW78AWV2ME3"
       }
     },
     {

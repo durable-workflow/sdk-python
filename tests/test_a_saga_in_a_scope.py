@@ -12,7 +12,7 @@ from durable_workflow.workflow import RecordLocalActivity, ScheduleActivity
 from tests.saga_workflows import SagaInAScope
 
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
-EARLIER = "a-saga-in-a-cancelled-scope-2-64"
+EARLIER = "a-saga-in-a-cancelled-scope-2-64-3-83"
 
 
 def commands(name: str, after: str, count: int = 1, cls: type = SagaInAScope) -> list[Any]:
@@ -32,7 +32,7 @@ def booked(found: list[Any]) -> list[Any]:
 
 
 def test_a_saga_undoes_its_steps_in_reverse_order() -> None:
-    name = "a-saga-in-a-cancelled-scope"
+    name = "a-saga-in-a-cancelled-scope-3-83"
     assert booked(commands(name, "CancellationScopeDelivered")) == [["undo car"]]
     assert booked(commands(name, "ActivityCompleted", 3)) == [["undo room"]]
     assert booked(commands(name, "ActivityCompleted", 4)) == [["report"]]

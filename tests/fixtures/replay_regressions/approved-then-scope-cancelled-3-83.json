@@ -1,12 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "approved-then-scope-cancelled",
+  "id": "approved-then-scope-cancelled-3-83",
   "protocol_version": "1.20",
+  "fixture_revision": 2,
   "bindings": [
     "python"
   ],
-  "description": "Live history from a build of Server 3.77.0 and the Python SDK 2.64.0. A signal ended a condition, then an update cancelled the scope in which the next condition was open. This is the finished run.",
+  "supersedes": [
+    "approved-then-scope-cancelled"
+  ],
+  "description": "Live history from a build of Server 3.77.0 and the Python SDK 2.64.0. A signal ended a condition, then an update cancelled the scope in which the next condition was open. This is the finished run. Since then, the request names its update, as Server 3.83.0 records it.",
   "workflow": {
     "type": "recorded.approval",
     "input": [
@@ -906,7 +910,8 @@
           "last_dispatch_attempt_at": "2026-12-23T22:27:28.152000Z",
           "last_dispatched_at": "2026-12-23T22:27:28.152000Z",
           "lease_owner": "py-worker-7167d4c6"
-        }
+        },
+        "update_id": "01MAJG8F8QZ42149QAADE7QN67"
       },
       "recorded_at": "2026-12-23T22:27:28.188000Z",
       "workflow_task_id": "01MAJG8F8RS3ZJR7ZV3NF9FNVG",
