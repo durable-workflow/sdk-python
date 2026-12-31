@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "python-many-local-activities-at-once",
+  "protocol_version": "1.20",
+  "bindings": ["python"],
+  "description": "What local activities at once record can be more than the Server takes in one request (durable-workflow/.github#1061). The worker records it right after they ran, in parts of at most 2,500 events. A local activity makes three.",
+  "workflow": {
+    "type": "sdk.many-steps",
+    "input": [{"local_activities": 900, "together": true}]
+  },
+  "command_sequence": [
+    {"type": "workflow_task_request", "route": "checkpoint", "commands": 833, "command_types": ["record_local_activity"], "ran": 900},
+    {"type": "workflow_task_request", "route": "checkpoint", "commands": 67, "command_types": ["record_local_activity"], "ran": 900}
+  ],
+  "expected": {
+    "command_sequence": [
+      {"type": "workflow_task_request", "route": "checkpoint", "commands": 833, "command_types": ["record_local_activity"], "ran": 900},
+      {"type": "workflow_task_request", "route": "checkpoint", "commands": 67, "command_types": ["record_local_activity"], "ran": 900}
+    ]
+  }
+}

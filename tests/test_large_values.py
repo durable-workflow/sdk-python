@@ -63,6 +63,9 @@ class LargeValues:
             yield ctx.local_activity("large.beats", [], retry_policy={"max_attempts": 3})
         elif step == "stream":
             yield ctx.append_workflow_stream("output", [WorkflowStreamAppendItem(payload="x" * 3_000_000)])
+        elif step == "group":
+            texts = yield [ctx.local_activity("large.text", [size]) for size in sizes]
+            return [len(taken) for taken in texts]
         for _ in range(20 if takes else 0):
             yield ctx.local_activity("large.length", ["x" * takes])
         for size in sizes:
