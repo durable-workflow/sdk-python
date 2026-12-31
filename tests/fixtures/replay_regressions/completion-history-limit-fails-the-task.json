@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "python-completion-history-limit-fails-run-once",
+  "id": "python-completion-history-limit-fails-the-task",
   "protocol_version": "1.20",
   "bindings": ["python"],
   "workflow": {
@@ -12,16 +12,13 @@
     {
       "type": "workflow_task_request",
       "route": "complete",
-      "command_types": ["schedule_activity", "schedule_activity", "schedule_activity", "schedule_activity"],
-      "non_retryable": [false, false, false, false],
-      "structural_limit": [false, false, false, false]
+      "command_types": ["schedule_activity", "schedule_activity", "schedule_activity", "schedule_activity"]
     },
     {
       "type": "workflow_task_request",
-      "route": "complete",
-      "command_types": ["fail_workflow"],
-      "non_retryable": [true],
-      "structural_limit": [true]
+      "route": "fail",
+      "failure_type": "WorkflowTaskCompletionRefused",
+      "names_the_limit": true
     }
   ],
   "expected": {
@@ -29,16 +26,13 @@
       {
         "type": "workflow_task_request",
         "route": "complete",
-        "command_types": ["schedule_activity", "schedule_activity", "schedule_activity", "schedule_activity"],
-        "non_retryable": [false, false, false, false],
-        "structural_limit": [false, false, false, false]
+        "command_types": ["schedule_activity", "schedule_activity", "schedule_activity", "schedule_activity"]
       },
       {
         "type": "workflow_task_request",
-        "route": "complete",
-        "command_types": ["fail_workflow"],
-        "non_retryable": [true],
-        "structural_limit": [true]
+        "route": "fail",
+        "failure_type": "WorkflowTaskCompletionRefused",
+        "names_the_limit": true
       }
     ]
   }

@@ -4,6 +4,17 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Too many or too large steps in one workflow task no longer end the run.** More than the Server takes at once (32 MB or
+  5,000 events by default) failed the run for good. Now the workflow task fails with the size and the limit, and the run
+  goes on once the workflow's code is corrected. A local activity that ran in that task doesn't run again
+  ([durable-workflow/.github#1061](https://github.com/durable-workflow/.github/issues/1061)).
+- **Local activities at once may have more results than fit into one request.** Such a run failed, for example with 22
+  results of 1.5 MB. Now the worker records them in parts.
+
 ## [2.70.0]
 
 ### Changed

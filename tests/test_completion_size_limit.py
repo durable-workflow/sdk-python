@@ -2,9 +2,9 @@
 
 Server 3.6.0 refuses a workflow-task completion over its aggregate limit with
 ``413 payload_too_large`` and ``limit_kind: workflow_task_completion_bytes``.
-The worker must not resend that completion or report a workflow-task failure
-(which would retry the same completion or block replay). It fails the run once
-with a ``structural_limit`` failure instead.
+So many steps in one task are a mistake in the workflow's code, which mustn't cost
+the run: the worker fails the task with the size and the limit, and the run goes on
+once the code is corrected (.github#1061).
 """
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ import httpx
 import pytest
 
 from durable_workflow import Client, Worker, WorkflowTaskCompletionTooLarge, serializer, workflow
-from durable_workflow.errors import DurableWorkflowError, InvalidArgument, ServerError, _raise_for_status
+from durable_workflow.errors import DurableWorkflowError, ServerError, _raise_for_status
 from durable_workflow.retry_policy import TransportRetryPolicy
-from durable_workflow.worker import _should_fail_workflow_task_after_completion_error
+from durable_workflow.worker import _checkpoint_parts, _should_fail_workflow_task_after_completion_error
 
 LIMIT = 4096
 TYPED_413 = {
@@ -88,10 +88,10 @@ def test_typed_413_maps_to_typed_non_retryable_error_with_limit_and_size() -> No
     assert error.non_retryable is True
     assert error.server_message == TYPED_413["message"]
     message = str(error)
-    assert message.startswith("Structural limit exceeded: workflow_task_completion_bytes:")
+    assert message.startswith("payload_too_large:")
     assert "9000 bytes" in message and f"{LIMIT} bytes" in message
-    assert "child workflows" in message and "continue-as-new" in message
-    assert _should_fail_workflow_task_after_completion_error(error) is False
+    assert "child workflows" in message and "external payload storage" in message
+    assert _should_fail_workflow_task_after_completion_error(error) is True
 
 
 @pytest.mark.parametrize("payload", [
@@ -106,70 +106,44 @@ def test_other_413_bodies_stay_generic_server_errors(payload: Any) -> None:
     assert type(caught.value) is ServerError
 
 
-@pytest.mark.asyncio
-async def test_typed_413_fails_the_run_once_without_resending_the_completion() -> None:
-    requests: list[httpx.Request] = []
-    client, worker = worker_for([(413, TYPED_413)], requests)
-    async with client:
-        result = await worker._run_workflow_task(task())
-
-    assert result is None
-    assert [request.url.path for request in requests] == [
-        "/api/worker/workflow-tasks/task-413/complete",
-        "/api/worker/workflow-tasks/task-413/complete",
-    ]
-    oversized, failure = (body(request) for request in requests)
-    assert [command["type"] for command in oversized["commands"]] == [
-        "record_version_marker", *["schedule_activity"] * 4,
-    ]
-    assert (failure["lease_owner"], failure["workflow_task_attempt"]) == ("worker-413", 3)
-    assert len(failure["commands"]) == 1
-    command = failure["commands"][0]
-    assert command["type"] == "fail_workflow"
-    assert command["non_retryable"] is True
-    assert command["exception_type"] == "WorkflowTaskCompletionTooLarge"
-    assert command["message"].startswith("Structural limit exceeded: workflow_task_completion_bytes:")
-    assert f"is {len(requests[0].content)} bytes" in command["message"]
-    assert f"limit of {LIMIT} bytes" in command["message"]
-    assert "sticky_cache" not in failure
-
-
-@pytest.mark.parametrize("status, payload", [
-    (409, {"reason": "invalid_commands"}),
-    (409, {}),
-    (422, {"reason": "validation_failed"}),
+@pytest.mark.parametrize("status, refusal, says", [
+    (413, "TYPED_413", ["{sent} bytes", f"limit of {LIMIT} bytes"]),
+    (409, "TYPED_409", ["16777300 history bytes", "limit of 16777216 history bytes"]),
 ])
 @pytest.mark.asyncio
-async def test_rejected_structural_limit_completion_never_calls_fail(status: int, payload: Any) -> None:
+async def test_too_much_in_one_task_fails_the_task_and_not_the_run(status: int, refusal: str, says: list[str]) -> None:
     requests: list[httpx.Request] = []
-    client, worker = worker_for([(413, TYPED_413), (status, payload)], requests)
+    client, worker = worker_for([(status, globals()[refusal])], requests)
     async with client:
         result = await worker._run_workflow_task(task())
 
     assert result is None
-    # The refused completion is never resent, and a rejected follow-up is not
-    # reported through /fail, which would retry into the same 413 or block
-    # replay on the Server.
     assert [request.url.path for request in requests] == [
         "/api/worker/workflow-tasks/task-413/complete",
-        "/api/worker/workflow-tasks/task-413/complete",
+        "/api/worker/workflow-tasks/task-413/fail",
     ]
-    assert body(requests[1])["commands"][0]["type"] == "fail_workflow"
+    refused, report = (body(request) for request in requests)
+    assert [command["type"] for command in refused["commands"]] == [
+        "record_version_marker", *["schedule_activity"] * 4,
+    ]
+    assert (report["lease_owner"], report["workflow_task_attempt"]) == ("worker-413", 3)
+    assert report["failure"]["type"] == "WorkflowTaskCompletionRefused"
+    for part in says:
+        assert part.format(sent=len(requests[0].content)) in report["failure"]["message"]
 
 
+@pytest.mark.parametrize("reason, warned", [("workflow_task_attempt_mismatch", False), ("invalid_request", True)])
 @pytest.mark.asyncio
-async def test_rejected_structural_limit_completion_reraises_the_typed_error() -> None:
+async def test_a_task_that_the_server_took_back_is_no_warning(
+    reason: str, warned: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
     requests: list[httpx.Request] = []
-    client, worker = worker_for([(413, TYPED_413), (422, {"reason": "validation_failed"})], requests)
+    client, worker = worker_for([(409, TYPED_409), (409, {"reason": reason})], requests)
     async with client:
-        with pytest.raises(WorkflowTaskCompletionTooLarge) as caught:
-            await worker._complete_workflow_task_with_retry(
-                task_id="task-413", attempt=3, commands=[{"type": "complete_workflow"}],
-            )
+        await worker._run_workflow_task(task())
 
-    assert (caught.value.limit, caught.value.size) == (LIMIT, len(requests[0].content))
-    assert isinstance(caught.value.__cause__, InvalidArgument)
-    assert [request.url.path for request in requests] == ["/api/worker/workflow-tasks/task-413/complete"] * 2
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["complete", "fail"]
+    assert ("failed to report workflow task" in caplog.text) is warned
 
 
 @pytest.mark.asyncio
@@ -204,7 +178,7 @@ async def test_5xx_completion_errors_still_retry_the_same_completion() -> None:
 
 
 # A history-transaction budget refusal (409) is as deterministic as the
-# typed 413: the same commands replay into the same refusal (.github#228).
+# typed 413: the same commands replay into the same refusal.
 TYPED_409 = {
     "task_id": "task-413",
     "workflow_task_attempt": 3,
@@ -236,9 +210,9 @@ def test_typed_409_maps_to_a_history_limit_error_with_the_server_measure() -> No
     assert (error.limit, error.size) == (16_777_216, 16_777_300)
     assert error.non_retryable is True
     message = str(error)
-    assert message.startswith("Structural limit exceeded: history_transaction_bytes:")
+    assert message.startswith("history_transaction_limit_exceeded:")
     assert "16777300 history bytes" in message and "limit of 16777216 history bytes" in message
-    assert _should_fail_workflow_task_after_completion_error(error) is False
+    assert _should_fail_workflow_task_after_completion_error(error) is True
 
 
 def test_an_untyped_409_budget_refusal_names_its_reason() -> None:
@@ -249,7 +223,8 @@ def test_an_untyped_409_budget_refusal_names_its_reason() -> None:
             _raise_for_status(409, {"reason": reason, "recorded": False}, context="task_completion")
         assert caught.value.limit_kind == reason
         assert (caught.value.limit, caught.value.size) == (None, None)
-        assert str(caught.value).startswith(f"Structural limit exceeded: {reason}:")
+        assert str(caught.value).startswith(f"{reason}:")
+        assert "external payload storage" not in str(caught.value)  # it doesn't make the events fewer
 
 
 @pytest.mark.parametrize("status, payload, context", [
@@ -266,25 +241,12 @@ def test_other_responses_are_not_history_limit_errors(status: int, payload: Any,
     assert not isinstance(caught.value, WorkflowTaskHistoryLimitExceeded)
 
 
-@pytest.mark.asyncio
-async def test_typed_409_fails_the_run_once_without_resending_or_failing_the_task() -> None:
-    requests: list[httpx.Request] = []
-    client, worker = worker_for([(409, TYPED_409)], requests)
-    async with client:
-        result = await worker._run_workflow_task(task())
+def test_a_checkpoint_is_split_only_behind_a_local_activity_that_ran() -> None:
+    step = {"type": "record_side_effect", "result": "x" * 30}
+    ran = {"type": "record_local_activity", "attempts": [{}], "result": "x" * 30}
+    limit = len(json.dumps(ran)) // 4 + 1  # so a part has two of them at most
 
-    assert result is None
-    assert [request.url.path for request in requests] == [
-        "/api/worker/workflow-tasks/task-413/complete",
-        "/api/worker/workflow-tasks/task-413/complete",
-    ]
-    refused, failure = (body(request) for request in requests)
-    assert [command["type"] for command in refused["commands"]] == [
-        "record_version_marker", *["schedule_activity"] * 4,
-    ]
-    assert (failure["lease_owner"], failure["workflow_task_attempt"]) == ("worker-413", 3)
-    command = failure["commands"][0]
-    assert (command["type"], command["non_retryable"]) == ("fail_workflow", True)
-    assert command["exception_type"] == "WorkflowTaskHistoryLimitExceeded"
-    assert command["message"].startswith("Structural limit exceeded: history_transaction_bytes:")
-    assert "16777300 history bytes" in command["message"]
+    assert _checkpoint_parts([ran] * 5, limit) == [[ran] * 2, [ran] * 2, [ran]]
+    assert _checkpoint_parts([step] * 9 + [ran] * 2, limit) == [[step] * 9 + [ran], [ran]]
+    assert _checkpoint_parts([ran] * 5, 1_000_000) == [[ran] * 5]
+    assert list(map(len, _checkpoint_parts([ran] * 1_000, 1_000_000))) == [833, 167]  # three events each

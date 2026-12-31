@@ -1103,11 +1103,12 @@ def _execute_refused_workflow_task_request(inputs: Any) -> list[dict[str, Any]]:
 
 
 def _execute_many_steps(inputs: Any) -> list[dict[str, Any]]:
-    """Call many local activities in one task, and return what the worker records before the next one runs."""
+    """Call many local activities in one task, and return what the worker records before the task goes on."""
     from tests import test_large_values
 
     assert isinstance(inputs, list) and len(inputs) == 1 and isinstance(inputs[0], dict)
-    asyncio.run(test_large_values.run([[1] * inputs[0]["local_activities"]]))
+    step = "group" if inputs[0].get("together") else ""
+    asyncio.run(test_large_values.run([[1] * inputs[0]["local_activities"], None, 0, step]))
     return [
         {"type": "workflow_task_request", "route": "checkpoint", "commands": len(kinds),
          "command_types": sorted(set(kinds)), "ran": len(test_large_values.ran)}
@@ -1162,17 +1163,13 @@ def _execute_completion_size_limit(inputs: Any) -> list[dict[str, Any]]:
         observed = []
         for request in requests:
             body = json.loads(request.content)
-            commands = body.get("commands", [])
-            observed.append({
-                "type": "workflow_task_request",
-                "route": request.url.path.rsplit("/", 1)[-1],
-                "command_types": [command["type"] for command in commands],
-                "non_retryable": [command.get("non_retryable", False) for command in commands],
-                "structural_limit": [
-                    command.get("message", "").startswith(f"Structural limit exceeded: {limit_kind}:")
-                    for command in commands
-                ],
-            })
+            step = {"type": "workflow_task_request", "route": request.url.path.rsplit("/", 1)[-1]}
+            if step["route"] == "fail":
+                step["failure_type"] = body["failure"]["type"]
+                step["names_the_limit"] = str(scenario["limit"]) in body["failure"]["message"]
+            else:
+                step["command_types"] = [command["type"] for command in body["commands"]]
+            observed.append(step)
         return observed
 
     return asyncio.run(run())

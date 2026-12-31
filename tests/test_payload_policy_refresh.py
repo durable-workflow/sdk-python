@@ -240,16 +240,12 @@ async def test_a_workflow_task_completion_refusal_resends_once_after_a_policy_ch
     async def refresh(context: str, window: Any = None) -> bool:
         return changed
 
-    failed = AsyncMock()
     monkeypatch.setattr(worker, "_send_workflow_task_completion", send)
     monkeypatch.setattr(worker, "_refresh_payload_policy", refresh)
-    monkeypatch.setattr(worker, "_fail_run_for_oversized_completion", failed)
     if changed:
         await worker._complete_workflow_task_with_retry(task_id="wt-1", attempt=1, commands=[])
         assert len(sends) == 2
-        failed.assert_not_awaited()
     else:
         with pytest.raises(WorkflowTaskCompletionTooLarge):
             await worker._complete_workflow_task_with_retry(task_id="wt-1", attempt=1, commands=[])
         assert len(sends) == 1
-        failed.assert_awaited_once()

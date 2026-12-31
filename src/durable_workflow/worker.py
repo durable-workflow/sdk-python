@@ -231,7 +231,6 @@ from .workflow import (
     Command,
     CompleteUpdate,
     FailUpdate,
-    FailWorkflow,
     LocalActivityCancelled,
     LocalActivityExecutionAborted,
     PreparedLocalActivityCall,
@@ -665,6 +664,23 @@ def _events_of(command: Mapping[str, Any]) -> int:
     return 1 + sum(2 + len(attempt.get("heartbeats") or ()) for attempt in command.get("attempts") or ())
 
 
+def _checkpoint_parts(commands: list[dict[str, Any]], limit: int) -> list[list[dict[str, Any]]]:
+    """Splits what a checkpoint records, but only right behind a local activity that has run.
+
+    The results of a group can be more than the Server takes at once: 16 payload limits and 5,000 events
+    by default. A part has at most half of that, or a single step.
+    """
+    parts: list[list[dict[str, Any]]] = [[]]
+    size = events = 0
+    for command in commands:
+        size, events = size + len(json.dumps(command)), events + _events_of(command)
+        if (size > 8 * limit or events > 2_500) and parts[-1] and "attempts" in parts[-1][-1]:
+            parts.append([])
+            size, events = len(json.dumps(command)), _events_of(command)
+        parts[-1].append(command)
+    return parts
+
+
 def _steps_of(commands: Sequence[Command]) -> int:
     """How many sequence numbers the commands take."""
     return sum(not isinstance(command, _ResolveConditionWait | CancelDurableOperation) for command in commands)
@@ -1060,10 +1076,6 @@ def _what_follows(claim: Mapping[str, Any], non_retryable: bool, error_types: se
 
 
 def _should_fail_workflow_task_after_completion_error(error: BaseException) -> bool:
-    # The run already failed with a structural-limit failure. A workflow-task
-    # failure would retry the same oversized completion or block replay.
-    if isinstance(error, WorkflowTaskCompletionTooLarge):
-        return False
     if isinstance(error, InvalidArgument):
         return True
 
@@ -2456,19 +2468,21 @@ class Worker:
         )
         if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
-        try:
-            receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
-                self.client.checkpoint_cancellation_scope_prefix_on_claim,
-                task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
-                workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=wire,
-                _protected_completion=(
-                    _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
-                ),
-            )))
-        except ServerError as error:
-            if (undeclared := undeclared_staged_patch_behind(error, wire, self._staged_patch_ids)) is not None:
-                raise undeclared from error
-            raise
+        for part in _checkpoint_parts(wire, _payload_limit(self.client)):
+            try:
+                receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
+                    self.client.checkpoint_cancellation_scope_prefix_on_claim,
+                    task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
+                    workflow_task_attempt=task.get("workflow_task_attempt", 1), start_sequence=start, commands=part,
+                    _protected_completion=(
+                        _ProtectedWorkerCompletion(payload_protection.namespace) if payload_protection else None
+                    ),
+                )))
+            except ServerError as error:
+                if (undeclared := undeclared_staged_patch_behind(error, part, self._staged_patch_ids)) is not None:
+                    raise undeclared from error
+                raise
+            start += sum(map(_takes_sequence, part))
         token = receipt.get("history_refresh_page_token")
         return token if isinstance(token, str) and token.strip() else HISTORY_START
 
@@ -3468,12 +3482,11 @@ class Worker:
                 await self._give_up_workflow_task(task_id, attempt, e)
                 return None
             log.warning("failed to complete workflow task %s: %s", task_id, e)
-            if not isinstance(e, WorkflowTaskCompletionTooLarge):
-                ran_locally.commands = []  # The Server keeps them from a completion that it refuses.
-            too_large = isinstance(e, WorkflowTaskCompletionTooLarge)
-            if _is_storage_admission_error(e) or too_large and not ran_locally.commands:
+            if not isinstance(e, ServerError) or e.status != 413:
+                ran_locally.commands = []  # The Server keeps them from a completion that it refuses after reading it.
+            if _is_storage_admission_error(e):
                 return None
-            if _should_fail_workflow_task_after_completion_error(e) or too_large:
+            if _should_fail_workflow_task_after_completion_error(e):
                 await self._report_workflow_task_after_completion_error(task_id, attempt, e)
                 return None
         return commands
@@ -3517,87 +3530,26 @@ class Worker:
         lease_expires_at: object = None,
         payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
-        try:
-            await self._send_workflow_task_completion(
-                task_id=task_id,
-                attempt=attempt,
-                commands=commands,
-                message_stream_cursors=message_stream_cursors,
-                message_stream_waits=message_stream_waits,
-                recorded_message_streams=recorded_message_streams,
-                sticky_cache=sticky_cache,
-                lease_expires_at=lease_expires_at,
-                payload_protection=payload_protection,
-            )
-        except WorkflowTaskCompletionTooLarge as error:
-            if _payload_too_large(error) and await self._refresh_payload_policy(f"workflow task {task_id} completion"):
-                # The policy was stale: resend once, re-encoded under it.
-                try:
-                    await self._send_workflow_task_completion(
-                        task_id=task_id,
-                        attempt=attempt,
-                        commands=commands,
-                        message_stream_cursors=message_stream_cursors,
-                        message_stream_waits=message_stream_waits,
-                        recorded_message_streams=recorded_message_streams,
-                        sticky_cache=sticky_cache,
-                        lease_expires_at=lease_expires_at,
-                        payload_protection=payload_protection,
-                    )
-                    return
-                except WorkflowTaskCompletionTooLarge as still_too_large:
-                    error = still_too_large
-            await self._fail_run_for_oversized_completion(
-                task_id, attempt, error, payload_protection=payload_protection,
-            )
-            raise error
-
-    async def _fail_run_for_oversized_completion(
-        self,
-        task_id: str,
-        attempt: int,
-        error: WorkflowTaskCompletionTooLarge,
-        *,
-        payload_protection: NamespacePayloadProtection | None = None,
-    ) -> None:
-        """Fail the run once with a structural-limit failure (.github#228).
-
-        The refused completion is never resent: a replay produces the same
-        commands. The same leased task completes with one small
-        ``fail_workflow`` command instead, which the Server records with the
-        ``structural_limit`` failure category. If that completion also fails,
-        the typed error is raised again with the follow-up's error as its
-        cause, so the caller never reports a workflow-task failure (``/fail``)
-        on this path: the Server would retry the task into the same 413 or
-        block replay. A history-transaction budget refusal
-        (:class:`WorkflowTaskHistoryLimitExceeded`, a 409) takes this path too.
-        """
-        message = error.structural_limit_message()
-        log.error(
-            "workflow task %s completion refused by the server: %s (limit_kind=%s, measured=%s, "
-            "limit=%s); failing the run instead of resending it",
-            task_id,
-            message,
-            error.limit_kind,
-            error.size,
-            error.limit,
+        send = functools.partial(
+            self._send_workflow_task_completion,
+            task_id=task_id,
+            attempt=attempt,
+            commands=commands,
+            message_stream_cursors=message_stream_cursors,
+            message_stream_waits=message_stream_waits,
+            recorded_message_streams=recorded_message_streams,
+            sticky_cache=sticky_cache,
+            lease_expires_at=lease_expires_at,
+            payload_protection=payload_protection,
         )
-        command = FailWorkflow(
-            message,
-            exception_type=type(error).__name__,
-            non_retryable=True,
-        ).to_server_command(self.task_queue)
         try:
-            await self._send_workflow_task_completion(
-                task_id=task_id, attempt=attempt, commands=[command], payload_protection=payload_protection,
-            )
-        except Exception as fail_error:
-            log.warning(
-                "failed to record the structural-limit failure for workflow task %s: %s",
-                task_id,
-                fail_error,
-            )
-            raise error from fail_error
+            await send()
+        except WorkflowTaskCompletionTooLarge as error:
+            if not _payload_too_large(error) or not await self._refresh_payload_policy(
+                f"workflow task {task_id} completion",
+            ):
+                raise
+            await send()  # The policy was stale: once more, encoded under the new one.
 
     async def _send_workflow_task_completion(
         self,
@@ -3722,7 +3674,10 @@ class Worker:
                 failure_reason=failure_reason or WORKFLOW_TASK_COMPLETION_REFUSED,
             )
         except Exception as fail_error:
-            log.warning(
+            # The Server takes a task back when it has recorded the local activities of a refused completion.
+            taken_back = isinstance(fail_error, ServerError) and fail_error.reason() == "workflow_task_attempt_mismatch"
+            log.log(
+                logging.DEBUG if taken_back else logging.WARNING,
                 "failed to report workflow task %s completion failure: %s",
                 task_id,
                 fail_error,
