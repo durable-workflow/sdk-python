@@ -35,12 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
+- **A search attribute that is too long no longer makes a run stand still.** The Server refused the workflow task on
+  every try. `ctx.upsert_search_attributes()` now raises a `ValueError` that names the attribute, and the workflow can
+  catch it. The limits are 2,048 bytes for a text, 255 bytes for a list item, 64 letters, digits and underscores for a
+  name, and 100 attributes at once. The SDK doesn't know which attributes are registered as a keyword (255 bytes) or as
+  a date: if a value doesn't fit, the worker logs the name and the reason, and the run goes on with corrected code.
 
 ### Changed
 
 - **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
-  long with it, out of the value. The Server refuses such a value, and names the attribute. An open run that recorded a
-  date without the space that its workflow writes can't go on: write the date without it.
+  long with it, out of the value. An open run that recorded a date without the space that its workflow writes can't go
+  on: write the date without it.
 
 ## [2.71.0]
 

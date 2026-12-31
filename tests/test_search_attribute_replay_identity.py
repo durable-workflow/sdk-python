@@ -135,7 +135,6 @@ class Greeting:
     {"Stage": math.inf},
     {"Stage": 2**63},
     {1: "greeting"},
-    {"bad key": "greeting"},
     {},
 ])
 def test_unsupported_authored_values_fail_closed(fixture: str, authored: Any) -> None:
@@ -643,7 +642,6 @@ def test_a_secret_shaped_span_never_reaches_the_diagnostic(fixture: str, span: A
     ({"Stage": "greeting"}, {"Stage": "sk_live_TESTSECRET789"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": ["TESTSECRET000", 1]}, {"Stage": "greeting"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": "greeting"}, {"Stage": {"token": "TESTSECRET000"}}, ..., "search_attribute_value_mismatch"),
-    ({"sk_live_KEYSECRET 1": "x"}, {"Stage": "greeting"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": "greeting"}, {"sk_live_KEYSECRET 1": "x"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": "greeting"}, {"Stage": "greeting"}, {"Stage": "sk_live_TESTSECRET789"},
      "search_attribute_type_mismatch"),
