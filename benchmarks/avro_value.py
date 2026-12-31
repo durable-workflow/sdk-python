@@ -273,7 +273,7 @@ def main() -> int:
     typed_blob = _avro.encode(SAMPLE)
     typed_payload = base64.b64decode(typed_blob)
     typed_schema = _avro._load_avro_schema()
-    typed_datum = _avro._to_datum(SAMPLE)
+    typed_datum = _avro._to_datum(SAMPLE, _avro.DEFAULT_MAX_DEPTH)
     typed_datum_payload = typed_payload[10:]
 
     def direct_typed_encode() -> bytes:
