@@ -351,7 +351,7 @@ async def test_reader_required_history_page_is_fatal_to_the_task(mock_client: As
         409, {"reason": "activity_failure_causes_reader_required"},
     ))
     with pytest.raises(LocalActivityExecutionAborted, match="cause reader"):
-        await worker._fetch_workflow_claim_history_pages({"task_id": "wf-task"}, [], "page-2")
+        await worker._load_workflow_claim_history({"task_id": "wf-task"}, first_page_token="page-2")
     result = await worker._run_workflow_task({
         "task_id": "wf-task", "workflow_id": "invoice", "run_id": "invoice-run",
         "workflow_type": "portable-activity-causes", "workflow_task_attempt": 1,

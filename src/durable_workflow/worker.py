@@ -118,15 +118,17 @@ from ._prepared_local_activity import (
     PreparedLocalRunner,
 )
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
-from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history
+from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history, gapless
 from ._stop_signals import stop_signals
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
 from ._unyielded import StepNeverYielded
 from ._waiting import WaitingReads, WaitingRun
 from ._workflow_task_history import (
+    HISTORY_START,
     TURN_CAPABILITIES,
     TURN_PROTOCOL,
     TrackedWorkflowTaskHistory,
+    read_history_pages,
     read_observation_history,
 )
 from ._workflow_turn_replay import (
@@ -1036,10 +1038,6 @@ def _exception_code(error: BaseException) -> int | None:
     return code if isinstance(code, int) else None
 
 
-def _is_missing_payload_placeholder(value: Any) -> bool:
-    return value is None or (isinstance(value, str) and value == "")
-
-
 def _is_final_query_task_rejection(error: BaseException) -> bool:
     return (
         isinstance(error, ServerError)
@@ -1090,282 +1088,6 @@ def _should_retry_workflow_task_completion_error(error: BaseException) -> bool:
         return error.status >= 500 or error.status == 429
 
     return not isinstance(error, DurableWorkflowError)
-
-
-def _signal_arguments_envelope_from_export(
-    signal: Mapping[str, Any],
-    *,
-    default_codec: str | None,
-) -> dict[str, Any] | None:
-    raw_arguments = signal.get("arguments")
-    if raw_arguments is None:
-        return None
-
-    codec = signal.get("payload_codec")
-    if not isinstance(codec, str) or codec == "":
-        codec = default_codec or serializer.AVRO_CODEC
-
-    if isinstance(raw_arguments, str):
-        if raw_arguments == "":
-            return None
-        return {"codec": codec, "blob": raw_arguments}
-
-    if not isinstance(raw_arguments, Mapping):
-        return None
-
-    envelope = dict(raw_arguments)
-    if "blob" not in envelope and "external_storage" not in envelope:
-        return None
-    envelope.setdefault("codec", codec)
-    return envelope
-
-
-def _suffix_continues(events: list[dict[str, Any]], after: int, last: Any) -> bool:
-    """Whether ``events`` run gap-free from ``after + 1`` and end at ``last``."""
-    if type(last) is not int or last < after:
-        return False
-    if any(not isinstance(event, dict) for event in events):
-        return False
-    sequences = [event.get("sequence") for event in events]
-    if any(type(sequence) is not int for sequence in sequences):
-        return False
-    return sequences == list(range(after + 1, last + 1))
-
-
-def _history_events_from_query_export(history: Any, history_export: Any) -> Any:
-    if isinstance(history, list) and history:
-        return history
-    if not isinstance(history_export, Mapping):
-        return history
-
-    raw_events = history_export.get("history_events")
-    if not isinstance(raw_events, list):
-        return history
-
-    events: list[Any] = []
-    changed = False
-    for raw_event in raw_events:
-        if not isinstance(raw_event, Mapping):
-            events.append(raw_event)
-            continue
-
-        event = dict(raw_event)
-        if "event_type" not in event:
-            export_type = event.get("type")
-            if isinstance(export_type, str) and export_type:
-                event["event_type"] = export_type
-                changed = True
-        events.append(event)
-
-    if events:
-        return events
-    return history if isinstance(history, list) or not changed else events
-
-
-def _activity_result_by_sequence_from_export(
-    history_export: Mapping[str, Any],
-) -> dict[int, Mapping[str, Any]]:
-    raw_activities = history_export.get("activities")
-    if not isinstance(raw_activities, list):
-        return {}
-
-    results: dict[int, Mapping[str, Any]] = {}
-    for raw_activity in raw_activities:
-        if not isinstance(raw_activity, Mapping):
-            continue
-        sequence = raw_activity.get("sequence")
-        if isinstance(sequence, str) and sequence.isdigit():
-            sequence = int(sequence)
-        if not isinstance(sequence, int):
-            continue
-        if _is_missing_payload_placeholder(raw_activity.get("result")):
-            continue
-        results.setdefault(sequence, raw_activity)
-
-    return results
-
-
-def _query_history_with_export_signal_arguments(
-    history: Any,
-    history_export: Any,
-    *,
-    default_codec: str | None,
-) -> Any:
-    # Query-task history may be omitted or compact when the server routes a
-    # completed/in-flight query to a fresh worker. The attached export remains
-    # the durable source for replay payloads needed to rebuild workflow state.
-    history = _history_events_from_query_export(history, history_export)
-    if not isinstance(history, list) or not isinstance(history_export, Mapping):
-        return history
-
-    raw_signals = history_export.get("signals")
-    if not isinstance(raw_signals, list):
-        raw_signals = []
-
-    export_payloads = history_export.get("payloads")
-    export_codec = (
-        export_payloads.get("codec")
-        if isinstance(export_payloads, Mapping)
-        else None
-    )
-    signal_default_codec = default_codec
-    if signal_default_codec is None and isinstance(export_codec, str) and export_codec:
-        signal_default_codec = export_codec
-
-    signals_by_id: dict[str, Mapping[str, Any]] = {}
-    signals_by_command_id: dict[str, Mapping[str, Any]] = {}
-    signals_by_name: dict[str, list[Mapping[str, Any]]] = {}
-    for raw_signal in raw_signals:
-        if not isinstance(raw_signal, Mapping):
-            continue
-        envelope = _signal_arguments_envelope_from_export(raw_signal, default_codec=signal_default_codec)
-        if envelope is None:
-            continue
-        signal_id = raw_signal.get("id")
-        if isinstance(signal_id, str) and signal_id:
-            signals_by_id[signal_id] = raw_signal
-        command_id = raw_signal.get("command_id")
-        if isinstance(command_id, str) and command_id:
-            signals_by_command_id[command_id] = raw_signal
-        name = raw_signal.get("name")
-        if isinstance(name, str) and name:
-            signals_by_name.setdefault(name, []).append(raw_signal)
-
-    signals_available = bool(signals_by_id or signals_by_command_id or signals_by_name)
-
-    activity_results_by_sequence = _activity_result_by_sequence_from_export(history_export)
-
-    name_offsets: dict[str, int] = {}
-    enriched: list[Any] = []
-    changed = False
-    for raw_event in history:
-        if not isinstance(raw_event, Mapping):
-            enriched.append(raw_event)
-            continue
-        event_type = raw_event.get("event_type") or raw_event.get("type")
-        base_event = dict(raw_event)
-        if "event_type" not in base_event and isinstance(event_type, str) and event_type:
-            base_event["event_type"] = event_type
-            changed = True
-        raw_event = base_event
-        raw_payload = raw_event.get("payload")
-        if not isinstance(raw_payload, Mapping):
-            enriched.append(raw_event)
-            continue
-
-        if event_type == "ActivityCompleted":
-            payload = dict(raw_payload)
-            sequence = payload.get("sequence") or payload.get("workflow_sequence")
-            if isinstance(sequence, str) and sequence.isdigit():
-                sequence = int(sequence)
-            activity = activity_results_by_sequence.get(sequence) if isinstance(sequence, int) else None
-            if activity is not None:
-                payload_changed = False
-                if (
-                    _is_missing_payload_placeholder(payload.get("result"))
-                    and not _is_missing_payload_placeholder(activity.get("result"))
-                ):
-                    payload["result"] = activity["result"]
-                    payload_changed = True
-                if not (
-                    isinstance(payload.get("payload_codec"), str)
-                    and payload.get("payload_codec")
-                ) and isinstance(activity.get("payload_codec"), str):
-                    payload["payload_codec"] = activity["payload_codec"]
-                    payload_changed = True
-                if not (
-                    isinstance(payload.get("activity_type"), str)
-                    and payload.get("activity_type")
-                ) and isinstance(activity.get("activity_type"), str):
-                    payload["activity_type"] = activity["activity_type"]
-                    payload_changed = True
-                if payload_changed:
-                    event = dict(raw_event)
-                    event["payload"] = payload
-                    enriched.append(event)
-                    changed = True
-                    continue
-            enriched.append(raw_event)
-            continue
-
-        if event_type != "SignalReceived":
-            enriched.append(raw_event)
-            continue
-        if not signals_available:
-            enriched.append(raw_event)
-            continue
-        signal: Mapping[str, Any] | None = None
-        signal_id = raw_payload.get("signal_id")
-        if isinstance(signal_id, str) and signal_id:
-            signal = signals_by_id.get(signal_id)
-        if signal is None:
-            command_id = raw_payload.get("workflow_command_id") or raw_event.get("workflow_command_id")
-            if isinstance(command_id, str) and command_id:
-                signal = signals_by_command_id.get(command_id)
-        if signal is None:
-            signal_name = raw_payload.get("signal_name")
-            if isinstance(signal_name, str) and signal_name:
-                candidates = signals_by_name.get(signal_name, [])
-                offset = name_offsets.get(signal_name, 0)
-                if offset < len(candidates):
-                    signal = candidates[offset]
-                    name_offsets[signal_name] = offset + 1
-        if signal is None:
-            enriched.append(dict(raw_event))
-            continue
-
-        payload = dict(raw_payload)
-        payload_changed = False
-        workflow_sequence = signal.get("workflow_sequence")
-        if isinstance(workflow_sequence, int) and not isinstance(payload.get("workflow_sequence"), int):
-            payload["workflow_sequence"] = workflow_sequence
-            payload_changed = True
-        elif (
-            isinstance(workflow_sequence, str)
-            and workflow_sequence.isdigit()
-            and not isinstance(payload.get("workflow_sequence"), int)
-        ):
-            payload["workflow_sequence"] = int(workflow_sequence)
-            payload_changed = True
-
-        envelope = _signal_arguments_envelope_from_export(signal, default_codec=signal_default_codec)
-        if envelope is not None:
-            if _is_missing_payload_placeholder(payload.get("arguments")):
-                payload["arguments"] = envelope
-                payload_changed = True
-            if not (
-                isinstance(payload.get("payload_codec"), str)
-                and payload.get("payload_codec")
-            ):
-                payload["payload_codec"] = envelope.get("codec")
-                payload_changed = True
-
-        if not payload_changed:
-            enriched.append(raw_event)
-            continue
-
-        event = dict(raw_event)
-        event["payload"] = payload
-        enriched.append(event)
-        changed = True
-
-    return enriched if changed else history
-
-
-def _query_history_events(
-    history: Any,
-    history_export: Any,
-    *,
-    default_codec: str | None,
-) -> Any:
-    events = history if isinstance(history, list) else []
-
-    if isinstance(history_export, Mapping):
-        export_events = history_export.get("history_events")
-        if isinstance(export_events, list) and len(export_events) > len(events):
-            events = export_events
-
-    return _query_history_with_export_signal_arguments(events, history_export, default_codec=default_codec)
 
 
 def _callable_fingerprint_payload(value: object) -> str:
@@ -1482,6 +1204,9 @@ _CANCELLATION_CAPABILITIES = (
 
 class _WorkflowProtocolOptions(TypedDict, total=False):
     worker_protocol_version: str
+
+
+_REPLAY_MODES_OF_A_KEPT_RUN = frozenset({"sticky_hit_expected", "forced_cold_replay"})
 
 
 class Worker:
@@ -2202,85 +1927,91 @@ class Worker:
                 raise _cause_reader_required(task) from error
             task["_tracked_turn_history"] = snapshot
             return list(snapshot.events)
-        if first_page_token is not None:
-            return await self._fetch_workflow_claim_history_pages(task, [], first_page_token)
-        after = task.get("history_after_sequence")
-        if type(after) is int and after > 0:
-            return await self._load_suffix_history(task, after)
-        inline = list(task.get("history_events", []))
+        fetch_page = functools.partial(self._workflow_history_page, task)
         key = self._sticky_cache_key(task)
-        mode = task.get("sticky_replay_mode")
+        try:
+            if first_page_token is not None:
+                return await read_history_pages([], first_page_token, fetch_page)
+            kept = self._sticky_cache.lookup(key) if key is not None else None
+            history, hit = await self._read_whole_history(task, kept, fetch_page)
+        except ValueError as error:
+            raise LocalActivityExecutionAborted(str(error)) from error
         if key is not None:
+            suffix = hit or bool(task.get("history_after_sequence"))
+            if suffix and not hit:
+                self._sticky_cache.discard(key)
             self._sticky_cache.record_replay(
-                hit=False, forced=mode in {"sticky_hit_expected", "forced_cold_replay"},
+                hit=hit, forced=not hit and (suffix or task.get("sticky_replay_mode") in _REPLAY_MODES_OF_A_KEPT_RUN),
             )
-        if mode in {"sticky_hit_expected", "forced_cold_replay"} and not complete_history(inline):
-            history = await self._fetch_workflow_claim_history_pages(task, [], "MA==")
-            if not complete_history(history):
-                raise LocalActivityExecutionAborted("cold replay lacks a complete canonical history prefix")
-            return history
-        return await self._fetch_workflow_claim_history_pages(task, inline, task.get("next_history_page_token"))
+        return history
 
     @staticmethod
     def _tracked_refresh_token(task: dict[str, Any]) -> str:
         refresh = task.get("history_refresh_page_token")
         # Native accepts the start cursor for a fresh, full snapshot of the
         # same leased turn at protocol 1.24.
-        return refresh if isinstance(refresh, str) and refresh else "MA=="
+        return refresh if isinstance(refresh, str) and refresh else HISTORY_START
 
-    async def _load_suffix_history(self, task: dict[str, Any], after: int) -> list[dict[str, Any]]:
-        """Replay a sticky_history_suffix v1 answer (server#1017) or refetch full history.
+    @staticmethod
+    async def _read_whole_history(
+        task: Mapping[str, Any], kept: list[dict[str, Any]] | None, fetch_page: Callable[[str], Awaitable[Any]],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Read every event of a workflow task, a query or an update validation.
 
-        A suffix is used only on a sticky hit whose cached history ends at exactly
-        ``after`` and whose events run gap-free from ``after + 1`` to
-        ``history_last_sequence``. It is never treated as a complete history.
+        The first page comes with the task. If the worker still has the run up to
+        ``history_after_sequence``, only the events after it are read. Returns the
+        events, and whether the kept ones were used. Raises an error if a page is
+        missing: no code ever runs on a part of a history.
         """
-        key = self._sticky_cache_key(task)
-        suffix = list(task.get("history_events", []))
-        token = task.get("next_history_page_token")
-        if token is not None:
-            suffix = await self._fetch_workflow_claim_history_pages(task, suffix, token)
-        last = task.get("history_last_sequence")
-        prefix = (
-            self._sticky_cache.lookup(key)
-            if key is not None and task.get("sticky_replay_mode") == "sticky_hit_expected" else None
-        )
-        if prefix and prefix[-1].get("sequence") == after and _suffix_continues(suffix, after, last):
-            history = prefix + suffix
-            if complete_history(history):
-                self._sticky_cache.record_replay(hit=True)
-                return history
-        if key is not None:
-            self._sticky_cache.discard(key)
-            self._sticky_cache.record_replay(hit=False, forced=True)
-        history = await self._fetch_workflow_claim_history_pages(task, [], "MA==")
-        if not complete_history(history):
-            raise LocalActivityExecutionAborted("cold replay lacks a complete canonical history prefix")
-        return history
+        events, token = list(task.get("history_events") or []), task.get("next_history_page_token")
+        after, mode = task.get("history_after_sequence") or 0, task.get("sticky_replay_mode")
+        last = task.get("history_last_sequence", task.get("last_history_sequence"))
+        if after:
+            if kept and mode == "sticky_hit_expected" and kept[-1].get("sequence") == after:
+                history = await read_history_pages(kept + events, token, fetch_page)
+                if gapless(history) and len(history) == last:
+                    return history, True
+            events, token = [], HISTORY_START
+        elif mode in _REPLAY_MODES_OF_A_KEPT_RUN and not complete_history(events):
+            events, token = [], HISTORY_START
+        history = await read_history_pages(events, token, fetch_page)
+        if type(last) is int and token == HISTORY_START:
+            history = history[:last]  # the run may have gone on since the claim
+        if (token is not None or last is not None) and (
+            not gapless(history) or last not in (None, len(history))
+        ):
+            raise ValueError(f"the workflow history has a gap or doesn't reach its end at event {last}")
+        return history, False
 
-    async def _fetch_workflow_claim_history_pages(
-        self, task: dict[str, Any], history: list[dict[str, Any]], token: Any,
-    ) -> list[dict[str, Any]]:
-        seen: set[str] = set()
-        while token is not None:
-            if not isinstance(token, str) or not token or token in seen:
-                raise LocalActivityExecutionAborted("workflow history paging did not advance its opaque token")
-            seen.add(token)
-            try:
-                page = await self._while_leased(task, "history request", functools.partial(
-                    self.client.workflow_task_history,
-                    task_id=task["task_id"], next_history_page_token=token,
-                    lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-                ))
-            except ActivityFailureCauseReaderRequired as error:
-                raise _cause_reader_required(task) from error
-            if not isinstance(page, Mapping) or not isinstance(page.get("history_events"), list):
-                raise LocalActivityExecutionAborted("workflow history page was not acknowledged")
-            if any(not isinstance(event, dict) for event in page["history_events"]):
-                raise LocalActivityExecutionAborted("workflow history page contains a malformed event")
-            history.extend(page["history_events"])
-            token = page.get("next_history_page_token")
-        return history
+    async def _load_observed_history(
+        self, task: dict[str, Any], kind: Literal["query", "update_validation"], *, client: Client | None = None,
+    ) -> None:
+        """Replace the first page of a query or an update validation with the whole history."""
+        key = self._sticky_cache_key(task)
+        kept = self._sticky_cache.peek(key) if key is not None and task.get("history_after_sequence") else None
+
+        async def fetch_page(token: str) -> Any:
+            return await self._send_while_leased(
+                str(task[f"{kind}_task_id"]), "history request", lambda: task.get("lease_expires_at"),
+                functools.partial((client or self.client).observed_task_history, kind, task, token),
+            )
+
+        try:
+            task["history_events"], _ = await self._read_whole_history(task, kept, fetch_page)
+        except Exception as error:
+            if kind == "query":
+                raise QueryFailed(f"workflow replay failed before query: {error}") from error
+            raise UpdateValidationFailed(f"the workflow history can't be read: {error}") from error
+
+    async def _workflow_history_page(self, task: dict[str, Any], token: str) -> Any:
+        try:
+            return await self._while_leased(task, "history request", functools.partial(
+                self.client.workflow_task_history,
+                task_id=task["task_id"], next_history_page_token=token,
+                lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
+            ))
+        except ActivityFailureCauseReaderRequired as error:
+            raise _cause_reader_required(task) from error
 
     def _sticky_cache_key(self, task: dict[str, Any]) -> CacheKey | None:
         if not self._sticky_cache.enabled:
@@ -2729,7 +2460,7 @@ class Worker:
                 raise undeclared from error
             raise
         token = receipt.get("history_refresh_page_token")
-        return token if isinstance(token, str) and token.strip() else "MA=="
+        return token if isinstance(token, str) and token.strip() else HISTORY_START
 
     async def _checkpoint_prepared_group(
         self, task: dict[str, Any], commands: list[dict[str, Any]], next_sequence: int,
@@ -5027,10 +4758,9 @@ class Worker:
             return "failed"
 
         try:
+            await self._load_observed_history(task, "query", client=client)
             tracked_turns = self._observation_turns(task, query_task_id, attempt)
-            history = task["history_events"] if tracked_turns is not None else _query_history_events(
-                task.get("history_events", []), task.get("history_export"), default_codec=codec,
-            )
+            history = task["history_events"]
             payload_protection = self._task_payload_protection(task, client=client)
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),
@@ -5858,10 +5588,9 @@ class Worker:
                 raise UpdateValidationFailed(f"no workflow registered for type {workflow_type!r}")
             codec = _validate_payload_codec(task.get("payload_codec"))
             payload_protection = self._task_payload_protection(task)
+            await self._load_observed_history(task, "update_validation")
             tracked_turns = self._observation_turns(task, task_id, attempt)
-            history = task["history_events"] if tracked_turns is not None else _query_history_events(
-                task.get("history_events", []), task.get("history_export"), default_codec=codec,
-            )
+            history = task["history_events"]
             start_input = self._decode_list_payload(
                 task.get("workflow_arguments"),
                 codec=codec,

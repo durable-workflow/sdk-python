@@ -142,9 +142,14 @@ FAMILIES: list[tuple[str, Call]] = [
     ("/worker/query-tasks/{task_id}/complete",
      lambda c, i: c.complete_query_task(query_task_id=i, result=None, **QUERY_TASK)),
     ("/worker/query-tasks/{task_id}/fail", lambda c, i: c.fail_query_task(query_task_id=i, message="m", **QUERY_TASK)),
+    ("/worker/query-tasks/{task_id}/history",
+     lambda c, i: c.observed_task_history("query", {"query_task_id": i, **QUERY_TASK}, "page-2")),
     ("/worker/query-tasks/{task_id}/status", lambda c, i: c.query_task_status(query_task_id=i, **QUERY_TASK)),
     ("/worker/update-validation-tasks/{task_id}/approve",
      lambda c, i: c.approve_update_validation_task(update_validation_task_id=i, **UPDATE_TASK)),
+    ("/worker/update-validation-tasks/{task_id}/history",
+     lambda c, i: c.observed_task_history(
+         "update_validation", {"update_validation_task_id": i, **UPDATE_TASK}, "page-2")),
     ("/worker/update-validation-tasks/{task_id}/reject",
      lambda c, i: c.reject_update_validation_task(
          update_validation_task_id=i, message="m", reason="invalid", **UPDATE_TASK)),
