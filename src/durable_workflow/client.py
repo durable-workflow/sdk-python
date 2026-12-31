@@ -1854,13 +1854,11 @@ class WorkflowHandle:
             raise ValueError("run_id is required to export workflow history from a handle")
         return await self._client.export_portable_history(self.workflow_id, self.run_id, signing_key=signing_key)
 
-    async def export_history(self, *, schema_version: int | None = None) -> Any:
+    async def export_history(self) -> Any:
         """Export this run's history as a replay bundle. See :meth:`Client.export_history`."""
         if self.run_id is None:
             raise ValueError("run_id is required to export workflow history from a handle")
-        if schema_version is None:
-            return await self._client.export_history(self.workflow_id, self.run_id)
-        return await self._client.export_history(self.workflow_id, self.run_id, schema_version=schema_version)
+        return await self._client.export_history(self.workflow_id, self.run_id)
 
     async def iter_history(
         self, *, page_size: int | None = None, next_page_token: str | None = None,
@@ -5172,23 +5170,15 @@ class Client:
             if not more:
                 return
 
-    async def export_history(self, workflow_id: str, run_id: str, *, schema_version: int | None = None) -> Any:
-        """Export one run's history. ``schema_version=2`` asks for exactly that revision.
+    async def export_history(self, workflow_id: str, run_id: str) -> Any:
+        """Export one run's history.
 
         A run that retains activity failure causes is exported only as the
         portable envelope; this raises :class:`PortableHistoryExportRequired`
         for it. Use :meth:`export_portable_history` instead.
         """
         path = f"/workflows/{_path_segment(workflow_id)}/runs/{_path_segment(run_id)}/history/export"
-        if schema_version is None:
-            return await self._request("GET", path, context=workflow_id)
-        if type(schema_version) is not int or schema_version != 2:
-            raise ValueError("History export schema_version must be 2")
-        bundle = await self._request("GET", f"{path}?schema_version={schema_version}", context=workflow_id)
-        version = bundle.get("schema_version") if isinstance(bundle, dict) else None
-        if type(version) is not int or version != schema_version:
-            raise DurableWorkflowError(f"Server did not return history export schema version {schema_version}")
-        return bundle
+        return await self._request("GET", path, context=workflow_id)
 
     async def export_portable_history(
         self, workflow_id: str, run_id: str, *, signing_key: str | None = None,

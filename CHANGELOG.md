@@ -23,8 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `poll_workflow_task()`, `poll_workflow_task_response()`, `complete_workflow_task()`, `fail_workflow_task()` and
     `workflow_task_history()`, and `registration_token` of `approve_update_validation_task()` and
     `reject_update_validation_task()`. The client sends the registration token by itself.
-  - `export_history()`, `verify_bundle()` and `Replayer` no longer take history exports with schema version 3, which
-    list logical turns. `Replayer` also refuses a portable export that lists them, and says why. Use 2.70.0 for those.
+  - `export_history()` no longer has `schema_version`; leave it out. Version 3, which lists logical turns, was the reason
+    for it. `verify_bundle()` and `Replayer` don't take such exports any more. `Replayer` also refuses a portable export
+    that lists turns, and says why. Use 2.70.0 for those.
 - **`AvroNotInstalledError`.** Nothing has raised it since 2.70.0.
 
 ### Fixed
