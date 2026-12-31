@@ -14,6 +14,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import serializer
@@ -47,23 +48,22 @@ MISSING = Missing()
 
 def differences(recorded: Any, current: Any, path: str = "") -> Iterator[tuple[str, Any, Any]]:
     """The paths at which two decoded values differ, with both values."""
-    if _is_number(recorded) and _is_number(current):
-        if recorded != current:
+    waiting = [(path, recorded, current)]
+    while waiting:
+        path, recorded, current = waiting.pop()
+        if _is_number(recorded) and _is_number(current):
+            if recorded != current:
+                yield path, recorded, current
+        elif isinstance(recorded, Mapping) and isinstance(current, Mapping):
+            waiting.extend(
+                (path + _step(str(key)), recorded.get(key), current.get(key))
+                for key in sorted(recorded.keys() | current.keys(), key=lambda key: str(key).encode(), reverse=True)
+            )
+        elif isinstance(recorded, list) and isinstance(current, list):
+            pairs = [*enumerate(zip_longest(recorded, current, fillvalue=MISSING))]
+            waiting.extend((f"{path}[{index}]", old, new) for index, (old, new) in reversed(pairs))
+        elif type(recorded) is not type(current) or recorded != current:
             yield path, recorded, current
-    elif isinstance(recorded, Mapping) and isinstance(current, Mapping):
-        for key in sorted(recorded.keys() | current.keys(), key=lambda key: str(key).encode()):
-            yield from differences(recorded.get(key), current.get(key), path + _step(str(key)))
-    elif isinstance(recorded, list) and isinstance(current, list):
-        for index in range(max(len(recorded), len(current))):
-            here = f"{path}[{index}]"
-            if index < len(recorded) and index < len(current):
-                yield from differences(recorded[index], current[index], here)
-            elif index < len(recorded):
-                yield here, recorded[index], MISSING
-            else:
-                yield here, MISSING, current[index]
-    elif type(recorded) is not type(current) or recorded != current:
-        yield path, recorded, current
 
 
 def _is_number(value: Any) -> bool:

@@ -34,7 +34,7 @@ from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import PureWindowsPath
@@ -82,6 +82,7 @@ from ._history_export import (
     SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
     TRACKED_BUNDLE_SCHEMA_VERSION,
 )
+from ._nesting import detached, maps_in
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
 from ._parallel_group_policy import ParallelFailurePolicy
 from ._payload_protection import (
@@ -1401,7 +1402,7 @@ def _as_it_is_now(value: Any) -> Any:
     encoded either, and the codec says why.
     """
     try:
-        return deepcopy(value)
+        return detached(value)
     except Exception:
         return value
 
@@ -2031,16 +2032,10 @@ _MAX_MEMO_TOTAL_SIZE_BYTES = 65_536
 
 def _canonical_memo_value(value: Any) -> Any:
     value = serializer.to_avro_payload_value(value)
-    if isinstance(value, Mapping):
-        normalized: dict[str, Any] = {}
-        for key, nested in value.items():
-            if not isinstance(key, str):
-                raise ValueError("workflow memo map keys must be strings")
-            normalized[key] = _canonical_memo_value(nested)
-        return {key: normalized[key] for key in sorted(normalized)}
-    if isinstance(value, list):
-        return [_canonical_memo_value(item) for item in value]
-    serializer.encode(value, size_warning=None)
+    for item in maps_in(value):
+        entries = sorted(item.items())
+        item.clear()
+        item.update(entries)
     return value
 
 
@@ -2170,16 +2165,21 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
             raise ValueError("workflow memo keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$")
         try:
             canonical = _canonical_memo_value(value)
+            size = len(_memo_avro_bytes(canonical))
         except (TypeError, ValueError) as error:
             raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {error}") from error
-        if len(_memo_avro_bytes(canonical)) > _MAX_MEMO_VALUE_SIZE_BYTES:
+        if size > _MAX_MEMO_VALUE_SIZE_BYTES:
             raise ValueError(
                 f"workflow memo value {key!r} exceeds the {_MAX_MEMO_VALUE_SIZE_BYTES}-byte limit"
             )
         normalized[key] = canonical
 
     normalized = {key: normalized[key] for key in sorted(normalized)}
-    if len(_memo_avro_bytes(normalized)) > _MAX_MEMO_TOTAL_SIZE_BYTES:
+    try:
+        size = len(_memo_avro_bytes(normalized))
+    except ValueError as error:  # The map around the entries is one more level.
+        raise _unyielded.UnencodableValue(f"workflow memo: {error}") from error
+    if size > _MAX_MEMO_TOTAL_SIZE_BYTES:
         raise ValueError(
             f"workflow memo update exceeds the {_MAX_MEMO_TOTAL_SIZE_BYTES}-byte total limit"
         )
@@ -4194,12 +4194,12 @@ def _snapshot_command(command: _ReplayCommandT) -> _ReplayCommandT:
     snapshot = copy(command)
     for name, value in vars(command).items():
         if isinstance(value, dict | list | tuple | set | bytearray):
-            object.__setattr__(snapshot, name, deepcopy(value))
+            object.__setattr__(snapshot, name, detached(value))
     return snapshot
 
 
 def _snapshot_local_call(call: PreparedLocalActivityCall) -> PreparedLocalActivityCall:
-    return replace(call, command=_snapshot_command(call.command), cleanup=deepcopy(call.cleanup))
+    return replace(call, command=_snapshot_command(call.command), cleanup=detached(call.cleanup))
 
 
 class _ReplayLifetime:
@@ -4520,13 +4520,13 @@ def _consume_replay_result(state: _ReplayState, result: Any) -> Any:
 
         async def consume() -> Any:
             try:
-                return deepcopy(await result)
+                return detached(await result)
             finally:
                 state.outcome.close()
 
         return consume()
     try:
-        return deepcopy(result)
+        return detached(result)
     finally:
         state.outcome.close()
 
@@ -7929,7 +7929,7 @@ def _replay_state(
                 _set_replaying(answered)
                 ctx._handler_scope_access = access
                 result = _invoke_workflow_handler(bound, args, workflow_cls, method_name)
-                answer = CompleteUpdate(message.update_id, deepcopy(result))
+                answer = CompleteUpdate(message.update_id, detached(result))
         except PayloadTypeMismatch:
             raise
         except Exception as error:

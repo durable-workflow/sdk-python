@@ -42,6 +42,7 @@ from typing import Any
 import httpx
 
 from . import _avro_json
+from ._nesting import placed_maps
 
 SIGNAL_INPUT = "avro_json_signal_input_v1"
 SELECTED_RUN_SIGNAL_INPUT = "avro_json_selected_run_signal_input_v1"
@@ -332,40 +333,28 @@ class AvroJsonResponseError(ValueError):
 
 
 def normalize(value: Any) -> Any:
-    """Replace each Avro JSON envelope in an answer with binary.
+    """Replace each Avro JSON envelope in a parsed answer with binary, in place.
 
     Each map's entries are written in the order its JSON members arrived
     (``json`` keeps member order). The server projects maps in stored order,
     so the result is the frame the server stores, byte for byte. Binary
-    envelopes and every other member are returned unchanged.
+    envelopes and every other member stay as they are.
     """
-    if isinstance(value, dict):
-        if value.get("codec") == _avro_json.CODEC:
-            if set(value) != {"codec", "value"}:
-                raise AvroJsonResponseError("Avro JSON payload must have exactly codec and value")
-            try:
-                blob = _avro_json.datum_to_blob(value["value"])
-            except ValueError as error:
-                raise AvroJsonResponseError(f"Avro JSON payload is not a valid Value: {error}") from error
-            return {"codec": _avro_json.BINARY_CODEC, "blob": blob}
-        changed: dict[str, Any] | None = None
-        for key, item in value.items():
-            normalized = normalize(item)
-            if normalized is not item:
-                if changed is None:
-                    changed = dict(value)
-                changed[key] = normalized
-        return value if changed is None else changed
-    if isinstance(value, list):
-        changed_list: list[Any] | None = None
-        for index, item in enumerate(value):
-            normalized = normalize(item)
-            if normalized is not item:
-                if changed_list is None:
-                    changed_list = list(value)
-                changed_list[index] = normalized
-        return value if changed_list is None else changed_list
-    return value
+    root = [value]
+    for container, place, item in placed_maps(root):
+        if item.get("codec") == _avro_json.CODEC:
+            container[place] = _binary_envelope(item)
+    return root[0]
+
+
+def _binary_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
+    if set(envelope) != {"codec", "value"}:
+        raise AvroJsonResponseError("Avro JSON payload must have exactly codec and value")
+    try:
+        blob = _avro_json.datum_to_blob(envelope["value"])
+    except ValueError as error:
+        raise AvroJsonResponseError(f"Avro JSON payload is not a valid Value: {error}") from error
+    return {"codec": _avro_json.BINARY_CODEC, "blob": blob}
 
 
 def with_registration_token(method: str, path: str, body: Any, tokens: Mapping[str, str]) -> Any:

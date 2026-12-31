@@ -19,6 +19,7 @@ from collections.abc import Callable
 from types import CodeType, FrameType
 from typing import Any, ParamSpec, TypeVar
 
+from ._avro import get_decode_limits
 from ._failure_reporting import exception_message
 
 P = ParamSpec("P")
@@ -108,8 +109,8 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
         try:
             command = method(*args, **kwargs)
             # Only groups are made of steps. An argument is a plain value.
-            plain = [] if method.__name__ in ("parallel", "select") else [*args[1:], *kwargs.values()]
-            inner = step_origin(plain) if context._beyond_history else None
+            plain = () if method.__name__ in ("parallel", "select") else (*args[1:], *kwargs.values())
+            inner = next(filter(None, map(step_origin, plain)), None) if context._beyond_history else None
         except (UnencodableValue, RecursionError) as error:
             # The task fails even if the workflow handles this.
             context._unencodable = context._unencodable or origin.unencodable(error)
@@ -157,20 +158,29 @@ def used_as_result(raised: Exception, latest: dict[str, StepOrigin]) -> StepOrig
 
 
 def step_origin(value: Any) -> StepOrigin | None:
-    """The origin of a step inside a result or an argument, where only plain values belong."""
-    origin = getattr(value, _ORIGIN, None)
-    if isinstance(origin, StepOrigin):
-        return origin
-    if isinstance(value, list | tuple):
-        items: Any = value
-    elif isinstance(value, dict):
-        items = value.values()
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        items = [getattr(value, item.name) for item in dataclasses.fields(value)]
-    else:
-        return None
-    return next((found for item in items if (found := step_origin(item)) is not None), None)
+    """The origin of a step inside a result or an argument, where only plain values belong.
 
+    A value that is nested deeper than a payload can be raises :class:`RecursionError`.
+    """
+    max_depth = get_decode_limits().max_depth
+    waiting = [(value, 1)]
+    while waiting:
+        value, depth = waiting.pop()
+        origin = getattr(value, _ORIGIN, None)
+        if isinstance(origin, StepOrigin):
+            return origin
+        if isinstance(value, list | tuple):
+            items = [*value]
+        elif isinstance(value, dict):
+            items = [*value.values()]
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            items = [getattr(value, item.name) for item in dataclasses.fields(value)]
+        else:
+            continue
+        if depth > max_depth:
+            raise RecursionError(f"more than {max_depth} nested lists and maps")
+        waiting.extend((item, depth + 1) for item in reversed(items))
+    return None
 
 
 def refuse_hash(_command: Any) -> int:

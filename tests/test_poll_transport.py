@@ -344,3 +344,33 @@ async def test_two_polls_at_the_same_time_never_share_an_id() -> None:
             await poll()
         await asyncio.gather(poll(), poll())
     assert sent[1] == sent[0] != sent[2]
+
+
+async def test_an_answer_to_one_poll_keeps_the_lost_id_of_another() -> None:
+    sent: list[str] = []
+    another_was_lost = asyncio.Event()
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["poll_request_id"])
+        if len(sent) == 1:
+            await another_was_lost.wait()
+        if len(sent) == 2 and not another_was_lost.is_set():
+            raise httpx.ReadError("lost", request=request)
+        return httpx.Response(200, json={"task": None})
+
+    async with Client("http://fixture", retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        await client._http.aclose()
+        client._http = httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve))
+
+        def poll() -> Awaitable[Any]:
+            return client.poll_activity_task(worker_id="fixture-worker", task_queue="fixture-queue", timeout=0)
+
+        answered = asyncio.ensure_future(poll())
+        while not sent:
+            await asyncio.sleep(0)
+        with pytest.raises(httpx.ReadError):
+            await poll()
+        another_was_lost.set()
+        await answered
+        await poll()
+    assert sent[2] == sent[1] != sent[0]

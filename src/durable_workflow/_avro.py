@@ -8,28 +8,24 @@ The immutable ``durable_workflow.protocol.Value`` schema preserves booleans,
 signed 64-bit integers, finite doubles, bytes, UTF-8 strings, lists, and
 string-keyed maps without workflow-specific schemas or a schema registry.
 
-Encoding goes through fastavro. Decoding uses the bounded reader in this
-module instead: fastavro has no nesting or value-count limits, so a compact
-hostile frame could exhaust the stack or memory before any check ran. The
-reader walks the fixed schema without recursion, refuses an array or map block
-whose declared count is impossible or over the value limit before it reads any
-item, and refuses nesting past the depth limit (see :class:`AvroDecodeLimits`).
+The writer and the reader walk the fixed schema without recursion, so the
+deepest value fits whatever the caller's stack looks like. The reader refuses
+an array or map block whose declared count is impossible or over the value
+limit before it reads any item. Both refuse nesting past the depth limit (see
+:class:`AvroDecodeLimits`).
 """
 from __future__ import annotations
 
 import base64
-import io
-import json
 import math
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
-from .errors import AvroDecodeLimitExceeded, AvroNotInstalledError, PayloadProtectionError
+from .errors import AvroDecodeLimitExceeded, PayloadProtectionError
 
 VALUE_SCHEMA_JSON = (
     '{"type":"record","name":"Value","namespace":"durable_workflow.protocol",'
@@ -58,7 +54,8 @@ DEFAULT_MAX_DEPTH = 1_024
 
 # Union branch indexes of the Value schema, in schema order.
 _NULL, _BOOLEAN, _LONG, _DOUBLE, _BYTES, _STRING, _ARRAY, _MAP = range(8)
-_unpack_double = struct.Struct("<d").unpack_from
+_DOUBLE_BYTES = struct.Struct("<d")
+_unpack_double = _DOUBLE_BYTES.unpack_from
 
 
 @dataclass(frozen=True)
@@ -128,52 +125,20 @@ def decode_limits(limits: AvroDecodeLimits) -> Iterator[AvroDecodeLimits]:
         _scoped_limits.reset(token)
 
 
-@lru_cache(maxsize=1)
-def _load_avro_schema() -> Any:
-    try:
-        from fastavro import parse_schema
-    except ImportError as exc:
-        raise AvroNotInstalledError(
-            "The 'fastavro' package is required for the Avro Value codec. "
-            "Reinstall durable-workflow with its runtime dependencies."
-        ) from exc
-
-    return parse_schema(json.loads(VALUE_SCHEMA_JSON))
-
-
 def encode(value: Any) -> str:
     """Encode one native value as a base64 Avro single-object payload."""
-    return encode_many([value])[0]
+    limits = get_decode_limits()
+    raw = SINGLE_OBJECT_MAGIC + VALUE_SCHEMA_FINGERPRINT + _datum(value, limits.max_depth)
+    # Every value and map key takes at least one byte, so most payloads needn't be counted.
+    # No worker can read one with more values, and in a run's history it would stop the run.
+    if len(raw) - 10 > limits.max_values:
+        _read_datum(raw, 10, limits.max_values, limits.max_depth)
+    return base64.b64encode(raw).decode("ascii")
 
 
 def encode_many(values: list[Any]) -> list[str]:
-    """Encode independent payloads while reusing the parsed production schema."""
-    if not values:
-        return []
-
-    try:
-        from fastavro import schemaless_writer
-    except ImportError as exc:
-        raise AvroNotInstalledError(
-            "The 'fastavro' package is required for the Avro Value codec. "
-            "Reinstall durable-workflow with its runtime dependencies."
-        ) from exc
-
-    schema = _load_avro_schema()
-    limits = get_decode_limits()
-    encoded: list[str] = []
-    for value in values:
-        buffer = io.BytesIO()
-        buffer.write(SINGLE_OBJECT_MAGIC)
-        buffer.write(VALUE_SCHEMA_FINGERPRINT)
-        schemaless_writer(buffer, schema, _to_datum(value, limits.max_depth))
-        raw = buffer.getvalue()
-        # Every value and map key takes at least one byte, so most payloads needn't be counted.
-        # No worker can read one with more values, and in a run's history it would stop the run.
-        if len(raw) - 10 > limits.max_values:
-            _read_datum(raw, 10, limits.max_values, limits.max_depth)
-        encoded.append(base64.b64encode(raw).decode("ascii"))
-    return encoded
+    """Encode independent payloads."""
+    return [encode(value) for value in values]
 
 
 def decode(blob: str, *, limits: AvroDecodeLimits | None = None) -> Any:
@@ -357,80 +322,78 @@ def _nesting_exceeded(max_depth: int) -> ValueError:
     return ValueError(f"invalid_payload_framing: Avro Value nesting exceeds {max_depth} levels.")
 
 
-def _to_datum(value: Any, max_depth: int, depth: int = 0) -> dict[str, Any]:
-    """The Avro datum of *value*, which is inside *depth* arrays and maps."""
-    if depth == max_depth and isinstance(value, list | dict):
-        raise _nesting_exceeded(max_depth)
-    if value is None:
-        return {"value": None}
-    if isinstance(value, bool):
-        return {
-            "value": (
-                "durable_workflow.protocol.BooleanValue",
-                {"boolean": value},
-            )
-        }
-    if isinstance(value, int):
-        if value < _INT64_MIN or value > _INT64_MAX:
-            raise ValueError(
-                "integer_overflow: Avro Value long must be within signed 64-bit range."
-            )
-        return {
-            "value": (
-                "durable_workflow.protocol.LongValue",
-                {"long": value},
-            )
-        }
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("non_finite_float: Avro Value doubles must be finite.")
-        return {
-            "value": (
-                "durable_workflow.protocol.DoubleValue",
-                {"double": value},
-            )
-        }
-    if isinstance(value, bytes):
-        return {
-            "value": (
-                "durable_workflow.protocol.BytesValue",
-                {"bytes": value},
-            )
-        }
-    if isinstance(value, str):
-        return {
-            "value": (
-                "durable_workflow.protocol.StringValue",
-                {"string": value},
-            )
-        }
-    if isinstance(value, list):
-        return {
-            "value": (
-                "durable_workflow.protocol.ArrayValue",
-                {"items": [_to_datum(item, max_depth, depth + 1) for item in value]},
-            )
-        }
-    if isinstance(value, dict):
-        entries: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError(
-                    "invalid_map_key: Avro Value maps require string keys; "
-                    "keys are never stringified."
-                )
-            entries[key] = _to_datum(item, max_depth, depth + 1)
-        return {
-            "value": (
-                "durable_workflow.protocol.MapValue",
-                {"entries": entries},
-            )
-        }
+def _write_long(out: bytearray, value: int) -> None:
+    value = value << 1 ^ value >> 63
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    out.append(value)
 
-    raise TypeError(
-        f"unsupported_value_type: adapt {type(value).__name__} to a canonical "
-        "Avro Value kind before encoding."
-    )
+
+def _write_text(out: bytearray, value: bytes) -> None:
+    _write_long(out, len(value))
+    out += value
+
+
+def _datum(value: Any, max_depth: int) -> bytes:
+    """The Avro datum of *value*, without recursion like :func:`_read_datum`."""
+    out = bytearray()
+    outer: list[tuple[Iterator[Any], bool]] = []
+    items: Iterator[Any] = iter((value,))
+    in_map = False
+    while True:
+        for item in items:
+            if in_map:
+                key, item = item
+                if not isinstance(key, str):
+                    raise ValueError(
+                        "invalid_map_key: Avro Value maps require string keys; "
+                        "keys are never stringified."
+                    )
+                _write_text(out, key.encode())
+            # The number of a union's branch is written like any long.
+            if item is None:
+                out.append(_NULL << 1)
+            elif isinstance(item, str):
+                out.append(_STRING << 1)
+                _write_text(out, item.encode())
+            elif isinstance(item, bool):
+                out += bytes((_BOOLEAN << 1, item))
+            elif isinstance(item, int):
+                if item < _INT64_MIN or item > _INT64_MAX:
+                    raise ValueError(
+                        "integer_overflow: Avro Value long must be within signed 64-bit range."
+                    )
+                out.append(_LONG << 1)
+                _write_long(out, item)
+            elif isinstance(item, float):
+                if not math.isfinite(item):
+                    raise ValueError("non_finite_float: Avro Value doubles must be finite.")
+                out.append(_DOUBLE << 1)
+                out += _DOUBLE_BYTES.pack(item)
+            elif isinstance(item, bytes):
+                out.append(_BYTES << 1)
+                _write_text(out, item)
+            elif isinstance(item, list | dict):
+                if len(outer) == max_depth:
+                    raise _nesting_exceeded(max_depth)
+                outer.append((items, in_map))
+                in_map = isinstance(item, dict)
+                out.append((_MAP if in_map else _ARRAY) << 1)
+                if item:
+                    _write_long(out, len(item))
+                items = iter(item.items() if isinstance(item, dict) else item)
+                break
+            else:
+                raise TypeError(
+                    f"unsupported_value_type: adapt {type(item).__name__} to a canonical "
+                    "Avro Value kind before encoding."
+                )
+        else:
+            if not outer:
+                return bytes(out)
+            out.append(0)
+            items, in_map = outer.pop()
 
 
 def _decode_base64(blob: str) -> bytes:

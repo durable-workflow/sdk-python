@@ -11,7 +11,6 @@ from uuid import UUID
 
 import pytest
 
-from durable_workflow import _avro as avro_codec
 from durable_workflow import serializer
 from durable_workflow.errors import AvroNotInstalledError
 from durable_workflow.external_storage import _require_public_payload_codec
@@ -490,27 +489,6 @@ _CROSS_LANGUAGE_AVRO_FIXTURES: dict[str, tuple[str, object]] = {
 
 @requires_avro
 class TestAvroCodec:
-    def test_encode_many_reuses_parsed_schema_and_fastavro_hot_path(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import fastavro
-
-        schemas: list[object] = []
-        original_writer = fastavro.schemaless_writer
-
-        def counting_writer(buffer: object, schema: object, datum: object) -> None:
-            schemas.append(schema)
-            original_writer(buffer, schema, datum)
-
-        monkeypatch.setattr(fastavro, "schemaless_writer", counting_writer)
-
-        blobs = serializer.encode_many([{"i": 1}, {"i": 2}], codec="avro")
-
-        assert serializer.decode_many(blobs, codec="avro") == [{"i": 1}, {"i": 2}]
-        assert len(schemas) == 2
-        assert schemas[0] is schemas[1]
-        assert schemas[0] is avro_codec._load_avro_schema()
-
     def test_decode_many_uses_the_bounded_reader_not_fastavro(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -25,6 +25,8 @@ from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 
+from ._avro import get_decode_limits
+from ._nesting import convert
 from .errors import TypedValueError
 
 # Set while a worker whose client uses payload protection runs a task. Decoded
@@ -289,14 +291,18 @@ def to_payload_value(value: Any) -> Any:
     to the same bytes as ``dataclasses.asdict()`` with each ``Enum`` replaced
     by its ``.value``.
     """
-    if isinstance(value, Enum):
-        return to_payload_value(value.value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {item.name: to_payload_value(getattr(value, item.name)) for item in dataclasses.fields(value)}
+    return convert(value, _neutral, get_decode_limits().max_depth)
+
+
+def _neutral(value: Any) -> Any:
+    while isinstance(value, Enum):
+        value = value.value
     if isinstance(value, list):
-        return [to_payload_value(item) for item in value]
+        return [*value]
     if isinstance(value, dict):
-        return {key: to_payload_value(item) for key, item in value.items()}
+        return {**value}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {item.name: getattr(value, item.name) for item in dataclasses.fields(value)}
     return value
 
 

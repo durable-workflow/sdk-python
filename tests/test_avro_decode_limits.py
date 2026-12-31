@@ -21,12 +21,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastavro import schemaless_reader
+from fastavro import parse_schema, schemaless_reader
 
 from durable_workflow import AvroDecodeLimitExceeded, AvroDecodeLimits, _avro, serializer
 from durable_workflow._payload_protection import PayloadProtection, ProtectionContext
 from durable_workflow.errors import PAYLOAD_CODEC_ERRORS, payload_codec_error
 
+VALUE_SCHEMA = parse_schema(json.loads(_avro.VALUE_SCHEMA_JSON))
 NULL = b"\x00"
 ARRAY = b"\x0c"
 MAP = b"\x0e"
@@ -183,9 +184,7 @@ class TestBlockCounts:
         datum = ARRAY + _long(-3) + _long(len(items)) + items + _long(-1) + _long(1) + NULL + END
         blob = _frame(datum)
         assert _avro.decode(blob) == [1, 2, 3, None]
-        reference = schemaless_reader(
-            io.BytesIO(datum), _avro._load_avro_schema(), _avro._load_avro_schema()
-        )
+        reference = schemaless_reader(io.BytesIO(datum), VALUE_SCHEMA, VALUE_SCHEMA)
         assert [item["value"] for item in reference["value"]["items"]] == [
             {"long": 1}, {"long": 2}, {"long": 3}, None,
         ]
@@ -442,12 +441,11 @@ def _from_fastavro(datum: Any) -> Any:
 
 def test_the_bounded_reader_agrees_with_fastavro_on_random_values() -> None:
     rng = random.Random(564)
-    schema = _avro._load_avro_schema()
     for _ in range(300):
         value = _random_value(rng)
         blob = _avro.encode(value)
         datum = base64.b64decode(blob)[10:]
-        reference = _from_fastavro(schemaless_reader(io.BytesIO(datum), schema, schema))
+        reference = _from_fastavro(schemaless_reader(io.BytesIO(datum), VALUE_SCHEMA, VALUE_SCHEMA))
         decoded = _avro.decode(blob)
         assert decoded == reference == value
         assert _avro.encode(decoded) == blob
