@@ -45,7 +45,9 @@ class LostPolls:
         self._ids[path, body["worker_id"], body["task_queue"]] = (body["poll_request_id"], registration)
 
     def forget(self, path: str, body: Mapping[str, Any]) -> None:
-        self._ids.pop((path, body["worker_id"], body["task_queue"]), None)
+        poll = path, body["worker_id"], body["task_queue"]
+        if self._ids.get(poll, (None,))[0] == body["poll_request_id"]:  # and not one that another poll lost meanwhile
+            del self._ids[poll]
 
 
 def unwrap_response(response: httpx.Response) -> httpx.Response:
