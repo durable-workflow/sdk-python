@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -171,37 +172,42 @@ class ExternalPayloadCache:
         self.max_bytes = max_bytes
         self.current_bytes = 0
         self._entries: OrderedDict[tuple[str, str, int, str], bytes] = OrderedDict()
+        # A worker answers queries in a thread of its own, with the same cache.
+        self._lock = threading.Lock()
 
     def get(self, reference: RuntimeExternalPayloadReference) -> bytes | None:
         key = self._key(reference)
-        data = self._entries.get(key)
-        if data is None:
-            return None
-        self._entries.move_to_end(key)
-        return data
+        with self._lock:
+            data = self._entries.get(key)
+            if data is not None:
+                self._entries.move_to_end(key)
+            return data
 
     def put(self, reference: RuntimeExternalPayloadReference, data: bytes) -> None:
         if len(data) > self.max_bytes:
             return
 
         key = self._key(reference)
-        existing = self._entries.pop(key, None)
-        if existing is not None:
-            self.current_bytes -= len(existing)
+        with self._lock:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self.current_bytes -= len(existing)
 
-        self._entries[key] = data
-        self.current_bytes += len(data)
-        self._evict()
+            self._entries[key] = data
+            self.current_bytes += len(data)
+            self._evict()
 
     def discard(self, reference: RuntimeExternalPayloadReference) -> None:
         """Remove verified bytes for *reference* after external retention cleanup."""
-        data = self._entries.pop(self._key(reference), None)
-        if data is not None:
-            self.current_bytes -= len(data)
+        with self._lock:
+            data = self._entries.pop(self._key(reference), None)
+            if data is not None:
+                self.current_bytes -= len(data)
 
     def clear(self) -> None:
-        self._entries.clear()
-        self.current_bytes = 0
+        with self._lock:
+            self._entries.clear()
+            self.current_bytes = 0
 
     def __len__(self) -> int:
         return len(self._entries)

@@ -5398,6 +5398,7 @@ class Worker:
             ),
             payload_size_warnings=warning_config is not None,
             failure_report_limit_bytes=self.client.failure_report_limit_bytes,
+            external_storage_cache=self.client.external_storage_cache,
             payload_protection=self.client._payload_protection,
             telemetry=self.client.telemetry,
             avro_json=self.client.avro_json,

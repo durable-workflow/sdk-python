@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
   kept a reference of your own in this field, put it into `payload`, too.
 
+### Fixed
+
+- **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
+  own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
+  failed with a `KeyError`.
+
 ## [2.71.0]
 
 ### Removed

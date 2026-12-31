@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from durable_workflow import (
+    Client,
     ExternalPayloadCache,
     ExternalPayloadStoragePolicy,
     Replayer,
     RuntimeExternalPayloadReference,
+    Worker,
     serializer,
     workflow,
 )
@@ -69,6 +74,35 @@ def test_external_payload_cache_is_bounded_by_entries_and_bytes() -> None:
     cache.put(too_large, b"x" * 21)
     assert cache.get(too_large) is None
     assert cache.current_bytes == 6
+
+
+async def test_queries_and_workflow_tasks_have_one_cache() -> None:
+    async with Client("http://server", external_storage_cache=ExternalPayloadCache(max_bytes=1)) as client:
+        worker = Worker(client, task_queue="orders", workflows=[ExternalStorageReplay])
+        async with worker._clone_client_for_query_tasks() as clone:
+            assert clone.external_storage_cache is client.external_storage_cache
+
+
+def test_two_threads_can_use_one_cache() -> None:
+    """A worker answers queries in a thread of its own."""
+    cache = ExternalPayloadCache(max_entries=1)
+    references = [RuntimeExternalPayloadReference(f"ep_{number:026}", f"{number:064}", 5, "avro") for number in (1, 2)]
+
+    def use(first: int) -> None:
+        for number in range(20_000):
+            reference = references[(first + number) % 2]
+            cache.put(reference, b"value")
+            assert cache.get(reference) in (b"value", None)
+            cache.discard(reference)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(2) as threads:
+            list(threads.map(use, range(2)))
+    finally:
+        sys.setswitchinterval(interval)
+    assert (cache.current_bytes, len(cache)) == (0, 0)
 
 
 def test_external_storage_policy_validates_threshold_and_config_shape() -> None:
