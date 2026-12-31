@@ -1003,7 +1003,7 @@ def _execute_local_activity_backoff(inputs: Any) -> dict[str, Any]:
     async def run() -> dict[str, Any]:
         slept: list[float] = []
         unrenewed = [0.0, 0.0]  # current, longest
-        original_sleep = worker_module.asyncio.sleep
+        original_sleep, clock = worker_module.asyncio.sleep, worker_module.time.monotonic
 
         async def record_sleep(seconds: float) -> None:
             slept.append(seconds)
@@ -1014,6 +1014,7 @@ def _execute_local_activity_backoff(inputs: Any) -> dict[str, Any]:
             unrenewed[0] = 0.0
 
         worker_module.asyncio.sleep = record_sleep  # type: ignore[assignment]
+        worker_module.time.monotonic = lambda: clock() + sum(slept)
         try:
             async with Client("http://regression-corpus", worker_token="worker") as client:
                 worker = Worker(client, task_queue="queue", activities=[always_fails])
@@ -1024,6 +1025,7 @@ def _execute_local_activity_backoff(inputs: Any) -> dict[str, Any]:
                 )
         finally:
             worker_module.asyncio.sleep = original_sleep  # type: ignore[assignment]
+            worker_module.time.monotonic = clock
         assert command.outcome is not None
         return {
             "type": "local_activity_backoff",
