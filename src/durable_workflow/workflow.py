@@ -4270,7 +4270,7 @@ class Replayer:
         waits = getattr(generator, "gi_frame", None) is not None
         try:
             unread = _recorded_end.compare(
-                events, outcome.commands[-1] if outcome.commands else None, waits=waits,
+                events, outcome.commands, waits=waits,
                 protection=self._payload_protection,
             )
         except NonDeterministicReplayError as error:

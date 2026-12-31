@@ -75,6 +75,21 @@ def test_a_result_instead_of_a_continue_as_new_is_reported() -> None:
         replay_history_file(ends(**{"continue": "done"}), FILES / "continue.json")
 
 
+@pytest.mark.parametrize(("step", "name"), [
+    (lambda ctx: ctx.wait_condition(lambda: True), "condition wait"),
+    (lambda ctx: ctx.upsert_search_attributes({"Stage": "done"}), "search attributes upsert"),
+])
+def test_a_new_step_before_the_same_end_is_reported(step: Any, name: str) -> None:
+    @workflow.defn(name="ends")
+    class Ends:
+        def run(self, ctx: workflow.WorkflowContext, how: str) -> Any:
+            yield step(ctx)
+            return "done"
+
+    with pytest.raises(NonDeterministicReplayError, match=f"now takes another step .{name}., but this run completed"):
+        replay_history_file(Ends, FILES / "complete.json")
+
+
 def closed(event_type: str, **payload: Any) -> list[dict[str, Any]]:
     return [{"event_type": "WorkflowStarted", "payload": {"workflow_type": "ends"}},
             {"event_type": event_type, "payload": payload}]

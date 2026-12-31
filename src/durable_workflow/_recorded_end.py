@@ -26,14 +26,17 @@ _ENDS = {
 
 
 def compare(
-    events: Sequence[Mapping[str, Any]], end: Command | None, *, waits: bool,
+    events: Sequence[Mapping[str, Any]], commands: Sequence[Command], *, waits: bool,
     protection: NamespacePayloadProtection | None,
 ) -> str | None:
     """Raise if the workflow ends differently now. Returns why its result couldn't be compared, if so.
 
-    ``end`` is the replay's last command. Without one, a workflow that doesn't wait repeated its continue-as-new.
+    ``commands`` are what the replay adds to the history. A workflow that doesn't wait and adds nothing repeated
+    its continue-as-new.
     """
-    from .workflow import CompleteWorkflow, ContinueAsNew, FailWorkflow
+    from .workflow import CompleteWorkflow, ContinueAsNew, FailWorkflow, _command_history_shape, _step_name
+
+    end = commands[-1] if commands else None
 
     event = next((event for event in reversed(events) if _type(event) in _ENDS), None)
     if event is None:
@@ -45,6 +48,8 @@ def compare(
 
     if waits:
         now = "still waits"
+    elif len(commands) > 1:
+        now = f"takes another step ({_command_history_shape(commands[0]) or _step_name(commands[0])})"
     elif isinstance(end, CompleteWorkflow):
         now = "completes"
         if recorded_type == "WorkflowCompleted":
