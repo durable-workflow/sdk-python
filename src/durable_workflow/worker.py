@@ -2655,9 +2655,12 @@ class Worker:
                         committed_prefix = await self._checkpoint_scope_prefix(
                             task, outcome, next_step, payload_codec, payload_protection,
                         )
-                    except ServerError as error:
+                    except (ServerError, InvalidArgument) as error:
                         ran_locally.commands = []  # The Server keeps them from a request that it refuses.
-                        if error.status != 409 or error.reason() != "condition_wait_ended":
+                        if (
+                            not isinstance(error, ServerError) or error.status != 409
+                            or error.reason() != "condition_wait_ended"
+                        ):
                             raise
                         raise _WorkflowClaimDeferred(
                             "a condition wait ended before this task could end it: the Server hands the task out again",
