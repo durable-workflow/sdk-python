@@ -658,6 +658,8 @@ async def test_what_ended_before_a_cancelled_local_activity_is_recorded(began: b
             server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
         if name == "second":
             await activity.context().heartbeat()
+        elif not began:
+            await asyncio.sleep(1.1)  # The worker asks again after a second.
         return name
 
     worker = await server.worker(workflows=[TwoLocals], activities=[work])

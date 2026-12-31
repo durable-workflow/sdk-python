@@ -363,7 +363,8 @@ def test_the_cleanup_lower_bound_refuses_a_malformed_span_on_its_own(span: Any) 
 
     value = _with_delivery_span(cleanup_timer_history(), span)
     history = value["history"]
+    deliveries = [event for event in history if event["event_type"] == "CancellationScopeDelivered"]
     with pytest.raises(ValueError, match="without a canonical sequence span"):
-        _cleanup_operation(history[-1], history[:-1])
+        _cleanup_operation(history[-1], history[:-1], deliveries)
     _with_delivery_span(value, None)
-    assert _cleanup_operation(history[-1], history[:-1]) is True
+    assert _cleanup_operation(history[-1], history[:-1], deliveries) is True

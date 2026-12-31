@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query and an update validation read the run's history like a workflow task**
   ([server#2345](https://github.com/durable-workflow/server/issues/2345)): page by page, however large the history is.
   With `sticky_cache_capacity`, a worker that still has the run reads only the events after the ones that it has.
+- **Many short local activities in one task are much faster.** Between two of them, the worker renews the task's lease at
+  most once a second, and it no longer copies or reads all earlier steps for each one. A cancellation that arrives
+  between two of them reaches the workflow within about a second.
 
 ### Fixed
 
