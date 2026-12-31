@@ -1,2 +1,0 @@
-durable-workflow==2.8.0
-playwright==1.55.0
