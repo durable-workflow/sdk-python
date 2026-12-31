@@ -121,3 +121,25 @@ async def test_never_answers_from_a_part_of_the_history(kind: str, first: Any, p
     else:
         client.approve_update_validation_task.assert_not_awaited()
         assert client.reject_update_validation_task.await_args.kwargs["reason"] == "update_validation_worker_failed"
+
+
+@pytest.mark.parametrize(("second", "error"), [
+    (page(history(4, 9)) | {"total_history_events": 9}, None),  # Two events came after the first page.
+    (page(history(4, 7)) | {"total_history_events": 7}, None),
+    (page(history(5, 8)) | {"total_history_events": 8}, "gap"),
+    (page(history(4, 6)) | {"total_history_events": 7}, "doesn't reach its end"),
+])
+async def test_a_reading_in_the_middle_of_a_task_ends_where_its_first_page_says(
+    second: dict[str, Any], error: str | None,
+) -> None:
+    pages = {"MA==": page(history(1, 3), "3") | {"total_history_events": 7}, "3": second}
+    client = AsyncMock(spec=Client)
+    client.workflow_task_history.side_effect = lambda **request: pages[request["next_history_page_token"]]
+    worker = Worker(client, task_queue="q", worker_id="holder", workflows=[CountsSideEffects])
+    task = {"task_id": "task", "workflow_task_attempt": 1}
+    loading = worker._load_workflow_claim_history(task, first_page_token="MA==")
+    if error is None:
+        assert await loading == history(1, 7)
+        return
+    with pytest.raises(workflow.LocalActivityExecutionAborted, match=error):
+        await loading
