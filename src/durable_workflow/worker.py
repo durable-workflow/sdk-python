@@ -166,7 +166,6 @@ from .errors import (
     PayloadTypeMismatch,
     QueryFailed,
     QueryTaskAuthorityLost,
-    RunOfAnEarlierRelease,
     ServerError,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -3129,7 +3128,6 @@ class Worker:
         except (
             CancellationScopeNotSupported,
             CancelledScopeLoop,
-            RunOfAnEarlierRelease,
             StepNeverYielded,
         ) as e:
             await self._fail_refused_step(task_id, attempt, e)

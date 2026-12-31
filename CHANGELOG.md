@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `external_storage_envelope`, `serializer.external_storage_envelope_many` and the exception
     `RuntimeCapabilityUnsupported`.
   - If a history still has an `external_storage` reference, the SDK says so in the error: it can't read the value.
+- **`RunOfAnEarlierRelease`** and the check behind it. Only runs that began before Server 3.77.1 raised it. The hints to
+  SDK 2.64.0 in two other error messages are gone, too.
 - **`payload_reference` of `WorkflowStreamAppendItem` and `WorkflowStreamItem`**
   ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)). Server 3.84.0 refuses a
   reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
@@ -42,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attribute, memo or similar step in front of it. Local activities in a row, also with side effects and patches between
   them, need no more requests than before.
 - **A refused list with local activities now says why.** The Server's reason was left out of the failed workflow task.
+- **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
+  before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
+  the Server answers.
 
 ## [2.71.0]
 
