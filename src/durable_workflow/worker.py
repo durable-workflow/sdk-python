@@ -735,18 +735,6 @@ def _registration_superseded(error: BaseException) -> bool:
     return isinstance(error, ServerError) and error.reason() == "worker_registration_superseded"
 
 
-def _query_poll_lost_registration(error: BaseException) -> bool:
-    """Whether the workflow poll or the heartbeat has to say what became of the registration.
-
-    Servers before 3.76.0 answer a query poll with ``stale_worker_registration``
-    also when they don't know the worker at all. The answer comes at once, so the
-    caller waits before it asks again.
-    """
-    return _registration_unknown(error) or (
-        isinstance(error, ServerError) and error.reason() == "stale_worker_registration"
-    )
-
-
 def _closed_activity_attempt(error: BaseException, attempt_id: str) -> bool:
     """A ``409 stale_attempt`` for this attempt: it is settled, so resending cannot record anything."""
     return (isinstance(error, ServerError) and error.status == 409 and isinstance(error.body, Mapping)
@@ -2117,13 +2105,6 @@ class Worker:
                 phase="prepare" if prepared is None else "deliver", preparation=prepared,
                 budget=CancellationScopeBudget.start(),
             )
-        except ServerError as error:
-            if error.status != 409 or error.reason() != "cancellation_scope_authority_expired":
-                raise
-            raise _WorkflowClaimRequestFailed(
-                f"the cancellation of scope {intent.context.scope_id} can't be delivered any more: the scope's "
-                "cleanup time is over. The run goes on with Durable Workflow Server 3.79.0 or later",
-            ) from error
         except (TimeoutError, asyncio.TimeoutError) as error:
             raise CancellationScopeBudgetExceeded("the scope's delivery got no answer in time") from error
 
@@ -5157,8 +5138,8 @@ class Worker:
                     await asyncio.sleep(delay)
                     continue
                 self._record_poll_metrics("query", "error", time.perf_counter() - poll_start)
-                if _query_poll_lost_registration(e):
-                    # The workflow poll or the heartbeat registers the worker again.
+                if isinstance(e, ServerError) and e.reason() in ("worker_not_registered", "stale_worker_registration"):
+                    # The workflow poll or the heartbeat finds out what became of the registration.
                     await self._sleep_before_retry(1.0)
                     continue
                 await self._sleep_before_retry(

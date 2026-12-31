@@ -1,7 +1,6 @@
-"""Live scoped ``abandon`` activities against Native 3.67.0 and later (sdk-python#582).
+"""Live scoped ``abandon`` activities (sdk-python#582).
 
-Set ``DURABLE_WORKFLOW_SERVER_URL`` to a Server whose ``cancellation_scopes``
-capability lists ``abandon`` in ``activity_cancellation_policies``. Set
+Set
 ``DURABLE_WORKFLOW_SCOPE_HISTORY_DIR`` to keep each finished run's history
 for the replay corpus.
 """

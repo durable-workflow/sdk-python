@@ -344,8 +344,8 @@ class ScopedCancellationContext:
     def deadline(self) -> datetime:
         """The end of the scope's cleanup time.
 
-        ``lineage`` and ``to_dict()`` have the date in the request. From Server 3.79.0 on, that
-        one is far away: until then, the Server takes the delivery.
+        ``lineage`` and ``to_dict()`` have the date in the request. That one is far away: until
+        then, the Server takes the delivery.
         """
         return self._cleanup_ends_at or self.lineage[-1].cleanup_deadline_at
 

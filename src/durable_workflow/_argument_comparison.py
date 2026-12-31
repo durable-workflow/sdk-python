@@ -87,6 +87,13 @@ def paths(found: Sequence[tuple[str, Any, Any]]) -> str:
     return ", ".join(shown) + (f" and {more} more" if more else "")
 
 
+def values(found: Sequence[tuple[str, Any, Any]]) -> str:
+    """The places that differ, a line for each, with both values."""
+    lines = [f"  {path}: {_shown(old)} -> {_shown(new)}" for path, old, new in found[:_SHOWN_DIFFERENCES]]
+    more = len(found) - len(lines)
+    return "\n".join([*lines, f"  and {more} more"] if more else lines)
+
+
 def _shown(value: Any) -> str:
     text = repr(value)
     return text if len(text) <= _SHOWN_VALUE else text[:_SHOWN_VALUE] + "…"
@@ -121,12 +128,7 @@ class ChangedArguments:
         return paths(self.differences)
 
     def values(self) -> str:
-        lines = [
-            f"  {path}: {_shown(old)} -> {_shown(new)}"
-            for path, old, new in self.differences[:_SHOWN_DIFFERENCES]
-        ]
-        more = len(self.differences) - len(lines)
-        return "\n".join([*lines, f"  and {more} more"] if more else lines)
+        return values(self.differences)
 
 
 @dataclass

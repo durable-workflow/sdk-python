@@ -580,7 +580,6 @@ def test_describe_reads_the_native_workflow_task_retry() -> None:
     assert first.workflow_task_retry == WorkflowTaskRetry(
         task_id="task-2", available_at="2026-12-03T10:00:01.128000Z", consecutive_fault_count=1,
     )
-    # A Server without server#1501 (Native 3.35.0) omits the field.
     assert WorkflowRun.from_dict({"workflow_id": "w", "run_id": "r", "workflow_type": "t"}).workflow_task_retry is None
     for malformed in ("x", {"task_id": "t", "available_at": None, "consecutive_fault_count": "2"},
                       {"task_id": "t", "available_at": None, "consecutive_fault_count": 0},

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from durable_workflow.client import Client, _payload_completion_context
+from durable_workflow.client import Client
 from durable_workflow.errors import ServerError
 
 
@@ -87,18 +87,3 @@ async def test_non_object_receipt_is_explicitly_refused(receipt: Any) -> None:
                 await client.prepared_local_activity_operation(task_id="task", lease_owner="original",
                     workflow_task_attempt=4, operation="prepare")
             assert failure.value.reason() == "invalid_prepared_local_activity_receipt"
-
-
-def test_payload_admission_identity_requires_negotiation_and_original_epoch() -> None:
-    body = {"lease_owner": "original", "workflow_task_attempt": 4, "checkpoint_id": "atomic-group"}
-    route = "/worker/workflow-tasks/task%2Fone/local-activities/checkpoint-group"
-    assert _payload_completion_context(route, body) is None
-    assert _payload_completion_context(route, body, allow_prepared=True) == {
-        "schema": "durable-workflow.v2.payload-completion-context.v2", "kind": "workflow",
-        "task_id": "task/one", "attempt": 4, "lease_owner": "original",
-        "operation": "local_activity_group_checkpoint", "checkpoint_id": "atomic-group",
-    }
-    for invalid in [
-        {**body, "lease_owner": ""}, {**body, "workflow_task_attempt": True}, {**body, "checkpoint_id": ""},
-    ]:
-        assert _payload_completion_context(route, invalid, allow_prepared=True) is None

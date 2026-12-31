@@ -1,4 +1,4 @@
-"""Selection pairs Native 3.67.0 added: child, group or condition against a timer (sdk-python#582).
+"""Selection pairs: a child, group or condition against a timer (sdk-python#582).
 
 The SDK authors any selection shape and leaves the pair check to the Server,
 which lists what it admits in ``server_capabilities.selection_member_pairs``.

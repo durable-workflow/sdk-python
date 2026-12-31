@@ -44,7 +44,7 @@ from . import (
     _applied_messages,
     _argument_comparison,
     _decided_selection,
-    _search_attributes,
+    _recorded_end,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -2333,8 +2333,8 @@ class RequestScopeCancellation:
 class CancellationScope:
     """A durable cancellation scope opened by :meth:`WorkflowContext.cancellation_scope`.
 
-    Activities, timers, child workflows and, on Native 3.63.0 and later,
-    condition waits started while the scope's body runs belong to it.
+    Activities, timers, child workflows and condition waits started while the
+    scope's body runs belong to it.
     ``yield scope.cancel(reason)`` asks Server to cancel them; the workflow
     itself keeps running.
     """
@@ -3038,15 +3038,11 @@ class WorkflowContext:
         of its parent (or of the run) does not reach, for cleanup work. A scope
         opened inside ``cancellation_shield()`` is always opened like that.
 
-        A condition wait joins the scope when the Server lists
-        ``condition_wait`` in the capability's ``member_kinds`` (Native 3.63.0
-        and later); its timeout joins with it. Otherwise the workflow
-        task fails, as for a local activity in a scope.
+        A condition wait joins the scope, and its timeout joins with it. With a
+        local activity in a scope, the workflow task fails.
 
-        A scoped activity may use the ``abandon`` policy when the Server lists
-        ``abandon`` in ``activity_cancellation_policies`` (Native 3.67.0 and
-        later); otherwise the workflow task fails. The
-        scope's cancellation leaves it running. Awaiting its selection handle
+        The scope's cancellation leaves an activity with the ``abandon`` policy
+        running. Awaiting its selection handle
         after the delivery returns a result recorded before the delivery, and
         otherwise raises the scoped cancellation.
 
@@ -3901,10 +3897,12 @@ class WorkflowContext:
     def upsert_search_attributes(self, attributes: dict[str, Any]) -> UpsertSearchAttributes:
         """Set search attributes of this run. ``None`` removes one, and an empty text is a value.
 
-        The Server records a text as written. Only a date, and a text that is
-        too long with the space around it, is sent without that space.
+        The Server records a text as written, with the space around it. It takes 2,048 bytes
+        for a text, 255 for a keyword or a list item, and names of 1 to 64 letters, digits
+        and underscores with a letter first. If it refuses an attribute, the run waits, its
+        description says why under ``task_attention``, and it goes on with corrected code.
         """
-        return UpsertSearchAttributes(attributes=_as_it_is_now(_search_attributes.as_sent(attributes)))
+        return UpsertSearchAttributes(attributes=_as_it_is_now(attributes))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
@@ -4057,6 +4055,7 @@ class ReplayOutcome:
     record_before: int | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
+    #: If it couldn't read the run's recorded result, that is named here, too.
     arguments_not_compared: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -4139,6 +4138,12 @@ class Replayer:
     :class:`~durable_workflow.errors.ChangedArgumentsError` when they differ.
     ``accept_changed_arguments`` names the activity types and signal names
     whose arguments you changed on purpose.
+
+    If the run has ended, the workflow has to end in the same way: complete
+    with an equal result, fail with the same exception type, or continue as
+    new. If not, replay raises :class:`~durable_workflow.errors.NonDeterministicReplayError`.
+    A run that was cancelled, was terminated or ran out of time is free to end
+    in another way.
     """
 
     def __init__(
@@ -4257,7 +4262,17 @@ class Replayer:
             record_parallel_failure_order=record_parallel_failure_order,
             run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
-        outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
+        generator = outcome._lifetime.generator if outcome._lifetime is not None else None
+        waits = getattr(generator, "gi_frame", None) is not None
+        try:
+            unread = _recorded_end.compare(
+                events, outcome.commands, waits=waits,
+                protection=self._payload_protection,
+            )
+        except NonDeterministicReplayError as error:
+            error.workflow_source = _authored_source(generator)
+            raise
+        outcome.arguments_not_compared = (*argument_check.not_compared.values(), *([unread] if unread else []))
         return outcome
 
     def _workflow_cls(self, workflow_type: str | None) -> type:

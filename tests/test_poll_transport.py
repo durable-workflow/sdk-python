@@ -178,6 +178,7 @@ async def test_progress_cannot_renew_the_absolute_attempt_deadline(
     kind: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_poll_transport, "_CUT_AGAIN_SECONDS", float("inf"))  # warn at the first cut
+    monkeypatch.setattr(_poll_transport, "_GONE_SECONDS", 0)
     async with (
         progressing_peer(complete_after=0.6) as (endpoint, events),
         Client(endpoint, retry_policy=TransportRetryPolicy(max_attempts=1)) as client,
@@ -216,23 +217,41 @@ def _no_earlier_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_poll_transport, "_cut", {})
 
 
-def test_only_polls_that_are_cut_again_are_a_warning(caplog: pytest.LogCaptureFixture) -> None:
-    started = time.monotonic()
+def test_only_a_time_limit_is_a_warning(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1000.0
+    monkeypatch.setattr(_poll_transport.time, "monotonic", lambda: now)
 
-    def cut(error: Exception) -> int:
-        _poll_transport.warn_early_cutoff("/worker/activity-tasks/poll", {"timeout_seconds": 30}, started, error)
+    def cut(error: Exception, *, after: float) -> int:
+        nonlocal now
+        now += after
+        _poll_transport.warn_early_cutoff("/worker/activity-tasks/poll", {"timeout_seconds": 30}, now - after, error)
         return len(caplog.records)
 
-    # A Server that restarts, then a proxy that cuts each poll: one warning a minute.
-    assert [cut(httpx.ReadError("reset")), cut(httpx.ConnectError("refused"))] == [0, 0]
-    assert [cut(httpx.ReadError("reset")) for _ in range(3)] == [1, 1, 1]
+    reset = httpx.ReadError("reset")
+    # A proxy that cuts each poll: one warning a minute.
+    assert [cut(reset, after=10) for _ in range(8)] == [0, 1, 1, 1, 1, 1, 1, 2]
+    caplog.clear()
+    # A Server that restarts twice. A port forwarder can still take connections, and reset them.
+    for gone in (httpx.ConnectError("refused"), reset):
+        assert cut(reset, after=10) + cut(gone, after=0.006) == 0
+
+
+def test_two_polls_that_one_restart_cut_are_no_warning(caplog: pytest.LogCaptureFixture) -> None:
+    started = time.monotonic() - 10
+    for _ in range(2):
+        _poll_transport.warn_early_cutoff(
+            "/worker/activity-tasks/poll", {"timeout_seconds": 30}, started, httpx.ReadError("reset"),
+        )
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [502, 504])
 async def test_gateway_cutoff_warns_with_observed_and_configured_wait(
-    status: int, caplog: pytest.LogCaptureFixture,
+    status: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(_poll_transport, "_GONE_SECONDS", 0)
+
     async def serve(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, text="fixture gateway error")
 

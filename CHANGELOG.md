@@ -37,6 +37,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
+- **A replay test accepted a workflow that ends in another way than the recorded run**, for example with another
+  result, or that takes one more step before its end, for example a wait for a condition that already holds. It now
+  fails, see [Compare how a run ends](docs/reference/testing.md#compare-how-a-run-ends). A worker isn't affected: it
+  never replays a run that has ended to go on with it.
+- **`replay_history_file()` couldn't read an exported history** and raised `KeyError: 'events'`, although the testing
+  guide shows it with one. It and `replay_history()` now take every form of a history that `Replayer.replay()` takes,
+  and compare arguments as that does.
+- **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
+  before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
+  the Server answers.
+
+### Changed
+
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
+  long with it, out of the value. If the Server refuses a value, the run waits, its description names the attribute and
+  the reason, and it goes on with corrected code. An open run that recorded a date without the space that its workflow
+  writes can't go on: write the date without it.
 
 ## [2.71.0]
 
