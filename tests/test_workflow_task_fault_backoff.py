@@ -51,7 +51,7 @@ def fault_history() -> list[dict[str, Any]]:
 
 
 class FakeServer:
-    """Re-creates a faulted workflow task immediately, like Native 3.34.0."""
+    """Re-creates a faulted workflow task immediately."""
 
     def __init__(self, clock: Clock, worker_id: str) -> None:
         self.clock = clock

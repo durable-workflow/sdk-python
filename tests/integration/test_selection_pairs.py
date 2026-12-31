@@ -1,4 +1,4 @@
-"""Live selection pairs added in Native 3.67.0 (sdk-python#582).
+"""Live selection pairs (sdk-python#582).
 
 A two-member selection may race a timer against a child workflow, a group of
 children or a condition wait, in or out of a cancellation scope, when the

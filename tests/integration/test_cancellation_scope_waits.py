@@ -1,7 +1,6 @@
-"""Live scoped condition waits against Native 3.63.0 and later (sdk-python#563).
+"""Live scoped condition waits (sdk-python#563).
 
-Set ``DURABLE_WORKFLOW_SERVER_URL`` to a Server whose ``cancellation_scopes``
-capability lists ``condition_wait`` in ``member_kinds``. Set
+Set
 ``DURABLE_WORKFLOW_SCOPE_HISTORY_DIR`` to keep each finished run's history
 for the replay corpus.
 """

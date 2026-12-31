@@ -1,7 +1,7 @@
 """``WorkflowContext.history_budget()`` through native Server (sdk-python#599).
 
 Opt-in with ``DURABLE_WORKFLOW_HISTORY_BUDGET_QUALIFICATION=1`` against a
-native Server 3.71.0 or later started with
+Server started with
 ``DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD=40`` and
 ``DW_V2_HISTORY_EVENT_WARNING_THRESHOLD=20``, so a run reaches both
 thresholds in seconds. A loop reads the budget each second and continues as

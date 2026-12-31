@@ -70,7 +70,7 @@ class Runtime:
                     if runtime.task_requests[-1] == runtime.forget_at:
                         runtime.known.clear()
                     if not runtime.known:
-                        status = 409  # As Servers since 3.76.0 answer.
+                        status = 409
                 elif path == "/worker/heartbeat" and (runtime.taken or runtime.superseded):
                     status = 409
                 elif path == "/worker/heartbeat" and body["worker_id"] not in runtime.known:
@@ -85,7 +85,7 @@ class Runtime:
                     elif runtime.superseded:
                         reason = "worker_registration_superseded"
                     reply: Any = {"reason": reason, "server_capabilities": {"a_long_list": True}}
-                    if path == "/worker/query-tasks/poll":  # As Servers before 3.76.0 answer.
+                    if path == "/worker/query-tasks/poll" and runtime.superseded:
                         status, reply = 200, {"task": None, "poll_status": "stale_worker_registration"}
                 elif path == "/cluster/info":
                     reply = compatible_cluster_info(worker_protocol={
@@ -276,9 +276,13 @@ async def test_an_older_token_of_the_same_worker_is_no_other_process(runtime: Ru
             await worker._stop_if_worker_id_is_taken(mismatch, time.perf_counter())
 
 
-async def test_a_query_poll_leaves_the_registration_to_the_other_polls(runtime: Runtime) -> None:
+@pytest.mark.parametrize("reason", ["worker_not_registered", "stale_worker_registration"])
+async def test_a_query_poll_leaves_the_registration_to_the_other_polls(
+    runtime: Runtime, caplog: pytest.LogCaptureFixture, reason: str,
+) -> None:
+    runtime.superseded = reason == "stale_worker_registration"
     async with runtime.client() as client:
-        with pytest.raises(ServerError, match="stale_worker_registration"):
+        with pytest.raises(ServerError, match=reason):
             await client.poll_query_task(worker_id="nobody", task_queue="orders", timeout=1)
         runtime.answers.clear()
         worker = make_worker(client)

@@ -283,7 +283,7 @@ async def test_final_budget_follows_runtime_externalization_of_other_commands() 
                 body["commands"][1],
             ]}
 
-        transport = SimpleNamespace(completion_context=False)
+        transport = SimpleNamespace()
         with (
             patch.object(client, "_runtime_external_payload_transport", AsyncMock(return_value=transport)),
             patch.object(client, "_externalize_runtime_payloads", side_effect=externalize) as transformed,

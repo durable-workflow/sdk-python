@@ -1,4 +1,4 @@
-"""Scoped ``abandon`` activities on Native 3.67.0 and later (sdk-python#582)."""
+"""Scoped ``abandon`` activities (sdk-python#582)."""
 
 from __future__ import annotations
 

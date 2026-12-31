@@ -484,7 +484,7 @@ class BlankFailureWorkflow:
 class SearchAttributesAsWrittenWorkflow:
     def run(self, ctx: WorkflowContext) -> Any:
         yield ctx.upsert_search_attributes({
-            "Stage": "  open  ", "Note": "", "Blank": "   ", "Due": " 2026-12-24T10:00:00Z ",
+            "Stage": "  open  ", "Note": "", "Blank": "   ", "Due": "2026-12-24T10:00:00Z",
             "Count": 2.0, "Gone": None,
         })
         yield ctx.start_timer(1)
