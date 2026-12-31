@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ._command_contract import CommandArgumentsError
 from .cancellation import CancellationContext, ScopedCancellationContext
 
 
@@ -1843,6 +1844,27 @@ class PayloadTypeMismatch(DurableWorkflowError):
             "declared result type of this worker. A worker whose declared type accepts the recorded value "
             "can resume the run."
         )
+
+
+class UnfitSignal(PayloadTypeMismatch):
+    """A signal that just arrived doesn't fit its handler, or can't be opened with the worker's keys.
+
+    The Server withdraws it, and the run goes on as if it hadn't come
+    (server#2331). No text of this error contains the value.
+    """
+
+    reason = "invalid_signal_arguments"
+    task_failure_type = "InvalidSignalArguments"
+
+    def __init__(self, name: str, signal_id: str, history_sequence: int | None, error: BaseException) -> None:
+        super().__init__(0, history_sequence, error, recorded="signal_arguments")
+        self.signal_name, self.signal_id = name, signal_id
+        fits_no_type = isinstance(error, TypedValueError | CommandArgumentsError)
+        self.why = str(error) if fits_no_type else self.codec_error
+        self.args = (self.task_failure_message(),)
+
+    def task_failure_message(self) -> str:
+        return f"Signal {self.signal_name}: {self.why}"
 
 
 class UpdateHandlerUnavailable(DurableWorkflowError):

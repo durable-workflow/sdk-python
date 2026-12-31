@@ -35,6 +35,24 @@ class Message:
     answer: Mapping[str, Any] | None = None
 
 
+def without_withdrawn(events: list[Mapping[str, Any]]) -> list[Any]:
+    """The history without the events that no longer count, because their signal didn't fit.
+
+    An empty row stays in the place of each, so that every other row keeps its index.
+    """
+    withdrawn: set[Any] = set()
+    for event in events:
+        if (event.get("event_type") or event.get("type")) == "SignalRejected":
+            withdrawn.update((event.get("payload") or {}).get("withdrawn_history_sequences") or ())
+    if not withdrawn:
+        return events
+    return [
+        {**event, "event_type": "SignalRejected", "type": "SignalRejected", "payload": {}}
+        if event.get("sequence") in withdrawn else event
+        for event in events
+    ]
+
+
 def read(events: Sequence[Mapping[str, Any]]) -> list[Message]:
     """The applied messages of a history, in order."""
     received: dict[str, Mapping[str, Any]] = {}
