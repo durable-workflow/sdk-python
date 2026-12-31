@@ -44,6 +44,7 @@ from . import (
     _applied_messages,
     _argument_comparison,
     _decided_selection,
+    _recorded_end,
     _search_attributes,
     _timeout_cleanup,
     _unyielded,
@@ -4057,6 +4058,7 @@ class ReplayOutcome:
     record_before: int | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
+    #: If it couldn't read the run's recorded result, that is named here, too.
     arguments_not_compared: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -4139,6 +4141,12 @@ class Replayer:
     :class:`~durable_workflow.errors.ChangedArgumentsError` when they differ.
     ``accept_changed_arguments`` names the activity types and signal names
     whose arguments you changed on purpose.
+
+    If the run has ended, the workflow has to end in the same way: complete
+    with an equal result, fail with the same exception type, or continue as
+    new. If not, replay raises :class:`~durable_workflow.errors.NonDeterministicReplayError`.
+    A run that was cancelled, was terminated or ran out of time is free to end
+    in another way.
     """
 
     def __init__(
@@ -4257,7 +4265,17 @@ class Replayer:
             record_parallel_failure_order=record_parallel_failure_order,
             run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
-        outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
+        generator = outcome._lifetime.generator if outcome._lifetime is not None else None
+        waits = getattr(generator, "gi_frame", None) is not None
+        try:
+            unread = _recorded_end.compare(
+                events, outcome.commands, waits=waits,
+                protection=self._payload_protection,
+            )
+        except NonDeterministicReplayError as error:
+            error.workflow_source = _authored_source(generator)
+            raise
+        outcome.arguments_not_compared = (*argument_check.not_compared.values(), *([unread] if unread else []))
         return outcome
 
     def _workflow_cls(self, workflow_type: str | None) -> type:
