@@ -9,10 +9,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from . import serializer
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
 from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from ._payload_protection import PayloadProtection
-from .errors import ActivityCancelled, ActivityHeartbeatUnavailable, ActivityWorkerLost
+from ._typed_values import to_payload_value
+from .errors import ActivityCancelled, ActivityFailure, ActivityHeartbeatUnavailable, ActivityWorkerLost
 
 if TYPE_CHECKING:
     from .client import Client
@@ -117,6 +119,21 @@ def heartbeat_details(client: Client, details: dict[str, Any] | None) -> dict[st
     return None
 
 
+def _readable_details(details: Any) -> Any:
+    """*details* as the next attempt reads them: they are JSON, within the limits of a payload."""
+    try:
+        details = to_payload_value(details)
+        serializer.encode(details, size_warning=None)
+        json.dumps(details, allow_nan=False)
+    except (RecursionError, TypeError, ValueError) as error:
+        reason = "they're nested too deeply" if isinstance(error, RecursionError) else str(error)
+        # Another attempt would only fail in the same way.
+        raise ActivityFailure(
+            "ActivityCodecError", f"the heartbeat's details can't be encoded: {reason}", non_retryable=True,
+        ) from error
+    return details
+
+
 class ActivityContext:
     """Per-attempt activity context exposed by :func:`durable_workflow.activity.context`."""
 
@@ -217,6 +234,11 @@ class ActivityContext:
         the activity can choose to keep working and heartbeat again later,
         waiting at least its ``retry_after`` when set.
 
+        Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
+        ``ActivityCodecError`` before anything is sent if ``details`` can't be
+        encoded, for example because of a ``NaN`` or an object. If the
+        activity doesn't handle it, it fails without another attempt.
+
         While payload protection is on, the heartbeat goes out without its
         ``details``, and the log says so once.
         """
@@ -225,6 +247,8 @@ class ActivityContext:
         if authority is not None and authority.cancelled:
             self._cancel_requested = True
             raise ActivityCancelled()
+        if details is not None:
+            details = _readable_details(details)
         if self._heartbeat_callback is not None:
             try:
                 await self._heartbeat_callback(details)

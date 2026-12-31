@@ -39,7 +39,7 @@ def typed_result(value: bytes) -> dict[str, Any]:
 
 
 async def authored_heartbeat() -> bytes:
-    await activity.context().heartbeat({"progress": b"typed"})
+    await activity.context().heartbeat({"progress": [0.5, None]})
     return b"result"
 
 
@@ -134,7 +134,7 @@ async def test_only_authored_heartbeat_crosses_to_the_owner(handler: Any) -> Non
         outcome = await callback.result(heartbeat)
         assert outcome.value == b"result"
         assert outcome.failure is None
-        assert observed == [{"progress": b"typed"}]
+        assert observed == [{"progress": [0.5, None]}]
         assert callback.stopped is True
     finally:
         await callback.close()
