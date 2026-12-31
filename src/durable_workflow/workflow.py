@@ -44,6 +44,7 @@ from . import (
     _applied_messages,
     _argument_comparison,
     _decided_selection,
+    _recorded_end,
     _timeout_cleanup,
     _unyielded,
     replay_clock,
@@ -118,7 +119,6 @@ from .errors import (
     PayloadProtectionError,
     PayloadTypeMismatch,
     QueryFailed,
-    RunOfAnEarlierRelease,
     SagaCompensationFailed,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
@@ -4055,6 +4055,7 @@ class ReplayOutcome:
     record_before: int | None = None
     #: The steps whose recorded arguments a :class:`Replayer` couldn't read, for
     #: example without the key of a protected payload. They count as unchanged.
+    #: If it couldn't read the run's recorded result, that is named here, too.
     arguments_not_compared: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -4137,6 +4138,12 @@ class Replayer:
     :class:`~durable_workflow.errors.ChangedArgumentsError` when they differ.
     ``accept_changed_arguments`` names the activity types and signal names
     whose arguments you changed on purpose.
+
+    If the run has ended, the workflow has to end in the same way: complete
+    with an equal result, fail with the same exception type, or continue as
+    new. If not, replay raises :class:`~durable_workflow.errors.NonDeterministicReplayError`.
+    A run that was cancelled, was terminated or ran out of time is free to end
+    in another way.
     """
 
     def __init__(
@@ -4255,7 +4262,17 @@ class Replayer:
             record_parallel_failure_order=record_parallel_failure_order,
             run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
-        outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
+        generator = outcome._lifetime.generator if outcome._lifetime is not None else None
+        waits = getattr(generator, "gi_frame", None) is not None
+        try:
+            unread = _recorded_end.compare(
+                events, outcome.commands, waits=waits,
+                protection=self._payload_protection,
+            )
+        except NonDeterministicReplayError as error:
+            error.workflow_source = _authored_source(generator)
+            raise
+        outcome.arguments_not_compared = (*argument_check.not_compared.values(), *([unread] if unread else []))
         return outcome
 
     def _workflow_cls(self, workflow_type: str | None) -> type:
@@ -5255,27 +5272,6 @@ PARALLEL_FAILURE_DECISION = "durable_workflow.parallel_failure_decision"
 PARALLEL_FAILURE_ORDER_MARKER = "durable_workflow.parallel_failure_order"
 
 
-#: Fields that Server 3.76 wrote into these events, and that later ones don't have.
-_ONLY_BEFORE_3_77 = {
-    "ConditionWaitOpened": "condition_wait_occurrence_id", "SignalApplied": "value", "UpdateAccepted": "ordering_state",
-}
-
-
-def _began_before_3_77(events: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether an earlier Server recorded a wait or a message of this run. Other steps look the same."""
-    applied = False
-    for event in events:
-        kind, payload = _history_event_type(event), event.get("payload") or {}
-        applied = applied or kind == "SignalApplied"
-        if payload.get(_ONLY_BEFORE_3_77.get(kind or "")) is not None or (
-            # A stream's message was read before the Server recorded it as applied.
-            kind == "MessageCursorAdvanced" and not applied
-            and isinstance(stream := payload.get("stream_key"), str) and not stream.startswith("instance:")
-        ):
-            return True
-    return False
-
-
 def _settled_at_close(event: Any, closed_at: datetime | None) -> bool:
     """Whether this is an activity cancellation recorded by its run's close."""
     if not isinstance(event, Mapping) or _history_event_type(event) != "ActivityCancelled":
@@ -6270,8 +6266,6 @@ def _replay_state(
     # past it. Every history reader below sees the activity as still open.
     closed_at = _closed_by_the_server_at(retained_events)
     events = [event for event in retained_events if not _settled_at_close(event, closed_at)]
-    if _began_before_3_77(events):
-        raise RunOfAnEarlierRelease
     # Scope requests an update handler made are not workflow code's steps,
     # and its authored sequence skips them (sdk-python#548).
     update_requests = update_scope_requests(events)

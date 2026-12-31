@@ -171,17 +171,6 @@ WORKER_LOST_FAILURE_TYPE = "worker_lost"
 _LEASE_LOSS_REASONS = ("lease_expired", "worker_deregistered")
 
 
-class RunOfAnEarlierRelease(DurableWorkflowError):
-    """The run began before Server 3.77.1, so this SDK can't go on with it."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "This run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. "
-            "Your workflow's code isn't the reason. Let the run end with a worker on SDK 2.64.0, "
-            "or continue it as new there, and update the SDK afterwards."
-        )
-
-
 class InvalidWorkflowDefinition(DurableWorkflowError, ValueError):
     """Workflow authoring uses an unsupported entry point or result."""
 
@@ -1115,8 +1104,7 @@ class NonDeterministicReplayError(DurableWorkflowError):
             message = f"{message} {detail}"
         message = (
             f"{message} Keep yielded workflow steps stable across deployments, put a change behind "
-            "`yield ctx.patched(...)`, or run this workflow on a compatible build. "
-            "If the run began before Server 3.77.1, it can only end with SDK 2.64.0."
+            "`yield ctx.patched(...)`, or run this workflow on a compatible build."
         )
         super().__init__(message)
         self.workflow_sequence = workflow_sequence

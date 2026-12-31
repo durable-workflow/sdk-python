@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `external_storage_envelope`, `serializer.external_storage_envelope_many` and the exception
     `RuntimeCapabilityUnsupported`.
   - If a history still has an `external_storage` reference, the SDK says so in the error: it can't read the value.
+- **`RunOfAnEarlierRelease`** and the check behind it. Only runs that began before Server 3.77.1 raised it. The hints to
+  SDK 2.64.0 in two other error messages are gone, too.
 - **`payload_reference` of `WorkflowStreamAppendItem` and `WorkflowStreamItem`**
   ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)). Server 3.84.0 refuses a
   reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
@@ -35,6 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query and a workflow task that read large values at the same time.** Both use the cache of the client, each in its
   own thread. One could take a value out of the cache while the other looked it up, and the query or the workflow task
   failed with a `KeyError`.
+- **A replay test accepted a workflow that ends in another way than the recorded run**, for example with another
+  result, or that takes one more step before its end, for example a wait for a condition that already holds. It now
+  fails, see [Compare how a run ends](docs/reference/testing.md#compare-how-a-run-ends). A worker isn't affected: it
+  never replays a run that has ended to go on with it.
+- **`replay_history_file()` couldn't read an exported history** and raised `KeyError: 'events'`, although the testing
+  guide shows it with one. It and `replay_history()` now take every form of a history that `Replayer.replay()` takes,
+  and compare arguments as that does.
+- **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
+  before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
+  the Server answers.
 
 ### Changed
 

@@ -19,9 +19,11 @@ _HEADERS = frozenset(("retry-after", "x-durable-workflow-protocol-version"))
 log = logging.getLogger(__name__)
 _WARN_AGAIN_SECONDS = 60.0
 _warned: dict[tuple[str, str], float] = {}
-# A proxy with a short timeout cuts one poll after another. A Server that
-# restarts cuts one, which the worker logs as a lost Server.
+# A proxy with a short time limit cuts one poll after another. A Server that
+# restarts cuts the open ones once, which the worker logs as a lost Server.
 _CUT_AGAIN_SECONDS = 300.0
+#: No proxy has a time limit this short. Something still takes connections for a Server that is gone.
+_GONE_SECONDS = 1.0
 _cut: dict[tuple[str, str], float] = {}
 
 
@@ -79,12 +81,15 @@ def warn_early_cutoff(path: str, body: Any, started: float, error: Exception) ->
         return
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (502, 504):
         return
-    if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
-        return  # nothing cut off a poll: there was no Server to poll
+    if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout) or observed < _GONE_SECONDS:
+        _cut.clear()  # The Server is gone. That ended the polls before, too, and not a time limit.
+        return
     now = time.monotonic()
     kind = (path, type(error).__name__)
     before, _cut[kind] = _cut.get(kind, float("-inf")), now
-    if now - before > _CUT_AGAIN_SECONDS or now - _warned.get(kind, float("-inf")) < _WARN_AGAIN_SECONDS:
+    if before > started or now - before > _CUT_AGAIN_SECONDS:  # one restart also cuts two polls at the same time
+        return
+    if now - _warned.get(kind, float("-inf")) < _WARN_AGAIN_SECONDS:
         return
     _warned[kind] = now
     log.warning(
