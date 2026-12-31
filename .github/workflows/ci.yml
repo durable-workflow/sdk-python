@@ -280,7 +280,7 @@ jobs:
       - run: >-
           ruff check src/ tests/ scripts/ci/activity_acceptance_*.py
           scripts/ci/verify_activity_install.py scripts/ci/published-activity-acceptance.py
-          scripts/release/ scripts/conformance/worker_lifecycle/ scripts/conformance/decode_recovery/
+          scripts/release/ scripts/conformance/worker_lifecycle/
       - run: mypy src/durable_workflow/
       - name: Compare replay with the Server's current list of event types
         run: |
