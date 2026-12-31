@@ -34,7 +34,7 @@ CONTRACT_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
 VALIDATOR = "conformance/lifecycle/check_receipts.py"
 RELEASES = ROOT / ".github" / "release-candidates"
 DEPENDENCIES = ROOT / "scripts" / "release" / "cross_release_replay" / "requirements.txt"
-SERVER_VERSION, SERVER_INDEX = "3.83.0", "3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe"
+SERVER_VERSION, SERVER_INDEX = "3.84.0", "6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573"
 SERVER_IMAGE = f"ghcr.io/durable-workflow/server@sha256:{SERVER_INDEX}"
 # Python 3.12.16.
 PYTHON_IMAGE = ("docker.io/library/python@sha256:"
