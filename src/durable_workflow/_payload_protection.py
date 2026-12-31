@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import base64
-import io
 import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Literal, get_args
 
@@ -34,7 +32,12 @@ _KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _NONCE_BYTES = 24
 _KEY_BYTES = 32
 _TAG_BYTES = 16
-_PROTECTED_FRAME = _avro.SINGLE_OBJECT_MAGIC + _avro.PROTECTED_VALUE_SCHEMA_FINGERPRINT
+# An Avro record: the version as an int, then the algorithm, the key ID, the nonce and the ciphertext,
+# each as its length and its bytes. The first two are the same in every v1 envelope.
+_PROTECTED_FRAME = (
+    _avro.SINGLE_OBJECT_MAGIC + _avro.PROTECTED_VALUE_SCHEMA_FINGERPRINT
+    + bytes((_VERSION << 1, len(_ALGORITHM) << 1)) + _ALGORITHM.encode()
+)
 _PLAIN_FRAME = _avro.SINGLE_OBJECT_MAGIC + _avro.VALUE_SCHEMA_FINGERPRINT
 _AAD_PREFIX = b"durable-workflow.payload-protection\0"
 
@@ -58,24 +61,6 @@ class ProtectionContext:
         return _AAD_PREFIX + bytes([_VERSION]) + b"".join(
             len(part).to_bytes(4, "big") + part for part in parts
         )
-
-
-@lru_cache(maxsize=1)
-def _protected_schema() -> Any:
-    from fastavro import parse_schema
-
-    return parse_schema({
-        "type": "record",
-        "name": "ProtectedValue",
-        "namespace": "durable_workflow.protocol",
-        "fields": [
-            {"name": "dw_protected", "type": "int"},
-            {"name": "alg", "type": "string"},
-            {"name": "key_id", "type": "string"},
-            {"name": "nonce", "type": "bytes"},
-            {"name": "ciphertext", "type": "bytes"},
-        ],
-    })
 
 
 class PayloadProtection:
@@ -123,24 +108,16 @@ class PayloadProtection:
 
     def protect(self, value: Any, context: ProtectionContext) -> str:
         """Encode once at admission, retaining the returned text for retries."""
-        from fastavro import schemaless_writer
-
         key_id = self._active_key_id
         if key_id is None:
             raise PayloadProtectionError("payload_key_unavailable")
         plaintext = base64.b64decode(_avro.encode(value), validate=True)
         nonce = secrets.token_bytes(_NONCE_BYTES)
         ciphertext = self._encrypt(plaintext, context._aad(key_id), nonce, self._keys[key_id])
-        frame = io.BytesIO(_PROTECTED_FRAME)
-        frame.seek(len(_PROTECTED_FRAME))
-        schemaless_writer(frame, _protected_schema(), {
-            "dw_protected": _VERSION,
-            "alg": _ALGORITHM,
-            "key_id": key_id,
-            "nonce": nonce,
-            "ciphertext": ciphertext,
-        })
-        return base64.b64encode(frame.getvalue()).decode("ascii")
+        frame = bytearray(_PROTECTED_FRAME)
+        for field in (key_id.encode(), nonce, ciphertext):
+            _avro._write_text(frame, field)
+        return base64.b64encode(frame).decode("ascii")
 
     def open(self, blob: str, context: ProtectionContext) -> Any:
         """Open a v1 envelope, using the named key and the exact context."""
@@ -209,30 +186,23 @@ def _read_protected_frame(blob: str, raw: bytes) -> tuple[str, bytes, bytes]:
 
 
 def _parse_envelope(raw: bytes) -> tuple[str, bytes, bytes]:
-    from fastavro import schemaless_reader
-
-    buffer = io.BytesIO(raw)
-    buffer.seek(len(_PROTECTED_FRAME))
+    fields = []
+    position = len(_PROTECTED_FRAME)
     try:
-        envelope = schemaless_reader(buffer, _protected_schema())
-    except (EOFError, ValueError, OverflowError):
+        for _ in range(3):
+            length, start = _avro._read_long(raw, position)
+            position = start + length
+            fields.append(raw[start:position])
+            if not start <= position <= len(raw):
+                raise PayloadProtectionError("payload_envelope_unsupported")
+        key_id = fields[0].decode()
+    except (IndexError, ValueError):
         raise PayloadProtectionError("payload_envelope_unsupported") from None
-    if not isinstance(envelope, dict):
-        raise PayloadProtectionError("payload_envelope_unsupported")
-    key_id = envelope.get("key_id")
-    nonce = envelope.get("nonce")
-    ciphertext = envelope.get("ciphertext")
-    version = envelope.get("dw_protected")
+    _, nonce, ciphertext = fields
     if (
-        buffer.read(1)
-        or type(version) is not int
-        or version != _VERSION
-        or envelope.get("alg") != _ALGORITHM
-        or not isinstance(key_id, str)
+        position != len(raw)
         or _KEY_ID_PATTERN.fullmatch(key_id) is None
-        or not isinstance(nonce, bytes)
         or len(nonce) != _NONCE_BYTES
-        or not isinstance(ciphertext, bytes)
         or len(ciphertext) < _TAG_BYTES
     ):
         raise PayloadProtectionError("payload_envelope_unsupported")

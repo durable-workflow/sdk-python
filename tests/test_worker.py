@@ -3440,37 +3440,6 @@ class TestCodecDecodeFailures:
         mock_client.complete_activity_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_activity_avro_missing_dependency_fails_task(
-        self, mock_client: AsyncMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from durable_workflow import _avro
-        from durable_workflow.errors import AvroNotInstalledError
-
-        def _raise_missing(_blob: str) -> None:
-            raise AvroNotInstalledError(
-                "The 'avro' package is required to encode/decode payloads with the 'avro' "
-                "codec. Reinstall durable-workflow with its runtime dependencies."
-            )
-
-        monkeypatch.setattr(_avro, "decode", _raise_missing)
-
-        worker = Worker(mock_client, task_queue="q1", workflows=[], activities=[echo_activity])
-        task = {
-            "task_id": "at-no-avro",
-            "activity_attempt_id": "aa-no-avro",
-            "activity_type": "test-act",
-            "arguments": "anything",
-            "payload_codec": "avro",
-        }
-        await worker._run_activity_task(task)
-        mock_client.fail_activity_task.assert_called_once()
-        call_kwargs = mock_client.fail_activity_task.call_args.kwargs
-        assert "runtime dependencies" in call_kwargs["message"]
-        assert call_kwargs["failure_type"] == "AvroNotInstalledError"
-        assert call_kwargs["non_retryable"] is True
-        mock_client.complete_activity_task.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_workflow_json_decode_failure_fails_task(self, mock_client: AsyncMock) -> None:
         worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
         task = {
@@ -3536,74 +3505,6 @@ class TestCodecDecodeFailures:
         assert "unsupported_payload_codec" in call_kwargs["message"]
         assert call_kwargs["failure_type"] == "ValueError"
         mock_client.complete_query_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_workflow_avro_missing_dependency_fails_task(
-        self, mock_client: AsyncMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from durable_workflow import _avro
-        from durable_workflow.errors import AvroNotInstalledError
-
-        def _raise_missing(_blob: str) -> None:
-            raise AvroNotInstalledError(
-                "The 'avro' package is required to encode/decode payloads with the 'avro' "
-                "codec. Reinstall durable-workflow with its runtime dependencies."
-            )
-
-        monkeypatch.setattr(_avro, "decode", _raise_missing)
-
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        task = {
-            "task_id": "t-no-avro",
-            "workflow_type": "test-wf",
-            "workflow_task_attempt": 1,
-            "history_events": [],
-            "arguments": "anything",
-            "payload_codec": "avro",
-        }
-        await worker._run_workflow_task(task)
-        mock_client.fail_workflow_task.assert_called_once()
-        call_kwargs = mock_client.fail_workflow_task.call_args.kwargs
-        assert "runtime dependencies" in call_kwargs["message"]
-        assert call_kwargs["failure_type"] == "AvroNotInstalledError"
-        mock_client.complete_workflow_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_workflow_replay_avro_missing_dependency_fails_task(
-        self, mock_client: AsyncMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Avro-encoded history result that cannot be decoded (dependency missing)
-        surfaces as fail_workflow_task, not an unhandled dispatcher exception."""
-        from durable_workflow import _avro
-        from durable_workflow.errors import AvroNotInstalledError
-
-        def _raise_missing(_blob: str) -> None:
-            raise AvroNotInstalledError(
-                "The 'avro' package is required to encode/decode payloads with the 'avro' "
-                "codec. Reinstall durable-workflow with its runtime dependencies."
-            )
-
-        monkeypatch.setattr(_avro, "decode", _raise_missing)
-
-        worker = Worker(mock_client, task_queue="q1", workflows=[TestWorkflow], activities=[])
-        # JSON envelope for start args bypasses the Avro path so the replay
-        # decode of history result (under the run's avro codec) is the site
-        # that triggers AvroNotInstalledError.
-        task = {
-            "task_id": "t-replay-no-avro",
-            "workflow_type": "test-wf",
-            "workflow_task_attempt": 1,
-            "history_events": [
-                {"event_type": "ActivityCompleted", "payload": {"result": "anything"}},
-            ],
-            "arguments": {"codec": "avro", "blob": serializer.encode(["hello"], codec="avro")},
-            "payload_codec": "avro",
-        }
-        await worker._run_workflow_task(task)
-        mock_client.fail_workflow_task.assert_called_once()
-        call_kwargs = mock_client.fail_workflow_task.call_args.kwargs
-        assert call_kwargs["failure_type"] == "AvroNotInstalledError"
-        mock_client.complete_workflow_task.assert_not_called()
 
 
 class TestWorkerStop:

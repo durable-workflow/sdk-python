@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Values are encoded several times faster**, large ones as well as small ones. The bytes stay the same.
+- **`fastavro` is no longer needed.** The SDK writes and reads its Avro payloads itself, encrypted ones too. If your own
+  code uses `fastavro`, add it to your dependencies. `AvroNotInstalledError` is still there, but nothing raises it.
+
 ### Fixed
 
 - **A task no longer waits until its lease ends when the answer of its poll got lost.** If the Server couldn't be reached

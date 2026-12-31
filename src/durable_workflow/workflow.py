@@ -108,7 +108,6 @@ from .client import WorkflowStreamAppendItem
 from .errors import (
     ActivityFailed,
     ActivityFailureCause,
-    AvroNotInstalledError,
     CancellationScopeCancelled,
     CancellationScopeNotSupported,
     ChildWorkflowCancelled,
@@ -7073,8 +7072,6 @@ def _replay_state(
                 external_storage_cache=external_storage_cache,
                 protection=payload_protection.bind(boundary) if payload_protection else None,
             )
-        except AvroNotInstalledError:
-            raise
         except Exception as error:
             sequence = _workflow_sequence(payload) if isinstance(payload, Mapping) else None
             raise PayloadTypeMismatch(sequence or 0, _history_row_sequence(event), error) from error

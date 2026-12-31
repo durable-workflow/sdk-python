@@ -43,7 +43,6 @@ classifiers = [
 dependencies = [
     "httpx>=0.27",
     "certifi>=2026.10.19",
-    "fastavro>=1.12.2,<2",
 ]
 
 [project.optional-dependencies]
@@ -54,6 +53,7 @@ telemetry = [
     "opentelemetry-api>=1.45.1,<2",
 ]
 dev = [
+    "fastavro>=1.12.2,<2",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "mypy>=1.10",
@@ -122,11 +122,6 @@ python_version = "3.10"
 strict = true
 packages = ["durable_workflow"]
 mypy_path = "src"
-
-# fastavro does not ship complete type stubs; treat it as Any.
-[[tool.mypy.overrides]]
-module = ["fastavro", "fastavro.*"]
-ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py310"

@@ -165,7 +165,6 @@ from .errors import (
     ActivityFailureCauseReaderRequired,
     ActivityFailureCausesRefused,
     ActivityWorkerLost,
-    AvroNotInstalledError,
     CancellationScopeNotSupported,
     DuplicateRegistrationError,
     DurableWorkflowError,
@@ -3203,23 +3202,6 @@ class Worker:
             )
             if decoded is not None:
                 start_input = decoded if isinstance(decoded, list) else [decoded]
-        except AvroNotInstalledError as e:
-            log.exception("task %s start input Avro decode failed (avro dependency unavailable)", task_id)
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=(
-                        f"cannot decode workflow start input with codec 'avro': {e}. "
-                        f"Reinstall durable-workflow with its runtime dependencies."
-                    ),
-                    failure_type=type(e).__name__,
-                    stack_trace=traceback.format_exc(),
-                )
-            except Exception as fe:
-                log.warning("failed to report Avro-missing start input failure: %s", fe)
-            return None
         except (ValueError, TypeError) as e:
             log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
             message = (
@@ -3358,23 +3340,6 @@ class Worker:
             UndeclaredStagedWorkflowPatch,
         ) as e:
             await self._fail_refused_step(task_id, attempt, e)
-            return None
-        except AvroNotInstalledError as e:
-            log.exception("replay failed: Avro dependency unavailable")
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=(
-                        f"cannot replay workflow history with codec 'avro': {e}. "
-                        f"Reinstall durable-workflow with its runtime dependencies."
-                    ),
-                    failure_type=type(e).__name__,
-                    stack_trace=traceback.format_exc(),
-                )
-            except Exception as fe:
-                log.warning("failed to report replay Avro-missing failure: %s", fe)
             return None
         except Exception as e:
             if isinstance(e, (ServerError, InvalidArgument)):
@@ -4309,16 +4274,6 @@ class Worker:
                 external_storage_cache=self.external_storage_cache,
                 protection=payload_protection.bind("activity_input") if payload_protection else None,
             ) or []
-        except AvroNotInstalledError as error:
-            log.exception("activity %s arguments Avro decode failed (avro dependency unavailable)", task_id)
-            await self._report_activity_task_failure(
-                task_id, attempt_id, "Avro-missing activity decode failure",
-                message=(f"cannot decode activity arguments with codec 'avro': {error}. "
-                         "Reinstall durable-workflow with its runtime dependencies."),
-                failure_type=type(error).__name__, failure_class=_exception_class_name(error),
-                failure_code=_exception_code(error), stack_trace=traceback.format_exc(), non_retryable=True,
-            )
-            return None
         except (ValueError, TypeError) as error:
             log.exception("activity %s arguments decode failed (codec=%r)", task_id, codec)
             message = (f"cannot decode activity arguments with codec {codec!r}: {error}. "
@@ -4843,17 +4798,6 @@ class Worker:
                 stack_trace=None if private else traceback.format_exc(),
             )
             return "failed"
-        except AvroNotInstalledError as e:
-            await fail_query_task(
-                (
-                    "cannot execute query with codec 'avro': "
-                    f"{e}. Reinstall durable-workflow with its runtime dependencies."
-                ),
-                reason="query_payload_decode_failed",
-                failure_type=type(e).__name__,
-                stack_trace=traceback.format_exc(),
-            )
-            return "failed"
         except QueryFailed as e:
             message = exception_message(e)
             if "unknown query" in message:
@@ -4916,17 +4860,6 @@ class Worker:
             return "failed"
         except ExternalPayloadOversized as e:
             await fail_query_task(str(e), reason="query_result_exceeds_budget", failure_type=type(e).__name__)
-            return "failed"
-        except AvroNotInstalledError as e:
-            await fail_query_task(
-                (
-                    "cannot encode query result with codec 'avro': "
-                    f"{e}. Reinstall durable-workflow with its runtime dependencies."
-                ),
-                reason="query_result_encode_failed",
-                failure_type=type(e).__name__,
-                stack_trace=traceback.format_exc(),
-            )
             return "failed"
         except (TypeError, ValueError) as e:
             await fail_query_task(
