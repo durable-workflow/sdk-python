@@ -74,6 +74,7 @@ from ._failure_reporting import (
 )
 from ._history_export import PORTABLE_BUNDLE_SCHEMA, TRACKED_BUNDLE_SCHEMA_VERSION
 from ._metric_routes import route_for_metrics as _route_for_metrics
+from ._nesting import detached, maps_in
 from ._payload_protection import (
     PROTECTED_WORKFLOW_PAYLOADS,
     BoundaryKind,
@@ -452,41 +453,20 @@ def _resolve_namespace_name(
 
 
 def _contains_inline_payload_envelope(value: object) -> bool:
-    if isinstance(value, dict):
-        if set(value) == {"codec", "blob"} and isinstance(value.get("blob"), str):
-            return True
-        if (
-            (value.get("type") == "record_side_effect" and isinstance(value.get("result"), str))
-            or (value.get("type") == "start_service_operation" and isinstance(value.get("request_payload"), str))
-        ):
-            return True
-        return any(_contains_inline_payload_envelope(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_inline_payload_envelope(item) for item in value)
-    return False
+    return any(
+        (set(item) == {"codec", "blob"} and isinstance(item["blob"], str))
+        or (item.get("type") == "record_side_effect" and isinstance(item.get("result"), str))
+        or (item.get("type") == "start_service_operation" and isinstance(item.get("request_payload"), str))
+        for item in maps_in(value)
+    )
 
 
 def _contains_runtime_payload_envelope(value: object) -> bool:
-    if isinstance(value, dict):
-        if "external_payload" in value:
-            return True
-        return any(_contains_runtime_payload_envelope(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_runtime_payload_envelope(item) for item in value)
-    return False
+    return any("external_payload" in item for item in maps_in(value))
 
 
 def _contains_direct_external_storage_envelope(value: object) -> bool:
-    if isinstance(value, dict):
-        if "external_storage" in value:
-            return True
-        return any(
-            _contains_direct_external_storage_envelope(item)
-            for item in value.values()
-        )
-    if isinstance(value, list):
-        return any(_contains_direct_external_storage_envelope(item) for item in value)
-    return False
+    return any("external_storage" in item for item in maps_in(value))
 
 
 #: What the Server takes for the encoded result of an update or a query. A reference counts with its value's size.
@@ -1020,7 +1000,7 @@ class WorkflowActivityAttempt:
         return cls(**values, attempt_number=_run_activity_field(data, "attempt_number", int),
                    can_continue=_run_activity_field(data, "can_continue", bool),
                    cancel_requested=_run_activity_field(data, "cancel_requested", bool),
-                   last_heartbeat_progress=_run_activity_progress(data), raw=copy.deepcopy(data))
+                   last_heartbeat_progress=_run_activity_progress(data), raw=detached(data))
 
 
 @dataclass
@@ -1084,7 +1064,7 @@ class WorkflowActivity:
                    attempts=[WorkflowActivityAttempt.from_dict(item) for item in attempts]
                    if attempts is not None else None,
                    last_heartbeat_progress=_run_activity_progress(data),
-                   retry_policy=copy.deepcopy(data.get("retry_policy")), raw=copy.deepcopy(data))
+                   retry_policy=detached(data.get("retry_policy")), raw=detached(data))
 
 
 @dataclass
@@ -1114,7 +1094,7 @@ def _run_activity_progress(data: dict[str, Any]) -> Any:
     value = data.get("last_heartbeat_progress")
     if value is not None and not isinstance(value, (dict, list)):
         raise RuntimeError("invalid run activity field: last_heartbeat_progress")
-    return copy.deepcopy(value)
+    return detached(value)
 
 
 @dataclass

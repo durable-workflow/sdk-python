@@ -158,18 +158,24 @@ def used_as_result(raised: Exception, latest: dict[str, StepOrigin]) -> StepOrig
 
 def step_origin(value: Any) -> StepOrigin | None:
     """The origin of a step inside a result or an argument, where only plain values belong."""
-    origin = getattr(value, _ORIGIN, None)
-    if isinstance(origin, StepOrigin):
-        return origin
-    if isinstance(value, list | tuple):
-        items: Any = value
-    elif isinstance(value, dict):
-        items = value.values()
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        items = [getattr(value, item.name) for item in dataclasses.fields(value)]
-    else:
-        return None
-    return next((found for item in items if (found := step_origin(item)) is not None), None)
+    waiting, seen = [value], set()
+    while waiting:
+        value = waiting.pop()
+        origin = getattr(value, _ORIGIN, None)
+        if isinstance(origin, StepOrigin):
+            return origin
+        if isinstance(value, list | tuple):
+            items = [*value]
+        elif isinstance(value, dict):
+            items = [*value.values()]
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            items = [getattr(value, item.name) for item in dataclasses.fields(value)]
+        else:
+            continue
+        if id(value) not in seen:  # A value can contain itself.
+            seen.add(id(value))
+            waiting.extend(reversed(items))
+    return None
 
 
 

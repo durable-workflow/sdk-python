@@ -34,6 +34,7 @@ from ._avro import DEFAULT_AVRO_DECODE_LIMITS as DEFAULT_AVRO_DECODE_LIMITS
 from ._avro import DEFAULT_MAX_DECODED_VALUES as DEFAULT_MAX_DECODED_VALUES
 from ._avro import DEFAULT_MAX_DEPTH as DEFAULT_MAX_DEPTH
 from ._avro import AvroDecodeLimits as AvroDecodeLimits
+from ._nesting import convert
 from ._payload_protection import BoundPayloadProtection
 from .errors import ExternalPayloadUnsupported, PayloadProtectionError
 from .external_storage import (
@@ -160,45 +161,40 @@ def to_avro_payload_value(value: Any) -> Any:
     in before encode and the returned canonical value becomes part of durable
     history.
     """
-    if isinstance(value, Enum):
-        return to_avro_payload_value(value.value)
+    return convert(value, _canonical, _avro.get_decode_limits().max_depth)
+
+
+def _canonical(value: Any) -> Any:
+    while isinstance(value, Enum):
+        value = value.value
 
     if value is None or isinstance(value, str | bytes | int | float | bool):
         return value
 
-    if isinstance(value, datetime):
-        return value.isoformat()
-
-    if isinstance(value, date | time):
+    if isinstance(value, datetime | date | time):
         return value.isoformat()
 
     if isinstance(value, UUID | Decimal):
         return str(value)
 
     if isinstance(value, Mapping):
-        converted: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError("invalid_map_key: Avro Value maps require string keys")
-            converted[key] = to_avro_payload_value(item)
-        return converted
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("invalid_map_key: Avro Value maps require string keys")
+        return {**value}
 
     if is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: to_avro_payload_value(getattr(value, field.name))
-            for field in fields(value)
-        }
+        return {field.name: getattr(value, field.name) for field in fields(value)}
 
     pydantic_dump = _pydantic_model_dump(value)
     if pydantic_dump is not None:
-        return to_avro_payload_value(pydantic_dump)
+        return _canonical(pydantic_dump)
 
-    attrs_dump = _attrs_payload_dict(value)
-    if attrs_dump is not None:
-        return attrs_dump
+    attrs_fields = getattr(value.__class__, "__attrs_attrs__", None)
+    if attrs_fields is not None:
+        return {field.name: getattr(value, field.name) for field in attrs_fields}
 
-    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-        return [to_avro_payload_value(item) for item in value]
+    if isinstance(value, Sequence) and not isinstance(value, bytearray):
+        return [*value]
 
     raise TypeError(
         f"Object of type {type(value).__name__} is not Avro Value safe; "
@@ -229,16 +225,6 @@ def _pydantic_model_dump(value: Any) -> Any | None:
         return dict_dump()
 
     return None
-
-
-def _attrs_payload_dict(value: Any) -> dict[str, Any] | None:
-    attrs_fields = getattr(value.__class__, "__attrs_attrs__", None)
-    if attrs_fields is None:
-        return None
-    return {
-        field.name: to_avro_payload_value(getattr(value, field.name))
-        for field in attrs_fields
-    }
 
 
 def encode(

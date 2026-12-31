@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from copy import deepcopy
 from typing import Any, TypeGuard
 
 from . import _behavior_flags
+from ._nesting import detached
 from ._workflow_task_history import TrackedWorkflowTaskHistory, WorkflowTaskTurn, _page_identity, _turn
 from .errors import DurableWorkflowError, NonDeterministicReplayError, ServerError
 
@@ -109,7 +109,7 @@ class WorkflowTurnReplay:
         ids = validated_patch_ids(staged_patch_ids)
         self._declared = frozenset(ids)
         self._states = self._claim_states(claim) if claim is not None else {}
-        self._events = deepcopy(history.events)
+        self._events = detached(history.events)
         self._starts = tuple(turn.history_start_sequence for turn in history.turns)
         self._ordinal = 1
         self._inputs = {item.history_sequence: item.turn_sequence for item in history.applications}
