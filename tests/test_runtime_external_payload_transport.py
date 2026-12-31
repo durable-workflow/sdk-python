@@ -950,11 +950,13 @@ async def test_a_storage_that_hangs_costs_one_short_try(monkeypatch: pytest.Monk
         assert len(tries) == 2
 
 
-async def test_a_refusal_reads_the_policy_again() -> None:
-    """The storage may have been set up since the worker started."""
-    server = FakeRuntimePayloadServer()
+@pytest.mark.parametrize("fits_alone", [False, True])
+async def test_a_refusal_reads_the_policy_again(fits_alone: bool) -> None:
+    """The storage may have been set up since the worker started. The request has to keep the limit as a whole."""
+    server = FakeRuntimePayloadServer(threshold_bytes=1000 if fits_alone else 1)
     info = server.cluster_info()
-    info["limits"] = {"max_payload_bytes": 100}
+    info["limits"] = {"max_payload_bytes": 300 if fits_alone else 100}
+    assert len(serializer.envelope("x" * 200)["blob"]) < 300
     storage = info["namespace"]["external_payload_storage"]
     server.cluster_info = lambda: info  # type: ignore[method-assign]
     for status, error in (

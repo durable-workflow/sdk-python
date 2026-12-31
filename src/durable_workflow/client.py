@@ -510,15 +510,23 @@ class _RuntimeExternalPayloadTransport:
     #: The namespace has no storage, so every payload goes inline.
     inline: bool = False
 
-    def refusal(self, size: int, *, inline: bool = False) -> str | None:
+    def refusal(self, size: int, *, rest: int = 0, inline: bool = False) -> str | None:
         """Why the Server never takes a payload of *size* bytes. *inline*: storage wouldn't help."""
         stored = not (self.inline or inline)
+        size += 0 if stored else rest
         limit = max(self.max_payload_bytes, self.payload_limit or 0) if stored else self.payload_limit
         if limit is None or size <= limit:
             return None
         whose = "the limit of the external payload storage," if stored else "the Server's limit of"
         advice = "" if inline or stored else "; external payload storage for the namespace takes larger ones"
         return f"an encoded value of {size} bytes is over {whose} {limit}{advice}"
+
+
+def _bytes_beside_result(path: str, body: dict[str, Any]) -> int:
+    """What the completion of an activity has besides the result. The limit for one payload holds for all of it."""
+    if "/activity-tasks/" not in path or not path.endswith("/complete") or "result" not in body:
+        return 0
+    return len(json.dumps(body, ensure_ascii=False).encode()) - _blob_size(body, ("result",))
 
 
 def _blob_size(value: Any, slot: tuple[str | int, ...]) -> int:
@@ -529,11 +537,14 @@ def _blob_size(value: Any, slot: tuple[str | int, ...]) -> int:
 
 
 class _Uploads(dict[tuple[str, str, int], RuntimeExternalPayloadReference]):
-    """What one request has stored. *checks_only*: nothing is stored, and only the sizes are checked."""
+    """What one request has stored. *checks_only*: nothing is stored, and only the sizes are checked.
 
-    def __init__(self, *, checks_only: bool = False) -> None:
+    *rest* is what the request has besides its payload, if the limit for one payload holds for the whole request."""
+
+    def __init__(self, *, checks_only: bool = False, rest: int = 0) -> None:
         super().__init__()
         self.checks_only = checks_only
+        self.rest = rest
         #: A value couldn't be stored, so everything that fits goes inline without another try.
         self.away = False
         #: A value has to be stored, because it doesn't fit inline.
@@ -2783,7 +2794,8 @@ class Client:
         ):
             async def store(transport: _RuntimeExternalPayloadTransport) -> Any:
                 inline = worker and ("/query-tasks/" in path or "/local-activities/" in path)
-                uploaded = await self._plan_uploads(request_json, transport, inline=inline)
+                rest = _bytes_beside_result(path, request_json)
+                uploaded = await self._plan_uploads(request_json, transport, inline=inline, rest=rest)
                 stored = await self._externalize_runtime_payloads(
                     request_json,
                     worker=worker,
@@ -3083,10 +3095,10 @@ class Client:
             await self._under_payload_policy(lambda transport: self._plan_uploads(commands, transport))
 
     async def _plan_uploads(
-        self, value: Any, transport: _RuntimeExternalPayloadTransport, *, inline: bool = False,
+        self, value: Any, transport: _RuntimeExternalPayloadTransport, *, inline: bool = False, rest: int = 0,
     ) -> _Uploads:
         """Check the size of every payload before the first one is stored."""
-        plan, uploads = _Uploads(checks_only=True), _Uploads()
+        plan, uploads = _Uploads(checks_only=True, rest=rest), _Uploads(rest=rest)
         await self._externalize_runtime_payloads(
             value, worker=True, transport=transport, uploaded=plan, inline=inline,
         )
@@ -3291,8 +3303,8 @@ class Client:
         expected_namespace: str | None = None,
     ) -> dict[str, Any]:
         prepared = dict(body)
-        uploads = _Uploads()
-        largest = max((_blob_size(body, slot) for slot in slots), default=0)
+        uploads = _Uploads(rest=_bytes_beside_result(path, body))
+        largest = max((_blob_size(body, slot) for slot in slots), default=0) + uploads.rest
         for slot in slots:
             container: Any = prepared
             for name in slot[:-1]:
@@ -3375,14 +3387,14 @@ class Client:
                 if codec != serializer.AVRO_CODEC:
                     return dict(value)
                 data = value["blob"].encode("utf-8")
-                if (refusal := transport.refusal(len(data), inline=inline)) is not None:
+                if (refusal := transport.refusal(len(data), rest=uploaded.rest, inline=inline)) is not None:
                     raise ExternalPayloadOversized(refusal)
+                fits = transport.payload_limit is not None and len(data) + uploaded.rest <= transport.payload_limit
                 if (
-                    inline or transport.inline
-                    or len(data) <= transport.threshold_bytes or len(data) > transport.max_payload_bytes
+                    inline or transport.inline or len(data) > transport.max_payload_bytes
+                    or len(data) <= transport.threshold_bytes and (fits or not uploaded.rest)
                 ):
                     return dict(value)
-                fits = transport.payload_limit is not None and len(data) <= transport.payload_limit
                 if fits and (uploaded.away or transport.status != "available"):
                     uploaded.away = True
                     return dict(value)
