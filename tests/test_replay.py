@@ -93,7 +93,7 @@ _PORTABLE_CAUSES = [
 ]
 
 
-def _portable_cause_bundle(*, tracked: bool = False) -> dict[str, Any]:
+def _portable_cause_bundle() -> dict[str, Any]:
     details = {"codec": "avro", "blob": "wwHioz3/VYAiNwQO"}
     failure = {
         "sequence": 1, "activity_type": "settle", "non_retryable": True,
@@ -118,14 +118,6 @@ def _portable_cause_bundle(*, tracked: bool = False) -> dict[str, Any]:
             {"type": "ActivityFailed", "sequence": 4, "payload": failure},
         ],
     }
-    if tracked:
-        body.update({
-            "workflow_task_turns": [
-                {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2},
-                {"turn_sequence": 2, "history_start_sequence": 4, "history_end_sequence": 4},
-            ],
-            "workflow_task_turn_inputs": [{"history_sequence": 4, "turn_sequence": 2}],
-        })
     return {"schema": "durable-workflow.portable.history-export", "schema_version": 1, "replay_body": body}
 
 
@@ -431,9 +423,24 @@ class TestPublicReplayer:
         assert isinstance(cmd, ScheduleActivity)
         assert cmd.arguments == ["Ada"]
 
-    @pytest.mark.parametrize("tracked", [False, True])
-    def test_replays_portable_activity_causes(self, tracked: bool) -> None:
-        bundle = _seal_portable_cause_bundle(_portable_cause_bundle(tracked=tracked))
+    def test_refuses_an_export_with_logical_turns(self) -> None:
+        turns = [{"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 4}]
+        portable = _portable_cause_bundle()
+        portable["replay_body"]["workflow_task_turns"] = turns
+        revision_3 = {"schema": "durable-workflow.v2.history-export", "schema_version": 3,
+                      "history_events": [], "workflow_task_turns": turns}
+        for export in (_seal_portable_cause_bundle(portable), revision_3):
+            with pytest.raises(ValueError, match="recorded with logical workflow turns"):
+                Replayer(workflows=[PortableActivityCauses]).replay(export)
+
+    def test_refuses_a_history_with_a_behavior_flag(self) -> None:
+        events = _portable_cause_bundle()["replay_body"]["history_events"]
+        flag = {"type": "SdkBehaviorFlagsActivated", "sequence": 5, "payload": {}}
+        with pytest.raises(NonDeterministicReplayError, match="recorded a behavior flag"):
+            Replayer(workflows=[PortableActivityCauses]).replay([*events, flag], ["Ada"])
+
+    def test_replays_portable_activity_causes(self) -> None:
+        bundle = _seal_portable_cause_bundle(_portable_cause_bundle())
 
         outcome = Replayer(workflows=[PortableActivityCauses]).replay(bundle)
 

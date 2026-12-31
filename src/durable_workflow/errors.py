@@ -684,26 +684,6 @@ class NexusOperationFailed(DurableWorkflowError):
         self.body = body
 
 
-class UnsupportedSdkBehaviorFlag(DurableWorkflowError):
-    """A recorded SDK behaviour flag is effective, and this SDK does not know it.
-
-    A live worker releases the claim (``unsupported_sdk_behavior_flag``) so a
-    worker that knows the flag resumes the same turn. Offline replay raises it
-    before any workflow code runs. ``turn_sequence`` is the logical turn the
-    flag first applies to.
-    """
-
-    reason = "unsupported_sdk_behavior_flag"
-
-    def __init__(self, flag_id: str, turn_sequence: int) -> None:
-        super().__init__(
-            f"{self.reason}: SDK behavior flag {flag_id!r} is effective from logical turn "
-            f"{turn_sequence}, and this worker does not support it"
-        )
-        self.flag_id = flag_id
-        self.turn_sequence = turn_sequence
-
-
 class WorkflowFailed(DurableWorkflowError):
     """A workflow finished in the ``failed`` state.
 
@@ -1986,10 +1966,6 @@ class TypedValueError(NonRetryableError, TypeError):
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (type(self), (self.path, self.expected, self.detail))
-
-
-class AvroNotInstalledError(DurableWorkflowError, ImportError):
-    """Not raised any more: the SDK needs no Avro package."""
 
 
 def _raise_for_status(

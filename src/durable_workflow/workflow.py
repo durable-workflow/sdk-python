@@ -43,7 +43,6 @@ from typing import Any, TypeVar, cast
 from . import (
     _applied_messages,
     _argument_comparison,
-    _behavior_flags,
     _decided_selection,
     _search_attributes,
     _timeout_cleanup,
@@ -80,7 +79,6 @@ from ._history_export import (
     BUNDLE_SCHEMA,
     PORTABLE_BUNDLE_SCHEMA,
     SUPPORTED_BUNDLE_SCHEMA_VERSIONS,
-    TRACKED_BUNDLE_SCHEMA_VERSION,
 )
 from ._nesting import detached, maps_in
 from ._parallel_group_policy import POLICIES as _PARALLEL_FAILURE_POLICIES
@@ -94,8 +92,7 @@ from ._payload_protection import (
 )
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from ._whole_numbers import whole, whole_policy
-from ._workflow_task_history import read_observation_history
-from ._workflow_turn_replay import UndeclaredStagedWorkflowPatch, WorkflowTurnReplay, validated_patch_ids
+from ._workflow_task_history import LOGICAL_TURNS_REFUSED
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -3106,10 +3103,6 @@ def _schedule_origin(events: Iterable[Mapping[str, Any]]) -> ScheduleOrigin | No
     return None
 
 
-def _no_behavior_flag(flag_id: str) -> bool:
-    return False
-
-
 def _body_takes_scope(body: Callable[..., Any]) -> bool:
     """Whether a scope body accepts the :class:`CancellationScope` positionally."""
     try:
@@ -3175,8 +3168,6 @@ class WorkflowContext:
         self._uuid7_counter = 0
         self._nexus_call_counter = 0
         self._condition_wait_counter = 0
-        # Set by replay over recorded logical turns (sdk-python#516).
-        self._behavior_flag: Callable[[str], bool] = _no_behavior_flag
         self._message_stream_messages: dict[str, _MessageStreamQueue] = {}
         self._message_stream_cursors: dict[str, int] = {}
         self._message_stream_waits: dict[str, int] = {}
@@ -4338,8 +4329,7 @@ class Replayer:
     the workflow type and start input from that event.
 
     Portable history exports use their recorded input and are verified before
-    replay. Supply ``signing_key`` for a signed export and ``staged_patch_ids``
-    for the staged decisions the selected workflow supports.
+    replay. Supply ``signing_key`` for a signed export.
 
     To open protected history, supply the process-local ``payload_protection``
     and the workflow's authoritative ``namespace``. Replay reads recorded
@@ -4395,11 +4385,8 @@ class Replayer:
         cancel_requested: bool = False,
         record_parallel_failure_order: bool = False,
         signing_key: str | None = None,
-        staged_patch_ids: Iterable[str] = (),
     ) -> ReplayOutcome:
         """Replay ``history``."""
-        tracked_turns: WorkflowTurnReplay | None = None
-        patch_ids: tuple[str, ...] = ()
         portable_arguments = None
         exported_metadata: Any = None
         if isinstance(history, Mapping) and (
@@ -4420,8 +4407,7 @@ class Replayer:
             if payloads.get("codec") != serializer.AVRO_CODEC:
                 raise ValueError("Portable history replay requires Avro workflow arguments")
             payload_codec = serializer.AVRO_CODEC
-            patch_ids = validated_patch_ids(staged_patch_ids)
-            events, tracked_turns = _portable_replay_events(body, patch_ids)
+            events = _portable_replay_events(body)
             portable_arguments = payloads["arguments"]["data"]
         else:
             events = _history_events_from_export(history)
@@ -4476,8 +4462,6 @@ class Replayer:
             payload_protection=self._payload_protection,
             cancel_requested=cancel_requested,
             record_parallel_failure_order=record_parallel_failure_order,
-            tracked_turns=tracked_turns,
-            staged_patch_ids=frozenset(patch_ids),
             run_started_at=replay_clock.exported_entry(exported_metadata, events),
         )
         outcome.arguments_not_compared = tuple(argument_check.not_compared.values())
@@ -4729,12 +4713,12 @@ def _workflow_id_from_history(events: Iterable[dict[str, Any]]) -> str | None:
 def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_events: Any = history
     if isinstance(history, Mapping):
+        if "workflow_task_turns" in history:
+            raise ValueError(LOGICAL_TURNS_REFUSED)
         if history.get("schema") == BUNDLE_SCHEMA and "schema_version" in history:
             version = history["schema_version"]
             if type(version) is not int or version not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS:
                 raise ValueError("Unsupported history export version")
-            if version == TRACKED_BUNDLE_SCHEMA_VERSION:
-                raise ValueError("Tracked history exports require a turn-aware replayer")
         if "events" in history:
             raw_events = history["events"]
         elif "history_events" in history:
@@ -4752,9 +4736,9 @@ def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str,
     return events
 
 
-def _portable_replay_events(
-    body: dict[str, Any], patch_ids: tuple[str, ...],
-) -> tuple[list[dict[str, Any]], WorkflowTurnReplay | None]:
+def _portable_replay_events(body: dict[str, Any]) -> list[dict[str, Any]]:
+    if "workflow_task_turns" in body:
+        raise ValueError(LOGICAL_TURNS_REFUSED)
     raw = body.get("history_events")
     head = body["workflow"].get("last_history_sequence")
     if not isinstance(raw, list) or not raw or type(head) is not int or len(raw) != head:
@@ -4770,17 +4754,7 @@ def _portable_replay_events(
         ):
             raise ValueError("Portable history export has an invalid event")
         events.append({**event, "event_type": kind})
-
-    if "workflow_task_open_turn" in body:
-        raise ValueError("Portable history replay requires a committed turn projection")
-    if "workflow_task_turns" not in body and "workflow_task_turn_inputs" not in body:
-        return events, None
-    snapshot = read_observation_history(
-        {**body, "last_history_sequence": head}, task_id="portable-history-replay", attempt=1, events=events,
-    )
-    if snapshot.current_turn.history_end_sequence is None:
-        raise ValueError("Portable history replay requires a committed turn projection")
-    return events, WorkflowTurnReplay(snapshot, None, patch_ids)
+    return events
 
 
 def _export_arguments(
@@ -4996,8 +4970,6 @@ def replay(
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
-    tracked_turns: WorkflowTurnReplay | None = None,
-    staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> ReplayOutcome:
@@ -5016,9 +4988,6 @@ def replay(
     ``task_started_at`` is the workflow task's ``started_at``: the workflow's
     time after a condition that became true in this task. Without it, that is
     the time of the last recorded event.
-
-    ``tracked_turns`` binds the replay to the validated claim that supplied the
-    history, and to its frozen patch decisions.
 
     ``history_budget_task`` is the workflow task whose history budget figures
     a new :meth:`WorkflowContext.history_budget` reading records. Without it,
@@ -5044,8 +5013,6 @@ def replay(
         record_parallel_failure_order=record_parallel_failure_order,
         task_started_at=task_started_at,
         run_started_at=run_started_at,
-        tracked_turns=tracked_turns,
-        staged_patch_ids=staged_patch_ids,
         history_budget_task=history_budget_task,
         argument_check=argument_check,
     ).outcome
@@ -5108,8 +5075,6 @@ def _prepare_query_state(
     external_storage: ExternalStorageDriver | None = None,
     external_storage_cache: ExternalPayloadCache | None = None,
     payload_protection: NamespacePayloadProtection | None = None,
-    tracked_turns: WorkflowTurnReplay | None = None,
-    staged_patch_ids: frozenset[str] = frozenset(),
     run_started_at: datetime | None = None,
 ) -> Callable[[], Any]:
     """Prepare the query so a worker can recheck authority after replay."""
@@ -5127,8 +5092,6 @@ def _prepare_query_state(
             external_storage_cache=external_storage_cache,
             payload_protection=payload_protection,
             stop_at_uncommitted_cancellation=True,
-            tracked_turns=tracked_turns,
-            staged_patch_ids=staged_patch_ids,
             run_started_at=run_started_at,
         )
     except Exception as exc:
@@ -5214,8 +5177,6 @@ class _UpdateValidationReplayOptions:
     external_storage: ExternalStorageDriver | None = None
     external_storage_cache: ExternalPayloadCache | None = None
     payload_protection: NamespacePayloadProtection | None = None
-    tracked_turns: WorkflowTurnReplay | None = None
-    staged_patch_ids: frozenset[str] = frozenset()
     run_started_at: datetime | None = None
 
 
@@ -5279,8 +5240,6 @@ def _prepare_update_validation(
             external_storage=replay_options.external_storage,
             external_storage_cache=replay_options.external_storage_cache,
             payload_protection=replay_options.payload_protection,
-            tracked_turns=replay_options.tracked_turns,
-            staged_patch_ids=replay_options.staged_patch_ids,
             run_started_at=replay_options.run_started_at,
         )
     except Exception as exc:
@@ -6525,8 +6484,6 @@ def _replay_state(
     record_parallel_failure_order: bool = False,
     task_started_at: str | None = None,
     run_started_at: datetime | None = None,
-    tracked_turns: WorkflowTurnReplay | None = None,
-    staged_patch_ids: frozenset[str] = frozenset(),
     history_budget_task: Mapping[str, Any] | None = None,
     argument_check: _argument_comparison.ArgumentCheck | None = None,
 ) -> _ReplayState:
@@ -6554,14 +6511,10 @@ def _replay_state(
             payload = event.get("payload")
             if isinstance(payload, Mapping):
                 _activity_failure_causes(payload.get("exception"))
-    if tracked_turns is not None:
-        tracked_turns.check_events(retained_events)
-    elif any(_history_event_type(event) == _behavior_flags.ACTIVATION_EVENT for event in retained_events):
-        # An activation is bound to its logical turn; without the recorded
-        # turns no reader can tell which turns it governs (sdk-python#516).
+    if any(_history_event_type(event) == "SdkBehaviorFlagsActivated" for event in retained_events):
         raise NonDeterministicReplayError(
-            0, "recorded workflow turns", [_behavior_flags.ACTIVATION_EVENT],
-            detail="SDK behavior flag history requires recorded workflow turns",
+            0, "a history without SDK behavior flags", ["SdkBehaviorFlagsActivated"],
+            detail="another SDK recorded a behavior flag in this run, and this SDK has none",
         )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
     recorded_group_policies = _read_parallel_group_policies(retained_events)
@@ -6658,8 +6611,6 @@ def _replay_state(
             authored_close_index = event_index
 
     for event in events:
-        if tracked_turns is not None and tracked_turns.defers_observation(event):
-            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
@@ -6803,8 +6754,6 @@ def _replay_state(
             }
 
     for event in events:
-        if tracked_turns is not None and tracked_turns.defers_observation(event):
-            continue
         event_type = _history_event_type(event)
         payload = event.get("payload") or {}
         if not isinstance(payload, Mapping):
@@ -6870,8 +6819,6 @@ def _replay_state(
     ctx._replay_clock_error = replay_clock_error if workflow_start_time is None else None
     ctx._schedule_origin = _schedule_origin(events)
     ctx._task_history_budget = HistoryBudget._from_task(history_budget_task or {}, events)
-    if tracked_turns is not None:
-        ctx._behavior_flag = tracked_turns.behavior_flag
     ctx._clock = replay_clock.Clock(workflow_start_time)
     lifetime = _ReplayLifetime(ctx.logger)
 
@@ -7511,8 +7458,6 @@ def _replay_state(
     delivered_terminals: dict[tuple[str, int], dict[str, Any]] = {}
     for event_index, ev in enumerate(events):
         etype = _history_event_type(ev)
-        if tracked_turns is not None and tracked_turns.defers_observation(ev):
-            continue
         raw_payload = ev.get("payload") or {}
         payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
         sequence = _workflow_sequence(payload)
@@ -7795,8 +7740,6 @@ def _replay_state(
     passed_sequence = 0
     passed_results = passed_waits = 0
     messages = _applied_messages.AppliedMessages(_applied_messages.read(events))
-    # The recorded event with which the workflow goes on.
-    resumed_by: int | None = None
     update_answers: list[Command] = []
     # An update's handler cancelled a scope. The next task brings the cancellation.
     refused_step: Exception | None = None  # fails the task, unlike an error of the workflow's code
@@ -7807,11 +7750,9 @@ def _replay_state(
         passed_sequence = max(passed_sequence, sequence)
 
     def _pass_consumed_steps() -> None:
-        nonlocal passed_results, passed_waits, resumed_by
+        nonlocal passed_results, passed_waits
         while passed_results < result_cursor:
             _pass(recorded_steps[passed_results].workflow_sequence)
-            if resumed_by is None:
-                resumed_by = recorded_steps[passed_results].history_index
             passed_results += 1
         while passed_waits < wait_yield_count:
             _pass(recorded_wait_steps[passed_waits].workflow_sequence)
@@ -7830,17 +7771,9 @@ def _replay_state(
         begins = steps_from[position:position + 1] + member_cancellations_left[:1]
         return min(begins) if begins else None
 
-    def _apply_messages(*, everything: bool = False, resumed: bool = False) -> None:
+    def _apply_messages(*, everything: bool = False) -> None:
         """Run the handlers of what was applied before the workflow's next recorded step."""
-        nonlocal resumed_by
-        outcome = None
         end = None if everything else _next_index()
-        if resumed:
-            outcome, resumed_by = resumed_by, None
-            if tracked_turns is not None:
-                # Without an outcome, a step ended with nothing recorded, in the turn that recorded the next one.
-                enters = end if outcome is None else outcome
-                tracked_turns.enter(None if enters is None else events[enters], recorded_by_turn=enters != outcome)
         for message in messages.before(end):
             if message.kind == "update":
                 _run_update(message)
@@ -8105,7 +8038,7 @@ def _replay_state(
             awaited_member.settle(value, failed=function == gen.throw)
             awaited_member = None
         if not first:
-            _apply_messages(resumed=True)
+            _apply_messages()
         _refresh_replay_logging()
         # A run that already passed a step without `yield` goes on as it did.
         ctx._beyond_history = not ctx.logger._replaying and all(
@@ -8200,33 +8133,8 @@ def _replay_state(
         step = _next_unconsumed_recorded_step()
         if decision is not None:
             version = decision
-        elif (
-            tracked_turns is not None and command.result_kind in ("patched", "deprecate_patch")
-            and tracked_turns.staged(change_id) and (
-                step is None or step.shape != "version marker" or step.details.get("change_id") != change_id
-                or step.history_index is None
-                or not tracked_turns.recorded_marker_in_current_turn(events[step.history_index])
-            )
-        ):
-            version, record = tracked_turns.new_decision(change_id)
-            if record:
-                _set_replaying(False)
-                pending.append(replace(command, version=version))
-                _skip_update_requests()
-                authored_sequence += 1
-        elif (
-            tracked_turns is None and command.result_kind in ("patched", "deprecate_patch")
-            and change_id in staged_patch_ids
-            and (step is None or step.shape != "version marker" or step.details.get("change_id") != change_id)
-        ):
-            version = -1
         elif step is not None and step.shape == "version marker":
             _assert_step_matches(command, step)
-            if (
-                tracked_turns is not None and step.history_index is not None
-                and not tracked_turns.recorded_marker_in_current_turn(events[step.history_index])
-            ):
-                raise _version_error("The version marker belongs to a different logical workflow turn.", step)
             version = _recorded_version(step)
             result_cursor += 1
             authored_sequence = max(authored_sequence, step.workflow_sequence + 1)
@@ -8240,11 +8148,6 @@ def _replay_state(
             # patch site. Leave that command available for its original call.
             version = -1
         else:
-            if tracked_turns is not None and tracked_turns.undeclared_staged_now(change_id):
-                raise UndeclaredStagedWorkflowPatch(
-                    (change_id,),
-                    patched=command.result_kind in ("patched", "deprecate_patch"),
-                )
             version = command.version
             if type(version) is not int:
                 raise _version_error(f"Invalid version for change ID {change_id!r}.")
@@ -9408,7 +9311,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
 
     def _accept_run_cancellation(boundary: CancellationDelivery) -> None:
-        nonlocal cancellation_consumed, resumed_by
+        nonlocal cancellation_consumed
         _pass(boundary.sequence + boundary.sequence_span - 1)
         cancellation_consumed = True
         ctx._cancel_requested = True
@@ -9420,7 +9323,6 @@ def _replay_state(
             ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
         if ctx._cancellation_scope_id != "root":
             ctx._run_cancelled_in_scope = (True, boundary.request_id, metadata)
-        resumed_by = cancellation.delivery_index
 
     def _receive_at_scope_exit(request_ids: tuple[str, ...]) -> _ReplayState | None:
         """Take the run's cancellation where a scope's error leaves the outermost scope, or ask the Server for it."""
@@ -9450,16 +9352,12 @@ def _replay_state(
             raise _ConditionRaised from error
 
     def _observe_replay_outcomes(indexes: Iterable[int | None]) -> None:
-        nonlocal resumed_by
         ordered = sorted({index for index in indexes if index is not None})
         if ordered:
-            resumed_by = ordered[-1]
-            ctx._clock.see(events[resumed_by])
+            ctx._clock.see(events[ordered[-1]])
 
     def _observe_condition(satisfied_index: int) -> None:
         """The workflow goes on after a condition that history records as true."""
-        nonlocal resumed_by
-        resumed_by = satisfied_index
         payload = events[satisfied_index].get("payload") or {}
         ctx._clock.advance(_recorded_time(payload.get("resolved_at")))
 
@@ -9553,7 +9451,7 @@ def _replay_state(
         return False
 
     def _consume_scope_delivery(command: Any, delivery: ScopeBoundary) -> _ReplayState | None:
-        nonlocal advanced_cmd, wait_yield_count, authored_sequence, resumed_by
+        nonlocal advanced_cmd, wait_yield_count, authored_sequence
         boundary = delivery.boundary
         _assert_cancellation_call_matches(command, boundary)
         membership = _scope_call_membership(command)
@@ -9585,7 +9483,7 @@ def _replay_state(
         _pass(boundary.sequence + boundary.sequence_span - 1)
         consumed_scope_deliveries.add(boundary.sequence)
         _skip_cancelled_winner(boundary)
-        delivery_index = _cancel_scopes(delivery)
+        _cancel_scopes(delivery)
         active_context = ctx._scope_cancellation_states.get(delivery.context.scope_id if at_cleanup else membership)
         if active_context is None:
             raise LocalActivityExecutionAborted("scope delivery lacks its original active descendant context")
@@ -9594,7 +9492,6 @@ def _replay_state(
             ctx._cancel_requested = True
             ctx._cancellation_request_id = here.request_id
             ctx._cancellation_context = here
-        resumed_by = delivery_index
         if isinstance(command, DurableOperationHandle):
             # The delivery at a selection handle takes the next sequence.
             authored_sequence += 1
@@ -9607,8 +9504,8 @@ def _replay_state(
         except StopIteration as stop:
             return _terminal_state(stop.value, include_pending=True)
 
-    def _cancel_scopes(delivery: ScopeBoundary) -> int:
-        """Cancel the scopes that this delivery reached, and return its place in history."""
+    def _cancel_scopes(delivery: ScopeBoundary) -> None:
+        """Cancel the scopes that this delivery reached."""
         delivery_id = delivery.event.get("id")
         if not isinstance(delivery_id, str) or not delivery_id:
             raise LocalActivityExecutionAborted("scoped cleanup requires its canonical delivery identity")
@@ -9627,7 +9524,6 @@ def _replay_state(
             )
             assert isinstance(bound_context, ScopedCancellationContext)
             ctx._scope_cancellation_states[scope_id] = bound_context
-        return delivery_index
 
     def _group_is_open(commands: list[Any]) -> bool:
         """Whether an earlier task already scheduled this group's members.
@@ -10683,7 +10579,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
         except Exception as exc:
             if exc is refused_step or isinstance(exc, (
-                NonDeterministicReplayError, InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch,
+                NonDeterministicReplayError, InvalidWorkflowDefinition,
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
@@ -10703,7 +10599,7 @@ def _replay_state(
         if matching_yield and exc.workflow_source is None:
             exc.workflow_source = _authored_source(gen)
         raise
-    except (InvalidWorkflowDefinition, UndeclaredStagedWorkflowPatch):
+    except InvalidWorkflowDefinition:
         raise
     except LocalActivityExecutionAborted:
         raise

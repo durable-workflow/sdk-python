@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Staged workflow patches, logical turns and SDK behavior flags**
+  ([durable-workflow/.github#1043](https://github.com/durable-workflow/.github/issues/1043)). With staged patches, a run
+  could stand still for good, and `patched()` could return `False` without a word.
+  - **If you never used `supported_patch_ids`,** nothing changes. `ctx.patched()`, `ctx.deprecate_patch()` and
+    `ctx.get_version()` need no option, and a run keeps the branch that its history has.
+  - **If you used it,** let the open runs of that task queue finish first, and then take the option out. If the Server
+    has `DW_WORKFLOW_TURN_ENROLLMENT` on, a run that is still open waits from then on, without a message: the Server gives
+    it only to workers with the option.
+  - These names are gone: `supported_patch_ids` of `Worker` and `Client.register_worker()`, `staged_patch_ids` of
+    `Replayer.replay()` and `workflow.replay()`, `tracked_turns` of `workflow.replay()`,
+    `Client.tracked_workflow_task_history()`, and the exception `UnsupportedSdkBehaviorFlag`.
+  - These arguments of `Client` served only these features and are gone, too: `worker_protocol_version` of
+    `poll_workflow_task()`, `poll_workflow_task_response()`, `complete_workflow_task()`, `fail_workflow_task()` and
+    `workflow_task_history()`, and `registration_token` of `approve_update_validation_task()` and
+    `reject_update_validation_task()`. The client sends the registration token by itself.
+  - `export_history()` no longer has `schema_version`; leave it out. Version 3, which lists logical turns, was the reason
+    for it. `verify_bundle()` and `Replayer` don't take such exports any more. `Replayer` also refuses a portable export
+    that lists turns, and says why. Use 2.70.0 for those.
+- **`AvroNotInstalledError`.** Nothing has raised it since 2.70.0.
+
 ### Fixed
 
 - **Too many or too large steps in one workflow task no longer end the run.** More than the Server takes at once (32 MB or

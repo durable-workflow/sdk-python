@@ -114,10 +114,8 @@ class SyncWorkflowHandle:
     def get_history(self) -> Any:
         return self._runner.run(self._handle.get_history())
 
-    def export_history(self, *, schema_version: int | None = None) -> Any:
-        if schema_version is None:
-            return self._runner.run(self._handle.export_history())
-        return self._runner.run(self._handle.export_history(schema_version=schema_version))
+    def export_history(self) -> Any:
+        return self._runner.run(self._handle.export_history())
 
     def export_portable_history(self, *, signing_key: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = self._runner.run(self._handle.export_portable_history(signing_key=signing_key))
@@ -646,10 +644,8 @@ class Client:
     def get_history(self, workflow_id: str, run_id: str) -> Any:
         return self._runner.run(self._async.get_history(workflow_id, run_id))
 
-    def export_history(self, workflow_id: str, run_id: str, *, schema_version: int | None = None) -> Any:
-        if schema_version is None:
-            return self._runner.run(self._async.export_history(workflow_id, run_id))
-        return self._runner.run(self._async.export_history(workflow_id, run_id, schema_version=schema_version))
+    def export_history(self, workflow_id: str, run_id: str) -> Any:
+        return self._runner.run(self._async.export_history(workflow_id, run_id))
 
     def export_portable_history(
         self, workflow_id: str, run_id: str, *, signing_key: str | None = None,

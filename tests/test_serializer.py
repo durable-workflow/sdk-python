@@ -12,7 +12,6 @@ from uuid import UUID
 import pytest
 
 from durable_workflow import serializer
-from durable_workflow.errors import AvroNotInstalledError
 from durable_workflow.external_storage import _require_public_payload_codec
 
 try:
@@ -618,19 +617,3 @@ class TestAvroCodec:
         with pytest.raises(ValueError, match="invalid_payload_framing"):
             serializer.decode("", codec="avro")
         assert serializer.decode(None, codec="avro") is None
-
-
-class TestAvroNotInstalledError:
-    """Verify AvroNotInstalledError is a proper ImportError subclass.
-
-    This matters because callers who already catch ImportError for broken
-    or partial installations will transparently catch the SDK-specific
-    error too.
-    """
-
-    def test_is_import_error_subclass(self) -> None:
-        assert issubclass(AvroNotInstalledError, ImportError)
-
-    def test_carries_install_hint_in_message(self) -> None:
-        exc = AvroNotInstalledError("reinstall durable-workflow with runtime dependencies")
-        assert "runtime dependencies" in str(exc)

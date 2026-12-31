@@ -361,20 +361,6 @@ class TestWorkflowTaskCompletionErrorClassification:
 
 class TestWorkerRegistration:
     @pytest.mark.asyncio
-    async def test_staged_registration_offers_turns_and_patches(self, mock_client: AsyncMock) -> None:
-        worker = Worker(mock_client, task_queue="q1", worker_id="w-test",
-                        workflows=[TestWorkflow], supported_patch_ids=["rate"])
-        await worker._register()
-        assert worker._workflow_protocol_options() == {"worker_protocol_version": "1.24"}
-        mock_client.register_worker.assert_awaited_once()
-        sent = mock_client.register_worker.call_args.kwargs
-        assert sent["supported_patch_ids"] == ["rate"]
-        assert all(
-            sent["capability_manifest"][name] == {"supported": True, "minimum_protocol_version": "1.24"}
-            for name in ("workflow_task_turns", "staged_workflow_patches")
-        )
-
-    @pytest.mark.asyncio
     async def test_register(self, mock_client: AsyncMock) -> None:
         worker = Worker(
             mock_client,
@@ -2140,6 +2126,24 @@ class TestWorkflowTaskExecution:
             query_name="status",
         )
         mock_client.fail_query_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_tasks_with_logical_turns_are_refused_with_the_reason(self, mock_client: AsyncMock) -> None:
+        worker = Worker(mock_client, task_queue="q1", workflows=[QueryWorkflow])
+        turn = {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": None}
+        run = {"workflow_type": "query-wf", "history_events": [], "payload_codec": "avro"}
+        await worker._run_query_task(leased_query_task(worker, {
+            **run, "query_task_id": "qt1", "query_task_attempt": 1, "query_name": "status",
+            "workflow_arguments": serializer.envelope([], codec="avro"),
+            "query_arguments": serializer.envelope([], codec="avro"), "workflow_task_turns": [turn],
+        }))
+        assert await worker._run_workflow_task({
+            **run, "task_id": "t1", "workflow_task_attempt": 1, "arguments": serializer.envelope([], codec="avro"),
+            "workflow_task_turn": turn,
+        }) is None
+        for report in (mock_client.fail_query_task, mock_client.fail_workflow_task):
+            report.assert_awaited_once()
+            assert "recorded with logical workflow turns" in report.await_args.kwargs["message"]
 
     @pytest.mark.asyncio
     async def test_query_task_awaits_async_query_result(self, mock_client: AsyncMock) -> None:

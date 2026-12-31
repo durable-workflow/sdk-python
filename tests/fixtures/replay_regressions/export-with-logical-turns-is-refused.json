@@ -1,0 +1,129 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "export-with-logical-turns-is-refused",
+  "protocol_version": "1.24",
+  "bindings": [
+    "python"
+  ],
+  "description": "The export of a run with staged patches lists logical turns. A decision that such a run didn't record can depend on them, so replay refuses the export and says why (durable-workflow/.github#1043). Synthetic history.",
+  "workflow": {
+    "type": "tests.recorded-staged-patches",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history_export": {
+    "schema": "durable-workflow.portable.history-export",
+    "schema_version": 1,
+    "replay_body": {
+      "workflow": {
+        "workflow_type": "tests.recorded-staged-patches",
+        "instance_id": "staged-1",
+        "run_id": "staged-run-1",
+        "last_history_sequence": 5
+      },
+      "history_complete": true,
+      "payloads": {
+        "codec": "avro",
+        "arguments": {
+          "available": true,
+          "data": "wwHioz3/VYAiNwwA"
+        }
+      },
+      "workflow_task_turns": [
+        {
+          "turn_sequence": 1,
+          "history_start_sequence": 1,
+          "history_end_sequence": 4
+        },
+        {
+          "turn_sequence": 2,
+          "history_start_sequence": 5,
+          "history_end_sequence": 5
+        }
+      ],
+      "workflow_task_turn_inputs": [
+        {
+          "history_sequence": 5,
+          "turn_sequence": 2
+        }
+      ]
+    },
+    "integrity": {
+      "canonicalization": "json-recursive-ksort-v1",
+      "checksum_algorithm": "sha256",
+      "checksum": "6715b626e98d2eb92741556a3e159da7c387555d179f46a7f8e8718597303787"
+    }
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "recorded_at": "2026-12-31T00:00:01Z",
+      "payload": {
+        "workflow_type": "tests.recorded-staged-patches"
+      }
+    },
+    {
+      "event_type": "VersionMarkerRecorded",
+      "sequence": 2,
+      "recorded_at": "2026-12-31T00:00:02Z",
+      "payload": {
+        "sequence": 1,
+        "change_id": "switched-on",
+        "version": 1,
+        "min_supported": -1,
+        "max_supported": 1,
+        "staged_workflow_patch": true
+      }
+    },
+    {
+      "event_type": "VersionMarkerRecorded",
+      "sequence": 3,
+      "recorded_at": "2026-12-31T00:00:03Z",
+      "payload": {
+        "sequence": 2,
+        "change_id": "switched-off",
+        "version": -1,
+        "min_supported": -1,
+        "max_supported": 1,
+        "staged_workflow_patch": true
+      }
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "sequence": 4,
+      "recorded_at": "2026-12-31T00:00:04Z",
+      "payload": {
+        "sequence": 3,
+        "activity_execution_id": "charge-1",
+        "activity_type": "charge",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwA"
+        }
+      }
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "sequence": 5,
+      "recorded_at": "2026-12-31T00:00:05Z",
+      "payload": {
+        "sequence": 3,
+        "activity_execution_id": "charge-1",
+        "activity_type": "charge",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIcGFpZA=="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": []
+  },
+  "expected_replay_error": {
+    "type": "ValueError",
+    "message_contains": "recorded with logical workflow turns"
+  }
+}
