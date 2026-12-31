@@ -4,6 +4,15 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **`payload_reference` of `WorkflowStreamAppendItem` and `WorkflowStreamItem`**
+  ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)). Server 3.84.0 refuses a
+  reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
+  kept a reference of your own in this field, put it into `payload`, too.
+
 ## [2.71.0]
 
 ### Removed

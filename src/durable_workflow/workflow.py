@@ -3749,8 +3749,8 @@ class WorkflowContext:
     ) -> RecordSideEffect:
         """Append output items at a replay-safe workflow command boundary.
 
-        Each typed item accepts a payload value or explicit ``payload_reference``
-        plus optional ``item_type`` and ``content_type`` fields. The durable
+        Each typed item has a payload value and optional ``item_type`` and
+        ``content_type`` fields. The durable
         workflow command identity is used to derive stable per-item idempotency
         keys.
         """
@@ -3766,16 +3766,11 @@ class WorkflowContext:
         for item_index, item in enumerate(items):
             if not isinstance(item, WorkflowStreamAppendItem):
                 raise TypeError("workflow stream items must be WorkflowStreamAppendItem instances")
-            wire_item: dict[str, Any] = {}
-            if item.payload is not None or item.payload_reference is None:
-                try:
-                    wire_item["payload"] = serializer.envelope(item.payload)
-                except (TypeError, ValueError) as error:
-                    raise _unyielded.UnencodableValue(f"item {item_index}: {error}") from error
-                wire_item["payload_codec"] = serializer.AVRO_CODEC
-            if item.payload_reference is not None:
-                wire_item["payload_reference"] = item.payload_reference
-                wire_item.setdefault("payload_codec", serializer.AVRO_CODEC)
+            wire_item: dict[str, Any] = {"payload_codec": serializer.AVRO_CODEC}
+            try:
+                wire_item["payload"] = serializer.envelope(item.payload)
+            except (TypeError, ValueError) as error:
+                raise _unyielded.UnencodableValue(f"item {item_index}: {error}") from error
             if item.item_type is not None:
                 wire_item["item_type"] = item.item_type
             if item.content_type is not None:

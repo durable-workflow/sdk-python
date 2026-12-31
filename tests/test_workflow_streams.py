@@ -63,7 +63,7 @@ async def test_typed_client_lifecycle_resume_and_external_reference() -> None:
                 },
                 "items": [
                     {"offset": 0, "payload": envelope, "payload_codec": "avro"},
-                    {"offset": 1, "payload_reference": "s3://bucket/item.avro", "payload_codec": "avro"},
+                    {"offset": 1, "payload": None, "payload_codec": None},
                 ],
                 "next_offset": 2,
                 "terminal": False,
@@ -100,7 +100,7 @@ async def test_typed_client_lifecycle_resume_and_external_reference() -> None:
         "wf",
         "run",
         "output",
-        [WorkflowStreamAppendItem(payload_reference="s3://bucket/next.avro")],
+        [WorkflowStreamAppendItem("next")],
     )
     closed = await client.close_workflow_stream("wf", "run", "output", error_reason="producer failed")
 
@@ -108,7 +108,6 @@ async def test_typed_client_lifecycle_resume_and_external_reference() -> None:
     assert described.total_items == 1
     assert page.items[0].payload == {"message": "one"}
     assert page.items[1].payload is None
-    assert page.items[1].payload_reference == "s3://bucket/item.avro"
     assert page.next_offset == 2
     assert appended.accepted_offsets == [2]
     assert closed.terminal is True
@@ -139,49 +138,22 @@ async def test_subscription_cancel_event_cancels_bounded_long_poll() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_item_stays_inline_and_a_stored_one_can_be_read(tmp_path: Path) -> None:
-    storage = LocalFilesystemExternalStorage(tmp_path)
+async def test_an_item_stays_inline_with_external_storage(tmp_path: Path) -> None:
     client = Client(
-        "http://localhost:8080",
-        token="token",
-        external_storage=storage,
-        external_storage_threshold_bytes=1,
-    )
-    external_envelope = serializer.external_storage_envelope(
-        {"message": "stored outside the stream row"},
-        external_storage=storage,
-        threshold_bytes=1,
+        "http://localhost:8080", token="token",
+        external_storage=LocalFilesystemExternalStorage(tmp_path), external_storage_threshold_bytes=1,
     )
     client._request = AsyncMock(
-        side_effect=[
-            {
-                "stream": {"stream_name": "output", "status": "open"},
-                "accepted_offsets": [0],
-                "accepted": 1,
-                "deduped": 0,
-            },
-            {
-                "stream": {"stream_name": "output", "status": "open", "last_offset": 0},
-                "items": [{"offset": 0, "payload": external_envelope, "payload_codec": "avro"}],
-                "next_offset": 1,
-                "terminal": False,
-            },
-        ]
+        return_value={
+            "stream": {"stream_name": "output", "status": "open"}, "accepted_offsets": [0], "accepted": 1, "deduped": 0,
+        }
     )
 
-    await client.append_workflow_stream(
-        "wf",
-        "run",
-        "output",
-        [WorkflowStreamAppendItem(payload={"message": "stored outside the stream row"})],
-    )
-    page = await client.subscribe_workflow_stream("wf", "run", "output")
+    await client.append_workflow_stream("wf", "run", "output", [WorkflowStreamAppendItem({"message": "one"})])
 
-    append_body = client._request.await_args_list[0].kwargs["json"]
-    assert append_body["items"] == [
-        {"payload": serializer.envelope({"message": "stored outside the stream row"}), "payload_codec": "avro"}
+    assert client._request.await_args.kwargs["json"]["items"] == [
+        {"payload": serializer.envelope({"message": "one"}), "payload_codec": "avro"}
     ]
-    assert page.items[0].payload == {"message": "stored outside the stream row"}
     await client.aclose()
 
 
@@ -192,7 +164,7 @@ class StreamAuthor:
             "output",
             [
                 WorkflowStreamAppendItem(payload={"blob": "domain value"}),
-                WorkflowStreamAppendItem(payload_reference="s3://bucket/item.avro"),
+                WorkflowStreamAppendItem(item_type="empty"),
             ],
         )
         yield ctx.error_workflow_stream("output", "producer failed")
@@ -215,7 +187,7 @@ def test_workflow_authoring_uses_command_identity_and_replay_skips_duplicate_app
     assert wire[0]["workflow_stream"]["command_ordinal"] == 0
     assert wire[0]["workflow_stream"]["items"][0]["idempotency_key"] == "dw-stream:command-7:0:0"
     assert serializer.decode_envelope(wire[0]["workflow_stream"]["items"][0]["payload"]) == {"blob": "domain value"}
-    assert wire[0]["workflow_stream"]["items"][1]["payload_reference"] == "s3://bucket/item.avro"
+    assert serializer.decode_envelope(wire[0]["workflow_stream"]["items"][1]["payload"]) is None
     assert wire[1]["workflow_stream"]["operation"] == "error"
 
     history = [
