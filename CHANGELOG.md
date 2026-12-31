@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
   the Server answers.
 
+### Changed
+
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
+  long with it, out of the value. If the Server refuses a value, the run waits, its description names the attribute and
+  the reason, and it goes on with corrected code. An open run that recorded a date without the space that its workflow
+  writes can't go on: write the date without it.
+
 ## [2.71.0]
 
 ### Removed

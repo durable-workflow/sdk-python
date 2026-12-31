@@ -23,7 +23,7 @@ from tests.test_committed_cancellation_scope_history import fixture
 def fence_waits(
     history: list[dict[str, Any]], run_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Record the scoped cancellation Native 3.63.0 writes for each frozen wait without an outcome.
+    """Record the scoped cancellation that the Server writes for each frozen wait without an outcome.
 
     Returns the delivered history and the deliver route's ``wait_cancellations``.
     """

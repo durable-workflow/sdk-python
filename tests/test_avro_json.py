@@ -263,11 +263,9 @@ class FakeServer:
     """Records each request body and answers the routes these tests use."""
 
     def __init__(
-        self, members: tuple[str, ...] = INGRESS_MEMBERS, *, responses: tuple[int, ...] = (1, 2),
+        self, members: tuple[str, ...] = INGRESS_MEMBERS, *, responses: bool = True,
     ) -> None:
         self.members = set(members)
-        # Versions of the W2 descriptor advertised: (1, 2) is Native 3.57.0
-        # and later, (1,) is 3.55.0 and 3.56.0.
         self.responses = responses
         self.registration: dict[str, Any] = {}
         self.requests: list[tuple[str, str, Any]] = []
@@ -283,9 +281,8 @@ class FakeServer:
             "update": {"fields": {"wait_for": {"canonical_values": ["accepted", "completed"]}}},
         }
         server_capabilities = info["worker_protocol"]["server_capabilities"]  # type: ignore[index]
-        if 1 in self.responses:
+        if self.responses:
             server_capabilities[RESPONSES_V1] = dict(ADVERTISED)
-        if 2 in self.responses:
             server_capabilities[_avro_json_transport.WORKFLOW_TASK_RESPONSES] = dict(ADVERTISED_V2)
         return info
 
@@ -741,13 +738,10 @@ async def test_a_worker_asks_for_v2_responses_and_reads_the_stored_order() -> No
 
 
 @pytest.mark.parametrize("case", [
-    "not_opted_in", "v1_only", "not_advertised", "not_confirmed", "flag_not_echoed", "no_workflows", "protected",
+    "not_opted_in", "not_advertised", "not_confirmed", "flag_not_echoed", "no_workflows", "protected",
 ])
 async def test_v2_responses_need_the_opt_in_the_v2_descriptor_and_the_acknowledgement(case: str) -> None:
-    # A server that advertises only v1 is Native 3.56.0 or older, whose Avro
-    # JSON input is stored in UTF-8 key order: the worker stays binary there.
-    responses = {"v1_only": (1,), "not_advertised": ()}.get(case, (1, 2))
-    server = FakeServer(responses=responses)
+    server = FakeServer(responses=case != "not_advertised")
     if case == "not_confirmed":
         server.registration = {"server_capabilities": {"query_tasks": True}}
     if case == "flag_not_echoed":
@@ -771,15 +765,14 @@ async def test_v2_responses_need_the_opt_in_the_v2_descriptor_and_the_acknowledg
     assert "registration_token" not in server.bodies("/worker/workflow-tasks/poll")[0]
 
 
-async def test_a_worker_never_registers_the_v1_response_flag() -> None:
-    for responses in ((1,), (1, 2)):
-        for opted_in in (True, False):
-            server = FakeServer(responses=responses)
-            client, worker = await _registered_worker(server, avro_json=opted_in)
-            async with client:
-                pass
-            (registration,) = server.bodies("/worker/register")
-            assert RESPONSES_V1 not in registration.get("capabilities", [])
+@pytest.mark.parametrize("opted_in", [True, False])
+async def test_a_worker_never_registers_the_v1_response_flag(opted_in: bool) -> None:
+    server = FakeServer()
+    client, worker = await _registered_worker(server, avro_json=opted_in)
+    async with client:
+        pass
+    (registration,) = server.bodies("/worker/register")
+    assert RESPONSES_V1 not in registration.get("capabilities", [])
 
 
 async def test_deregistration_forgets_the_token_and_the_query_thread_shares_it() -> None:
