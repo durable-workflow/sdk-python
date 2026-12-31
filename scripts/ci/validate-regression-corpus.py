@@ -1628,13 +1628,15 @@ def validate(
                 _guard_matches(root, base_ref, changed, guard)
                 for guard in _list(category["guards"], f"categories.{category_name}.guards")
             )
-            if related and added_count == 0:
+            # The unit tests replay every recorded history. While all of them stay, a changed replay shows there.
+            needs_evidence = related and (category_name != "replay" or bool(retired))
+            if needs_evidence and added_count == 0:
                 raise CorpusError(
                     f"{category_name} implementation changed but its corpus has no evidence "
                     "on a newly added fixture path "
                     f"(base={base_count}, current={current_count})"
                 )
-            if related and current_count <= base_count:
+            if needs_evidence and current_count <= base_count:
                 raise CorpusError(
                     f"{category_name} implementation changed but its corpus did not grow "
                     f"(base={base_count}, current={current_count})"

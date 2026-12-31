@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -37,6 +38,8 @@ async def _run_timed_local_activity(
         timeline.append("renew")
 
     monkeypatch.setattr(worker_module.asyncio, "sleep", record_sleep)
+    clock = time.monotonic
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock() + sum(slept))
 
     @activity.defn(name="tests.local.always-fails")
     async def always_fails() -> None:

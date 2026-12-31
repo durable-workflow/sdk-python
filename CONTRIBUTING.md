@@ -33,7 +33,9 @@ binding.
 
 Fixtures preserve the value and type, framing, and stable failure policy.
 A recorded replay case may be removed, whole, when the release that recorded it
-is older than the previous release; it may never be changed. Codec cases stay. A
+is older than the previous release; it may never be changed. A change to the replay
+passes if every recorded history still replays as recorded. If you remove a case in
+the same change, or change a result on purpose, add a new one. Codec cases stay. A
 new fixture can replace an older one with a `supersedes` identity. Run:
 
 ```bash

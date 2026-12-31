@@ -93,7 +93,10 @@ def _delivery_scope_states(
     ])
 
 
-def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], *, local: bool = False) -> bool:
+def _cleanup_operation(
+    event: dict[str, Any], prefix: Sequence[dict[str, Any]], deliveries: Sequence[dict[str, Any]],
+    *, local: bool = False,
+) -> bool:
     payload = event.get("payload", {})
     operation = "cleanup local activity" if local else "cleanup timer"
     preparation = payload.get("local_preparation") if local else payload
@@ -102,9 +105,8 @@ def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], 
     if local and isinstance(snapshot, dict) and "scope_id" not in snapshot and scope_id == "root":
         return False
     if not isinstance(preparation, dict) or "cancellation_cleanup" not in preparation:
-        for delivery in prefix:
-            if (_kind(delivery) != "CancellationScopeDelivered"
-                or not _positive(delivery.get("sequence")) or not _positive(event.get("sequence"))
+        for delivery in deliveries:
+            if (not _positive(delivery.get("sequence")) or not _positive(event.get("sequence"))
                 or delivery["sequence"] >= event["sequence"]):
                 continue
             if scope_id in _delivery_scope_states(delivery, prefix):
@@ -112,8 +114,7 @@ def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], 
         return False
     if not isinstance(snapshot, dict):
         raise _invalid(operation + " requires its original delivery snapshot")
-    candidates = [row for row in prefix if _kind(row) == "CancellationScopeDelivered"
-                  and row.get("id") == snapshot.get("delivery_history_event_id")]
+    candidates = [row for row in deliveries if row.get("id") == snapshot.get("delivery_history_event_id")]
     if len(candidates) != 1:
         raise _invalid(operation + " lacks its earlier canonical delivery")
     delivery = candidates[0]
@@ -150,14 +151,18 @@ def _cleanup_operation(event: dict[str, Any], prefix: Sequence[dict[str, Any]], 
     return True
 
 
-def _cleanup_timer(event: dict[str, Any], prefix: Sequence[dict[str, Any]]) -> bool:
-    return _cleanup_operation(event, prefix)
+def _cleanup_timer(
+    event: dict[str, Any], prefix: Sequence[dict[str, Any]], deliveries: Sequence[dict[str, Any]],
+) -> bool:
+    return _cleanup_operation(event, prefix, deliveries)
 
 
-def _cleanup_local_activity(event: dict[str, Any], prefix: Sequence[dict[str, Any]]) -> bool:
+def _cleanup_local_activity(
+    event: dict[str, Any], prefix: Sequence[dict[str, Any]], deliveries: Sequence[dict[str, Any]],
+) -> bool:
     payload = event.get("payload", {})
     return (payload.get("local_activity") is True or payload.get("execution_mode") == "local") and (
-        _cleanup_operation(event, prefix, local=True)
+        _cleanup_operation(event, prefix, deliveries, local=True)
     )
 
 
@@ -276,6 +281,7 @@ def scope_members_from_prefix(
     field: str, prefix: Sequence[dict[str, Any]], scope_id: str, run_id: str,
 ) -> list[dict[str, Any]]:
     members = []
+    deliveries = [event for event in prefix if _kind(event) == "CancellationScopeDelivered"]
     activity_ids: set[str] = set()
     activity_sequences: set[int] = set()
     timer_sequences: dict[int, Any] = {}
@@ -294,7 +300,7 @@ def scope_members_from_prefix(
             activity_sequences.add(sequence)
             if _address(payload, "activity") != scope_id:
                 continue
-            if _cleanup_local_activity(event, prefix):
+            if _cleanup_local_activity(event, prefix, deliveries):
                 continue
             for preparation in ("local_preparation", "local_group_admission"):
                 if isinstance(payload.get(preparation), dict) and isinstance(
@@ -312,7 +318,7 @@ def scope_members_from_prefix(
                 activity.get("schedule_to_close_deadline_at"),
             ])})
         if field == "timer_members" and kind == "TimerScheduled" and _address(payload, "timer") == scope_id:
-            if _cleanup_timer(event, prefix):
+            if _cleanup_timer(event, prefix, deliveries):
                 continue
             identity, delay, fire_at = payload.get("timer_id"), payload.get("delay_seconds"), payload.get("fire_at")
             timer_kind = payload.get("timer_kind")
@@ -732,11 +738,14 @@ class CommittedCancellationScopeHistory:
         delivered_scopes: set[str] = set()
         opened: set[str] = set()
         admissions: dict[str, dict[int, str]] = {}
+        delivered: list[dict[str, Any]] = []
         for index, event in enumerate(history):
             kind, payload = _kind(event), event.get("payload", {})
-            cleanup = (kind == "TimerScheduled" and _cleanup_timer(event, history[:index])
+            cleanup = (kind == "TimerScheduled" and _cleanup_timer(event, history[:index], delivered)
                        or kind in {"ActivityScheduled", "ActivityStarted"}
-                       and _cleanup_local_activity(event, history[:index]))
+                       and _cleanup_local_activity(event, history[:index], delivered))
+            if kind == "CancellationScopeDelivered":
+                delivered.append(event)
             if kind == "CancellationScopeOpened":
                 opened.add(payload["scope_id"])
             if kind in _ADMISSIONS and _positive(payload.get("sequence")) and not cleanup:

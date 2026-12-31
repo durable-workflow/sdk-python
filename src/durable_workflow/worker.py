@@ -1882,6 +1882,19 @@ class Worker:
         if await self._renew_local_workflow_lease(task):
             raise LocalActivityCancelled("the run was cancelled before the local activity began")
 
+    async def _renew_now_and_then(self, task: dict[str, Any]) -> bool:
+        """Between local activities, ask the Server at most once a second, so many short ones don't wait for it.
+
+        Renewals during an activity don't count, so the worker always asks after one that took longer than a second.
+        """
+        now, lease = time.monotonic(), _lease_seconds_left(task.get("lease_expires_at"))
+        if (now < task.get("_asked_between_activities", -math.inf) + 1
+                and not self._local_activity_shutdown.is_set() and (lease is None or lease > 0)):
+            return self._newly_cancelled(task)
+        cancelled = await self._renew_local_workflow_lease(task)
+        task["_asked_between_activities"] = now
+        return cancelled
+
     def _observe_workflow_cancellation(self, task: dict[str, Any], observation: Any) -> CancellationRequest:
         if not isinstance(observation, Mapping):
             raise LocalActivityExecutionAborted("workflow cancellation observation is malformed")
@@ -2871,10 +2884,8 @@ class Worker:
             )
 
         for attempt_number in range(1, max_attempts + 1):
-            if in_group or command._shielded:
-                await self._renew_local_workflow_lease(task)
-            else:
-                await self._renew_before_local_activity(task)
+            if await self._renew_now_and_then(task) and not in_group and not command._shielded:
+                raise LocalActivityCancelled("the run was cancelled before the local activity began")
             attempt_started_at = time.monotonic()
             heartbeats: list[dict[str, Any]] = []
             attempt_state: dict[str, Any] = {

@@ -9097,7 +9097,8 @@ def _replay_state(
         if any(command.outcome is None or command.arguments_envelope is None for command in commands):
             raise ValueError("local activity executor did not produce a durable outcome")
         if ran_locally is not None:
-            ran_locally.commands = [_snapshot_command(command) for command in (*pending, *commands)]
+            new = [*pending[len(ran_locally.commands):], *commands]
+            ran_locally.commands.extend(_snapshot_command(command) for command in new)
             ran_locally.next_sequence = next_sequence
         return list(results)
 
@@ -9152,12 +9153,18 @@ def _replay_state(
         shielded = ctx._cancellation_shield_depth > 0
         return (cancellation.request is not None or shielded) and not cancellation_consumed
 
+    admitted: set[int | None] | None = None
+
     def _was_admitted(sequence: int) -> bool:
         """Whether the Server admitted the recorded local activity before it ran."""
-        return any(
-            _history_event_type(event) == "ActivityStarted" and "local_preparation" in (event.get("payload") or {})
-            for event in events if _workflow_sequence(event.get("payload") or {}) == sequence
-        )
+        nonlocal admitted
+        if admitted is None:
+            admitted = {
+                _workflow_sequence(event["payload"]) for event in events
+                if _history_event_type(event) == "ActivityStarted"
+                and "local_preparation" in (event.get("payload") or {})
+            }
+        return sequence in admitted
 
     def _prepared_group(commands: list[Any]) -> PreparedLocalActivityGroup | None:
         if not 1 <= len(commands) <= 100:

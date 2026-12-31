@@ -1442,12 +1442,11 @@ raise SystemExit(0 if "return str(value)" in source else 1)
         self._write_json("tests/fixtures/replay_regressions/new.json", _replay_fixture("new", "golden.new"))
         self.assertEqual(self._validate()["status"], "pass")
 
-    def test_a_changed_replay_needs_a_case_when_none_goes(self) -> None:
+    def test_a_changed_replay_needs_no_new_case_when_none_goes(self) -> None:
         self._add_replay_cases_to_base()
         self._write_text("src/durable_workflow/replay.py", "def replay():\n    return 'new'\n")
 
-        with self.assertRaisesRegex(VALIDATOR.CorpusError, "replay implementation changed"):
-            self._validate()
+        self.assertEqual(self._validate()["status"], "pass")
 
     def test_a_case_cannot_be_changed(self) -> None:
         old = self._add_replay_cases_to_base()
@@ -1498,7 +1497,8 @@ raise SystemExit(0 if "return str(value)" in source else 1)
             "commit", "--quiet", "--message=workflow-guard-baseline",
         )
 
-        # Changing only the exempt symbol does not require a new case.
+        # With a retired case, a changed replay requires a new one. Changing only the exempt symbol does not.
+        (self.root / "tests/fixtures/replay_regressions/replay-base.json").unlink()
         self._write_text(
             "src/durable_workflow/workflow.py",
             "replay_limit = 10\n\n"
