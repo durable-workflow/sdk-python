@@ -1,13 +1,11 @@
 """A scope's cancellation that reaches the workflow after the scope's cleanup time (server#2054).
 
-``PlayedServer`` answers like Server 3.79.0, or like 3.78.0, which refuses such a delivery. The runs
-that it takes over stood still on a real Server 3.78.0 with SDK 2.64.0.
+``PlayedServer`` answers like the Server, which takes such a delivery as long as the run has time.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +16,7 @@ import pytest
 
 from durable_workflow import Client, ScopedCancellationContext, Worker, serializer, workflow
 from durable_workflow._cancellation_scope_history import scope_members_from_prefix
-from durable_workflow.errors import ServerError, WorkflowCancelled
+from durable_workflow.errors import WorkflowCancelled
 from tests.late_scope_workflows import ScopeCancelledLate
 from tests.test_committed_cancellation_scope_replay import cleanup_timer_history, run
 
@@ -38,11 +36,10 @@ def moment(value: str) -> datetime:
 class PlayedServer:
     """Records what the worker sends, as far as these runs need it."""
 
-    def __init__(self, recorded: str, *, accepts_late: bool = True, away: timedelta = timedelta(minutes=5)) -> None:
+    def __init__(self, recorded: str, *, away: timedelta = timedelta(minutes=5)) -> None:
         value = json.loads((FIXTURES / f"{recorded}.json").read_text(encoding="utf-8"))
         self.run = value["workflow"]
         self.history: list[dict[str, Any]] = value["history"]
-        self.accepts_late = accepts_late
         #: The prepared event has the end of the cleanup time too. It doesn't if the Server
         #: recorded it for the heartbeat of a local activity.
         self.prepared_tells_the_end = True
@@ -57,7 +54,7 @@ class PlayedServer:
         return next(event for event in reversed(self.history) if event["event_type"] == kind)
 
     def far_dates(self) -> None:
-        """The request as Server 3.79.0 records it: with a far date, and the cleanup time beside it."""
+        """The request as the Server records it: with a far date, and the cleanup time beside it."""
         payload = self.last("CancellationScopeRequested")["payload"]
         context = payload["cancellation"]
         far = stamp(moment(context["root_context"]["requested_at"]) + FAR)
@@ -84,9 +81,6 @@ class PlayedServer:
         self.requests.append((name, body))
         request = self.last("CancellationScopeRequested")["payload"]
         date = request["cancellation"]["lineage"][-1]["cleanup_deadline_at"]
-        if not self.accepts_late and self.time >= moment(date):
-            raise ServerError(409, {"prepared": False, "delivered": False, "claim_released": False,
-                                    "reason": "cancellation_scope_authority_expired"})
         boundary = {
             "workflow_run_id": self.run["run_id"], "cancellation": request["cancellation"],
             **{field: body[field] for field in ("scope_id", "request_id", "sequence", "call_kind", "sequence_span",
@@ -148,7 +142,7 @@ class PlayedServer:
                 **proof, "operation_scope_id": command["cancellation_scope_id"],
                 "root_request_id": context["root_context"]["root_request_id"],
                 "preparation_history_event_id": delivered["payload"]["preparation_history_event_id"],
-                # The date in the request, also in 3.79.0.
+                # The date in the request.
                 "cleanup_deadline_at": context["lineage"][-1]["cleanup_deadline_at"],
                 "authority_deadline_at": delivered["payload"]["authority_deadline_at"],
             },
@@ -223,22 +217,6 @@ async def test_the_date_in_the_request_counts_if_the_delivery_has_no_other() -> 
         "requested_at"])
     delivered = moment(server.last("CancellationScopeDelivered")["recorded_at"])
     assert server.closed["left"] == (requested + FAR - delivered).total_seconds()
-
-
-@pytest.mark.parametrize("recorded", ["before-prepare", "before-deliver"])
-async def test_a_server_that_refuses_the_late_delivery_gets_the_task_back_with_the_reason(
-    recorded: str, caplog: pytest.LogCaptureFixture,
-) -> None:
-    server = PlayedServer(recorded, accepts_late=False)
-    with caplog.at_level(logging.WARNING, logger="durable_workflow"):
-        await server.serve(ScopeCancelledLate)
-    (report,) = server.failures
-    # The Server gives the task out again, and doesn't block the run.
-    assert report["failure_reason"] == "workflow_task_request_failed"
-    assert report["failure_type"] == "WorkflowTaskRequestFailed"
-    assert "the scope's cleanup time is over" in report["message"]
-    assert "the scope's cleanup time is over" in caplog.text and "no answer" not in caplog.text
-    assert server.closed is None
 
 
 @pytest.mark.parametrize("ends", [None, "2026-10-04T00:00:40.123456Z"])

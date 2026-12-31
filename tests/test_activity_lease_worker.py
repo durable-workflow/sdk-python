@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -15,6 +17,45 @@ from durable_workflow._activity_lease import ActivityLeaseAuthority, current_act
 from durable_workflow.errors import ActivityCancelled
 
 
+@pytest.fixture
+def threads() -> None:
+    """The test runs its activity in a thread, which needs the real clock."""
+
+
+@pytest.fixture(autouse=True)
+async def clock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """Time jumps to the next timer once nothing else is left to do, so a pause of the process doesn't count.
+
+    The leases here last half a second. A full garbage collection of the test process took a fifth of that.
+    """
+    if "threads" in request.fixturenames:
+        gc.collect()
+        gc.disable()
+        yield
+        gc.enable()
+        return
+    loop: Any = asyncio.get_running_loop()
+    select = loop._selector.select
+    now = time.monotonic()
+
+    def jump(timeout: float | None) -> Any:
+        nonlocal now
+        if timeout is None:
+            return select(None)
+        now += timeout + 1e-6  # No timer fires early or exactly on time.
+        return select(0)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(time, "monotonic", lambda: now)
+        patched.setattr(loop, "time", lambda: now)
+        patched.setattr(loop._selector, "select", jump)
+        yield
+
+
+def utc_now() -> datetime:
+    return datetime(2026, 12, 31, tzinfo=timezone.utc) + timedelta(seconds=time.monotonic())
+
+
 def timestamp(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -22,7 +63,7 @@ def timestamp(value: datetime) -> str:
 class LeaseServer:
     def __init__(self, *, lease: float = 0.18, deadline: float | None = None) -> None:
         self.lease = lease
-        self.started = datetime.now(timezone.utc)
+        self.started = utc_now()
         self.monotonic_started = time.monotonic()
         self.task = {
             "task_id": "task/17", "activity_attempt_id": "attempt-017", "attempt_number": 1,
@@ -57,7 +98,7 @@ class LeaseServer:
         if request.url.path.endswith("/poll"):
             if self.delay_before_claim:
                 await asyncio.sleep(self.delay_before_claim)
-            claimed_at = datetime.now(timezone.utc)
+            claimed_at = utc_now()
             # Start-to-close and heartbeat begin when this synthetic server
             # claims the attempt, after client bootstrap and any empty wait.
             offset = claimed_at - self.started
@@ -68,7 +109,7 @@ class LeaseServer:
             self.started = claimed_at
             self.monotonic_started = time.monotonic()
             self.task["lease_expires_at"] = timestamp(claimed_at + timedelta(seconds=self.lease))
-            response_clock = datetime.now(timezone.utc)
+            response_clock = utc_now()
             await asyncio.sleep(self.delay_poll)
             return httpx.Response(200, json={
                 "task": self.task, "server_time": timestamp(response_clock),
@@ -84,7 +125,7 @@ class LeaseServer:
             if fault == "503":
                 return httpx.Response(503, json={"reason": "temporary_failure"})
             await asyncio.sleep(self.delay_renewal if self.renewals > 1 else 0)
-            now = datetime.now(timezone.utc)
+            now = utc_now()
             denied = (self.deny and self.renewals > 1 or self.cancelled
                       or now >= datetime.fromisoformat(self.task["lease_expires_at"].replace("Z", "+00:00")))
             if not denied:
@@ -105,7 +146,7 @@ class LeaseServer:
                 return httpx.Response(503, json={"reason": "temporary_failure"})
             return httpx.Response(200, json={"outcome": "completed", "recorded": True})
         if request.url.path.endswith("/heartbeat"):
-            now = datetime.now(timezone.utc)
+            now = utc_now()
             return httpx.Response(200, json={
                 "task_id": self.task["task_id"], "activity_attempt_id": self.task["activity_attempt_id"],
                 "lease_owner": self.task["lease_owner"], "heartbeat_recorded": True,
@@ -150,7 +191,9 @@ async def test_healthy_callback_runs_beyond_original_lease_without_application_h
 
 @pytest.mark.parametrize("synchronous", [False, True])
 @pytest.mark.parametrize("looks", [False, True])
-async def test_a_cancelled_activity_ends_by_itself_or_at_its_heartbeat(synchronous: bool, looks: bool) -> None:
+async def test_a_cancelled_activity_ends_by_itself_or_at_its_heartbeat(
+    synchronous: bool, looks: bool, threads: None,
+) -> None:
     # The worker's renewal learns of the cancellation first, and the lease ends long before the activity.
     server = LeaseServer()
     ended: list[str] = []
@@ -286,7 +329,7 @@ async def test_original_deadline_fences_transport_retries_during_terminal_public
     assert all(elapsed < 0.12 for elapsed in server.publication_times)
 
 
-async def test_cancelled_thread_keeps_its_real_slot_until_the_callback_exits() -> None:
+async def test_cancelled_thread_keeps_its_real_slot_until_the_callback_exits(threads: None) -> None:
     server = LeaseServer()
     server.deny = True
     started, release = threading.Event(), threading.Event()
@@ -425,7 +468,9 @@ async def test_coroutine_that_outlives_the_stop_window_is_not_released() -> None
     assert server.publications() == []
 
 
-async def test_thread_that_stops_at_its_next_heartbeat_is_released(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_thread_that_stops_at_its_next_heartbeat_is_released(
+    monkeypatch: pytest.MonkeyPatch, threads: None,
+) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=0.6)
     server.renewal_faults = [None] + ["503"] * 100
@@ -447,7 +492,9 @@ async def test_thread_that_stops_at_its_next_heartbeat_is_released(monkeypatch: 
     assert stopped_at[0] <= server.publication_times[0], "release only after the thread stopped"
 
 
-async def test_thread_that_will_not_stop_is_left_to_lease_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_thread_that_will_not_stop_is_left_to_lease_expiry(
+    monkeypatch: pytest.MonkeyPatch, threads: None,
+) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=0.6)
     server.renewal_faults = [None] + ["503"] * 100

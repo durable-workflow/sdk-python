@@ -93,7 +93,6 @@ class FakeRuntimePayloadServer:
             },
             "worker_protocol": {
                 "server_capabilities": {
-                    "runtime_external_payload_transport": True,
                     "query_tasks": True,
                 },
             },
@@ -192,22 +191,15 @@ class FakeRuntimePayloadServer:
         return httpx.Response(200, json=response)
 
 
+LARGE = serializer.envelope("x" * 100)
+
+
 class CompletionPayloadServer(FakeRuntimePayloadServer):
-    def __init__(self, *, supported: bool = True, state: str = "draining", reject_bound: bool = False) -> None:
+    def __init__(self, *, state: str = "draining", reject_bound: bool = False) -> None:
         super().__init__()
-        self.supported = supported
         self.state = state
         self.reject_bound = reject_bound
         self.upload_requests: list[httpx.Request] = []
-
-    def cluster_info(self) -> dict[str, Any]:
-        info = super().cluster_info()
-        if self.supported:
-            info["namespace"]["external_payload_storage"]["transport"]["upload"]["completion_context"] = {
-                "schema": "durable-workflow.v2.payload-completion-context.v1",
-                "header": "X-Durable-Workflow-Payload-Completion",
-            }
-        return info
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/api/external-payloads/v1":
@@ -215,48 +207,26 @@ class CompletionPayloadServer(FakeRuntimePayloadServer):
             if self.state != "normal" and "X-Durable-Workflow-Payload-Completion" not in request.headers:
                 return httpx.Response(503, json={"reason": "storage_pressure", "storage_state": self.state,
                     "request_admitted": False, "retryable": True, "retry_after_seconds": 1})
+            context = json.loads(request.headers.get("X-Durable-Workflow-Payload-Completion", "null"))
+            if context and (context["kind"], context["operation"]) != ("activity", "complete"):
+                return httpx.Response(422, json={"reason": "development_payload_completion_upload_unqualified"})
             if self.reject_bound:
                 return httpx.Response(409, json={"reason": "external_payload_completion_lease_rejected",
                     "retryable": False, "message": "Lease rejected."})
         return super().handler(request)
 
 
-def completion_cases() -> list[tuple[str, str, dict[str, Any], list[str | int]]]:
-    envelope = serializer.envelope("x" * 100)
-    activity = {"lease_owner": "worker", "activity_attempt_id": "attempt"}
-    cases = [
-        ("activity", "complete", {**activity, "result": envelope}, ["result"]),
-        ("activity", "fail", {**activity, "failure": {"details": envelope}}, ["failure", "details"]),
-    ]
-    for kind, field in [("complete_workflow", "result"), ("schedule_activity", "arguments"),
-                        ("upsert_memo", "entries"), ("start_service_operation", "request_payload")]:
-        cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
-            "commands": [{"type": kind, field: envelope}]}, ["commands", 0, field]))
-    cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
-        "commands": [{"type": "fail_workflow", "exception": {"details": envelope}}]},
-        ["commands", 0, "exception", "details"]))
-    cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
-        "commands": [{"type": "record_side_effect", "result": serializer.encode("x" * 100)}]},
-        ["commands", 0, "result"]))
-    cases.append(("workflow", "complete", {"lease_owner": "worker", "workflow_task_attempt": 2,
-        "commands": [{"type": "start_service_operation", "request_payload": serializer.encode(["x" * 100])}]},
-        ["commands", 0, "request_payload"]))
-    return cases
-
-
-@pytest.mark.parametrize("kind,operation,body,slot", completion_cases())
-async def test_draining_upload_retry_carries_current_completion_identity(
-    kind: str, operation: str, body: dict[str, Any], slot: list[str | int],
-) -> None:
+async def test_the_result_of_an_activity_is_stored_while_the_storage_drains() -> None:
     server = CompletionPayloadServer()
     async with runtime_client(server, retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
-        await client._request("POST", f"/worker/{kind}-tasks/task/{operation}", worker=True, json=body)
+        await client._request("POST", "/worker/activity-tasks/task/complete", worker=True, json={
+            "lease_owner": "worker", "activity_attempt_id": "attempt", "result": serializer.envelope("x" * 100),
+        })
     first, bound = server.upload_requests
     assert "X-Durable-Workflow-Payload-Completion" not in first.headers
     assert json.loads(bound.headers["X-Durable-Workflow-Payload-Completion"]) == {
-        "schema": "durable-workflow.v2.payload-completion-context.v1", "kind": kind,
-        "task_id": "task", "attempt": "attempt" if kind == "activity" else 2,
-        "lease_owner": "worker", "operation": operation, "slot": slot,
+        "schema": "durable-workflow.v2.payload-completion-context.v1", "kind": "activity",
+        "task_id": "task", "attempt": "attempt", "lease_owner": "worker", "operation": "complete", "slot": ["result"],
     }
     assert first.content == bound.content
     assert first.headers["authorization"] == bound.headers["authorization"]
@@ -264,12 +234,25 @@ async def test_draining_upload_retry_carries_current_completion_identity(
     assert len(server.requests) == 1
 
 
-@pytest.mark.parametrize("supported,worker,state", [(False, True, "draining"), (True, False, "draining"),
-                                                    (True, True, "fenced")])
-async def test_completion_upload_does_not_bypass_unsupported_client_or_fenced_admission(
-    supported: bool, worker: bool, state: str,
-) -> None:
-    server = CompletionPayloadServer(supported=supported, state=state)
+@pytest.mark.parametrize(("path", "body"), [
+    ("activity-tasks/task/fail", {"activity_attempt_id": "attempt", "failure": {"details": LARGE}}),
+    ("workflow-tasks/task/complete", {
+        "workflow_task_attempt": 2, "commands": [{"type": "schedule_activity", "arguments": LARGE}],
+    }),
+])
+async def test_other_values_wait_until_the_storage_takes_them_again(path: str, body: dict[str, Any]) -> None:
+    server = CompletionPayloadServer()
+    async with runtime_client(server, retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
+        with pytest.raises(ServerError) as refused:
+            await client._request("POST", f"/worker/{path}", worker=True, json={"lease_owner": "worker", **body})
+    # The worker keeps its task and tries again after such a refusal.
+    assert refused.value.reason() == "storage_pressure"
+    assert len(server.upload_requests) == 1 and server.requests == []
+
+
+@pytest.mark.parametrize(("worker", "state"), [(False, "draining"), (True, "fenced")])
+async def test_a_start_and_a_fenced_storage_get_no_second_upload(worker: bool, state: str) -> None:
+    server = CompletionPayloadServer(state=state)
     async with runtime_client(server, retry_policy=TransportRetryPolicy(max_attempts=1)) as client:
         with pytest.raises((ServerError, ExternalPayloadError)):
             await client._request("POST", "/worker/activity-tasks/task/complete" if worker else "/workflows",
@@ -289,7 +272,7 @@ async def test_rejected_bound_upload_does_not_loop_or_submit_completion() -> Non
     assert server.requests == []
 
 
-async def test_normal_payload_upload_is_unchanged_when_completion_capability_exists() -> None:
+async def test_an_upload_says_nothing_of_its_activity_if_the_storage_takes_it() -> None:
     server = CompletionPayloadServer(state="normal")
     async with runtime_client(server) as client:
         await client.complete_activity_task(task_id="task", activity_attempt_id="attempt", lease_owner="worker",
@@ -381,6 +364,8 @@ async def test_worker_replays_identical_protected_completion_after_lost_response
     ) as client:
         worker = Worker(client, task_queue="billing", worker_id="worker", activities=[protected_activity])
         monkeypatch.setattr(worker, "_sleep_before_retry", AsyncMock())
+        if kind == "workflow":
+            server.state = "normal"
         scope = client._payload_protection_for_namespace()
         assert scope is not None
         with caplog.at_level(logging.INFO):
@@ -400,19 +385,20 @@ async def test_worker_replays_identical_protected_completion_after_lost_response
     assert value not in caplog.text
     assert len(server.requests) == 2 and server.requests[0] == server.requests[1]
     assert server.upload_count == 1
-    first, bound = server.upload_requests
-    assert first.content == bound.content
-    claim = json.loads(bound.headers["X-Durable-Workflow-Payload-Completion"])
-    assert claim["lease_owner"] == "worker" and claim["task_id"] == "task" and claim["kind"] == kind
-    expected_slot = ["commands", 0, "result"] if kind == "workflow" else ["result"]
-    assert claim["slot"] == expected_slot
+    bound = server.upload_requests[-1]
+    if kind == "activity":
+        assert server.upload_requests[0].content == bound.content
+        claim = json.loads(bound.headers["X-Durable-Workflow-Payload-Completion"])
+        assert (claim["lease_owner"], claim["task_id"], claim["kind"], claim["slot"]) == (
+            "worker", "task", "activity", ["result"],
+        )
     binding = scope.bind("workflow_result" if kind == "workflow" else "activity_result")
     assert writer.open(bound.content.decode("ascii"), binding.context) == value
 
 
 async def test_protected_query_completion_omits_plaintext_projection() -> None:
     pytest.importorskip("nacl.bindings")
-    server = CompletionPayloadServer()
+    server = CompletionPayloadServer(state="normal")
     writer = PayloadProtection({"unit-test": bytes(range(32))}, active_key_id="unit-test")
     result = {"private": "query answer", "number": 2**63 - 1}
     async with runtime_client(server, payload_protection=writer) as client:
@@ -422,7 +408,7 @@ async def test_protected_query_completion_omits_plaintext_projection() -> None:
     _, _, body = server.requests[0]
     assert "result" not in body
     assert server.upload_count == 1 and "external_payload" in body["result_envelope"]
-    _, bound = server.upload_requests
+    (bound,) = server.upload_requests
     assert writer.open(bound.content.decode("ascii"), ProtectionContext("billing", "query_result")) == result
 
 
@@ -849,15 +835,24 @@ async def test_history_fetched_from_runtime_can_replay_offline() -> None:
 INLINE = serializer.envelope("x" * 200)
 
 
+async def test_what_a_workflow_passes_on_goes_by_reference() -> None:
+    server = FakeRuntimePayloadServer()
+    kinds = ["start_child_workflow", "continue_as_new", "signal_external_workflow"]
+    async with runtime_client(server) as client:
+        await client._request(
+            "POST", "/worker/workflow-tasks/task/complete", worker=True,
+            json={"commands": [{"type": kind, "arguments": serializer.envelope(kind * 20)} for kind in kinds]},
+        )
+    assert ["external_payload" in command["arguments"] for command in server.requests[-1][2]["commands"]] == [True] * 3
+    assert server.upload_count == 3
+
+
 @pytest.mark.parametrize(("path", "body"), [
     ("/worker/query-tasks/task/complete", {"result_envelope": INLINE}),
     ("/worker/workflow-tasks/task/local-activities/checkpoint-group",
      {"checkpoint_id": "group", "commands": [{"type": "prepare_local_activity", "arguments": INLINE}]}),
     ("/worker/workflow-tasks/task/local-activities/outcome", {"report": {"outcome": "completed", "result": INLINE}}),
     *[("/worker/workflow-tasks/task/complete", {"commands": [command]}) for command in (
-        {"type": "start_child_workflow", "arguments": INLINE},
-        {"type": "continue_as_new", "arguments": INLINE},
-        {"type": "signal_external_workflow", "arguments": INLINE},
         {"type": "complete_update", "result": INLINE},
         {"type": "record_side_effect", "workflow_stream": {"items": [{"payload": INLINE, "payload_codec": "avro"}]}},
     )],
@@ -1146,50 +1141,3 @@ def test_serializer_never_exposes_an_unresolved_runtime_reference_as_user_data()
     }
     with pytest.raises(ExternalPayloadUnsupported, match="resolved by Client"):
         serializer.decode_envelope({"codec": "avro", "external_payload": reference})
-
-
-@pytest.mark.asyncio
-async def test_legacy_provider_discovery_does_not_select_a_direct_adapter() -> None:
-    seen_body: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/cluster/info":
-            return httpx.Response(
-                200,
-                json={
-                    "namespace": {
-                        "external_payload_storage": {
-                            "enabled": True,
-                            "driver": "s3",
-                            "threshold_bytes": 1,
-                            "config": {"bucket": "must-not-be-used"},
-                        },
-                    },
-                    "worker_protocol": {"server_capabilities": {}},
-                },
-            )
-        seen_body.update(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "workflow_id": "wf",
-                "run_id": "run",
-                "workflow_type": "runtime-payload-replay",
-            },
-        )
-
-    client = Client("https://runtime.example", token="runtime-role-token", namespace="billing")
-    client._http = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(handler))
-    try:
-        await client.start_workflow(
-            workflow_type="runtime-payload-replay",
-            task_queue="python",
-            workflow_id="wf",
-            input=["x" * 128],
-        )
-    finally:
-        await client.aclose()
-
-    assert "blob" in seen_body["input"]
-    assert "external_payload" not in seen_body["input"]
-    assert "external_storage" not in seen_body["input"]

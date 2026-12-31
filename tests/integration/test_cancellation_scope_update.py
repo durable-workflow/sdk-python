@@ -1,7 +1,6 @@
 """Live update handlers that cancel a cancellation scope (sdk-python#548).
 
-Set ``DURABLE_WORKFLOW_SERVER_URL`` to a Server that advertises
-``cancellation_scopes`` version 1 (Native 3.58.0 and later). Set
+Set
 ``DURABLE_WORKFLOW_SCOPE_HISTORY_DIR`` to keep each finished run's history
 for the replay corpus.
 """
