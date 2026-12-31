@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -134,9 +135,11 @@ def run(args: argparse.Namespace) -> int:
             requirements = DEPENDENCIES.read_text()
             mounts, install_wheel = [], ""
             if wheel is None:
-                # The package index can be 10 minutes behind a release. The file itself is there at once.
-                address = ("https://files.pythonhosted.org/packages/py3/d/durable-workflow/"
-                           f"durable_workflow-{sdk['version']}-py3-none-any.whl")
+                # The package index can be 10 minutes behind a release. The release's own page isn't.
+                page = f"https://pypi.org/pypi/durable-workflow/{sdk['version']}/json"
+                name = f"durable_workflow-{sdk['version']}-py3-none-any.whl"
+                with urllib.request.urlopen(page, timeout=60) as answer:
+                    address = next(file["url"] for file in json.load(answer)["urls"] if file["filename"] == name)
                 requirements += f"durable-workflow @ {address} --hash=sha256:{sdk['sha256']}\n"
             else:
                 mounts = ["--mount", f"type=bind,src={wheel},dst=/app/wheel/{wheel.name},readonly"]
