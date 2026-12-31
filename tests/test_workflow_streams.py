@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.client import Client, WorkflowStreamAppendItem
+from durable_workflow.errors import ExternalPayloadOversized
 from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     RecordSideEffect,
@@ -15,6 +18,7 @@ from durable_workflow.workflow import (
     commands_to_server_commands,
     replay,
 )
+from tests.test_runtime_external_payload_transport import FakeRuntimePayloadServer
 
 
 @pytest.mark.asyncio
@@ -135,7 +139,7 @@ async def test_subscription_cancel_event_cancels_bounded_long_poll() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_items_use_configured_external_payload_storage(tmp_path: Path) -> None:
+async def test_an_item_stays_inline_and_a_stored_one_can_be_read(tmp_path: Path) -> None:
     storage = LocalFilesystemExternalStorage(tmp_path)
     client = Client(
         "http://localhost:8080",
@@ -174,8 +178,9 @@ async def test_stream_items_use_configured_external_payload_storage(tmp_path: Pa
     page = await client.subscribe_workflow_stream("wf", "run", "output")
 
     append_body = client._request.await_args_list[0].kwargs["json"]
-    assert append_body["items"][0]["payload"]["external_storage"]["uri"]
-    assert append_body["items"][0]["payload_reference"]
+    assert append_body["items"] == [
+        {"payload": serializer.envelope({"message": "stored outside the stream row"}), "payload_codec": "avro"}
+    ]
     assert page.items[0].payload == {"message": "stored outside the stream row"}
     await client.aclose()
 
@@ -226,3 +231,25 @@ def test_workflow_authoring_uses_command_identity_and_replay_skips_duplicate_app
         workflow_command_id="command-7",
     )
     assert all(not isinstance(command, RecordSideEffect) for command in replayed.commands)
+
+
+@pytest.mark.asyncio
+async def test_with_storage_an_appended_item_stays_inline_up_to_the_limit() -> None:
+    info = FakeRuntimePayloadServer(threshold_bytes=1024, max_payload_bytes=64 * 1024 * 1024).cluster_info()
+    info["limits"] = {"max_payload_bytes": 2 * 1024 * 1024}
+    sent: list[httpx.Request] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/cluster/info":
+            return httpx.Response(200, json=info)
+        sent.append(request)
+        return httpx.Response(200, json={"stream": {"stream_name": "output", "status": "open"}})
+
+    small, large = (WorkflowStreamAppendItem(payload="x" * size) for size in (5000, 3_000_000))
+    async with Client("http://server") as client:
+        client._http._transport = httpx.MockTransport(serve)
+        await client.append_workflow_stream("wf", "run", "output", [small])
+        with pytest.raises(ExternalPayloadOversized, match="the Server's limit of 2097152$"):
+            await client.append_workflow_stream("wf", "run", "output", [large])
+    assert [request.url.path for request in sent] == ["/api/workflows/wf/runs/run/streams/output/items"]
+    assert json.loads(sent[0].content)["items"][0]["payload"] == serializer.envelope("x" * 5000)
