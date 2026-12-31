@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A task no longer waits until its lease ends when the answer of its poll got lost.** If the Server couldn't be reached
+  for a moment after that, the worker polled with a new request ID, and the Server held the task for the old one. Now
+  the next poll repeats the ID until an answer arrives, and gets the task at once
+  ([#824](https://github.com/durable-workflow/sdk-python/issues/824)).
 - **Values with up to 1,024 nested lists and maps now work everywhere.** Above about 500 levels, a workflow that recorded
   or returned such a value, or passed it on, stood still, because its task failed with `RecursionError` each time. The
   client couldn't read such a run either. One level more is refused with a clear error: a client's call raises it, an

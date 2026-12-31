@@ -86,6 +86,7 @@ from ._payload_protection import (
 )
 from ._poll_transport import ACCEPT as _POLL_ACCEPT
 from ._poll_transport import POLL_PATHS as _POLL_PATHS
+from ._poll_transport import LostPolls
 from ._poll_transport import unwrap_response as _unwrap_poll_response
 from ._poll_transport import warn_early_cutoff as _warn_poll_cutoff
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
@@ -252,6 +253,7 @@ def _default_sdk_version() -> str:
 DEFAULT_SDK_VERSION = _default_sdk_version()
 _WORKER_POLL_MAX_SERVER_TIMEOUT_SECONDS = 60
 _WORKER_POLL_HTTP_TIMEOUT_GRACE_SECONDS = 5.0
+_STALE_REGISTRATION = "stale_worker_registration"
 
 
 def _worker_poll_timeout_seconds(timeout: float | None) -> int | None:
@@ -2383,6 +2385,7 @@ class Client:
         self._workflow_payload_observers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
         # Running workers follow the answers to worker requests, by route and status.
         self._worker_answer_observers: dict[str, Callable[[str, int], None]] = {}
+        self._lost_polls = LostPolls()
         # Registration tokens, by worker id, that this client attaches to the
         # worker's lease requests.
         self._lease_registration_tokens: dict[str, str] = {}
@@ -2446,6 +2449,9 @@ class Client:
             self._lease_registration_tokens.pop(worker_id, None)
         else:
             self._lease_registration_tokens[worker_id] = token
+
+    def _lost_poll(self, path: str, worker_id: str, task_queue: str) -> str | None:
+        return self._lost_polls.take(path, worker_id, task_queue, self._lease_registration_tokens.get(worker_id))
 
     def _with_lease_credential(self, method: str, path: str, body: Any) -> Any:
         """Attach the lease owner's registration token to a lease request.
@@ -2820,6 +2826,8 @@ class Client:
         request_started = answered = time.monotonic()
         # The digest pair this request is sent with; its answer resolves against it.
         capabilities_digest = self._capabilities_digest.capture() if worker else None
+        identified_poll = progress_poll and "poll_request_id" in request_json
+        registration = self._lease_registration_tokens.get(request_json["worker_id"]) if identified_poll else None
 
         async def _do_request() -> httpx.Response:
             nonlocal request_started, answered
@@ -2881,9 +2889,14 @@ class Client:
 
         async def _answer() -> httpx.Response:
             nonlocal status_code, outcome
+            lost = False
             try:
                 return await _send()
+            except (httpx.TransportError, asyncio.CancelledError):
+                lost = True
+                raise
             except httpx.HTTPStatusError as exc:
+                lost = exc.response.status_code == 429 or exc.response.status_code >= 500
                 status_code = str(exc.response.status_code)
                 outcome = "http_error"
                 # Convert to our custom exception types
@@ -2913,6 +2926,13 @@ class Client:
                     without_frames(exc)
                     raise
                 raise  # unreachable, but keeps type checker happy
+            finally:
+                if identified_poll:
+                    # Whatever the answer holds: a task that this worker can't read must not come again and again.
+                    if lost:
+                        self._lost_polls.keep(path, request_json, registration)
+                    else:
+                        self._lost_polls.forget(path, request_json)
 
         try:
             resp = await _answer()
@@ -2921,6 +2941,9 @@ class Client:
                 outcome = "ok"
                 return None
             result = resp.json() if discovery else _binary_answer(resp.json())
+            if identified_poll and isinstance(result, dict) and result.get("poll_status") == _STALE_REGISTRATION:
+                # The Server didn't look for a task. One that it leased to this ID before still waits.
+                self._lost_polls.keep(path, request_json, registration)
             if capabilities_digest is not None:
                 try:
                     self._capabilities_digest.restore(result, capabilities_digest)
@@ -3981,6 +4004,7 @@ class Client:
         scoped._runtime_external_payload_transport_resolved = False
         scoped._workflow_payload_observers = {}
         scoped._worker_answer_observers = {}
+        scoped._lost_polls = LostPolls()
         scoped.external_storage = None
         scoped.external_storage_threshold_bytes = None
         scoped.external_storage_cache = ExternalPayloadCache()
@@ -7548,7 +7572,10 @@ class Client:
         body: dict[str, Any] = {
             "worker_id": worker_id,
             "task_queue": task_queue,
-            "poll_request_id": poll_request_id or f"wf-poll-{uuid.uuid4().hex}",
+            "poll_request_id": (
+                poll_request_id or self._lost_poll("/worker/workflow-tasks/poll", worker_id, task_queue)
+                or f"wf-poll-{uuid.uuid4().hex}"
+            ),
         }
         timeout_seconds = _worker_poll_timeout_seconds(timeout)
         if timeout_seconds is not None:
@@ -8243,7 +8270,10 @@ class Client:
         body: dict[str, Any] = {
             "worker_id": worker_id,
             "task_queue": task_queue,
-            "poll_request_id": poll_request_id or f"query-poll-{uuid.uuid4().hex}",
+            "poll_request_id": (
+                poll_request_id or self._lost_poll("/worker/query-tasks/poll", worker_id, task_queue)
+                or f"query-poll-{uuid.uuid4().hex}"
+            ),
         }
         timeout_seconds = _worker_poll_timeout_seconds(timeout)
         if timeout_seconds is not None:
@@ -8264,10 +8294,10 @@ class Client:
             except httpx.TimeoutException:
                 continue
 
-            if (data or {}).get("poll_status") == "stale_worker_registration":
+            if (data or {}).get("poll_status") == _STALE_REGISTRATION:
                 # The Server answers at once and with status 200. Other polls get
                 # a 409 for a registration that no longer counts.
-                raise ServerError(409, {**data, "reason": "stale_worker_registration"})
+                raise ServerError(409, {**data, "reason": _STALE_REGISTRATION})
             return (data or {}).get("task")
 
         return None
@@ -8462,7 +8492,10 @@ class Client:
         body: dict[str, Any] = {
             "worker_id": worker_id,
             "task_queue": task_queue,
-            "poll_request_id": poll_request_id or f"activity-poll-{uuid.uuid4().hex}",
+            "poll_request_id": (
+                poll_request_id or self._lost_poll("/worker/activity-tasks/poll", worker_id, task_queue)
+                or f"activity-poll-{uuid.uuid4().hex}"
+            ),
         }
         arguments_token = self._avro_json_argument_tokens.get(worker_id)
         if arguments_token is not None:

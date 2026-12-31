@@ -25,6 +25,29 @@ _CUT_AGAIN_SECONDS = 300.0
 _cut: dict[tuple[str, str], float] = {}
 
 
+class LostPolls:
+    """The request ID of each kind of poll whose answer didn't arrive.
+
+    The Server may have leased a task to such a poll, and gives the task to the poll that repeats
+    its ID. After a poll with another ID, the task would wait until its lease ends. A new
+    registration of the worker starts over.
+    """
+
+    def __init__(self) -> None:
+        self._ids: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+
+    def take(self, path: str, worker_id: str, task_queue: str, registration: str | None) -> str | None:
+        # Taken out, so that two polls at the same time never share an ID.
+        lost, registered = self._ids.pop((path, worker_id, task_queue), (None, None))
+        return lost if registered == registration else None
+
+    def keep(self, path: str, body: Mapping[str, Any], registration: str | None) -> None:
+        self._ids[path, body["worker_id"], body["task_queue"]] = (body["poll_request_id"], registration)
+
+    def forget(self, path: str, body: Mapping[str, Any]) -> None:
+        self._ids.pop((path, body["worker_id"], body["task_queue"]), None)
+
+
 def unwrap_response(response: httpx.Response) -> httpx.Response:
     if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != MEDIA_TYPE:
         return response
