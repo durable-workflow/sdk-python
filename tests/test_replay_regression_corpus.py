@@ -1542,6 +1542,10 @@ def test_checked_in_replay_regression_corpus_uses_official_replayer(
             with pytest.raises(LocalActivityExecutionAborted, match=message):
                 _execute_fixture(fixture)
             return
+        if expected_replay_error.get("type") == "ValueError":
+            with pytest.raises(ValueError, match=message):
+                _execute_fixture(fixture)
+            return
         if expected_replay_error.get("type") == "PayloadTypeMismatch":
             with pytest.raises(PayloadTypeMismatch, match=message) as mismatch:
                 _execute_fixture(fixture)

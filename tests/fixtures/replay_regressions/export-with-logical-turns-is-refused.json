@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "recorded-staged-patches-keep-their-branch",
+  "id": "export-with-logical-turns-is-refused",
   "protocol_version": "1.24",
   "bindings": [
     "python"
   ],
-  "description": "A run that recorded staged patches keeps its branches: the recorded version decides, as for every other patch. The export also lists logical turns, which replay passes over (durable-workflow/.github#1043). Synthetic history.",
+  "description": "The export of a run with staged patches lists logical turns. A decision that such a run didn't record can depend on them, so replay refuses the export and says why (durable-workflow/.github#1043). Synthetic history.",
   "workflow": {
     "type": "tests.recorded-staged-patches",
     "input": [],
@@ -120,15 +120,10 @@
     }
   ],
   "expected": {
-    "command_sequence": [
-      {
-        "type": "complete_workflow",
-        "result": [
-          true,
-          false,
-          "paid"
-        ]
-      }
-    ]
+    "command_sequence": []
+  },
+  "expected_replay_error": {
+    "type": "ValueError",
+    "message_contains": "recorded with logical workflow turns"
   }
 }

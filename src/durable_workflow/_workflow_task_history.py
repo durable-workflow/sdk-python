@@ -9,6 +9,10 @@ from ._sticky_workflow_cache import gapless
 
 # The token of the page that starts at the first event.
 HISTORY_START = "MA=="
+LOGICAL_TURNS_REFUSED = (
+    "This run was recorded with logical workflow turns, for staged patches, and this SDK version doesn't read them. "
+    "Use durable-workflow 2.70.0 for it."
+)
 
 
 async def read_history_pages(

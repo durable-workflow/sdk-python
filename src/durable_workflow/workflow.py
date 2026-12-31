@@ -92,6 +92,7 @@ from ._payload_protection import (
 )
 from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
 from ._whole_numbers import whole, whole_policy
+from ._workflow_task_history import LOGICAL_TURNS_REFUSED
 from .cancellation import (
     CancellationContext,
     CancellationPolicy,
@@ -4712,6 +4713,8 @@ def _workflow_id_from_history(events: Iterable[dict[str, Any]]) -> str | None:
 def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_events: Any = history
     if isinstance(history, Mapping):
+        if "workflow_task_turns" in history:
+            raise ValueError(LOGICAL_TURNS_REFUSED)
         if history.get("schema") == BUNDLE_SCHEMA and "schema_version" in history:
             version = history["schema_version"]
             if type(version) is not int or version not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS:
@@ -4734,6 +4737,8 @@ def _history_events_from_export(history: Iterable[dict[str, Any]] | Mapping[str,
 
 
 def _portable_replay_events(body: dict[str, Any]) -> list[dict[str, Any]]:
+    if "workflow_task_turns" in body:
+        raise ValueError(LOGICAL_TURNS_REFUSED)
     raw = body.get("history_events")
     head = body["workflow"].get("last_history_sequence")
     if not isinstance(raw, list) or not raw or type(head) is not int or len(raw) != head:
@@ -6506,6 +6511,11 @@ def _replay_state(
             payload = event.get("payload")
             if isinstance(payload, Mapping):
                 _activity_failure_causes(payload.get("exception"))
+    if any(_history_event_type(event) == "SdkBehaviorFlagsActivated" for event in retained_events):
+        raise NonDeterministicReplayError(
+            0, "a history without SDK behavior flags", ["SdkBehaviorFlagsActivated"],
+            detail="another SDK recorded a behavior flag in this run, and this SDK has none",
+        )
     recorded_continuation, recorded_build_transition = _recorded_continuation(retained_events)
     recorded_group_policies = _read_parallel_group_policies(retained_events)
     # A run-close cancellation never resolves a select() member, never fails

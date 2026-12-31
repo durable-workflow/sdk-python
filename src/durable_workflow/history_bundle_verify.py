@@ -216,7 +216,7 @@ def _check_envelope(bundle: Mapping[str, Any], findings: list[dict[str, Any]]) -
                 "bundle.schema_version_unsupported",
                 SEVERITY_ERROR,
                 f"Bundle schema_version [{bundle['schema_version']!s}] is unsupported; "
-                "expected integer 1 or 2.",
+                "expected integer 1 or 2. Version 3 lists logical turns, which this SDK doesn't read.",
                 {"observed": bundle["schema_version"]},
             )
         )

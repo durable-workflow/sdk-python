@@ -123,6 +123,7 @@ from ._unyielded import StepNeverYielded
 from ._waiting import WaitingReads, WaitingRun
 from ._workflow_task_history import (
     HISTORY_START,
+    LOGICAL_TURNS_REFUSED,
     read_history_pages,
 )
 from .activity import (
@@ -1851,6 +1852,8 @@ class Worker:
         events, and whether the kept ones were used. Raises an error if a page is
         missing: no code ever runs on a part of a history.
         """
+        if task.get("workflow_task_turn") or task.get("workflow_task_turns"):
+            raise ValueError(LOGICAL_TURNS_REFUSED)
         events, token = list(task.get("history_events") or []), task.get("next_history_page_token")
         after, mode = task.get("history_after_sequence") or 0, task.get("sticky_replay_mode")
         last = task.get("history_last_sequence", task.get("last_history_sequence"))

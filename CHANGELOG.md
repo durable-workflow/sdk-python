@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could stand still for good, and `patched()` could return `False` without a word.
   - **If you never used `supported_patch_ids`,** nothing changes. `ctx.patched()`, `ctx.deprecate_patch()` and
     `ctx.get_version()` need no option, and a run keeps the branch that its history has.
-  - **If you used it,** let the open runs of that task queue finish first, and then take the option out. Otherwise a run
-    that had taken the old branch without recording it can take the new one.
+  - **If you used it,** let the open runs of that task queue finish first, and then take the option out. If the Server
+    has `DW_WORKFLOW_TURN_ENROLLMENT` on, a run that is still open waits from then on, without a message: the Server gives
+    it only to workers with the option.
   - These names are gone: `supported_patch_ids` of `Worker` and `Client.register_worker()`, `staged_patch_ids` of
     `Replayer.replay()` and `workflow.replay()`, `tracked_turns` of `workflow.replay()`,
     `Client.tracked_workflow_task_history()`, and the exception `UnsupportedSdkBehaviorFlag`.
@@ -23,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workflow_task_history()`, and `registration_token` of `approve_update_validation_task()` and
     `reject_update_validation_task()`. The client sends the registration token by itself.
   - `export_history()`, `verify_bundle()` and `Replayer` no longer take history exports with schema version 3, which
-    list logical turns.
+    list logical turns. `Replayer` also refuses a portable export that lists them, and says why. Use 2.70.0 for those.
 - **`AvroNotInstalledError`.** Nothing has raised it since 2.70.0.
 
 ### Fixed

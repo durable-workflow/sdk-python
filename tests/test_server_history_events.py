@@ -32,7 +32,6 @@ PASSED_OVER = {
     "ChildWorkflowAwaited": "no step of this SDK awaits a child through a selection handle",
     "FailureHandled": "only in runs imported from the PHP package",
     "ActivityOutcomeRejected": "only in runs imported from the PHP package",
-    "SdkBehaviorFlagsActivated": "no SDK ever set a flag",
     # Only in a schedule's own history.
     "ScheduleCreated": "a schedule's history",
     "SchedulePaused": "a schedule's history",
