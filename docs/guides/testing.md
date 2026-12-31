@@ -50,7 +50,9 @@ Updates, queries and the cancellation of a scope need a [Server](#with-a-server)
 ## Replay a recorded run
 
 Before you deploy changed workflow code, run it against the history of a real run. The test
-fails if an open run would get stuck:
+fails if the code takes other steps than the recorded ones, which would stop an open run. If
+the run has ended, the test also fails if the workflow now ends in
+[another way](../reference/testing.md#compare-how-a-run-ends):
 
 ```python
 from durable_workflow.testing import replay_history_file

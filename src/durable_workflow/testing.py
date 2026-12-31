@@ -29,9 +29,7 @@ on the whole chain. The chain length is bounded by
 ``continue_as_new_limit``; exceeding it raises :exc:`RuntimeError`.
 
 For regression-testing workflow code against production histories, use
-:func:`replay_history` — it hands the real durable history straight to
-the worker's replayer and surfaces any non-determinism as a raised
-exception.
+:func:`replay_history`.
 """
 
 from __future__ import annotations
@@ -65,6 +63,7 @@ from .workflow import (
     FailWorkflow,
     NexusServiceCall,
     RecordLocalActivity,
+    Replayer,
     ReplayOutcome,
     ScheduleActivity,
     SignalExternalWorkflow,
@@ -77,7 +76,6 @@ from .workflow import (
     _validate_workflow_entrypoint,
     _workflow_handler_registries,
     registry,
-    replay,
 )
 
 
@@ -772,29 +770,22 @@ _SENTINEL = object()
 
 def replay_history(
     workflow_cls: type,
-    history_events: Iterable[dict[str, Any]],
+    history_events: Iterable[dict[str, Any]] | Mapping[str, Any],
     start_input: list[Any] | None = None,
     *,
     run_id: str = "",
     payload_codec: str | None = None,
 ) -> ReplayOutcome:
-    """Replay a production history against current workflow code.
+    """Replay the history of a real run against today's workflow code.
 
-    Hands the durable history directly to the worker's replayer. Raises any
-    exception the workflow would raise during replay — for example a
-    non-determinism failure when ``run`` yields a different command sequence
-    from the one recorded in history.
-
-    This is the supported way to regression-test a workflow change against
-    real production traffic: dump the history from ``Client.get_history``,
-    save the JSON, and replay it on every PR.
+    ``history_events`` is an export (``Client.export_history`` or ``dw workflow:history-export``),
+    the answer of ``Client.get_history``, or a list of events. This is
+    :meth:`Replayer.replay() <durable_workflow.workflow.Replayer.replay>` for one
+    workflow class, and it raises if the code takes other steps than the recorded
+    ones, gives them other arguments, or ends in another way.
     """
-    return replay(
-        workflow_cls,
-        history_events,
-        list(start_input or []),
-        run_id=run_id,
-        payload_codec=payload_codec,
+    return Replayer(workflows=[workflow_cls]).replay(
+        history_events, start_input, run_id=run_id, payload_codec=payload_codec,
     )
 
 
@@ -806,19 +797,9 @@ def replay_history_file(
     run_id: str = "",
     payload_codec: str | None = None,
 ) -> ReplayOutcome:
-    """Convenience wrapper: load a JSON history file and replay it.
-
-    Accepts either a list of events at the top level or a dict with an
-    ``events`` key (matching the shape of ``Client.get_history``).
-    """
-    data = json.loads(Path(path).read_text())
-    events = data["events"] if isinstance(data, dict) else data
+    """:func:`replay_history` with a JSON file."""
     return replay_history(
-        workflow_cls,
-        events,
-        start_input,
-        run_id=run_id,
-        payload_codec=payload_codec,
+        workflow_cls, json.loads(Path(path).read_text()), start_input, run_id=run_id, payload_codec=payload_codec,
     )
 
 
