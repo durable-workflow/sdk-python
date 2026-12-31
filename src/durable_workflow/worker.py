@@ -874,6 +874,14 @@ _WORKFLOW_TASK_REPORT: contextvars.ContextVar[_WorkflowTaskReport | None] = cont
 )
 
 
+def _refusal(error: ServerError | InvalidArgument) -> str:
+    """Why the Server refused a request, in the same words for each try. Its answer can hold the time.
+
+    The Server shows a failure at the run once it has repeated with the same text.
+    """
+    return str(error) if isinstance(error, InvalidArgument) else error.reason() or f"HTTP {error.status}"
+
+
 class _ServerLink:
     """What one worker logs about a Server that it can't reach (.github#954).
 
@@ -2218,7 +2226,7 @@ class Worker:
             if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"the Server refused a local activity of this workflow task: {error}",
+                f"the Server refused a local activity of this workflow task: {_refusal(error)}",
             ) from error
         except Exception as error:
             raise LocalActivityExecutionAborted(
@@ -2489,7 +2497,7 @@ class Worker:
                         await runner.acknowledge_stop()
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
-                f"the Server refused a list with local activities in this workflow task: {error}",
+                f"the Server refused a list with local activities in this workflow task: {_refusal(error)}",
             ) from error
         except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
             raise
