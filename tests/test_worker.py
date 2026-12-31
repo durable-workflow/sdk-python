@@ -16,6 +16,7 @@ import pytest
 
 import durable_workflow.worker as worker_module
 from durable_workflow import activity, serializer, workflow
+from durable_workflow._command_contract import command_handler_contract
 from durable_workflow.client import (
     CONTROL_PLANE_VERSION,
     PROTOCOL_VERSION,
@@ -40,7 +41,6 @@ from durable_workflow.worker import (
     UPDATE_VALIDATION_TASKS_CAPABILITY,
     WORKFLOW_UPDATES_CAPABILITY,
     Worker,
-    _command_handler_contract,
     _query_history_with_export_signal_arguments,
     _should_fail_workflow_task_after_completion_error,
 )
@@ -522,7 +522,7 @@ class TestWorkerRegistration:
             plain = workflow.signal("plain")(lambda self, by: None)
 
         def parameters(name: str) -> list[tuple[str, bool, bool]]:
-            contract = _command_handler_contract(Handlers, name, name)
+            contract = command_handler_contract(Handlers, name, name)
             return [(p["name"], p["variadic"], p["required"]) for p in contract["parameters"]]
 
         for name in ("decorated", "called", "unreadable"):

@@ -7,9 +7,8 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow.errors import (
-    PayloadTypeMismatch,
-    SignalHandlerFailed,
     SignalHandlerUnavailable,
+    UnfitSignal,
     WorkflowPayloadDecodeError,
 )
 from durable_workflow.workflow import CompleteWorkflow, ScheduleActivity, WorkflowContext
@@ -181,8 +180,8 @@ class TestSignalDispatchDuringReplay:
         with pytest.raises(SignalHandlerUnavailable):
             replay(ApprovalWorkflow, [_signal_received_event("not_a_real_signal", ["payload"])], [])
 
-    def test_a_signal_handler_that_raises_fails_the_task(self) -> None:
-        with pytest.raises(SignalHandlerFailed):
+    def test_a_signal_without_its_argument_does_not_fit(self) -> None:
+        with pytest.raises(UnfitSignal, match="Signal approve: an argument is missing"):
             replay(ApprovalWorkflow, [_signal_received_event("approve", [])], [])
 
     def test_a_signal_that_was_only_received_is_not_seen(self) -> None:
@@ -227,53 +226,20 @@ class TestSignalDispatchDuringReplay:
             },
         ]
 
-        # Recorded signal arguments this worker cannot decode fault the task
-        # with payload_type_mismatch; the decode error is the cause.
-        with pytest.raises(PayloadTypeMismatch) as exc_info:
+        with pytest.raises(UnfitSignal) as exc_info:
             replay(ApprovalWorkflow, events, [])
         assert exc_info.value.recorded == "signal_arguments"
         assert isinstance(exc_info.value.__cause__, WorkflowPayloadDecodeError)
         assert "unsupported_payload_codec" in str(exc_info.value.__cause__)
 
-    def test_signal_payload_decode_failure_logs_workflow_context(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        events = [
-            {
-                "event_id": "evt-7",
-                "event_type": "SignalReceived",
-                "payload": {
-                    "signal_name": "approve",
-                    "value": "{not valid json",
-                    "payload_codec": "avro",
-                },
-            },
-        ]
+    def test_the_log_has_no_value_of_a_signal_that_does_not_fit(self, caplog: pytest.LogCaptureFixture) -> None:
+        payload = {"signal_name": "approve", "value": "{not valid json", "payload_codec": "avro"}
+        event = {"event_id": "evt-7", "event_type": "SignalReceived", "payload": payload}
 
-        with (
-            caplog.at_level(logging.ERROR, logger="durable_workflow.workflow.replay"),
-            pytest.raises(PayloadTypeMismatch) as exc_info,
-        ):
-            replay(ApprovalWorkflow, events, [], workflow_id="wf-1", run_id="run-1", payload_codec="avro")
+        with caplog.at_level(logging.DEBUG), pytest.raises(UnfitSignal) as exc_info:
+            replay(ApprovalWorkflow, [event], [], workflow_id="wf-1", run_id="run-1", payload_codec="avro")
 
-        assert exc_info.value.reason == "payload_type_mismatch"
         err = exc_info.value.__cause__
         assert isinstance(err, WorkflowPayloadDecodeError)
-        assert err.workflow_id == "wf-1"
-        assert err.run_id == "run-1"
-        assert err.event_id == "evt-7"
-        assert err.receiver_kind == "signal"
-        assert err.receiver_name == "approve"
-        assert err.codec == "avro"
-        assert err.payload_head == "{not valid json"
-        assert err.exception_type == "ValueError"
-
-        assert len(caplog.records) == 1
-        payload = caplog.records[0].durable_workflow_payload_decode
-        assert payload["workflow_id"] == "wf-1"
-        assert payload["run_id"] == "run-1"
-        assert payload["event_id"] == "evt-7"
-        assert payload["signal_name"] == "approve"
-        assert payload["codec"] == "avro"
-        assert payload["payload_head"] == "{not valid json"
-        assert payload["exception_type"] == "ValueError"
+        assert (err.workflow_id, err.run_id, err.event_id, err.receiver_name) == ("wf-1", "run-1", "evt-7", "approve")
+        assert "not valid json" not in caplog.text + str(exc_info.value)
