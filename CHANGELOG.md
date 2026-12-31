@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `external_storage_envelope`, `serializer.external_storage_envelope_many` and the exception
     `RuntimeCapabilityUnsupported`.
   - If a history still has an `external_storage` reference, the SDK says so in the error: it can't read the value.
+- **`RunOfAnEarlierRelease`** and the check behind it. Only runs that began before Server 3.77.1 raised it. The hints to
+  SDK 2.64.0 in two other error messages are gone, too.
 - **`payload_reference` of `WorkflowStreamAppendItem` and `WorkflowStreamItem`**
   ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)). Server 3.84.0 refuses a
   reference in a stream item, and a workflow that sent one would stand still. The item's value goes into `payload`. If you
