@@ -4,7 +4,7 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.68.0]
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
 workers with this release. A worker doesn't start with an older Server and says which version it found:
@@ -15,6 +15,10 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
 
 ### Fixed
 
+- **`Client.append_workflow_stream()` no longer loses items.** With external payload storage, an item over the storage's
+  threshold could be lost: the client sent a reference, and the Server deleted the stored value after a while. Now every item
+  goes inline. An append can have as many bytes as one payload, 2 MB by default, and more raises an error that names the
+  limit.
 - **A payload with too many values no longer stops a run for good**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
