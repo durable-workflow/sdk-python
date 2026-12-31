@@ -35,3 +35,8 @@ class HeartbeatsTooLarge:
             yield ctx.local_activity("copy", [])
         except ActivityFailed as error:
             return error.exception_type
+
+
+@workflow.defn(name="tests.replay.result-too-large")
+class ResultTooLarge(HeartbeatsTooLarge):
+    pass

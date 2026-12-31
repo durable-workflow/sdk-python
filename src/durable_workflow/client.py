@@ -64,6 +64,7 @@ from ._capabilities_digest import HEADER as CAPABILITIES_DIGEST_HEADER
 from ._capabilities_digest import ServerCapabilitiesDigest, well_formed_digest
 from ._cooperative_cancellation import CancellationDelivery, CancellationRequest
 from ._failure_reporting import (
+    COMPLETION_BYTES,
     DETAIL_BYTES,
     REQUEST_BYTES,
     UNENCODABLE_DETAILS,
@@ -483,6 +484,16 @@ def _contains_direct_external_storage_envelope(value: object) -> bool:
     return False
 
 
+#: What the Server takes for the encoded result of an update or a query. A reference counts with its value's size.
+MAX_ANSWER_BYTES = 256 * 1024
+#: These commands take their payload only inline.
+_INLINE_COMMANDS = frozenset({"start_child_workflow", "continue_as_new", "signal_external_workflow", "complete_update"})
+
+
+def answer_too_large(kind: str, size: int) -> str:
+    return f"the {kind}'s encoded result of {size} bytes is over the Server's limit of {MAX_ANSWER_BYTES}"
+
+
 @dataclass(frozen=True)
 class _RuntimeExternalPayloadTransport:
     threshold_bytes: int
@@ -491,6 +502,30 @@ class _RuntimeExternalPayloadTransport:
     status: str
     completion_context: bool = False
     prepared_completion_context: bool = False
+    #: What the Server takes inline as one payload, if it says so.
+    payload_limit: int | None = None
+    #: The namespace has no storage, so every payload goes inline.
+    inline: bool = False
+
+    def refusal(self, size: int, *, inline: bool = False) -> str | None:
+        """Why the Server never takes a payload of *size* bytes. *inline*: storage wouldn't help."""
+        stored = not (self.inline or inline)
+        limit = max(self.max_payload_bytes, self.payload_limit or 0) if stored else self.payload_limit
+        if limit is None or size <= limit:
+            return None
+        whose = "the limit of the external payload storage," if stored else "the Server's limit of"
+        advice = "" if inline or stored else "; external payload storage for the namespace takes larger ones"
+        return f"an encoded value of {size} bytes is over {whose} {limit}{advice}"
+
+
+class _Uploads(dict[tuple[str, str, int], RuntimeExternalPayloadReference]):
+    """What one request has stored. *checks_only*: nothing is stored, and only the sizes are checked."""
+
+    def __init__(self, *, checks_only: bool = False) -> None:
+        super().__init__()
+        self.checks_only = checks_only
+        #: The storage can't be reached, so this request doesn't try again.
+        self.away = False
 
 
 class _PageTokens:
@@ -2651,6 +2686,13 @@ class Client:
             ),
         )
 
+    def _completion_limit(self) -> int:
+        """How many bytes the completion of a workflow task may have if it reports a failure."""
+        limits = (self._cluster_info or {}).get("limits")
+        limit = limits.get("max_workflow_task_completion_bytes") if isinstance(limits, dict) else None
+        limit = limit if type(limit) is int and limit > 0 else COMPLETION_BYTES
+        return min(limit, self.failure_report_limit_bytes) if self.failure_report_limit_bytes < REQUEST_BYTES else limit
+
     def _failure_report_limit(self) -> int:
         limit = self.failure_report_limit_bytes
         limits = (self._cluster_info or {}).get("limits")
@@ -2717,22 +2759,35 @@ class Client:
             and json is not None
             and _contains_inline_payload_envelope(request_json)
         ):
-            transport = await self._runtime_external_payload_transport()
-            if transport is not None:
-                request_json = await self._externalize_runtime_payloads(
+            async def store(transport: _RuntimeExternalPayloadTransport) -> Any:
+                uploaded = _Uploads()
+                stored = await self._externalize_runtime_payloads(
                     request_json,
                     worker=worker,
                     transport=transport,
-                    uploaded={},
+                    uploaded=uploaded,
+                    inline=worker and ("/query-tasks/" in path or "/local-activities/" in path),
                     completion=(
                         _payload_completion_context(path, json, allow_prepared=transport.prepared_completion_context)
                         if worker and transport.completion_context else None
                     ),
                 )
+                if (
+                    uploaded.away and path.endswith("/complete")
+                    and len(json_module.dumps(stored)) > self._completion_limit()
+                ):
+                    raise ExternalPayloadUnavailable(
+                        "the external payload storage is away, and the values are too large to go inline together"
+                    )
+                return stored
+
+            if (stored := await self._under_payload_policy(store)) is not None:
+                request_json = stored
 
         # Discovery/external payload references may change the known limit or
         # final envelope. Measure again after those transformations.
-        request_json = bound_failure_request(path, request_json, self._failure_report_limit())
+        limit = self._completion_limit() if path.endswith("/complete") else self._failure_report_limit()
+        request_json = bound_failure_request(path, request_json, limit)
         # Avro JSON is chosen last, from the final binary envelopes, so a
         # binary resend after a codec refusal is exactly the binary request.
         wire_json, avro_json_member = await self._avro_json_request(method, path, request_json, discovery=discovery)
@@ -2984,6 +3039,34 @@ class Client:
         transport = self._runtime_external_payload_transport_cache
         return (transport.threshold_bytes, transport.max_payload_bytes) if transport is not None else None
 
+    async def _under_payload_policy(
+        self, encode: Callable[[_RuntimeExternalPayloadTransport], Awaitable[Any]],
+    ) -> Any:
+        """Encode under the known policy, and before a value is refused, under the one that holds now."""
+        transport = await self._runtime_external_payload_transport()
+        if transport is None:
+            return None
+        try:
+            return await encode(transport)
+        except (ExternalPayloadOversized, ExternalPayloadUnavailable):
+            current = await self._current_payload_transport()
+            if current is None or current == transport:
+                raise
+            return await encode(current)
+
+    async def _check_payload_sizes(self, commands: list[dict[str, Any]]) -> None:
+        """Raise :class:`ExternalPayloadOversized` for a value that the Server never takes. Nothing is stored."""
+        if _contains_inline_payload_envelope(commands):
+            await self._under_payload_policy(lambda transport: self._externalize_runtime_payloads(
+                commands, worker=True, uploaded=_Uploads(checks_only=True), transport=transport,
+            ))
+
+    async def _current_payload_transport(self) -> _RuntimeExternalPayloadTransport | None:
+        """Read the policy again. The storage may have been set up, or be available again, since."""
+        await self.get_cluster_info()
+        self._forget_payload_policy()
+        return await self._runtime_external_payload_transport()
+
     def _forget_payload_policy(self) -> None:
         """Drop the cached payload policy so the next payload re-resolves it from discovery."""
         self._runtime_external_payload_transport_cache = None
@@ -3094,6 +3177,8 @@ class Client:
             )
 
         status = policy.get("status")
+        server_limits = info.get("limits")
+        payload_limit = server_limits.get("max_payload_bytes") if isinstance(server_limits, dict) else None
         completion = upload.get("completion_context")
         transport = _RuntimeExternalPayloadTransport(
             threshold_bytes=threshold_bytes,
@@ -3105,6 +3190,8 @@ class Client:
             and completion.get("header") == _PAYLOAD_COMPLETION_HEADER,
             prepared_completion_context=isinstance(completion, dict)
             and completion.get("prepared_schema") == _PREPARED_PAYLOAD_COMPLETION_SCHEMA,
+            payload_limit=payload_limit if type(payload_limit) is int else None,
+            inline=status in ("unconfigured", "disabled"),
         )
         self._runtime_external_payload_transport_cache = transport
         self._runtime_external_payload_transport_resolved = True
@@ -3172,7 +3259,7 @@ class Client:
         expected_namespace: str | None = None,
     ) -> dict[str, Any]:
         prepared = dict(body)
-        control_uploads: dict[tuple[str, str, int], RuntimeExternalPayloadReference] = {}
+        control_uploads = _Uploads()
         for slot in slots:
             container: Any = prepared
             for name in slot[:-1]:
@@ -3189,20 +3276,24 @@ class Client:
             if _contains_direct_external_storage_envelope(envelope):
                 await self._require_direct_external_storage_support()
             elif _contains_inline_payload_envelope(envelope):
-                transport = await self._runtime_external_payload_transport()
+                async def store(
+                    transport: _RuntimeExternalPayloadTransport, envelope: Any = envelope, slot: Any = slot,
+                ) -> Any:
+                    if expected_namespace is not None and self.namespace != expected_namespace:
+                        raise PayloadProtectionError("payload_authentication_failed")
+                    return await self._externalize_runtime_payloads(
+                        envelope, worker=worker, transport=transport,
+                        uploaded=_Uploads() if protected_completion is not None else control_uploads, slot=slot,
+                        completion=(
+                            _payload_completion_context(path, body) if worker and transport.completion_context else None
+                        ),
+                    )
+
+                wire = await self._under_payload_policy(store)
                 if expected_namespace is not None and self.namespace != expected_namespace:
                     raise PayloadProtectionError("payload_authentication_failed")
-                if transport is not None:
-                    uploads = {} if protected_completion is not None else control_uploads
-                    completion = (
-                        _payload_completion_context(path, body) if worker and transport.completion_context else None
-                    )
-                    wire = await self._externalize_runtime_payloads(
-                        envelope, worker=worker, transport=transport, uploaded=uploads,
-                        completion=completion, slot=slot,
-                    )
-                    if not bare or "external_payload" in wire:
-                        container[field] = wire
+                if wire is not None and (not bare or "external_payload" in wire):
+                    container[field] = wire
             if protected_completion is not None:
                 protected_completion.payloads[slot] = container[field]
         return prepared
@@ -3213,12 +3304,18 @@ class Client:
         *,
         worker: bool,
         transport: _RuntimeExternalPayloadTransport,
-        uploaded: dict[tuple[str, str, int], RuntimeExternalPayloadReference],
+        uploaded: _Uploads,
         completion: dict[str, Any] | None = None,
         slot: tuple[str | int, ...] = (),
+        inline: bool = False,
     ) -> Any:
+        """Store the payloads that are over the policy's threshold. *inline*: the Server takes no reference here.
+
+        While the storage is away, everything that fits inline goes inline.
+        """
         if isinstance(value, dict):
             command_type = value.get("type")
+            inline = inline or (isinstance(command_type, str) and command_type in _INLINE_COMMANDS)
             blob_key = (
                 {"record_side_effect": "result", "start_service_operation": "request_payload"}.get(command_type)
                 if isinstance(command_type, str) else None
@@ -3232,6 +3329,7 @@ class Client:
                     uploaded=uploaded,
                     completion=completion,
                     slot=(*slot, blob_key),
+                    inline=inline,
                 )
                 if "external_payload" in externalized_result:
                     normalized_command[blob_key] = externalized_result
@@ -3242,32 +3340,47 @@ class Client:
                 if codec != serializer.AVRO_CODEC:
                     return dict(value)
                 data = value["blob"].encode("utf-8")
-                if len(data) <= transport.threshold_bytes:
+                if (refusal := transport.refusal(len(data), inline=inline)) is not None:
+                    raise ExternalPayloadOversized(refusal)
+                if (
+                    inline or transport.inline
+                    or len(data) <= transport.threshold_bytes or len(data) > transport.max_payload_bytes
+                ):
+                    return dict(value)
+                fits = transport.payload_limit is not None and len(data) <= transport.payload_limit
+                if fits and (uploaded.away or transport.status != "available"):
+                    uploaded.away = True
                     return dict(value)
                 if transport.status != "available":
                     raise ExternalPayloadUnavailable(
                         "runtime external payload storage is not available for this namespace"
                     )
-                if len(data) > transport.max_payload_bytes:
-                    raise ExternalPayloadOversized(
-                        "encoded payload exceeds the runtime external payload limit"
-                    )
+                if uploaded.checks_only:
+                    return dict(value)
                 sha256 = hashlib.sha256(data).hexdigest()
                 identity = (codec, sha256, len(data))
                 reference = uploaded.get(identity)
                 if reference is None:
-                    reference = await self._upload_runtime_payload(
-                        data,
-                        codec=codec,
-                        sha256=sha256,
-                        worker=worker,
-                        transport=transport,
-                        completion={**completion, "slot": list(slot)} if completion is not None else None,
-                    )
+                    try:
+                        reference = await self._upload_runtime_payload(
+                            data,
+                            codec=codec,
+                            sha256=sha256,
+                            worker=worker,
+                            transport=transport,
+                            completion={**completion, "slot": list(slot)} if completion is not None else None,
+                            retry=not fits,
+                        )
+                    except ExternalPayloadUnavailable as error:
+                        if not fits:
+                            raise
+                        log.warning("the external payload storage is away, so what fits goes inline: %s", error)
+                        uploaded.away = True
+                        return dict(value)
                     uploaded[identity] = reference
                 return {"codec": codec, "external_payload": reference.to_dict()}
 
-            externalized = {
+            return {
                 key: await self._externalize_runtime_payloads(
                     item,
                     worker=worker,
@@ -3275,20 +3388,10 @@ class Client:
                     uploaded=uploaded,
                     completion=completion,
                     slot=(*slot, key),
+                    inline=inline or key == "workflow_stream",
                 )
                 for key, item in value.items()
             }
-            result_envelope = externalized.get("result_envelope")
-            if (
-                "result" in externalized
-                and isinstance(result_envelope, dict)
-                and "external_payload" in result_envelope
-            ):
-                # Query completion retains the legacy decoded result field for
-                # inline compatibility. Once its canonical envelope is
-                # externalized, sending that duplicate would defeat offload.
-                externalized["result"] = None
-            return externalized
         if isinstance(value, list):
             return [
                 await self._externalize_runtime_payloads(
@@ -3298,6 +3401,7 @@ class Client:
                     uploaded=uploaded,
                     completion=completion,
                     slot=(*slot, index),
+                    inline=inline,
                 )
                 for index, item in enumerate(value)
             ]
@@ -3312,6 +3416,7 @@ class Client:
         worker: bool,
         transport: _RuntimeExternalPayloadTransport,
         completion: dict[str, Any] | None = None,
+        retry: bool = True,
     ) -> RuntimeExternalPayloadReference:
         headers = self._headers(worker=worker)
         headers.update({
@@ -3351,8 +3456,10 @@ class Client:
             return response
 
         try:
-            response = await self.retry_policy.execute(_do_request)
+            response = await self.retry_policy.execute(_do_request) if retry else await _do_request()
         except httpx.HTTPStatusError as exc:
+            if not retry and exc.response.status_code >= 500:
+                raise ExternalPayloadUnavailable(f"runtime external payload upload failed: {exc}") from exc
             self._raise_runtime_payload_response(exc.response)
             raise
         except httpx.TransportError as exc:
@@ -3943,7 +4050,7 @@ class Client:
                 {"codec": request_body["payload_codec"], "blob": request_body["arguments"]},
                 worker=False,
                 transport=transport,
-                uploaded={},
+                uploaded=_Uploads(),
                 slot=("arguments",),
             )
             if "external_payload" in arguments_envelope:
@@ -8200,15 +8307,9 @@ class Client:
                 external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
-        # The envelope is authoritative. The optional plain projection must
-        # not impose a JSON-only restriction on valid Avro values such as bytes.
-        if self._payload_protection is None:
-            try:
-                json.dumps(result, allow_nan=False)
-            except (TypeError, ValueError):
-                pass
-            else:
-                body["result"] = result
+        blob = body["result_envelope"].get("blob")
+        if isinstance(blob, str) and len(blob) > MAX_ANSWER_BYTES:
+            raise ExternalPayloadOversized(answer_too_large("query", len(blob)))
         return await self._request(
             "POST", f"/worker/query-tasks/{_path_segment(query_task_id)}/complete", worker=True, json=body,
             protected_payload_slots=(("result_envelope",),), expected_namespace=expected_namespace,
