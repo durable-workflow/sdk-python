@@ -107,7 +107,6 @@ from .errors import (
     ExternalPayloadUnsupported,
     NonDeterministicReplayError,
     PayloadProtectionError,
-    RuntimeCapabilityUnsupported,
     RuntimeDiscoveryUnavailable,
     ServerCapabilitiesDigestError,
     ServerError,
@@ -130,12 +129,9 @@ from .errors import (
 from .external_storage import (
     RUNTIME_EXTERNAL_PAYLOAD_REFERENCE_SCHEMA,
     ExternalPayloadCache,
-    ExternalPayloadReference,
     ExternalPayloadStoragePolicy,
-    ExternalStorageDriver,
     RuntimeExternalPayloadReference,
     _unsupported_payload_codec,
-    fetch_external_payload,
 )
 from .history_bundle_verify import verified_portable_envelope_body
 from .metrics import CLIENT_REQUEST_DURATION_SECONDS, CLIENT_REQUESTS, NOOP_METRICS, MetricsRecorder
@@ -460,10 +456,6 @@ def _contains_inline_payload_envelope(value: object) -> bool:
 
 def _contains_runtime_payload_envelope(value: object) -> bool:
     return any("external_payload" in item for item in maps_in(value))
-
-
-def _contains_direct_external_storage_envelope(value: object) -> bool:
-    return any("external_storage" in item for item in maps_in(value))
 
 
 #: What the Server takes for the encoded result of an update or a query. A reference counts with its value's size.
@@ -2303,8 +2295,6 @@ class Client:
         payload_size_warning_threshold_percent: int = serializer.DEFAULT_WARNING_THRESHOLD_PERCENT,
         payload_size_warnings: bool = True,
         failure_report_limit_bytes: int = REQUEST_BYTES,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
         external_storage_cache: ExternalPayloadCache | None = None,
         payload_protection: PayloadProtection | None = None,
         telemetry: ExecutionTelemetry | None = None,
@@ -2349,10 +2339,6 @@ class Client:
             if payload_size_warnings
             else None
         )
-        if external_storage_threshold_bytes is not None and external_storage_threshold_bytes < 1:
-            raise ValueError("external_storage_threshold_bytes must be at least 1 when provided")
-        self.external_storage = external_storage
-        self.external_storage_threshold_bytes = external_storage_threshold_bytes
         self.external_storage_cache = (
             external_storage_cache
             if external_storage_cache is not None
@@ -2575,8 +2561,6 @@ class Client:
         query_name: str | None = None,
         schedule_id: str | None = None,
         task_queue: str | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
     ) -> dict[str, Any]:
         protection = None
         if self._payload_protection is not None:
@@ -2601,24 +2585,6 @@ class Client:
             schedule_id=schedule_id,
             task_queue=task_queue,
         )
-        if external_storage_threshold_bytes is not None and external_storage_threshold_bytes < 1:
-            raise ValueError("external_storage_threshold_bytes must be at least 1 when provided")
-        payload_storage = external_storage if external_storage is not None else self.external_storage
-        payload_storage_threshold_bytes = (
-            external_storage_threshold_bytes
-            if external_storage_threshold_bytes is not None
-            else self.external_storage_threshold_bytes
-        )
-        if payload_storage is not None and payload_storage_threshold_bytes is not None:
-            return serializer.external_storage_envelope(
-                value,
-                external_storage=payload_storage,
-                threshold_bytes=payload_storage_threshold_bytes,
-                codec=codec,
-                size_warning=self.payload_size_warning_config,
-                warning_context=warning_context,
-                protection=protection,
-            )
         return serializer.envelope(
             value,
             codec=codec,
@@ -2675,8 +2641,6 @@ class Client:
             **response,
             "result": serializer.decode_envelope(
                 envelope,
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
                 protection=self._bind_payload_protection(kind),
             ),
         }
@@ -2756,18 +2720,11 @@ class Client:
             request_json = _avro_json_transport.with_registration_token(
                 method, path, request_json, self._avro_json_response_tokens,
             )
-        if self._payload_protection is not None:
-            if protected_payload_slots:
-                request_json = await self._prepare_protected_payloads(
-                    request_json, protected_payload_slots, worker=worker, path=path,
-                    protected_completion=protected_completion, expected_namespace=expected_namespace,
-                )
-        elif (
-            not discovery
-            and json is not None
-            and _contains_direct_external_storage_envelope(request_json)
-        ):
-            await self._require_direct_external_storage_support()
+        if self._payload_protection is not None and protected_payload_slots:
+            request_json = await self._prepare_protected_payloads(
+                request_json, protected_payload_slots, worker=worker, path=path,
+                protected_completion=protected_completion, expected_namespace=expected_namespace,
+            )
         if (
             self._payload_protection is None
             and not discovery
@@ -3242,57 +3199,6 @@ class Client:
         self._runtime_external_payload_transport_resolved = True
         return transport
 
-    async def _require_direct_external_storage_support(self) -> None:
-        info = await self._runtime_discovery(
-            operation="Client direct external storage",
-            required_path=(
-                "namespace.external_payload_storage.direct_provider_adapters"
-            ),
-        )
-        worker_protocol = info.get("worker_protocol")
-        capabilities = (
-            worker_protocol.get("server_capabilities")
-            if isinstance(worker_protocol, dict)
-            else None
-        )
-        if not (
-            isinstance(capabilities, dict)
-            and capabilities.get("runtime_external_payload_transport") is True
-        ):
-            # Pre-runtime-transport self-hosted servers negotiated direct
-            # references through their legacy namespace storage policy.
-            return
-
-        namespace = info.get("namespace")
-        policy = (
-            namespace.get("external_payload_storage")
-            if isinstance(namespace, dict)
-            else None
-        )
-        direct = (
-            policy.get("direct_provider_adapters")
-            if isinstance(policy, dict)
-            else None
-        )
-        if not isinstance(direct, dict) and isinstance(policy, dict):
-            manifest = policy.get("transport")
-            direct = (
-                manifest.get("direct_provider_adapters")
-                if isinstance(manifest, dict)
-                else None
-            )
-        if not (
-            isinstance(direct, dict)
-            and direct.get("capability_negotiated") is True
-            and direct.get("enabled") is True
-        ):
-            raise RuntimeCapabilityUnsupported(
-                "Client direct external storage",
-                "direct_provider_adapters",
-                "the namespace runtime does not accept direct provider references; "
-                "use its runtime-mediated external payload transport",
-            )
-
     async def _prepare_protected_payloads(
         self,
         body: dict[str, Any],
@@ -3319,9 +3225,7 @@ class Client:
             bare = isinstance(envelope, str)
             if bare:
                 envelope = {"codec": serializer.AVRO_CODEC, "blob": envelope}
-            if _contains_direct_external_storage_envelope(envelope):
-                await self._require_direct_external_storage_support()
-            elif _contains_inline_payload_envelope(envelope):
+            if _contains_inline_payload_envelope(envelope):
                 async def store(
                     transport: _RuntimeExternalPayloadTransport, envelope: Any = envelope, slot: Any = slot,
                 ) -> Any:
@@ -3804,11 +3708,7 @@ class Client:
                 and isinstance(envelope, dict)
                 and ("blob" in envelope or "external_storage" in envelope)
             ):
-                item["result"] = serializer.decode_envelope(
-                    envelope,
-                    external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
-                )
+                item["result"] = serializer.decode_envelope(envelope)
 
     async def _request_bridge_outcome(self, path: str, *, json: Any = None, context: str = "") -> dict[str, Any]:
         start = time.perf_counter()
@@ -3996,8 +3896,6 @@ class Client:
         scoped._workflow_payload_observers = {}
         scoped._worker_answer_observers = {}
         scoped._lost_polls = LostPolls()
-        scoped.external_storage = None
-        scoped.external_storage_threshold_bytes = None
         scoped.external_storage_cache = ExternalPayloadCache()
         scoped._avro_json_unavailable = set()
         scoped._avro_json_response_tokens = {}
@@ -4982,11 +4880,7 @@ class Client:
                 for field in ("input", "output") if data.get(f"{field}_envelope")
             ]
             if envelopes:
-                decoded = serializer.decode_envelopes(
-                    [envelope for _, envelope in envelopes],
-                    external_storage=self.external_storage,
-                    external_storage_cache=self.external_storage_cache,
-                )
+                decoded = serializer.decode_envelopes([envelope for _, envelope in envelopes])
                 for (field_name, _), value in zip(envelopes, decoded, strict=True):
                     if field_name == "input":
                         input_val = value
@@ -5023,8 +4917,6 @@ class Client:
             raise PayloadProtectionError("payload_envelope_unsupported")
         return serializer.decode_envelope(
             envelope,
-            external_storage=self.external_storage,
-            external_storage_cache=self.external_storage_cache,
             protection=self._bind_payload_protection(kind),
         )
 
@@ -5670,8 +5562,6 @@ class Client:
             result_value = serializer.decode_envelope(
                 result_envelope,
                 codec=result_envelope.get("codec") or data.get("payload_codec"),
-                external_storage=self.external_storage,
-                external_storage_cache=self.external_storage_cache,
             )
         return StandaloneActivityExecution.from_dict(
             data,
@@ -5887,8 +5777,6 @@ class Client:
                 await self._verify_prepared_atomic_input(envelope, "workflow_input", command.namespace)
                 await self._verify_prepared_atomic_input(signal, "signal_input", command.namespace)
                 body.update(command._start_options(), signal_input=signal)
-            elif "external_storage" in envelope:
-                await self._require_direct_external_storage_support()
             path = f"/workflows/{_path_segment(command.workflow_id)}"
             if command.run_id is not None:
                 path += f"/runs/{_path_segment(command.run_id)}"
@@ -5933,20 +5821,7 @@ class Client:
             if transport is None:
                 raise PayloadProtectionError("payload_envelope_unsupported")
             envelope = await self._resolve_runtime_payloads(envelope, worker=False, transport=transport)
-        if "external_storage" in envelope:
-            await self._require_direct_external_storage_support()
-            if self.namespace != namespace:
-                raise PayloadProtectionError("payload_authentication_failed")
-            if self.external_storage is None:
-                raise PayloadProtectionError("payload_envelope_unsupported")
-            reference = ExternalPayloadReference.from_dict(envelope["external_storage"])
-            data = fetch_external_payload(self.external_storage, reference, cache=self.external_storage_cache)
-            try:
-                blob = data.decode("ascii")
-            except UnicodeDecodeError:
-                raise PayloadProtectionError("payload_envelope_unsupported") from None
-        else:
-            blob = envelope["blob"]
+        blob = envelope["blob"]
         check_protected_frame(blob)
         protection = self._payload_protection
         assert protection is not None
@@ -6699,8 +6574,6 @@ class Client:
                     output = serializer.decode_envelope(
                         payload.get("output"),
                         codec=payload.get("payload_codec") or desc.payload_codec,
-                        external_storage=self.external_storage,
-                        external_storage_cache=self.external_storage_cache,
                         protection=protection,
                     )
                     if result_type is None:
@@ -8173,8 +8046,6 @@ class Client:
         workflow_id: str | None = None,
         run_id: str | None = None,
         query_name: str | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Submit a query result through the Avro payload envelope."""
@@ -8195,8 +8066,6 @@ class Client:
                 workflow_id=workflow_id,
                 run_id=run_id,
                 query_name=query_name,
-                external_storage=external_storage,
-                external_storage_threshold_bytes=external_storage_threshold_bytes,
             ),
         }
         blob = body["result_envelope"].get("blob")
@@ -8499,8 +8368,6 @@ class Client:
         result: Any,
         codec: str = serializer.AVRO_CODEC,
         activity_name: str | None = None,
-        external_storage: ExternalStorageDriver | None = None,
-        external_storage_threshold_bytes: int | None = None,
         _protected_completion: _ProtectedWorkerCompletion | None = None,
     ) -> Any:
         """Report successful activity execution and submit the encoded result."""
@@ -8513,7 +8380,6 @@ class Client:
         if envelope is None:
             envelope = self._payload_envelope(
                 result, codec=codec, kind="activity_result", activity_name=activity_name,
-                external_storage=external_storage, external_storage_threshold_bytes=external_storage_threshold_bytes,
             )
             if _protected_completion is not None:
                 _protected_completion.activity_result = envelope

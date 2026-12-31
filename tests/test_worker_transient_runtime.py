@@ -242,7 +242,6 @@ def outcome_worker(monkeypatch: pytest.MonkeyPatch, *activities: Any) -> tuple[A
 
     client = AsyncMock(spec=Client)
     client.namespace = "default"
-    client.external_storage = None
     client._cluster_info = {}
     worker = Worker(client, task_queue="q", workflows=[], activities=list(activities) or [echo], worker_id="worker-1")
     delays: list[float] = []

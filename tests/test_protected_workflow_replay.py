@@ -13,7 +13,6 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadProtection
-from durable_workflow.external_storage import LocalFilesystemExternalStorage
 from durable_workflow.workflow import (
     _prepare_query_state,
     commands_to_server_commands,
@@ -44,12 +43,8 @@ class ProtectedReplay:
         return [start, effect, activity, child]
 
 
-def test_cold_replay_opens_original_values_without_running_side_effect_or_encrypting(tmp_path, monkeypatch):
-    storage = LocalFilesystemExternalStorage(tmp_path)
-    side_effect = serializer.external_storage_envelope(
-        "side effect", external_storage=storage, threshold_bytes=1,
-        protection=WRITING.bind("side_effect_result"),
-    )
+def test_cold_replay_opens_original_values_without_running_side_effect_or_encrypting(monkeypatch):
+    side_effect = serializer.envelope("side effect", protection=WRITING.bind("side_effect_result"))
     activity_result = serializer.encode({"size": 2**63 - 1}, protection=WRITING.bind("activity_result"))
     assert isinstance(activity_result, str)
     events = [
@@ -71,7 +66,7 @@ def test_cold_replay_opens_original_values_without_running_side_effect_or_encryp
         lambda _: pytest.fail("replay attempted to encrypt"),
     )
     replayer = Replayer(workflows=[ProtectedReplay], payload_protection=READER, namespace=NAMESPACE)
-    result = replayer.replay(events, external_storage=storage)
+    result = replayer.replay(events)
     assert result.commands == [workflow.CompleteWorkflow(["start", "side effect", {"size": 2**63 - 1}, b"\x00\xff"])]
     assert events == snapshot
 
@@ -80,7 +75,7 @@ def test_cold_replay_opens_original_values_without_running_side_effect_or_encryp
     # A recorded result that does not open faults the workflow task like any other
     # undecodable result (.github#534); the protection refusal is the cause.
     with pytest.raises(PayloadTypeMismatch) as raised:
-        replayer.replay(swapped, external_storage=storage)
+        replayer.replay(swapped)
     assert raised.value.codec_error == "payload_authentication_failed"
     assert isinstance(raised.value.__cause__, PayloadProtectionError)
     assert str(raised.value.__cause__) == "payload_authentication_failed"
@@ -161,16 +156,13 @@ def test_protected_authoring_wires_each_command_to_its_logical_boundary():
         ) == value
 
 
-def test_protected_authoring_refuses_local_and_stream_payloads_before_upload(tmp_path):
-    storage = LocalFilesystemExternalStorage(tmp_path)
+def test_protected_authoring_refuses_local_and_stream_payloads():
     for unsupported in (
         workflow.RecordLocalActivity("local", ["a local argument"]),
         workflow.RecordSideEffect(None, workflow_stream={"operation": "append"}),
     ):
         with pytest.raises(PayloadProtectionError, match="^payload_envelope_unsupported$"):
             commands_to_server_commands(
-                [workflow.CompleteWorkflow("must not be uploaded"), unsupported],
+                [workflow.CompleteWorkflow("never sent"), unsupported],
                 "protected", payload_protection=WRITING,
-                external_storage=storage, external_storage_threshold_bytes=1,
             )
-        assert list(tmp_path.iterdir()) == []

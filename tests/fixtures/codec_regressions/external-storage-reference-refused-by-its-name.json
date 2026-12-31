@@ -1,0 +1,77 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "external-storage-reference-refused-by-its-name",
+  "protocol": {
+    "codec": "external-storage",
+    "schema": "durable-workflow.v2.external-payload-reference.v1",
+    "version": "1",
+    "fingerprint": null
+  },
+  "bindings": [
+    "python"
+  ],
+  "value": {
+    "type": "map",
+    "entries": [
+      {
+        "key": "codec",
+        "value": {
+          "type": "string",
+          "value": "avro"
+        }
+      },
+      {
+        "key": "external_storage",
+        "value": {
+          "type": "map",
+          "entries": [
+            {
+              "key": "schema",
+              "value": {
+                "type": "string",
+                "value": "durable-workflow.v2.external-payload-reference.v1"
+              }
+            },
+            {
+              "key": "uri",
+              "value": {
+                "type": "string",
+                "value": "s3://payloads/one"
+              }
+            },
+            {
+              "key": "codec",
+              "value": {
+                "type": "string",
+                "value": "avro"
+              }
+            },
+            {
+              "key": "size_bytes",
+              "value": {
+                "type": "long",
+                "value": "7"
+              }
+            },
+            {
+              "key": "sha256",
+              "value": {
+                "type": "string",
+                "value": "0000000000000000000000000000000000000000000000000000000000000000"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "framing": {
+    "encoding": "utf8-json-envelope",
+    "wire_base64": "eyJjb2RlYyI6ImF2cm8iLCJleHRlcm5hbF9zdG9yYWdlIjp7InNjaGVtYSI6ImR1cmFibGUtd29ya2Zsb3cudjIuZXh0ZXJuYWwtcGF5bG9hZC1yZWZlcmVuY2UudjEiLCJ1cmkiOiJzMzovL3BheWxvYWRzL29uZSIsImNvZGVjIjoiYXZybyIsInNpemVfYnl0ZXMiOjcsInNoYTI1NiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAifX0="
+  },
+  "failure_policy": {
+    "operation": "decode_reject",
+    "error": "external_payload_unsupported"
+  }
+}

@@ -261,23 +261,6 @@ class RuntimeDiscoveryUnavailable(DurableWorkflowError):
         self.cause = cause
 
 
-class RuntimeCapabilityUnsupported(DurableWorkflowError):
-    """The discovered runtime explicitly does not support an operation."""
-
-    def __init__(
-        self,
-        operation: str,
-        capability: str,
-        message: str,
-        *,
-        supported_values: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__(message)
-        self.operation = operation
-        self.capability = capability
-        self.supported_values = supported_values
-
-
 class ExternalPayloadError(DurableWorkflowError):
     """Base class for failures at the runtime-owned payload boundary.
 

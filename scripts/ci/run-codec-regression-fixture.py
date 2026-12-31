@@ -67,24 +67,22 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
                     item["blob"] = None
                 for fallback_name in matrix["fallback_codecs"]:
                     fallback_codec = None if fallback_name == "absent" else fallback_name
-                    for external_storage_enabled in matrix["external_storage"]:
-                        try:
-                            serializer.decode_envelopes(
-                                [item],
-                                codec=fallback_codec,
-                                external_storage=object() if external_storage_enabled else None,
-                            )
-                        except ValueError as caught:
-                            _require(
-                                "unsupported_payload_codec" in str(caught),
-                                "batch envelope rejection is not actionable",
-                            )
-                            _require(
-                                repr(item_codec) in str(caught),
-                                "batch envelope rejection did not preserve item codec precedence",
-                            )
-                            continue
-                        raise AssertionError("unsupported batch item payload codec did not fail closed")
+                    try:
+                        serializer.decode_envelopes(
+                            [item],
+                            codec=fallback_codec,
+                        )
+                    except ValueError as caught:
+                        _require(
+                            "unsupported_payload_codec" in str(caught),
+                            "batch envelope rejection is not actionable",
+                        )
+                        _require(
+                            repr(item_codec) in str(caught),
+                            "batch envelope rejection did not preserve item codec precedence",
+                        )
+                        continue
+                    raise AssertionError("unsupported batch item payload codec did not fail closed")
         return
 
     if protocol["codec"] == "task-root":
@@ -131,6 +129,22 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
             _require("unsupported_payload_codec" in str(caught), "JSON rejection is not actionable")
             return
         raise AssertionError("json-tagged workflow payload did not fail closed")
+
+    if protocol["codec"] == "external-storage":
+        from durable_workflow import serializer
+
+        envelope = json.loads(base64.b64decode(fixture["framing"]["wire_base64"], validate=True))
+        _require(envelope == _tagged_value(fixture["value"]), "the fixture value does not match its wire bytes")
+        error = fixture["failure_policy"]["error"]
+        try:
+            serializer.decode_envelope(envelope)
+        except ValueError as caught:
+            _require(
+                error in str(caught) and "external_storage reference" in str(caught),
+                "the refusal does not name the external_storage reference",
+            )
+            return
+        raise AssertionError("a reference to a bucket was decoded")
 
     if protocol["codec"] == "runtime-external-payload":
         from durable_workflow import serializer
@@ -199,7 +213,8 @@ def execute_fixture(fixture: dict[str, Any], codec: Any) -> None:
 
     _require(
         protocol["codec"] == "avro",
-        "fixture codec must be avro, batch-envelope, task-root, runtime-external-payload, or a JSON rejection",
+        "fixture codec must be avro, batch-envelope, task-root, external-storage, runtime-external-payload, "
+        "or a JSON rejection",
     )
     _require(
         protocol["version"] == AVRO_PROTOCOL_VERSION,

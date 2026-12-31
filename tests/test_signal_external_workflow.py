@@ -148,10 +148,9 @@ class TestCommand:
         wire = command.to_server_command("orders")
         assert serializer.decode_envelope(wire["arguments"]) == []
 
-    def test_arguments_use_avro_even_with_another_command_codec_and_no_offload(self) -> None:
+    def test_arguments_use_avro(self) -> None:
         command = WorkflowContext().signal_external_workflow("order-42", "approve", [Approval("ada", Priority.HIGH)])
-        [wire] = commands_to_server_commands([command], "orders", external_storage=object(),  # type: ignore[arg-type]
-                                             external_storage_threshold_bytes=0)
+        [wire] = commands_to_server_commands([command], "orders")
         assert wire["arguments"]["codec"] == "avro"
         assert serializer.decode_envelope(wire["arguments"]) == [{"approver": "ada", "priority": "high"}]
 

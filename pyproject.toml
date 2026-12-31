@@ -96,7 +96,6 @@ workflow-streams-contract = "durable-workflow.v2.workflow-streams.contract@1"
 workflow-streams-operations = "list,describe,subscribe,append,close,error"
 workflow-streams-authoring-command = "record_side_effect.workflow_stream"
 workflow-streams-delivery = "at-least-once"
-workflow-streams-external-payload-references = "read-write"
 deterministic-parallel = true
 parallel-authoring = "nested-list-yield"
 parallel-members = "activity,child,timer,mixed"

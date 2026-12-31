@@ -652,14 +652,7 @@ class TestDescribeWorkflow:
         ):
             desc = await client.describe_workflow("wf-1")
 
-        decode_envelopes.assert_called_once_with(
-            [
-                input_envelope,
-                output_envelope,
-            ],
-            external_storage=client.external_storage,
-            external_storage_cache=client.external_storage_cache,
-        )
+        decode_envelopes.assert_called_once_with([input_envelope, output_envelope])
         assert desc.input == ["Ada"]
         assert desc.output == {"greeting": "Hello, Ada!"}
 
