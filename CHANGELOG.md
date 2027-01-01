@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if a member of a race starts late in a cancelled scope.** Such a member starts only when
+  the workflow awaits it: the condition that lost, or the other member if a condition was already true. If the workflow
+  had left the scope by then, and its cancellation had reached a child workflow that was still open there, the worker
+  tried to start the member in the cancelled scope. The Server refused that, and each later task did the same. The
+  workflow now gets the scope's cancellation.
+
 - **Waiting again for a condition that lost its race always starts its time limit anew.** That is `yield
   first.handles["approved"]` after `ctx.select()`. If the first time limit had already passed, the wait ended at once
   as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
