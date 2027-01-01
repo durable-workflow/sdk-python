@@ -48,7 +48,16 @@ class AwaitsAStepFromOutside:
             yield from ctx.cancellation_scope(lambda inner: cancelled(inner, step))
             return step
 
-        if where == "around":
+        def shielded(scope: Any) -> Generator[Any, Any, Any]:
+            step = yield from start()
+            yield scope.cancel("stop")
+            yield from ctx.cancellation_scope(lambda: see(step), shield_parent=True)
+            yield from see(ctx.start_timer(60))
+            return step
+
+        if where == "shielded":
+            step = yield from ctx.cancellation_scope(shielded)
+        elif where == "around":
             step = yield from ctx.cancellation_scope(around)
         else:
             early = (yield from start()) if where == "run" else None
@@ -66,7 +75,7 @@ def up_to(name: str, last: str) -> ReplayOutcome:
     )
 
 
-@pytest.mark.parametrize("name", RUNS)
+@pytest.mark.parametrize("name", ["run", "around", "scope"])
 def test_the_cancellation_arrives_where_the_workflow_awaits_the_step(name: str) -> None:
     delivery = up_to(name, "CancellationScopeDeliveryPrepared").cancellation_scope_delivery
     assert delivery is not None
@@ -76,7 +85,14 @@ def test_the_cancellation_arrives_where_the_workflow_awaits_the_step(name: str) 
         "selection_handle", step, 1)
 
 
-@pytest.mark.parametrize("name", RUNS)
+def test_a_shielded_scope_around_the_await_holds_the_cancellation_back() -> None:
+    assert up_to("shielded", "ChildRunCompleted").cancellation_scope_delivery is None
+    [command] = up_to("shielded", "WorkflowCompleted").commands
+    assert isinstance(command, CompleteWorkflow)
+    assert command.result == ["ended", "cancelled", "ended"]
+
+
+@pytest.mark.parametrize("name", ["run", "around", "scope"])
 def test_only_a_step_of_the_scope_itself_stays_cancelled(name: str) -> None:
     [command] = up_to(name, "WorkflowCompleted").commands
     assert isinstance(command, CompleteWorkflow)

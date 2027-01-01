@@ -8,9 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
+  while it waited, and the workflow's next step was such a list, every workflow task failed with
+  `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.
+- **A single local activity right after an update runs at once again**, without asking the Server first. In
+  `ctx.cancellation_shield()`, the Server stopped it if the run was cancelled meanwhile.
+- **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
+  cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
+  since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.
 - **A cancelled scope no longer waits for a step from outside.** If a workflow kept the loser of a race, opened a scope
   and awaited the loser in it, it got the scope's cancellation only when the loser had ended. Now it arrives at once, at
-  that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end.
+  that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end. If a
+  scope with `shield_parent=True` awaits the step, the cancellation of a scope around it or of the run comes after that
+  scope, and the await gives the step's own end.
 
 ## [2.75.0]
 

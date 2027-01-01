@@ -6424,6 +6424,7 @@ def _replay_state(
     child_policies_by_sequence: dict[int, dict[str, str]] = {}
     activity_policies_by_sequence: dict[int, str] = {}
     resolved_sequences: set[int] = set()
+    # The recorded steps. The events of an update have a sequence, too: the one of the workflow's next step.
     command_kinds_by_sequence: dict[int, frozenset[str]] = {}
     search_attribute_sequences: set[int] = set()
     upsert_sequences: set[int] = set()
@@ -8765,7 +8766,7 @@ def _replay_state(
         is cancelled. The Server would end its local activities at the run's cancellation.
         """
         if (not isinstance(operation, list) or ctx._cancellation_shield_depth == 0 or cancellation_consumed
-                or authored_sequence in event_types_by_sequence):
+                or authored_sequence in command_kinds_by_sequence):
             return None
         local = [isinstance(leaf, RecordLocalActivity) for leaf in _parallel_leaves(operation)]
         if all(local) or not any(local):
@@ -8885,7 +8886,7 @@ def _replay_state(
         shield: the Server doesn't know of the shield, and ends an admitted one if the run is
         cancelled.
         """
-        if sequence in event_types_by_sequence:
+        if sequence in command_kinds_by_sequence:
             return False
         leaves = _parallel_leaves(command) if isinstance(command, list) else [command]
         if all(isinstance(leaf, RecordLocalActivity) and leaf.cancellation_policy is None for leaf in leaves):
@@ -8942,7 +8943,7 @@ def _replay_state(
             )
         # Never reinterpret terminal/started history without its atomic opening.
         group_sequences = set(range(current_call_sequence, current_call_sequence + len(commands)))
-        if not present and group_sequences.intersection(event_types_by_sequence):
+        if not present and group_sequences.intersection(command_kinds_by_sequence):
             raise NonDeterministicReplayError(
                 current_call_sequence, "complete atomic group opening", [],
                 detail="prepared group history lacks its original scheduling batch",
@@ -9088,9 +9089,25 @@ def _replay_state(
             and _takes_run_cancellation(command)
         )
         stopped = committed_scopes.pending_request_for_scope(membership, scope_history)
+        if stopped is not None and _held_back(command, stopped.context):
+            stopped = committed_scopes.pending_request_of_the_workflow(membership, scope_history, asked_scopes, current)
         if run_comes_first or stopped is not None and stopped.context.scope_id not in ctx._scope_cancellation_states:
             return membership
         return current
+
+    def _held_back(command: Any, context: ScopedCancellationContext) -> bool:
+        """Whether a scope with shield_parent=True around the code holds this cancellation back.
+
+        It comes from outside that scope, so it arrives after it. Until then the step from outside goes on.
+        """
+        scope_id, shielded = ctx._cancellation_scope_id, False
+        openings = {opening["scope_id"]: opening for opening in scope_history.openings.values()}
+        while isinstance(command, DurableOperationHandle) and scope_id in openings:
+            shielded = shielded or openings[scope_id]["shield_parent"]
+            scope_id = openings[scope_id]["parent_scope_id"]
+            if shielded and scope_id == context.root_scope_id:
+                return True
+        return False
 
     def _takes_run_cancellation(command: Any) -> bool:
         """Whether the run's cancellation can end the wait for this step, outside of a shield.
@@ -9242,7 +9259,8 @@ def _replay_state(
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
                 # The cleanup of a cancelled scope goes on when a scope around it is cancelled (sdk-python#733).
                 return False
-            if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+            if ((ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+                 or _held_back(cmd, request.context))
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
                 # A cancellation from outside the shield waits until the shield ends (sdk-python#756). But if the
                 # workflow has left a scope and cancels it, that reaches its steps in a shield, too.
@@ -9689,10 +9707,11 @@ def _replay_state(
             if boundary is not None and isinstance(cmd, SelectGroup | list) and (
                     ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth):
                 shielded_members.update(range(boundary.sequence, boundary.sequence + boundary.sequence_span))
-            if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
-                decided = _decided_member(cmd)
-                # If history holds the decided condition already, the cancellation is delivered at that step.
-                held = decided is not None and boundary is not None and _next_sequence() == boundary.sequence
+            decided = _decided_member(cmd) if isinstance(cmd, SelectGroup) else None
+            # If history holds the decided condition already, a cancellation is delivered at that step.
+            held = decided is not None and boundary is not None and wait_yield_count < len(recorded_wait_steps) and (
+                recorded_wait_steps[wait_yield_count].workflow_sequence == boundary.sequence)
+            if isinstance(cmd, SelectGroup) and (held or not _cancellation_due(boundary)):
                 if boundary is not None and not held and _pending_scope_delivery(cmd, boundary):
                     return _state(pending, record_before=boundary.sequence)
                 if decided is not None:
@@ -10040,7 +10059,7 @@ def _replay_state(
                 elif local_group and result_cursor + needed > len(resolved_results):
                     ended = len(resolved_results) - result_cursor
                     if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
-                        current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
+                        current_call_sequence + offset in command_kinds_by_sequence for offset in range(ended, needed)
                     ):
                         raise LocalActivityExecutionAborted(
                             "a list of local activities and other steps can't run in the cleanup of a cancelled scope. "
