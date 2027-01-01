@@ -4,6 +4,14 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A cancelled scope no longer waits for a step from outside.** If a workflow kept the loser of a race, opened a scope
+  and awaited the loser in it, it got the scope's cancellation only when the loser had ended. Now it arrives at once, at
+  that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end.
+
 ## [2.75.0]
 
 This version needs Durable Workflow Server 3.84.0 or later, like 2.74.0.
