@@ -220,24 +220,17 @@ class PreparedAttempt:
         _require("heartbeat_deadline_at" in receipt, "local control omitted the application heartbeat deadline")
         updated = receipt["heartbeat_deadline_at"]
         if heartbeat and active and self.heartbeat_timeout is not None:
-            _require(_timestamp(self.deadlines["heartbeat_deadline_at"]) > server_time
-                     and _timestamp(updated) >= _timestamp(self.deadlines["heartbeat_deadline_at"])
+            _require(_timestamp(updated) >= _timestamp(self.deadlines["heartbeat_deadline_at"])
                      and _timestamp(updated) <= server_time + timedelta(seconds=self.heartbeat_timeout)
                      and (self.cleanup is None
                           or _timestamp(updated) <= _cleanup_deadline(self.cleanup)),
-                     "application heartbeat extended a fixed budget or revived an expired deadline")
+                     "application heartbeat extended a fixed budget")
         else:
             _require(_same_deadline(updated, self.deadlines["heartbeat_deadline_at"]),
                      "local control changed an unacknowledged application heartbeat deadline")
         if active:
             for field in ("lease_expires_at", "workflow_lease_expires_at"):
                 _require(_timestamp(receipt.get(field)) > server_time, "local control returned an expired lease")
-            for deadline in (receipt[field] for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")):
-                _require(deadline is None or _timestamp(deadline) > server_time,
-                         "local control returned active after an execution deadline")
-            if self.cleanup is not None:
-                _require(_cleanup_deadline(self.cleanup) > server_time,
-                         "local control returned active after the original cleanup deadline")
         if heartbeat and active:
             self.deadlines["heartbeat_deadline_at"] = updated
 

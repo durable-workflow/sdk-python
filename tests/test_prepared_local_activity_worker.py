@@ -185,6 +185,20 @@ def test_application_heartbeat_alone_advances_its_deadline() -> None:
                                      heartbeat_history_event_id=None))
 
 
+@pytest.mark.parametrize("heartbeat", [False, True])
+def test_a_request_may_arrive_before_a_time_limit_and_be_answered_after_it(heartbeat: bool) -> None:
+    receipt = admission(start_to_close_deadline_at=timestamp(5),
+                        heartbeat_deadline_at=timestamp(5) if heartbeat else None)
+    attempt = PreparedAttempt.admitted(
+        receipt, task_id="task", run_id="run-1", owner="owner", epoch=3, nonce="nonce",
+        heartbeat_timeout=5 if heartbeat else None, cleanup=None, request_started=time.monotonic(),
+    )
+    late = {"server_time": timestamp(5.1)}
+    if heartbeat:
+        late |= {"renewed": False, "heartbeat_recorded": True, "heartbeat_history_event_id": "heartbeat"}
+    attempt.validate_control(control(receipt, **late), heartbeat=heartbeat)
+
+
 def test_transport_elapsed_time_cannot_restart_an_authority_budget() -> None:
     receipt = admission(lease_expires_at=timestamp(2))
     with pytest.raises(LocalActivityExecutionAborted, match="budget expired"):
