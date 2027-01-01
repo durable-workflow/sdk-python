@@ -479,8 +479,8 @@ _RETRY_AFTER_MAX_SECONDS = 60.0
 # Retry bound for an activity outcome whose lease end is unknown.
 _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS = 60.0
 # How long a stopping worker still sends the report of a finished activity, even
-# if its shutdown time is over, or signs off after it stopped its work, and how long one request may stay unanswered
-# (durable-workflow/.github#933).
+# if its shutdown time is over, or signs off after it has stopped its work. And
+# how long one request may stay unanswered (durable-workflow/.github#933).
 _REPORT_GRACE_SECONDS = 5.0
 _STOPPING_REQUEST_SECONDS = 10.0
 # The claimed activity task this dispatch publishes outcomes for.
