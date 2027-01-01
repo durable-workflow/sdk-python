@@ -6062,10 +6062,7 @@ def _recorded_detail_mismatch(
     elif isinstance(command, UpsertSearchAttributes):
         if "search_attributes" not in step.details:
             return "search_attribute_update_missing: SearchAttributesUpserted history is missing its attributes."
-        try:
-            authored_attributes = _tagged_search_attributes(command.attributes, authored=True)
-        except ValueError as exc:
-            return f"search_attribute_value_mismatch: the current search attribute update is invalid: {exc}"
+        authored_attributes = _tagged_search_attributes(command.attributes, authored=True)
         try:
             recorded_attributes = _tagged_search_attributes(step.details["search_attributes"])
         except ValueError as exc:

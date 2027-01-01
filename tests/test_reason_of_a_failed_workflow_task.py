@@ -35,7 +35,7 @@ UNREADABLE = {"codec": "avro", "blob": "/////w=="}
 
 @pytest.mark.parametrize(("definition", "task", "failure_type", "reason"), [
     (Waits, {"history_events": ANOTHER_STEP}, "NonDeterministicReplayError", "workflow_nondeterministic"),
-    (SendsWhatNothingCanEncode, {}, "TypeError", "workflow_task_failure"),
+    (SendsWhatNothingCanEncode, {}, "RefusedCall", "workflow_task_failure"),
     (Waits, {"arguments": UNREADABLE}, "ValueError", "payload_type_mismatch"),
     (Waits, {"payload_codec": "json"}, "ValueError", "payload_type_mismatch"),
     (Waits, {"workflow_type": "nobody's"}, None, "workflow_task_failure"),

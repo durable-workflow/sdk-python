@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import WorkflowContext, replay
 from tests.test_replay_clock import (
@@ -139,8 +140,8 @@ class Greeting:
     {},
 ])
 def test_unsupported_authored_values_fail_closed(fixture: str, authored: Any) -> None:
-    refused(authoring(authored), redriven(fixture), "search_attribute_value_mismatch: the current search attribute "
-            "update is invalid")
+    with pytest.raises(RefusedCall, match="ctx.upsert_search_attributes.* was refused, .*: (a )?search attribute"):
+        replays(authoring(authored), redriven(fixture))
 
 
 def test_unsupported_authored_value_with_a_colliding_recorded_form_fails_closed(fixture: str) -> None:
@@ -150,7 +151,8 @@ def test_unsupported_authored_value_with_a_colliding_recorded_form_fails_closed(
         ({"Tags": ("a", 1)}, {"Tags": ["a", "1"]}),
         ({7: "greeting"}, {"7": "greeting"}),
     ]:
-        refused(authoring(authored), recorded(fixture, stored), "invalid")
+        with pytest.raises(RefusedCall, match="search attribute"):
+            replays(authoring(authored), recorded(fixture, stored))
 
 
 @pytest.mark.parametrize("stored", [
@@ -226,7 +228,8 @@ def test_authored_string_tuple_replays_as_its_wire_list(fixture: str, authored: 
 @pytest.mark.parametrize("authored", [("a", 1), ("a", None), ("a", ("b",)), ("a", "c")])
 def test_authored_tuple_keeps_the_strict_list_rules(fixture: str, authored: Any) -> None:
     history = recorded(fixture, {"Tags": ["a", "b"]}, {"Tags": "keyword_list"})
-    refused(authoring({"Tags": authored}), history, "search_attribute_value_mismatch")
+    with pytest.raises((RefusedCall, NonDeterministicReplayError), match="search.attribute"):
+        replays(authoring({"Tags": authored}), history)
 
 
 def test_recorded_history_never_treats_a_non_list_as_a_list(fixture: str) -> None:
@@ -641,9 +644,9 @@ def test_a_secret_shaped_span_never_reaches_the_diagnostic(fixture: str, span: A
 @pytest.mark.parametrize(("authored", "stored", "types", "reason"), [
     ({"Stage": "sk_live_TESTSECRET789"}, {"Stage": "greeting"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": "greeting"}, {"Stage": "sk_live_TESTSECRET789"}, ..., "search_attribute_value_mismatch"),
-    ({"Stage": ["TESTSECRET000", 1]}, {"Stage": "greeting"}, ..., "search_attribute_value_mismatch"),
+    ({"Stage": ["TESTSECRET000", 1]}, {"Stage": "greeting"}, ..., "list values must contain only strings"),
     ({"Stage": "greeting"}, {"Stage": {"token": "TESTSECRET000"}}, ..., "search_attribute_value_mismatch"),
-    ({"sk_live_KEYSECRET 1": "x"}, {"Stage": "greeting"}, ..., "search_attribute_value_mismatch"),
+    ({"sk_live_KEYSECRET 1": "x"}, {"Stage": "greeting"}, ..., "a search attribute key .* is not"),
     ({"Stage": "greeting"}, {"sk_live_KEYSECRET 1": "x"}, ..., "search_attribute_value_mismatch"),
     ({"Stage": "greeting"}, {"Stage": "greeting"}, {"Stage": "sk_live_TESTSECRET789"},
      "search_attribute_type_mismatch"),
@@ -654,7 +657,7 @@ def test_a_secret_shaped_span_never_reaches_the_diagnostic(fixture: str, span: A
 def test_search_attribute_diagnostics_never_echo_values(
     fixture: str, authored: dict[str, Any], stored: Any, types: Any, reason: str,
 ) -> None:
-    with pytest.raises(NonDeterministicReplayError, match=reason) as error:
+    with pytest.raises((RefusedCall, NonDeterministicReplayError), match=reason) as error:
         replays(authoring(authored), recorded(fixture, stored, types))
     _assert_no_secret(error.value)
 

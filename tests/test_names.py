@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import CompleteWorkflow, FailWorkflow, WorkflowContext, replay
 
@@ -54,8 +55,8 @@ def test_an_empty_change_id_does_not_fail_the_run(name: str) -> None:
 
 @pytest.mark.parametrize("attributes", [{"stage": {}}, {"stage": ["a", 1]}, {}])
 def test_a_wrong_search_attribute_does_not_fail_the_run(attributes: dict[str, Any]) -> None:
-    [command, _] = _commands(lambda ctx, name: ctx.upsert_search_attributes(attributes), "")
-    assert isinstance(command, workflow.UpsertSearchAttributes)
+    with pytest.raises(RefusedCall, match="search attribute"):
+        _commands(lambda ctx, name: ctx.upsert_search_attributes(attributes), "")
 
 
 def test_a_member_of_a_decided_race_never_begins() -> None:
