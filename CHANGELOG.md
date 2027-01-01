@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cancellation_delivery_not_eligible`. If the cancellation was already there, a later replay failed with `scoped
   delivery changes its original call kind or range`, for a run that is cancelled as well.
 
+- **Two cancellations in scopes inside each other no longer get in each other's way.** The workflow cancels a scope and
+  leaves it while a child workflow in it is still open. If the run was cancelled just then, the worker began to deliver
+  the run's cancellation before the scope's had ended, and the Server refused it with
+  `cancellation_scope_descendant_delivery_pending`. The workflow task failed, and the run went on only with its next
+  attempt. The worker now ends the first delivery before it begins the next one.
+
+- **A run no longer stands still if a member of a race starts late in a cancelled scope.** Such a member starts only when
+  the workflow awaits it: the condition that lost, or the other member if a condition was already true. If the workflow
+  had left the scope by then, and its cancellation had reached a child workflow that was still open there, the worker
+  tried to start the member in the cancelled scope. The Server refused that, and each later task did the same. The
+  workflow now gets the scope's cancellation.
+
+- **Waiting again for a condition that lost its race always starts its time limit anew.** That is `yield
+  first.handles["approved"]` after `ctx.select()`. If the first time limit had already passed, the wait ended at once
+  as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
+  failed with `NonDeterministicReplayError`. A run that stands still like that goes on once a worker of this version
+  takes it. A condition that is already true still returns `True` at once.
 - **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
   that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
   at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery
