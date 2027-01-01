@@ -239,8 +239,8 @@ class SelectionMissingNestedOpeningWorkflow:
         selected = yield ctx.select(
             {
                 "nested": [
-                    ctx.schedule_activity("nested-first", []),
-                    ctx.schedule_activity("nested-second", []),
+                    ctx.start_child_workflow("nested-first", []),
+                    ctx.start_child_workflow("nested-second", []),
                 ],
                 "winner": ctx.schedule_activity("winner", []),
             }
