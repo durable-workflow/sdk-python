@@ -6199,14 +6199,14 @@ def _first_yield_failure(values: Iterable[Any]) -> ActivityFailed | ChildWorkflo
 
 def _left_open_steps(
     events: Sequence[dict[str, Any]], scopes: CancellationScopeHistory,
-) -> dict[int, tuple[str, str]]:
-    """The scope and kind of the activities and child workflows that a scope's cancellation can stop, by sequence.
+) -> dict[int, tuple[str, str, int]]:
+    """The activities and child workflows that a scope's cancellation can stop, by sequence: scope, kind and place.
 
     Only a member of a race or a list can still be open when the workflow goes on, so they are the members.
     """
     kinds = {"ActivityScheduled": "activity", "ChildWorkflowScheduled": "child"}
-    found: dict[int, tuple[str, str]] = {}
-    for event in events:
+    found: dict[int, tuple[str, str, int]] = {}
+    for place, event in enumerate(events):
         kind, payload = kinds.get(_history_event_type(event) or ""), event.get("payload") or {}
         sequence = _workflow_sequence(payload) if kind is not None else None
         if kind is None or sequence is None or not payload.get("parallel_group_path"):
@@ -6215,7 +6215,7 @@ def _left_open_steps(
         policy = payload.get("cancellation_policy") or activity.get("cancellation_policy")
         membership = scopes.memberships.get(sequence, "root")
         if membership != "root" and policy != CancellationPolicy.ABANDON and payload.get("local_activity") is not True:
-            found[sequence] = (membership, kind)
+            found[sequence] = (membership, kind, place)
     return found
 
 
@@ -6358,15 +6358,17 @@ def _replay_state(
             scope_states[prepared.context.scope_id] = committed_scopes.scope_states_for_boundary(prepared)
         except (ValueError, TypeError, KeyError) as error:
             raise LocalActivityExecutionAborted(str(error)) from error
-    delivered_scopes: set[str] = set()
+    # Where history has the delivery that reached each scope.
+    delivered_scopes: dict[str, int] = {}
+    places = {event.get("id"): place for place, event in enumerate(events)}
     for delivery in committed_scopes.deliveries.values():
         states = scope_states[delivery.context.scope_id]
-        if delivered_scopes.intersection(states):
+        if delivered_scopes.keys() & states:
             raise LocalActivityExecutionAborted(
                 "cancellation_scope_execution_not_supported: overlapping subtree deliveries "
                 "require their qualified replay consumer",
             )
-        delivered_scopes.update(states)
+        delivered_scopes.update(dict.fromkeys(states, places[delivery.event.get("id")]))
     authored_sequence = 1
     current_call_sequence = 1
     workflow_id = workflow_id or _workflow_id_from_history(events)
@@ -6673,7 +6675,7 @@ def _replay_state(
             started = {command._cancellation_scope_id for command in commands
                        if isinstance(command, ScheduleActivity | StartChildWorkflow)
                        and command.cancellation_policy != CancellationPolicy.ABANDON}
-            opened = started.union(scope for scope, _ in left_open.values())
+            opened = started.union(scope for scope, _, _ in left_open.values())
             if not any(requested.intersection(_cancelled_with(scope)) for scope in opened):
                 return commands, None
         return going_on, authored_sequence
@@ -6699,9 +6701,9 @@ def _replay_state(
         while around in parents:
             around = parents[around]
             inside.add(around)
-        for sequence, (membership, kind) in left_open.items():
+        for sequence, (membership, kind, began) in left_open.items():
             request = committed_scopes.pending_request_for_scope(membership, scope_history)
-            if request is None or sequence in ended_steps:
+            if request is None or sequence in ended_steps or began < delivered_scopes.get(membership, 0):
                 continue
             scope_id = request.context.scope_id
             if scope_id in inside or scope_id in ctx._scope_cancellation_states or (
@@ -6714,7 +6716,7 @@ def _replay_state(
                 continue
             if scope_id not in asked_scopes and any(
                 member in shielded_members and member not in ended_steps and scope_id in _cancelled_with(other)
-                for member, (other, _) in left_open.items()
+                for member, (other, _, _) in left_open.items()
             ):
                 # A cancellation from elsewhere doesn't reach a step in a shield before the workflow awaits it.
                 continue
@@ -7256,10 +7258,8 @@ def _replay_state(
                 "SignalApplied", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed",
                 "ServiceCallCancelled",
             }
-            and not (interruption.call_kind == "selection_handle" and etype in {
-                "ActivityScheduled", "ActivityStarted", "TimerScheduled", "ChildWorkflowScheduled",
-                "ChildRunStarted", "ConditionWaitOpened", "SignalWaitOpened",
-            })
+            # A handle can be waited for again, or its member has won the race before this call.
+            and interruption.call_kind != "selection_handle"
             and not (interruption.call_kind == "condition" and etype == "ConditionWaitOpened")
         ):
             # The delivery marker owns the interruption. Its operation rows
@@ -7960,10 +7960,14 @@ def _replay_state(
         """The failure-order marker, if it is the next recorded step."""
         # An open select() loser or condition wait recorded earlier can still be unconsumed.
         step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
-        return step if (
-            step is not None and step.shape == "version marker"
-            and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER
-        ) else None
+        if (step is None or step.shape != "version marker"
+                or step.details.get("change_id") != PARALLEL_FAILURE_ORDER_MARKER):
+            return None
+        # A cancellation that the workflow still has to receive ended a call before the marker.
+        ended = [sequence for sequence in committed_scopes.deliveries if sequence not in consumed_scope_deliveries]
+        if cancellation.delivery is not None and not cancellation_consumed:
+            ended.append(cancellation.delivery.sequence)
+        return None if any(sequence < step.workflow_sequence for sequence in ended) else step
 
     def _resolve_failure_order() -> bool:
         """Read or record the run's failure-order marker at its first all-group.
@@ -9467,7 +9471,9 @@ def _replay_state(
     def _lost_conditions(handle: DurableOperationHandle) -> _WaitsAlone | None:
         """The conditions of a race's member that were still open when the race ended.
 
-        That ended their waits. If the workflow awaits the member, it waits for them again.
+        That ended their waits. If the workflow awaits the member, it waits for them again, also if
+        the time limit of the first wait has passed since: a worker that reads history before that
+        and one that reads it later have to do the same.
         """
         if (authored_selection_handles.get(id(handle)) is not handle
                 or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members):
@@ -9477,12 +9483,15 @@ def _replay_state(
         if isinstance(handle.operation, list):
             leaves, shape = _annotate_parallel_commands(handle.operation, handle.base_sequence)
         next_index = _next_index()
+        decided_index = next((index for marker, index in selection_markers
+                              if marker.get("selection_group_id") == handle.selection_group_id), None)
         waits: dict[int, WaitCondition] = {}
         for sequence, leaf in enumerate(leaves, start=handle.base_sequence):
             if isinstance(selection_resolutions.get(sequence), BaseException):
                 return None
             ended = selection_resolution_indexes.get(sequence)
-            if sequence in selection_resolutions and (ended is None or next_index is None or ended < next_index):
+            before = decided_index if isinstance(leaf, WaitCondition) else next_index
+            if sequence in selection_resolutions and (ended is None or before is None or ended < before):
                 continue
             if not isinstance(leaf, WaitCondition):
                 return None
