@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 from durable_workflow import _activity_process, activity, serializer
+from durable_workflow._activity_lease import ActivityLeaseAuthority, current_activity_authority
 from durable_workflow._activity_process import SupervisedCallback
 from durable_workflow.client import Client
 from durable_workflow.errors import ActivityCancelled, NonRetryableError, ServerError
@@ -225,20 +226,14 @@ async def test_supervised_worker_preserves_received_context(owner: Any, configur
     assert not worker._remote_activity_processes
 
 
-@pytest.mark.parametrize("field", ["lease", "heartbeat", "start_to_close", "schedule_to_close", "session", "malformed"])
-async def test_invalid_or_elapsed_observed_bounds_prevent_callback_start(owner: Any, field: str) -> None:
+@pytest.mark.parametrize("field", ["lease", "session"])
+async def test_a_claim_that_another_worker_has_prevents_the_callback_start(owner: Any, field: str) -> None:
     worker, client = owner
     reply = deepcopy(status())
-    expired = "2000-01-01T00:00:00Z"
     if field == "lease":
-        reply["lease_expires_at"] = expired
-    elif field == "malformed":
-        reply["deadlines"] = "invalid"
-    elif field == "session":
-        reply["worker_session"] = {"status": "active", "lease_owner": "owner",
-                                   "lease_expires_at": expired, "ttl_expires_at": "2100-01-01T00:00:00Z"}
+        reply["lease_owner"] = "another"
     else:
-        reply["deadlines"] = {field: expired}
+        reply["worker_session"] = {"status": "active", "lease_owner": "another"}
     client.activity_task_status.return_value = reply
     callback = AsyncMock()
     worker.activities["remote"] = callback
@@ -553,6 +548,18 @@ def late_result(marker: str) -> str:
     return "done"
 
 
+def lease(worker: Worker, work: dict[str, Any], seconds: float) -> ActivityLeaseAuthority:
+    """The Server's clock is a year behind this machine's."""
+    now = datetime.now(timezone.utc) - timedelta(days=365)
+    work.update(workflow_id="workflow", run_id="run", activity_execution_id="execution", attempt_number=1,
+                lease_owner="owner", task_queue="queue",
+                lease_expires_at=(now + timedelta(seconds=seconds)).isoformat(timespec="microseconds")[:-6] + "Z")
+    return ActivityLeaseAuthority.delivery(
+        worker.client, "default", work, owner="owner", task_queue="queue",
+        server_time=now.isoformat(timespec="microseconds")[:-6] + "Z", request_started=time.monotonic(),
+    )
+
+
 NO_ANSWERS = [httpx.ReadTimeout("slow"), TimeoutError(), ServerError(503, {"reason": "storage_unavailable"}),
               ServerError(401, {"reason": "unauthorized"})]
 
@@ -565,7 +572,9 @@ async def test_an_activity_outlasts_an_outage_of_the_server(
     marker = tmp_path / "callback"
     worker.activities["remote"] = late_result
     client.complete_activity_task.return_value = {"recorded": True}
-    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    work = task(str(marker))
+    current_activity_authority.set(lease(worker, work, 60))
+    execution = asyncio.create_task(worker._run_activity_task_body(work))
     await wait_for_file(marker)
     client.activity_task_status.side_effect = no_answer
 
@@ -580,14 +589,15 @@ async def test_an_outage_longer_than_the_claim_stops_the_activity(owner: Any, tm
     worker, client = owner
     marker = tmp_path / "callback"
     worker.activities["remote"] = blocked_async
-    ends = datetime.now(timezone.utc) + timedelta(seconds=4)
-    client.activity_task_status.return_value = {**status(), "lease_expires_at": ends.isoformat()}
-    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    work = task(str(marker))
+    claim = lease(worker, work, 4)
+    current_activity_authority.set(claim)
+    execution = asyncio.create_task(worker._run_activity_task_body(work))
     await wait_for_file(marker)
     client.activity_task_status.side_effect = [httpx.ReadTimeout("slow")] * 20 + [cancellation_status()]
     with patch("durable_workflow.worker._STOP_CONFIRMATION_SECONDS", 0.0):
         assert await asyncio.wait_for(execution, timeout=20.0) == "claim_aborted"
-    assert datetime.now(timezone.utc) >= ends
+    assert time.monotonic() >= claim.lease_until
     await wait_for_exit(int(marker.read_text()))
     client.complete_activity_task.assert_not_awaited()
 

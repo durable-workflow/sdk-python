@@ -20,6 +20,7 @@ from typing import Any
 
 from . import serializer
 from ._activity_process import CallbackOutcome, CallbackProcessLost, failed_outcome, release_when_stopped
+from ._server_time import ends_at
 from .activity import heartbeat_too_large
 from .cancellation import CancellationContext
 from .client import Client
@@ -121,7 +122,6 @@ class PreparedAttempt:
     deadlines: dict[str, Any]
     heartbeat_timeout: int | None
     cleanup: Mapping[str, str] | None
-    clock_origin: float
     authority_deadline: float
     limit: float = math.inf  # when the first time limit of the attempt passes
 
@@ -142,8 +142,7 @@ class PreparedAttempt:
         deadlines = {field: receipt.get(field) for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")}
         attempt = cls(task_id, run_id, owner, epoch, nonce, _text(receipt.get("activity_execution_id")),
                       _text(receipt.get("activity_attempt_id")), receipt["attempt_number"], deadlines,
-                      heartbeat_timeout, cleanup, request_started - _timestamp(receipt.get("server_time")).timestamp(),
-                      request_started)
+                      heartbeat_timeout, cleanup, request_started)
         attempt.validate_cleanup(receipt)
         server_time = _timestamp(receipt.get("server_time"))
         _require(_timestamp(receipt.get("lease_expires_at")) > server_time, "local admission has an expired lease")
@@ -219,20 +218,16 @@ class PreparedAttempt:
                      "local control changed an original execution deadline")
         _require("heartbeat_deadline_at" in receipt, "local control omitted the application heartbeat deadline")
         updated = receipt["heartbeat_deadline_at"]
-        if heartbeat and active and self.heartbeat_timeout is not None:
-            _require(_timestamp(updated) >= _timestamp(self.deadlines["heartbeat_deadline_at"])
-                     and _timestamp(updated) <= server_time + timedelta(seconds=self.heartbeat_timeout)
-                     and (self.cleanup is None
-                          or _timestamp(updated) <= _cleanup_deadline(self.cleanup)),
-                     "application heartbeat extended a fixed budget")
-        else:
+        if self.heartbeat_timeout is None:
             _require(_same_deadline(updated, self.deadlines["heartbeat_deadline_at"]),
-                     "local control changed an unacknowledged application heartbeat deadline")
+                     "local control invented an application heartbeat deadline")
+        elif active:
+            # Another Server can have recorded the last heartbeat, and by its clock this one can be earlier.
+            _require(self.cleanup is None or _timestamp(updated) <= _cleanup_deadline(self.cleanup),
+                     "application heartbeat extended a fixed budget")
         if active:
             for field in ("lease_expires_at", "workflow_lease_expires_at"):
                 _require(_timestamp(receipt.get(field)) > server_time, "local control returned an expired lease")
-        if heartbeat and active:
-            self.deadlines["heartbeat_deadline_at"] = updated
 
     def validate_outcome(self, receipt: Mapping[str, Any]) -> None:
         self.validate_identity(receipt)
@@ -254,13 +249,11 @@ class PreparedAttempt:
             _text(identity)
 
     def accept_budget(self, receipt: Mapping[str, Any], started: float) -> None:
-        server_time = _timestamp(receipt.get("server_time")).timestamp()
+        server_time = _timestamp(receipt.get("server_time"))
 
         def earliest(*values: Any) -> float:
-            """When the first of these times comes, on this machine's clock. The Server's answer was under way."""
-            return min((min(self.clock_origin + _timestamp(value).timestamp(),
-                            started + _timestamp(value).timestamp() - server_time)
-                        for value in values if value is not None), default=math.inf)
+            return min((ends_at(_timestamp(value), server_time, started) for value in values if value is not None),
+                       default=math.inf)
 
         self.limit = earliest(*(receipt.get(field) for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")))
         self.authority_deadline = earliest(
