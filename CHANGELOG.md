@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A race without time in a cancelled scope no longer stops the run.** When the code had just cancelled its own scope and
+  then raced a step against a condition with a time limit of 0, as it does when a deadline has passed, every later workflow
+  task failed or was refused. Now the workflow gets the scope's cancellation there, as at the same wait without a race.
 - **A worker that stood still no longer leaves its activity lying.** A worker has to confirm an activity before it runs it.
   If the process stood still right after it had asked for that, for longer than the Server reserves the activity, it gave
   the activity up, although the Server had started the attempt. Nobody ran it until its lease of 5 minutes ended. With

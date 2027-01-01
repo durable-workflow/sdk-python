@@ -9668,9 +9668,11 @@ def _replay_state(
                     ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth):
                 shielded_members.update(range(boundary.sequence, boundary.sequence + boundary.sequence_span))
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
-                if boundary is not None and _pending_scope_delivery(cmd, boundary):
-                    return _state(pending, record_before=boundary.sequence)
                 decided = _decided_member(cmd)
+                # If history holds the decided condition already, the cancellation is delivered at that step.
+                held = decided is not None and boundary is not None and _next_sequence() == boundary.sequence
+                if boundary is not None and not held and _pending_scope_delivery(cmd, boundary):
+                    return _state(pending, record_before=boundary.sequence)
                 if decided is not None:
                     # Only the decided condition is a step of the workflow.
                     authored_sequence = authored_sequence_before_call
