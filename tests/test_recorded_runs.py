@@ -110,6 +110,19 @@ def test_a_delivery_that_began_ends_before_the_next_one_begins() -> None:
         assert delivery is not None and delivery.boundary.sequence == run["history"][expected]["payload"]["sequence"]
 
 
+def test_the_steps_of_a_task_are_sent_before_a_delivery_that_began() -> None:
+    """The delivery is at step 3, and the task has a new step 6 before its wait, which is step 7."""
+    run = recorded("run-cancelled-between-two-deliveries")
+    timer = next(place for place, event in enumerate(run["history"]) if event["payload"].get("sequence") == 6)
+    began = next(place for place, event in enumerate(run["history"])
+                 if event["event_type"] == "CancellationScopeDeliveryPrepared")
+    history = run["history"][:timer] + run["history"][timer + 1:began + 1]
+    outcome = cold(run | {"arguments": [True, True], "history": history}, len(history))
+    assert [type(command).__name__ for command in outcome.commands] == ["RecordSideEffect"]
+    assert outcome.cancellation_scope_delivery is not None
+    assert (outcome.cancellation_scope_delivery.boundary.sequence, outcome.record_before) == (3, 7)
+
+
 def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:
     run = recorded("scope")
     history = [{name: value for name, value in event.items() if name != "namespace"} for event in run["history"]]

@@ -9640,7 +9640,7 @@ def _replay_state(
                 shielded_members.update(range(boundary.sequence, boundary.sequence + boundary.sequence_span))
             if isinstance(cmd, SelectGroup) and not _cancellation_due(boundary):
                 if boundary is not None and _pending_scope_delivery(cmd, boundary):
-                    return _state(pending)
+                    return _state(pending, record_before=boundary.sequence)
                 decided = _decided_member(cmd)
                 if decided is not None:
                     # Only the decided member's conditions are steps of the workflow.
@@ -9713,7 +9713,7 @@ def _replay_state(
                     return terminal
                 continue
             if boundary is not None and _pending_scope_delivery(cmd, boundary):
-                return _state(pending)
+                return _state(pending, record_before=boundary.sequence)
             if cancellation.delivery is not None and not cancellation_consumed:
                 cancellation_marker = cancellation.delivery
                 if cancellation_marker.sequence < current_call_sequence:
