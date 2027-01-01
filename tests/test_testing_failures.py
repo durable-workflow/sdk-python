@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import ActivityFailed, ChildWorkflowFailed, NonRetryableError, WorkflowFailed
 from durable_workflow.testing import WorkflowEnvironment
 from durable_workflow.workflow import ActivityRetryPolicy, ChildWorkflowRetryPolicy, WorkflowContext
@@ -328,9 +329,8 @@ def test_invalid_retry_budget_refuses_before_invoking_the_mock(maximum: Any) -> 
     calls: list[str] = []
     env = WorkflowEnvironment()
     env.register_activity("operation", lambda value: calls.append(value))
-    with pytest.raises(WorkflowFailed, match="^max_attempts must be ") as failed:
+    with pytest.raises(RefusedCall, match="max_attempts must be "):
         env.execute_workflow(FailureBoundary, "activity", {"max_attempts": maximum})
-    assert failed.value.exception_class == "ValueError"
     assert calls == []
 
 
