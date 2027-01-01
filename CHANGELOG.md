@@ -4,6 +4,14 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
+  cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
+  since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.
+
 ## [2.75.0]
 
 This version needs Durable Workflow Server 3.84.0 or later, like 2.74.0.
