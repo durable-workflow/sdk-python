@@ -1,12 +1,9 @@
-"""A signal or an update that arrives while the workflow waits finds it at that wait.
-
-The steps before the wait went on in the same workflow task, so the workflow was past them already.
-"""
+"""A signal or an update finds the workflow where it waits, past the steps that ended in the same workflow task."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
@@ -25,11 +22,24 @@ STEPS: dict[str, tuple[Callable[[workflow.WorkflowContext], Any], str, dict[str,
     "search attributes": (lambda ctx: ctx.upsert_search_attributes({"Stage": "b"}), "SearchAttributesUpserted", {
         "attributes": {"Stage": "b"}, "attribute_types": {"Stage": "keyword"}, "merged": {"Stage": "b"},
     }),
+    "local activity": (lambda ctx: ctx.local_activity("quick", []), "ActivityCompleted", {
+        "activity_type": "quick", "execution_mode": "local", "local_activity": True,
+        "result": serializer.envelope(1, codec="avro"),
+    }),
     "scope": (lambda ctx: None, "CancellationScopeOpened", {
         "schema": "durable-workflow.cancellation-scope/v1", "workflow_run_id": "run-one", "scope_id": "scope-one",
         "parent_scope_id": "root", "shield_parent": False,
     }),
 }
+#: A condition that is true at once, alone and in a race that it decides.
+HELD: dict[str, Callable[[workflow.WorkflowContext], Any]] = {
+    "condition": lambda ctx: ctx.wait_condition(lambda: True, key="ready"),
+    "race": lambda ctx: ctx.select({
+        "ready": ctx.wait_condition(lambda: True, key="ready"), "late": ctx.start_timer(60),
+    }),
+}
+STEPS |= {name: (step, "ConditionWaitOpened", {"condition_key": "ready", "condition_wait_id": "ready"})
+          for name, step in HELD.items()}
 
 
 @workflow.defn(name="stages")
@@ -91,6 +101,7 @@ def history(step: str, *, arrives_first: bool) -> list[dict[str, Any]]:
             "resolution_event_id": "fired", "resolution_event_type": "TimerFired",
         }},
         {"event_type": kind, "payload": {**payload, "sequence": 3}},
+        *([{"event_type": "ConditionWaitSatisfied", "payload": {**payload, "sequence": 3}}] if step in HELD else []),
         *([] if arrives_first else messages),
     ])
     return [
@@ -106,3 +117,16 @@ def test_a_message_finds_the_workflow_where_it_waited(step: str, arrives_first: 
     where = "before the step" if arrives_first else "after the step"
     assert getattr(answer_update(Stages, events, [step], "u", run_id="run-one"), "result", None) == where
     assert query_state(Stages, events, [step], "heard", run_id="run-one") == where
+
+
+def test_each_command_says_whether_the_workflow_goes_on_after_it() -> None:
+    goes_on = {command.__name__ for command in get_args(workflow.Command) if getattr(command, "_goes_on", False)}
+    assert goes_on == {
+        "RecordLocalActivity", "RecordSideEffect", "RecordVersionMarker", "UpsertMemo", "UpsertSearchAttributes",
+        "CancelDurableOperation", "RequestScopeCancellation",
+    }
+    assert {command.__name__ for command in get_args(workflow.Command)} - goes_on == {
+        "ScheduleActivity", "StartTimer", "StartChildWorkflow", "NexusServiceCall", "SignalExternalWorkflow",
+        "WaitCondition",  # unless it's true at once
+        "CompleteWorkflow", "FailWorkflow", "ContinueAsNew", "CompleteUpdate", "FailUpdate", "_ResolveConditionWait",
+    }

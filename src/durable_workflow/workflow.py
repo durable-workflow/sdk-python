@@ -38,7 +38,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import PureWindowsPath
-from typing import Any, TypeVar, cast
+from typing import Any, ClassVar, TypeVar, cast
 
 from . import (
     _applied_messages,
@@ -848,6 +848,7 @@ class RecordLocalActivity:
     any kind replaces that default.
     """
 
+    _goes_on: ClassVar[bool] = True
     activity_type: str
     arguments: list[Any]
     retry_policy: Mapping[str, Any] | None = None
@@ -1274,6 +1275,7 @@ def _as_it_is_now(value: Any) -> Any:
 class RecordSideEffect:
     """Command recording the result of a non-deterministic function."""
 
+    _goes_on: ClassVar[bool] = True
     result: Any
     workflow_stream: dict[str, Any] | None = None
     _effect: Callable[[], Any] | None = field(default=None, repr=False, compare=False)
@@ -1823,6 +1825,7 @@ class SignalExternalWorkflow:
 class RecordVersionMarker:
     """Command recording a workflow code-version marker."""
 
+    _goes_on: ClassVar[bool] = True
     change_id: str
     version: int
     min_supported: int
@@ -1853,6 +1856,7 @@ class RecordVersionMarker:
 class UpsertSearchAttributes:
     """Command updating workflow search attributes."""
 
+    _goes_on: ClassVar[bool] = True
     attributes: dict[str, Any]
 
     def to_server_command(
@@ -2048,6 +2052,7 @@ class UpsertMemo:
     Avro payload envelope consumed by Server and Cloud runtimes.
     """
 
+    _goes_on: ClassVar[bool] = True
     entries: dict[str, Any]
 
     def __post_init__(self) -> None:
@@ -2266,6 +2271,7 @@ class SelectionResult:
 class CancelDurableOperation:
     """Explicitly cancel one still-running durable selection member."""
 
+    _goes_on: ClassVar[bool] = True
     handle: DurableOperationHandle
 
     def to_server_command(
@@ -2338,6 +2344,7 @@ class RequestScopeCancellation:
     inside the scope that is waiting when Server delivers it.
     """
 
+    _goes_on: ClassVar[bool] = True
     scope_id: str
     reason: str | None = None
     cleanup_timeout_seconds: int | None = None
@@ -2402,6 +2409,15 @@ Command = (
     | NexusServiceCall | RecordVersionMarker | UpsertMemo | UpsertSearchAttributes | WaitCondition
     | CancelDurableOperation | SignalExternalWorkflow | _ResolveConditionWait | RequestScopeCancellation
 )
+
+def _goes_on(step: Any) -> bool:
+    """Whether the workflow goes on after this step in the same workflow task, and history records the step."""
+    if isinstance(step, _ParallelGroup):
+        return all(map(_goes_on, step.operations))
+    if isinstance(step, list):
+        return bool(step) and all(map(_goes_on, step))
+    return getattr(step, "_goes_on", False)
+
 
 def _apply_parallel_group_metadata(
     command: Command,
@@ -2886,15 +2902,9 @@ class CancellationScopeOpening:
 
 @dataclass(frozen=True)
 class _OpenCancellationScope:
+    _goes_on: ClassVar[bool] = True
     parent_scope_id: str
     shield_parent: bool
-
-
-#: After these steps, the workflow goes on in the same workflow task.
-_WAITS_FOR_NOTHING = (
-    _OpenCancellationScope, RequestScopeCancellation, RecordSideEffect, RecordVersionMarker, UpsertMemo,
-    UpsertSearchAttributes,
-)
 
 
 @dataclass(frozen=True)
@@ -7839,15 +7849,15 @@ def _replay_state(
 
     lifetime.generator = gen
     waiting_alone: _WaitsAlone | None = None
-    cmd: Any = None
+    waited = True  # Whether the workflow stopped at its last step, and went on in a later task.
 
-    def _resume_business(function: Callable[[Any], Any], value: Any, waited: bool = True) -> Any:
+    def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
         nonlocal awaited_member, waiting_alone
         waiting_alone = None
         if awaited_member is not None:
             awaited_member.settle(value, failed=function == gen.throw)
             awaited_member = None
-        if not first and waited:
+        if not first and waited:  # Otherwise a message finds the workflow where it stops next.
             _apply_messages()
         _refresh_replay_logging()
         # A run that already passed a step without `yield` goes on as it did.
@@ -9551,15 +9561,13 @@ def _replay_state(
                 advanced_cmd = None
             else:
                 try:
-                    # After a step that doesn't wait, the workflow went on in the same task. What was applied
-                    # later finds it where it waits next.
-                    waited = not isinstance(cmd, _WAITS_FOR_NOTHING)
-                    cmd = _resume_business(gen.send, None if first else next_value, waited)
+                    cmd = _resume_business(gen.send, None if first else next_value)
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
                 first = False
             # In a run's first task, the workflow runs up to its first step before any handler.
             _apply_messages()
+            waited = not _goes_on(cmd)
             matching_yield = True
             if isinstance(cmd, _ReceiveRunCancellation):
                 asked = _receive_at_scope_exit(cmd.request_ids)
@@ -10283,7 +10291,7 @@ def _replay_state(
                 continue
             if isinstance(cmd, WaitCondition):
                 if _left_nothing(cmd):
-                    ended = True
+                    ended, waited = True, False
                 elif wait_yield_count < len(recorded_wait_steps):
                     wait_step, opened = recorded_wait_steps[wait_yield_count], wait_opened[wait_yield_count]
                     if wait_step.workflow_sequence != current_call_sequence:
@@ -10309,6 +10317,8 @@ def _replay_state(
                         ctx._clock.advance(task_time)
                     elif resolution == "satisfied":
                         _observe_condition(condition_wait_terminal_indexes[wait_id])
+                        # If it was true at once, the worker sent both events together.
+                        waited = condition_wait_terminal_indexes[wait_id] - 1 != wait_step.history_index
                     else:
                         _observe_replay_outcomes([condition_wait_terminal_indexes[wait_id]])
                     ended = resolution != "timed_out"
@@ -10323,7 +10333,7 @@ def _replay_state(
                         return _state(pending)
                     pending.append(_ResolveConditionWait(current_call_sequence))
                     ctx._clock.advance(task_time)
-                    ended = True
+                    ended, waited = True, False
                 next_value = ended
                 if waiting_alone is not None:
                     waiting_alone.values.append(ended)
