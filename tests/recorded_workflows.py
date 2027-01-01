@@ -490,8 +490,33 @@ class LimitedCleanup(Recorded):
         return (yield from self.finish(ctx))
 
 
+
+@workflow.defn(name="recorded.left-open")
+class LeftOpen(Recorded):
+    """The workflow cancels a scope, leaves it, and waits elsewhere while one of its steps is still open."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        def inner(scope: Any):  # type: ignore[no-untyped-def]
+            yield ctx.select({
+                "child": ctx.start_child_workflow("recorded.child", []), "timer": ctx.start_timer(1),
+            })
+            yield scope.cancel("no longer needed")
+
+        def outer(_: Any):  # type: ignore[no-untyped-def]
+            yield from ctx.cancellation_scope(inner)
+
+        yield from ctx.cancellation_scope(outer)
+        try:
+            yield ctx.start_timer(600)
+        except WorkflowCancelled:
+            self.mark(ctx, "run cancelled")
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, LeftOpen,
 ]

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
+  that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
+  at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery
+  changes its original prepared boundary`. The child now gets one cancellation. A run that already has both in its
+  history can't go on: end it and start it again.
+
 - **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
   `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
   workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
