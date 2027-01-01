@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the error. The reason names the call, its line and the wrong value, and with payload protection on, the value
   stays in the worker's log. A step that protection doesn't cover fails the task like this, too. An update handler that
   makes a wrong call still fails only its update.
+- **The duration of a timer and the time limit of a wait take any number.** `ctx.start_timer(1.5)` was refused, and
+  `ctx.sleep(1.5)` was rounded up. Now both round up, and so does the `timeout` of `ctx.wait_condition(...)`. A number
+  below 0 counts as 0. Infinity and NaN are refused.
 
 ### Fixed
 

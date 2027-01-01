@@ -96,7 +96,7 @@ from ._typed_values import (
     to_payload_values,
     validate_annotation,
 )
-from ._whole_numbers import WrongCall, whole, whole_policy
+from ._whole_numbers import WrongCall, duration, whole, whole_policy
 from ._workflow_task_history import LOGICAL_TURNS_REFUSED
 from .cancellation import (
     CancellationContext,
@@ -3463,21 +3463,18 @@ class WorkflowContext:
         )
 
     @_unyielded.step
-    def start_timer(self, seconds: int) -> StartTimer:
-        """Yield a durable timer that resolves after ``seconds`` seconds."""
-        return StartTimer(delay_seconds=whole("seconds", seconds, 0))
+    def start_timer(self, seconds: float) -> StartTimer:
+        """Yield a durable timer that resolves after ``seconds`` seconds.
+
+        It takes any number. A fraction is rounded up to the next whole second. With a number
+        below 0 the timer fires at once, as with 0. Infinity and NaN are refused.
+        """
+        return StartTimer(delay_seconds=duration("seconds", seconds))
 
     @_unyielded.step
     def sleep(self, seconds: float) -> StartTimer:
-        """Sleep for ``seconds`` seconds of durable wall time.
-
-        Sugar over :meth:`start_timer` that accepts a float and rounds up to
-        the next whole second (the server stores timer deadlines as integer
-        seconds). The call is still a single yield of a durable command —
-        use ``yield ctx.sleep(60)`` or bare ``yield ctx.sleep(60)`` from the
-        workflow ``run`` method.
-        """
-        return StartTimer(delay_seconds=max(0, math.ceil(seconds)))
+        """The same as :meth:`start_timer`."""
+        return StartTimer(delay_seconds=duration("seconds", seconds))
 
     @_unyielded.step
     def wait_condition(
@@ -3495,16 +3492,14 @@ class WorkflowContext:
         every workflow task — typically mutated by ``@signal`` / ``@update``
         handlers as external events arrive. If ``timeout`` is provided and
         elapses before the predicate becomes true, the yield resolves to
-        ``False`` (otherwise ``True``). The fractional ``timeout`` is rounded
-        up to the next whole second to match the server's integer-second
-        timer resolution.
+        ``False`` (otherwise ``True``). ``timeout`` takes any number of seconds,
+        like :meth:`start_timer`. With 0 or less the wait ends at once if the
+        predicate isn't true.
 
         The time limit starts when the wait opens. A signal that leaves the
         predicate false changes nothing about it.
         """
-        timeout_seconds: int | None = None
-        if timeout is not None:
-            timeout_seconds = max(0, math.ceil(timeout))
+        timeout_seconds = None if timeout is None else duration("timeout", timeout)
         occurrence_id = self._next_condition_wait_occurrence()
         return WaitCondition(
             predicate=predicate,
