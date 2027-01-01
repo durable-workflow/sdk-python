@@ -4,7 +4,10 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.73.0]
+
+This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
+start with an older one, and says why. Its runs wait until a worker can start.
 
 ### Changed
 
