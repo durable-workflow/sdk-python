@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two cancellations in scopes inside each other no longer get in each other's way.** The workflow cancels a scope and
+  leaves it while a child workflow in it is still open. If the run was cancelled just then, the worker began to deliver
+  the run's cancellation before the scope's had ended, and the Server refused it with
+  `cancellation_scope_descendant_delivery_pending`. The workflow task failed, and the run went on only with its next
+  attempt. The worker now ends the first delivery before it begins the next one.
+
 - **A run no longer stands still if a member of a race starts late in a cancelled scope.** Such a member starts only when
   the workflow awaits it: the condition that lost, or the other member if a condition was already true. If the workflow
   had left the scope by then, and its cancellation had reached a child workflow that was still open there, the worker
