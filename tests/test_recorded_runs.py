@@ -76,11 +76,38 @@ def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did()
             if event["event_type"] != "CancellationScopeDelivered":
                 continue
             before = index - kinds[index::-1].index("CancellationScopeDeliveryPrepared")
+            if "CooperativeCancellationRequested" in kinds[:before]:
+                # The worker may have asked for this scope's own cancellation before it knew of the run's.
+                asked = next(place for place, other in enumerate(run["history"])
+                             if other["event_type"] == "CancellationScopeRequested"
+                             and other["payload"]["request_id"] == event["payload"]["request_id"])
+                cancelled = kinds.index("CooperativeCancellationRequested")
+                before = before if cancelled < asked else cancelled
             delivery = cold(run, before).cancellation_scope_delivery
             assert delivery is not None, (name, index)
             assert delivery.boundary.sequence == event["payload"]["sequence"], (name, index)
             found += 1
     assert found
+
+
+def test_a_step_gets_only_one_cancellation() -> None:
+    """The run is cancelled after the workflow cancelled and left a scope inside another one."""
+    run = recorded("run-cancelled-before-a-delivery")
+    kinds = [event["event_type"] for event in run["history"]]
+    for events in range(kinds.index("CancellationScopeDelivered") + 1, len(kinds)):
+        assert cold(run, events).cancellation_scope_delivery is None, events
+
+
+def test_a_delivery_that_began_ends_before_the_next_one_begins() -> None:
+    """The run is cancelled just before the worker delivers the cancellation of a scope inside another one."""
+    run = recorded("run-cancelled-between-two-deliveries")
+    kinds = [event["event_type"] for event in run["history"]]
+    began, next_began = [place for place, kind in enumerate(kinds) if kind == "CancellationScopeDeliveryPrepared"]
+    ended = kinds.index("CancellationScopeDelivered")
+    for events in range(began + 1, next_began + 1):
+        delivery = cold(run, events).cancellation_scope_delivery
+        expected = began if events <= ended else next_began
+        assert delivery is not None and delivery.boundary.sequence == run["history"][expected]["payload"]["sequence"]
 
 
 def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:

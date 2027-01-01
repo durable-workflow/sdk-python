@@ -14,7 +14,9 @@ async def main():
 
 `run()` ends when you call `await worker.stop()`. The worker then takes no new tasks and
 waits up to `shutdown_timeout`, 30 seconds by default, for those that run. SIGTERM and
-Ctrl+C do the same.
+Ctrl+C do the same. If a task takes longer, the worker stops it and signs off at the
+Server, for up to five seconds more. So give a container at least 15 seconds more than
+`shutdown_timeout` to stop.
 `run_until(workflow_id=..., timeout=...)` ends when that workflow has ended, which is handy
 in scripts and tests.
 

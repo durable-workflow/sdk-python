@@ -2624,7 +2624,7 @@ class TestUpdateValidationTaskExecution:
         assert worker._current_task_slots()["workflow_available"] == 1
 
     @pytest.mark.asyncio
-    async def test_shutdown_releases_validation_capacity_without_deregistering_after_deadline(
+    async def test_shutdown_releases_validation_capacity_at_the_deadline(
         self, mock_client: AsyncMock
     ) -> None:
         validation_started = asyncio.Event()
@@ -2677,16 +2677,14 @@ class TestUpdateValidationTaskExecution:
         await asyncio.wait_for(validation_started.wait(), timeout=1.0)
         assert worker._current_task_slots()["workflow_available"] == 0
 
-        with pytest.raises(RuntimeError, match="deadline exhausted.*registration.*unconfirmed"):
-            await worker.stop()
+        await worker.stop()
 
         assert validation_cancelled.is_set()
         assert worker._workflow_inflight == 0
         assert worker._workflow_reserved == 0
         assert worker._wf_semaphore._value == 1
         assert worker._current_task_slots()["workflow_available"] == 1
-        assert worker._registered is True
-        mock_client.deregister_worker_registration.assert_not_awaited()
+        assert worker._registered is False
 
     @pytest.mark.asyncio
     async def test_cancellation_before_dispatch_starts_releases_admitted_capacity(self, mock_client: AsyncMock) -> None:
@@ -3826,7 +3824,7 @@ class TestWorkerShutdown:
         mock_client.deregister_worker_registration.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_shutdown_deadline_cancels_work_without_sending_late_deregistration(
+    async def test_a_worker_signs_off_after_it_stopped_work_at_the_deadline(
         self, mock_client: AsyncMock
     ) -> None:
         events: list[str] = []
@@ -3849,13 +3847,11 @@ class TestWorkerShutdown:
         tracked_task = worker._track(accepted_work())
         await work_started.wait()
 
-        with pytest.raises(RuntimeError, match="deadline exhausted.*registration.*unconfirmed"):
-            await worker.stop()
+        await worker.stop()
 
         assert tracked_task.cancelled()
-        assert events == ["work_cancelled"]
-        assert worker._registered is True
-        mock_client.deregister_worker_registration.assert_not_awaited()
+        assert events == ["work_cancelled", "deregister"]
+        assert worker._registered is False
 
     @pytest.mark.asyncio
     async def test_failed_registration_does_not_deregister(self, mock_client: AsyncMock) -> None:

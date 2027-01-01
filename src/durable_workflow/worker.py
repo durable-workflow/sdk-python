@@ -479,7 +479,7 @@ _RETRY_AFTER_MAX_SECONDS = 60.0
 # Retry bound for an activity outcome whose lease end is unknown.
 _UNKNOWN_LEASE_OUTCOME_RETRY_SECONDS = 60.0
 # How long a stopping worker still sends the report of a finished activity, even
-# if its shutdown time is over, and how long one request may stay unanswered
+# if its shutdown time is over, or signs off after it stopped its work, and how long one request may stay unanswered
 # (durable-workflow/.github#933).
 _REPORT_GRACE_SECONDS = 5.0
 _STOPPING_REQUEST_SECONDS = 10.0
@@ -1341,6 +1341,7 @@ class Worker:
         self._local_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_executor: ThreadPoolExecutor | None = None
         self._remote_activity_threads: set[Future[Any]] = set()
+        self._local_activity_threads: set[Future[Any]] = set()
         self._remote_activity_processes: set[SupervisedCallback] = set()
         # Attempts whose activity has ended, until their outcome is settled:
         # whether the Server refused the outcome.
@@ -4258,9 +4259,10 @@ class Worker:
                             max_workers=100 * self.max_concurrent_workflow_tasks,
                             thread_name_prefix="dw-local-activity",
                         )
-                    result = await asyncio.get_running_loop().run_in_executor(
-                        self._local_activity_executor, contextvars.copy_context().run, fn, *ctx.args,
-                    )
+                    future = self._local_activity_executor.submit(contextvars.copy_context().run, fn, *ctx.args)
+                    self._local_activity_threads.add(future)
+                    future.add_done_callback(self._local_activity_threads.discard)
+                    result = await asyncio.wrap_future(future)
             else:
                 result = fn(*ctx.args)
             if asyncio.iscoroutine(result):
@@ -5467,7 +5469,10 @@ class Worker:
 
         SIGTERM and SIGINT (Ctrl+C) stop the worker as `stop()` does: it
         finishes its running tasks for up to `shutdown_timeout` seconds and
-        then returns. A second signal ends the process at once. This holds for
+        then returns. If a task takes longer, the worker stops it, and has up
+        to five seconds more to sign off at the Server. So allow more than
+        `shutdown_timeout` where you set how long a container may take to
+        stop. A second signal ends the process at once. This holds for
         a worker on the main thread, unless the application handles the
         signal itself.
         """
@@ -6421,12 +6426,10 @@ class Worker:
                 in_flight,
                 timeout=self._remaining_shutdown_time(deadline),
             )
-            if pending:
-                while pending and (grace := self._report_grace()) > 0:
-                    await asyncio.wait(pending, timeout=grace, return_when=asyncio.FIRST_COMPLETED)
-                    pending = {task for task in pending if not task.done()}
-                # The Server still has to learn that this worker ends.
-                deadline = max(deadline, asyncio.get_running_loop().time() + _REPORT_GRACE_SECONDS)
+            overran = bool(pending)
+            while pending and (grace := self._report_grace()) > 0:
+                await asyncio.wait(pending, timeout=grace, return_when=asyncio.FIRST_COMPLETED)
+                pending = {task for task in pending if not task.done()}
             if pending:
                 self._name_activities_after_drain()
                 self._local_activity_shutdown.set()
@@ -6449,10 +6452,13 @@ class Worker:
                     "the worker registration remains active"
                 )
             await asyncio.gather(*in_flight, return_exceptions=True)
+            if overran:
+                # The Server still has to learn that this worker ends.
+                deadline = max(deadline, asyncio.get_running_loop().time() + _REPORT_GRACE_SECONDS)
 
         # Cancelling the asyncio await cannot stop a running Python thread.
         # Keep registration and capacity until the actual callback has returned.
-        while any(not future.done() for future in self._remote_activity_threads):
+        while any(not future.done() for future in [*self._remote_activity_threads, *self._local_activity_threads]):
             remaining = self._remaining_shutdown_time(deadline)
             if remaining <= 0:
                 raise RuntimeError(
