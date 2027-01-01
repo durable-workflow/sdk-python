@@ -155,7 +155,7 @@ class Pays:
     @workflow.update("pay")
     def pay(self, catches: bool) -> str:
         try:
-            self.ctx.schedule_activity("charge", [], heartbeat_timeout="x")  # type: ignore[arg-type]
+            self.ctx.schedule_activity("charge", [], heartbeat_timeout=CUSTOMER)  # type: ignore[arg-type]
         except ValueError:
             if not catches:
                 raise
@@ -184,9 +184,48 @@ def test_a_refused_call_in_an_update_never_holds_up_the_run(catches: bool) -> No
             assert isinstance(said, CompleteUpdate) and said.result == "caught"
         else:
             assert isinstance(said, FailUpdate)
-            assert said.message.endswith("heartbeat_timeout must be a whole number, not 'x'")
+            assert said.message.endswith(f"heartbeat_timeout must be a whole number, not {CUSTOMER!r}")
         return said, outcome.commands
 
     answer(history)
     _, commands = answer([*history, {"event_type": "TimerFired", "payload": timer}])
     assert [getattr(command, "delay_seconds", None) for command in commands] == [61]
+
+
+@pytest.mark.parametrize("protected", [False, True])
+async def test_the_value_of_a_wrong_call_in_an_update_stays_in_the_worker_under_protection(
+    protected: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    protection = PayloadProtection(keys={"v1": bytes(range(32))}, active_key_id="v1")
+    sealing = NamespacePayloadProtection(protection, NAMESPACE)
+    sent: list[str] = []
+
+    def seal(value: Any, **options: Any) -> Any:
+        return serializer.envelope(value, **(options if protected else {}))
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        return httpx.Response(200, json={"recorded": True})
+
+    update = {"update_id": "u", "update_name": "pay", "arguments": seal(
+        [False], protection=sealing.bind("update_input"))}
+    history = [
+        {"event_type": "TimerScheduled", "payload": {"sequence": 1, "timer_id": "t", "delay_seconds": 60}},
+        {"event_type": "UpdateAccepted", "payload": update}, {"event_type": "UpdateApplied", "payload": update},
+    ]
+    options: dict[str, Any] = {"payload_protection": protection} if protected else {}
+    async with Client("http://test", worker_token="worker", namespace=NAMESPACE, **options) as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(server)
+        worker = Worker(client, task_queue="q", workflows=[Pays])
+        with caplog.at_level(logging.DEBUG, logger="durable_workflow"):
+            await worker._run_workflow_task({
+                "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "w", "run_id": "r",
+                "namespace": NAMESPACE, "workflow_type": "pays", "payload_codec": "avro",
+                "arguments": seal([], protection=sealing.bind("workflow_input")),
+                "history_events": [{"sequence": number, **event} for number, event in enumerate(history, start=1)],
+            })
+    body = "".join(sent)
+    assert '"fail_update"' in body, body
+    assert (CUSTOMER in body) == (not protected), body
+    assert CUSTOMER in body + caplog.text
