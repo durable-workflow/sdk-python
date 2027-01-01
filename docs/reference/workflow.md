@@ -120,10 +120,12 @@ attempts. Use `TransportRetryPolicy` only for client HTTP retries.
 | `maximum_interval_seconds` | Optional non-negative float. Caps the generated interval before rounding, so a cap of `0.1` still encodes one second. Without it, the interval grows up to a year. |
 | `backoff_seconds` | Explicit list of integer seconds. Use integers rather than fractional values. |
 
-`ctx.start_timer(seconds)` takes integer seconds. `ctx.sleep(seconds)` accepts
-a float and rounds positive fractions up to the next whole second. Zero stays
-zero. These are durable scheduling delays, so queue latency or worker load can
-make actual execution later. HTTP transport retry delays are a separate policy
+`ctx.start_timer(seconds)`, its other name `ctx.sleep(seconds)` and the `timeout` of
+`ctx.wait_condition(...)` take any number. A fraction is rounded up to the next
+whole second. A number below 0 counts as 0: the timer fires at once, and the wait
+ends at once if its condition isn't true. Infinity and NaN are refused.
+These are durable scheduling delays, so queue latency or worker load can make
+actual execution later. HTTP transport retry delays are a separate policy
 and do not use this durable-command conversion.
 
 Use `ctx.call_nexus_service(...)` from workflow code to start a Nexus service
