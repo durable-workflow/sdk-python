@@ -101,6 +101,8 @@ class ProbeWorkflow(ScopeUpdateWorkflow):
             self.ctx.request_scope_cancellation("not-a-scope-of-this-run")
         elif mode == "bad_timeout":
             self.ctx.request_scope_cancellation(str(scope_id), cleanup_timeout_seconds=0)
+        elif mode == "nul":
+            self.ctx.request_scope_cancellation(str(scope_id), "a\0b")
         elif mode == "twice":
             self.ctx.request_scope_cancellation(str(scope_id), "first")
             self.ctx.request_scope_cancellation(str(scope_id))
@@ -158,6 +160,7 @@ def test_a_failed_update_commits_no_request() -> None:
 @pytest.mark.parametrize("mode,error", [
     ("unknown", "WrongCall"),
     ("bad_timeout", "WrongCall"),
+    ("nul", "WrongCall"),
 ])
 def test_a_refused_request_fails_the_update(mode: str, error: str) -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", [mode])

@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A NUL character in the reason of a scope's cancellation no longer stops the run.** The Server refuses such a reason,
+  and with it every workflow task of the run, so other updates got no answer either. An update handler that passes on a
+  text from outside could do that. Now the SDK refuses the call: in an update handler, only that update fails.
 - **A signal or an update now finds the workflow where it waits.** A workflow went past a step that ends in the same
   workflow task, such as a side effect, a memo, a local activity, a condition that was already true or the start of a
   cancellation scope. Then it waited for a step that was already open. Handlers of messages that arrived there still saw
