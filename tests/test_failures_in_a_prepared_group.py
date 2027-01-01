@@ -98,7 +98,7 @@ class RetryServer(GroupServer):
         if name == "control":
             if self.stop:
                 return await super().operation(**kwargs)
-            assert self.running[sequence] > time.monotonic(), "the lease has ended"
+            assert sequence not in self.running or self.running[sequence] > time.monotonic(), "the lease has ended"
             if overdue:
                 self.looks += 1
                 if self.looks == 2 and sequence in self.running:
@@ -244,6 +244,17 @@ async def test_the_server_decides_whether_a_result_was_in_time(seconds: float, k
     assert server.history[-1]["event_type"] == kind
     assert [command["type"] for command in commands or []] == [
         "complete_workflow" if kind == "ActivityCompleted" else "fail_workflow"]
+
+
+@pytest.mark.parametrize("attempts", [(1,), (2,), (1, 1)])
+async def test_a_function_does_not_run_if_its_time_is_up_before_the_first_answer(attempts: tuple[int, ...]) -> None:
+    server = RetryServer(attempts, limit=0.5, slow=0.3)
+    commands = await server.run(*[0] * len(attempts))
+    assert server.ran == ({1: 1} if len(attempts) > 1 else {})
+    assert sorted(server.reports)[-1] == (len(attempts), "ended by the Server" if attempts[-1] > 1 else "timed_out")
+    # With another attempt to come, the workflow waits for it. Otherwise it gets the failure at once.
+    assert [command["type"] for command in commands or []] == ([] if attempts[-1] > 1 else ["fail_workflow"])
+    server.client.fail_workflow_task.assert_not_awaited()
 
 
 async def test_a_function_gets_all_of_its_time_although_requests_are_slow() -> None:

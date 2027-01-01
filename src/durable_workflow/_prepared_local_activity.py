@@ -438,12 +438,6 @@ class PreparedLocalRunner:
                     raise heartbeat_too_large() from error
                 raise
 
-        try:
-            await self.control()
-        except PreparedCancellationObserved:
-            # Admission was fenced before the function started.
-            await self.acknowledge_stop()
-            raise
         self.callback = callback
         callbacks.add(callback)
         background: list[asyncio.Task[Any]] = []
@@ -454,13 +448,18 @@ class PreparedLocalRunner:
                 raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
 
         try:
-            result = asyncio.create_task(callback.result(heartbeat))
-            observer = asyncio.create_task(observe())
             shutdown = asyncio.create_task(self.shutdown.wait())
-            background = [result, observer, shutdown]
+            background = [shutdown]
             report: dict[str, Any]
             timed_out = False
             try:
+                try:
+                    await self.control()  # If the time is up or the run cancelled, the function doesn't run.
+                finally:
+                    observer = asyncio.create_task(observe())
+                    background.append(observer)
+                result = asyncio.create_task(callback.result(heartbeat))
+                background.append(result)
                 await first_of(result, observer)
                 if observer.done():
                     await observer

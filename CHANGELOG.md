@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A local activity that ends shortly before its time limit keeps its result.** This is about local activities with a
   `cancellation_policy` or in a list. If the limit passed while the worker was still reporting the end, the workflow task
   failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
-  the worker's requests took. Now the Server alone decides whether an end was in time.
+  the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
+  the Server alone decides whether the time is up, and the workflow gets the timeout.
 - **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
   while it waited, and the workflow's next step was such a list, every workflow task failed with
   `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.
