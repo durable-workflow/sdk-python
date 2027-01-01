@@ -4,6 +4,14 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **An ordinary error in a workflow task no longer counts as a difference from history.** The worker now tells the Server
+  which of the two it is. Until now, the Server guessed it from the error's text, and could mark a run as
+  blocked for replay, with up to five minutes between the tries, although the code only sent a value that can't be encoded.
+
 ## [2.72.0]
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
