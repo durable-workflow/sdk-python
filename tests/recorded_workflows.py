@@ -8,6 +8,7 @@ from typing import Any
 
 from durable_workflow import (
     CancellationScopeCancelled,
+    ChildWorkflowFailed,
     WorkflowCancelled,
     activity,
     workflow,
@@ -637,9 +638,45 @@ class LateMembers(Recorded):
         return (yield from self.finish(ctx))
 
 
+@workflow.defn(name="recorded.failing-child")
+class FailingChild:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.start_timer(2)
+        raise ValueError("no luck")
+
+
+@workflow.defn(name="recorded.failed-group")
+class FailedGroup(Recorded):
+    """A group loses a race, and then one of its members fails. Its scope is cancelled before that, or while the
+    workflow waits for the next step."""
+
+    def run(self, ctx: WorkflowContext, before: bool):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            if before:
+                yield scope.cancel("no longer needed")
+            with ctx.cancellation_shield() if before else contextlib.nullcontext():
+                first = yield ctx.select({
+                    "timer": ctx.start_timer(1),
+                    "group": [ctx.start_child_workflow(f"recorded.{kind}", []) for kind in ("failing-child", "child")],
+                })
+                try:
+                    yield first.handles["group"]
+                except ChildWorkflowFailed:
+                    self.mark(ctx, "group failed")
+            yield ctx.start_timer(600)
+
+        try:
+            yield from ctx.cancellation_scope(body)
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+        return (yield from self.finish(ctx))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
     CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
-    LateMembers,
+    LateMembers, FailingChild, FailedGroup,
 ]
