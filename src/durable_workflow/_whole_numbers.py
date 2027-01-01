@@ -1,8 +1,11 @@
-"""Options that the Server takes only as an integer (durable-workflow/.github#879)."""
+"""Numbers that the Server takes only as an integer (durable-workflow/.github#879)."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
+from decimal import Decimal
+from numbers import Real
 from typing import Any
 
 
@@ -32,6 +35,19 @@ def whole(name: str, value: Any, minimum: int = 1) -> Any:
         unit = "" if name == "max_attempts" else f" second{'' if minimum == 1 else 's'}"
         raise WrongCall(f"{name} must be >= {minimum}{unit}")
     return number
+
+
+def duration(name: str, value: Any) -> int:
+    """The seconds of a timer or of a wait's time limit, which take any number.
+
+    A fraction is rounded up to the next whole second, and a number below 0 counts as 0.
+    """
+    number = value
+    if isinstance(value, str) and value.strip().removeprefix("+").isdecimal():
+        number = int(value)
+    if not isinstance(number, Real | Decimal) or isinstance(number, bool) or not math.isfinite(number):
+        raise WrongCall(f"{name} must be a number of seconds", value)
+    return max(0, int(math.ceil(number)))
 
 
 def whole_policy(policy: Any) -> Any:

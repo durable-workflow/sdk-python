@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -42,15 +44,12 @@ def steps() -> dict[str, Any]:
             yield ctx.start_child_workflow("c", [], retry_policy={"max_attempts": 2, "backoff_seconds": [value]})),
         "wait_timeout_seconds": lambda value: lambda ctx: (
             yield ctx.call_nexus_service("e", "s", "o", [], wait_timeout_seconds=value)),
-        "seconds": lambda value: lambda ctx: (yield ctx.start_timer(value)),
         "retention_seconds": lambda value: lambda ctx: (
             yield ctx.close_workflow_stream("out", retention_seconds=value)),
     }
 
 
 def number(command: dict[str, Any], name: str) -> Any:
-    if name == "seconds":
-        return command["delay_seconds"]
     if name in ("max_attempts", "backoff_seconds"):
         found = command["retry_policy"][name]
         return found[0] if name == "backoff_seconds" else found
@@ -76,6 +75,35 @@ def test_the_workflow_gets_an_error_that_names_the_option(name: str, value: Any)
 def test_a_number_that_is_too_small_is_refused(name: str) -> None:
     with pytest.raises(ValueError, match=f": {name} must be >= "):
         sent(steps()[name](-1))
+
+
+DURATIONS = {
+    "start_timer": ("seconds", "delay_seconds", lambda ctx, value: ctx.start_timer(value)),
+    "sleep": ("seconds", "delay_seconds", lambda ctx, value: ctx.sleep(value)),
+    "wait_condition": ("timeout", "timeout_seconds", lambda ctx, value: ctx.wait_condition(
+        lambda: False, key="paid", timeout=value)),
+}
+
+
+@pytest.mark.parametrize("method", DURATIONS)
+@pytest.mark.parametrize(("value", "seconds"), [
+    (60, 60), (60.0, 60), ("60", 60), (" 60 ", 60), (0.5, 1), (1.5, 2), (Decimal("1.5"), 2), (Fraction(3, 2), 2),
+    (0, 0), (-0.5, 0), (-1, 0), (-(10**30), 0),
+])
+def test_a_duration_takes_any_number(method: str, value: Any, seconds: int) -> None:
+    _, field, call = DURATIONS[method]
+    found = sent(lambda ctx: (yield call(ctx, value)))[field]
+    assert (found, type(found)) == (seconds, int)
+
+
+@pytest.mark.parametrize("method", DURATIONS)
+@pytest.mark.parametrize("value", [
+    float("inf"), float("-inf"), float("nan"), "soon", "1.5", True, timedelta(seconds=60), Decimal("NaN"), 1j,
+])
+def test_a_duration_that_is_no_number_is_refused(method: str, value: Any) -> None:
+    name, _, call = DURATIONS[method]
+    with pytest.raises(ValueError, match=f"ctx.{method}.* was refused, .*: {name} must be a number of seconds, "):
+        sent(lambda ctx: (yield call(ctx, value)))
 
 
 @pytest.mark.parametrize("policy", [ActivityRetryPolicy, ChildWorkflowRetryPolicy])
