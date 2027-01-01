@@ -535,6 +535,36 @@ class Nested(Recorded):
 
 
 
+@workflow.defn(name="recorded.cleanup-inside")
+class CleanupInside(Recorded):
+    """A step in a cancelled scope gets the cancellation again, a new one or a lost condition. Then the scope's own
+    cleanup has timers."""
+
+    def run(self, ctx: WorkflowContext, lost: bool):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            first = yield ctx.select({
+                "timer": ctx.start_timer(1), "condition": ctx.wait_condition(lambda: False, key="never", timeout=600),
+            })
+            yield scope.cancel("no longer needed")
+            try:
+                yield ctx.start_timer(600)
+            except CancellationScopeCancelled:
+                self.mark(ctx, "scope cancelled")
+            try:
+                yield first.handles["condition"] if lost else ctx.start_timer(600)
+            except CancellationScopeCancelled:
+                self.mark(ctx, "again")
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(1)
+                self.mark(ctx, "cleaned up")
+                yield ctx.start_timer(1)
+
+        yield from ctx.cancellation_scope(body)
+        return (yield from self.finish(ctx))
+
+
 @workflow.defn(name="recorded.winner")
 class Winner(Recorded):
     """The workflow cancels its scope, and then waits for a race's member that has ended already, twice."""
@@ -677,6 +707,7 @@ class LateMembers(Recorded):
 
 
 WORKFLOWS = [
+    CleanupInside,
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
     CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
