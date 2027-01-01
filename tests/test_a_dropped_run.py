@@ -47,6 +47,22 @@ def catches_everything(ctx: workflow.WorkflowContext) -> Any:
             ctx.logger.warning("caught %r", error)
 
 
+def has_a_bare_except(ctx: workflow.WorkflowContext) -> Any:
+    while True:
+        try:
+            return (yield ctx.schedule_activity("book", []))
+        except:  # noqa: E722
+            yield ctx.start_timer(1)
+
+
+def repeats_with_a_bare_except(ctx: workflow.WorkflowContext) -> Any:
+    while True:
+        try:
+            return (yield ctx.schedule_activity("book", []))
+        except:  # noqa: E722
+            ctx.logger.warning("try again")
+
+
 def catches_everything_in_a_nested_generator(ctx: workflow.WorkflowContext) -> Any:
     while True:
         try:
@@ -57,6 +73,7 @@ def catches_everything_in_a_nested_generator(ctx: workflow.WorkflowContext) -> A
 
 @pytest.mark.parametrize(("body", "ignored"), [
     (throws, False), (takes_a_step, False), (nests, False),
+    (has_a_bare_except, False), (repeats_with_a_bare_except, True),
     (catches_everything, True), (catches_everything_in_a_nested_generator, True),
 ])
 def test_it_ends_at_once_and_says_nothing(

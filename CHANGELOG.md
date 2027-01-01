@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A workflow that catches `BaseException` in a loop no longer stops its worker.** After each task, the worker drops a
-  waiting workflow, and Python tells the code to end with `GeneratorExit`. Code such as `while True: try: yield ...
-  except BaseException: pass` went on each time, and the worker told it to end forever. It does so at most 100 times
-  now. Python then prints "generator ignored GeneratorExit": catch `Exception` in such a loop, and let the rest pass.
+- **A workflow with a bare `except:` in a loop no longer stops its worker.** After each task, the worker drops a waiting
+  workflow, and Python tells the code to end with `GeneratorExit`. A bare `except:` catches that too, and so does
+  `except BaseException:`. A loop that only logs there and tries again went on each time, and the worker told it to end
+  forever, so none of its other runs went on. It does so at most 100 times now. Python then prints
+  "generator ignored GeneratorExit": write `except Exception:` in such a loop.
 - **An ordinary error in a workflow task no longer counts as a difference from history.** The worker now tells the Server
   which of the two it is. Until now, the Server guessed it from the error's text, and could mark a run as
   blocked for replay, with up to five minutes between the tries, although the code only sent a value that can't be encoded.
