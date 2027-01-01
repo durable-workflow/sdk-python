@@ -188,3 +188,38 @@ async def test_unrepresentable_local_failure_type_is_a_reporting_refusal() -> No
                 {"task_id": "original-task", "workflow_task_attempt": 7}, command, payload_codec="avro",
             )
         assert command.outcome is None
+
+
+@workflow.defn(name="tests.local.scope-behind")
+class ScopeBehindALocalActivity:
+    def run(self, ctx: Any) -> Any:
+        yield ctx.local_activity("tests.local.half", [], retry_policy={"max_attempts": 2, "backoff_seconds": [0]})
+        yield from ctx.cancellation_scope(lambda: (yield ctx.start_timer(1)))
+
+
+async def test_half_an_emoji_in_an_attempt_reaches_the_checkpoint_as_a_question_mark() -> None:
+    runs: list[int] = []
+
+    @activity.defn(name="tests.local.half")
+    async def half() -> str:
+        runs.append(1)
+        if len(runs) == 1:
+            raise RuntimeError("cut \ud83d")
+        return "done"
+
+    requests: list[httpx.Request] = []
+    async with Client("http://test", worker_token="worker") as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(422, json={}),
+        )
+        worker = Worker(client, task_queue="queue", workflows=[ScopeBehindALocalActivity], activities=[half])
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        await worker._run_workflow_task({
+            "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "workflow", "run_id": "run",
+            "workflow_type": "tests.local.scope-behind", "history_events": [],
+            "arguments": serializer.envelope([]), "payload_codec": "avro",
+        })
+    checkpoint = next(request for request in requests if request.url.path.endswith("/cancellation-scopes/checkpoint"))
+    [command] = json.loads(checkpoint.content)["commands"]
+    assert [attempt.get("message") for attempt in command["attempts"]] == ["cut ?", None]
