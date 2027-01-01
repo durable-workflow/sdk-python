@@ -2899,7 +2899,7 @@ class Client:
                     and result.get("heartbeat_recorded") is True):
                 activity_authority.acknowledge_progress(result, request_started)
             if activity_poll and _activity_delivery.required(result):
-                result = await self._settle_activity_delivery(result, request_json["worker_id"], answered)
+                result = await self._settle_activity_delivery(result, request_json["worker_id"])
                 if result is None:
                     outcome = "ok"
                     return None
@@ -2907,6 +2907,7 @@ class Client:
                 activity_authority = await ActivityLeaseAuthority.confirm_delivery(
                     self, self.namespace, result["task"], owner=request_json["worker_id"],
                     task_queue=request_json["task_queue"], server_time=result.get("server_time"),
+                    answered=answered,
                 )
                 current_activity_authority.set(activity_authority)
             query_authority = None
@@ -8197,8 +8198,7 @@ class Client:
 
         return None
 
-    async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str,
-                                        answered: float) -> dict[str, Any] | None:
+    async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str) -> dict[str, Any] | None:
         """Admit, or while draining release, a reserved activity delivery.
 
         Returns the answer with the admitted lease and deadlines in place of
@@ -8223,9 +8223,10 @@ class Client:
         def refused(status: int, body: object, **_: Any) -> None:
             raise ServerError(status, body)
 
-        # The Server may have started the attempt already, so giving up early
-        # would cost the attempt: an ambiguous answer is repeated until the
-        # reservation ends. A stopping worker asks twice.
+        # Without an answer, the attempt may have started, and nobody else runs
+        # it until its lease ends. So only the Server says that it's lost: the
+        # same request gets the same grant again, or a refusal. A process that
+        # stood still asks again, too. A stopping worker asks twice.
         receipt: Any = None
         tries = 0
 
@@ -8235,23 +8236,15 @@ class Client:
             stopping = release_provisional is not None and release_provisional()
             if tries > 1 and stopping:
                 return False
-            left = delivery.seconds_left(answered, time.monotonic())
-            await asyncio.sleep(max(0.0, min(left, 4.0, 0.25 * 2 ** min(tries - 1, 4))))
+            await asyncio.sleep(0.25 * 2 ** min(tries - 1, 4))
             return True
 
         while True:
-            remaining = delivery.seconds_left(answered, time.monotonic())
-            if remaining <= 0:
-                log.info("activity delivery %s reservation ended before it could be %s",
-                         delivery.task_id, outcome)
-                return None
             try:
-                # The same fence and registration on a resend: an admit that
-                # already succeeded reports its existing grant.
                 receipt = await self._request(
                     "POST", f"/worker/activity-tasks/{_path_segment(delivery.task_id)}/{operation}",
                     worker=True, json=delivery.body(token),
-                    timeout=min(remaining, _activity_delivery.ADMIT_TIMEOUT_SECONDS),
+                    timeout=_activity_delivery.ADMIT_TIMEOUT_SECONDS,
                     retry=False, raise_for_status=refused,
                 )
                 break

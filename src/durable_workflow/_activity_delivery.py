@@ -26,7 +26,7 @@ from typing import Any
 CAPABILITY = "activity_delivery_release_v1"
 
 _TOKEN = re.compile(r"[a-f0-9]{32}")
-# Each admit or release attempt is bounded, and never outlives the reservation.
+# How long one request to admit or release a delivery may take.
 ADMIT_TIMEOUT_SECONDS = 10.0
 
 
@@ -86,7 +86,6 @@ class Delivery:
     attempt_id: str
     lease_owner: str
     attempt_number: int
-    reserved_until: datetime
     server_time: datetime | None
 
     @classmethod
@@ -107,24 +106,9 @@ class Delivery:
         server_time = answer.get("server_time")
         return cls(
             task_id=text("task_id"), attempt_id=text("activity_attempt_id"), lease_owner=owner,
-            attempt_number=attempt, reserved_until=_instant(task.get("lease_expires_at")),
+            attempt_number=attempt,
             server_time=_instant(server_time) if server_time is not None else None,
         )
-
-    def seconds_left(self, answered: float, now: float) -> float:
-        """Seconds left on the reservation, on the local monotonic clock.
-
-        With the poll's ``server_time``, which the Server stamps as it answers,
-        the reservation is counted from the arrival of the answer. A poll can
-        have waited for longer than a reservation lasts, so the time it was
-        sent says nothing. The Server refuses an admission that comes too late.
-        Without ``server_time``, the wall clock is compared to
-        ``lease_expires_at`` directly.
-        """
-        if self.server_time is not None:
-            length = (self.reserved_until - self.server_time).total_seconds()
-            return length - (now - answered)
-        return (self.reserved_until - datetime.now(timezone.utc)).total_seconds()
 
     def body(self, token: str) -> dict[str, str]:
         return {"activity_attempt_id": self.attempt_id, "lease_owner": self.lease_owner,

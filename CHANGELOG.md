@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker that stood still no longer leaves its activity lying.** A worker has to confirm an activity before it runs it.
+  If the process stood still right after it had asked for that, for longer than the Server reserves the activity, it gave
+  the activity up, although the Server had started the attempt. Nobody ran it until its lease of 5 minutes ended. With
+  only one attempt allowed, it failed without ever having run. Now the worker asks again until the Server answers.
 - **A NUL character in the reason of a scope's cancellation no longer stops the run.** The Server refuses such a reason,
   and with it every workflow task of the run, so other updates got no answer either. An update handler that passes on a
   text from outside could do that. Now the SDK refuses the call: in an update handler, only that update fails. Half an

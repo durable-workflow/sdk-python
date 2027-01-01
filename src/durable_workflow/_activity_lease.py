@@ -185,12 +185,14 @@ class ActivityLeaseAuthority:
 
     @classmethod
     async def confirm_delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
-                               task_queue: str, server_time: Any) -> ActivityLeaseAuthority:
+                               task_queue: str, server_time: Any, answered: float) -> ActivityLeaseAuthority:
         # A long poll may wait before a task or its lease exists. Establish the
         # first execution budget with a separate, original-claim confirmation;
         # its entire round trip is charged and it cannot revive an expired lease.
+        # `server_time` is from when the poll was answered, and the admission can
+        # have taken long since then.
         provisional = cls.delivery(client, namespace, task, owner=owner, task_queue=task_queue,
-                                   server_time=server_time, request_started=time.monotonic())
+                                   server_time=server_time, request_started=answered)
         started = time.monotonic()
         try:
             budget = provisional.renewal_budget()
