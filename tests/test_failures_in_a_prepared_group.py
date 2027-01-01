@@ -34,12 +34,16 @@ class RetryServer(GroupServer):
     """It takes the task back with a retry, or only if no other attempt runs (``keeps``).
 
     The last activity has the time limit. When it has passed, the Server ends the attempt by itself at the second look
-    and keeps the task.
+    and keeps the task. A request takes ``slow`` seconds to the Server, and its answer as long again.
     """
 
-    def __init__(self, attempts: tuple[int, ...], *, keeps: bool = False, lease: float = 30, limit: float = 0) -> None:
+    def __init__(
+        self, attempts: tuple[int, ...], *, keeps: bool = False, lease: float = 30, limit: float = 0, slow: float = 0,
+    ) -> None:
         super().__init__(())  # type: ignore[arg-type]
         self.attempts_allowed, self.keeps, self.lease, self.limit = attempts, keeps, lease, limit
+        self.slow = slow
+        self.stopped = 0.0
         self.running: dict[int, float] = {}  # when the lease of each attempt ends
         self.released = False
         self.looks = 0
@@ -57,6 +61,18 @@ class RetryServer(GroupServer):
         return event
 
     async def operation(self, **kwargs: Any) -> dict[str, Any]:
+        if not self.slow:
+            return await self.answer(**kwargs)
+
+        async def there_and_back() -> dict[str, Any]:
+            await asyncio.sleep(self.slow)
+            try:
+                return await self.answer(**kwargs)
+            finally:
+                await asyncio.sleep(self.slow)
+        return await asyncio.wait_for(there_and_back(), kwargs.get("timeout_seconds", 5))
+
+    async def answer(self, **kwargs: Any) -> dict[str, Any]:
         name, body = kwargs["operation"], kwargs["body"]
         if name == "checkpoint-group":
             return await super().operation(**kwargs)
@@ -107,7 +123,7 @@ class RetryServer(GroupServer):
             raise ServerError(409, {"reason": "stale_activity_attempt"})
         del self.running[sequence]
         self.reports.append((sequence, report["outcome"]))
-        kind = "ActivityCompleted" if report["outcome"] == "completed" else (
+        kind = "ActivityCompleted" if report["outcome"] == "completed" and not overdue else (
             "ActivityRetryScheduled" if self.attempts_allowed[sequence - 1] > 1 and not report.get("non_retryable")
             else "ActivityTimedOut" if overdue else "ActivityFailed")
         retry = kind == "ActivityRetryScheduled"
@@ -124,7 +140,11 @@ class RetryServer(GroupServer):
     ) -> Any:
         async def member(number: int) -> str:
             self.ran[number] += 1
-            await asyncio.sleep(seconds[number - 1])
+            try:
+                await asyncio.sleep(seconds[number - 1])
+            except asyncio.CancelledError:
+                self.stopped = time.monotonic()
+                raise
             self.ended[number] += 1
             if number in final:
                 raise NonRetryableError(f"{number} fails for good")
@@ -213,6 +233,25 @@ async def test_one_whose_time_limit_passes_while_its_failure_waits_is_still_repo
     server = RetryServer((1, 2), limit=0.5)
     assert not await server.run(1.5, 0, fails=(2,))
     assert server.reports == [(1, "completed"), (2, "failed")]
+
+
+@pytest.mark.parametrize(("seconds", "kind"), [(0.55, "ActivityCompleted"), (0.85, "ActivityTimedOut")])
+async def test_the_server_decides_whether_a_result_was_in_time(seconds: float, kind: str) -> None:
+    """The result arrives shortly before the time limit, or shortly after it. The answer comes after the limit."""
+    server = RetryServer((1,), limit=2.5, slow=0.3)
+    commands = await server.run(seconds)
+    assert server.reports == [(1, "completed")] and server.ended == {1: 1}
+    assert server.history[-1]["event_type"] == kind
+    assert [command["type"] for command in commands or []] == [
+        "complete_workflow" if kind == "ActivityCompleted" else "fail_workflow"]
+
+
+async def test_a_function_gets_all_of_its_time_although_requests_are_slow() -> None:
+    server = RetryServer((1,), limit=2.5, slow=0.3)
+    begun = time.monotonic()
+    await server.run(30)
+    assert server.reports == [(1, "timed_out")]
+    assert server.stopped - begun > 0.3 + 2.5  # The attempt began when the first request had arrived.
 
 
 async def test_a_cancellation_stops_what_runs_and_nothing_else_is_reported() -> None:
