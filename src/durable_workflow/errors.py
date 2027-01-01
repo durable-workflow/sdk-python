@@ -1077,7 +1077,7 @@ class WorkflowEntryArgumentsMismatchError(DurableWorkflowError):
         self.binding_reason = binding_reason
         super().__init__(
             f"{self.reason}: {workflow_type}.run cannot bind the recorded arguments "
-            f"({binding_reason}). Restore compatible code and repair the workflow task."
+            f"({binding_reason}). Run a worker with compatible code: the Server keeps trying."
         )
 
 

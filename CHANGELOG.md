@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An ordinary error in a workflow task no longer counts as a difference from history.** The worker now tells the Server
   which of the two it is. Until now, the Server guessed it from the error's text, and could mark a run as
   blocked for replay, with up to five minutes between the tries, although the code only sent a value that can't be encoded.
+  Every failed workflow task has a reason now, also one whose start input can't be read (`payload_type_mismatch`) or
+  whose workflow type isn't registered (`workflow_task_failure`). In each case, the run goes on by itself once a
+  corrected worker is there.
 
 ## [2.72.0]
 

@@ -306,9 +306,7 @@ _UPDATE_VALIDATION_FINAL_REJECTION_REASONS = {
     "update_validation_task_not_leased",
     "update_validator_worker_lost",
 }
-# The Server reads this reason first. It names no replay failure, so the run is
-# never blocked: the task is retried with a growing delay. Without a reason the
-# Server searches the type and the message for words such as "InvalidArgument".
+# The Server knows these two as no difference from history, and doesn't mark the run as blocked at once.
 WORKFLOW_TASK_COMPLETION_REFUSED = "workflow_task_completion_refused"
 WORKFLOW_TASK_FAILURE = "workflow_task_failure"
 # A run whose cleanup time is unknown gets this long for a stop confirmation: the default cleanup time.
@@ -1618,21 +1616,7 @@ class Worker:
         except ValueError as e:
             task_id: str = task["task_id"]
             attempt: int = task.get("workflow_task_attempt", 1)
-            log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=(
-                        f"cannot decode workflow start input with codec {codec!r}: {e}. "
-                        "Verify the start input bytes match the declared codec and writer schema."
-                    ),
-                    failure_type=type(e).__name__,
-                    stack_trace=failure_stack_trace(e),
-                )
-            except Exception as failure_error:
-                log.warning("failed to report start input decode failure: %s", failure_error)
+            await self._fail_unreadable_start_input(task_id, attempt, codec, e)
             return None
 
         context = WorkflowTaskInterceptorContext(
@@ -2992,32 +2976,7 @@ class Worker:
             if decoded is not None:
                 start_input = decoded if isinstance(decoded, list) else [decoded]
         except (ValueError, TypeError) as e:
-            log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
-            message = (
-                f"cannot decode workflow start input with codec {codec!r}: {e}. "
-                f"Verify the start input bytes match the declared codec and writer schema."
-            )
-            stack_trace = traceback.format_exc()
-            if diagnostics_protected():
-                # Codec text and tracebacks can quote decrypted plaintext. Keep
-                # the error type and a protection error's fixed code only. The
-                # message prefix is unchanged, so the Server still classifies
-                # the failure as a replay block.
-                code = f" ({e})" if isinstance(e, PayloadProtectionError) else ""
-                message = (f"cannot decode workflow start input with codec {codec!r}: "
-                           f"{type(e).__name__}{code}; the protected value is not shown")
-                stack_trace = message
-            try:
-                await self._fail_workflow_task(
-                    task_id=task_id,
-                    lease_owner=self.worker_id,
-                    workflow_task_attempt=attempt,
-                    message=message,
-                    failure_type=type(e).__name__,
-                    stack_trace=stack_trace,
-                )
-            except Exception as fe:
-                log.warning("failed to report start input decode failure: %s", fe)
+            await self._fail_unreadable_start_input(task_id, attempt, codec, e)
             return None
 
         command_codec = _command_payload_codec(codec)
@@ -3031,6 +2990,7 @@ class Worker:
                     lease_owner=self.worker_id,
                     workflow_task_attempt=attempt,
                     message=f"no workflow registered for type {wf_type!r}",
+                    failure_reason=WORKFLOW_TASK_FAILURE,
                 )
             except Exception as e:
                 log.warning("failed to report unknown workflow type: %s", e)
@@ -3101,7 +3061,7 @@ class Worker:
             await self._give_up_workflow_task(task_id, attempt, oversized or e)
             return None
         except (_WorkflowClaimRequestFailed, CancellationScopeBudgetExceeded) as e:
-            # Not a replay failure, which would block the run until a repair.
+            # Not a replay failure, which would mark the run as blocked.
             # If this report is lost too, the task's lease ends into a retry.
             log.warning("workflow task %s will be retried: %s: %r", task_id, e, e.__cause__)
             try:
@@ -4638,12 +4598,35 @@ class Worker:
         except Exception as e:
             log.warning("failed to report query task failure %s: %s", query_task_id, e)
 
+    async def _fail_unreadable_start_input(self, task_id: str, attempt: int, codec: Any, error: Exception) -> None:
+        """Fail a task whose start input this worker can't read. Another worker may have the key or the codec."""
+        log.exception("task %s start input decode failed (codec=%r)", task_id, codec)
+        message = (
+            f"cannot decode workflow start input with codec {codec!r}: {error}. "
+            "Verify the start input bytes match the declared codec and writer schema."
+        )
+        stack_trace = failure_stack_trace(error)
+        if diagnostics_protected():
+            # Codec text and tracebacks can quote decrypted plaintext. Keep
+            # the error type and a protection error's fixed code only.
+            code = f" ({error})" if isinstance(error, PayloadProtectionError) else ""
+            message = (f"cannot decode workflow start input with codec {codec!r}: "
+                       f"{type(error).__name__}{code}; the protected value is not shown")
+            stack_trace = message
+        try:
+            await self._fail_workflow_task(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
+                message=message, failure_type=type(error).__name__, stack_trace=stack_trace,
+                failure_reason=PayloadTypeMismatch.reason,
+            )
+        except Exception as failure:
+            log.warning("failed to report start input decode failure: %s", failure)
+
     async def _fail_refused_step(self, task_id: str, attempt: int, error: Exception) -> None:
         """Fail a task whose workflow asks for a step that this worker can't run.
 
-        It isn't a replay failure, which would block the run until a repair: the
-        Server retries the task, and a worker that can run the step goes on with
-        the run (durable-workflow/.github#917).
+        It isn't a replay failure, which would mark the run as blocked. A worker
+        that can run the step goes on with the run (durable-workflow/.github#917).
         """
         log.error("workflow task %s will be retried: this worker can't run the workflow's next step: %s",
                   task_id, error)
@@ -4682,14 +4665,17 @@ class Worker:
         except Exception as failure:
             log.warning("failed to report why workflow task %s ended: %s", task_id, failure)
 
-    async def _fail_workflow_task(self, **report: Any) -> Any:
+    async def _fail_workflow_task(self, *, failure_reason: str, **report: Any) -> Any:
         """Report a workflow-task failure and note its fence for the run's backoff.
+
+        The Server marks the run as blocked for a reason that it knows as a difference from history. It tries
+        the task again for every reason.
 
         If local activities ran in the task, their outcomes are recorded first. Each new try would run them
         again otherwise (durable-workflow/.github#1052).
 
-        A waiting-for-history acknowledgement is not a fault, nor is a signal that doesn't fit. A report that
-        raises is not noted: the Server keeps the task leased until it expires.
+        A signal that doesn't fit is not a fault. A report that raises is not noted: the Server keeps the task
+        leased until it expires.
         """
         dispatch = _WORKFLOW_TASK_REPORT.get()
         if dispatch is not None and dispatch.record_ran_locally is not None:
@@ -4698,15 +4684,11 @@ class Worker:
         response = await self._send_while_leased(
             report["task_id"], "failure report",
             lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,
-            lambda: self.client.fail_workflow_task(**report),
+            lambda: self.client.fail_workflow_task(failure_reason=failure_reason, **report),
         )
         # Without its unfit signal, the run goes on at once.
-        if dispatch is not None and report.get("failure_type") not in {
-            "WorkflowTaskWaitingForHistory", UnfitSignal.task_failure_type,
-        }:
-            reason = report.get("failure_reason") or report.get("failure_type") or WORKFLOW_TASK_FAILURE
-            sequence = report.get("failure_sequence")
-            dispatch.fault = (str(reason), sequence if type(sequence) is int else None)
+        if dispatch is not None and report.get("failure_type") != UnfitSignal.task_failure_type:
+            dispatch.fault = (failure_reason, report.get("failure_sequence"))
         return response
 
     def _settle_task_fault_backoff(self, task: dict[str, Any], report: _WorkflowTaskReport) -> None:
