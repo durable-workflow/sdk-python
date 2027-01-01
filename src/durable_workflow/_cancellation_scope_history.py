@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -57,18 +57,24 @@ def _canonical_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _reached_scopes(preparations: Iterable[dict[str, Any]]) -> set[str]:
+    """The scopes that the deliveries of these preparations reached, or that an earlier one had reached already."""
+    return {scope["scope_id"] for payload in preparations for scope in (payload, *payload["descendant_members"])}
+
+
 def _boundary_scope_states(
-    context: ScopedCancellationContext, preparation: dict[str, Any], earlier: Sequence[ScopedCancellationContext],
+    context: ScopedCancellationContext, preparation: dict[str, Any], earlier: set[str],
 ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
     """Each scope that the preparation reaches, with the date until which the Server takes its delivery.
 
-    If one of the ``earlier`` deliveries reached a scope inside, this one doesn't: the scope had a cancellation
-    of its own (sdk-python#733), or the workflow cancelled it while a shield held this one back.
+    If an ``earlier`` delivery reached a scope inside, this one doesn't: the scope had a cancellation of its own
+    (sdk-python#733), that of a scope between the two brought it along, or the workflow cancelled it while a shield
+    held this one back.
     """
     states = {context.scope_id: (context, scope_timestamp(preparation["authority_deadline_at"]))}
     for member in preparation["descendant_members"]:
         descendant = ScopedCancellationContext.from_dict(member["cancellation"])
-        if any(descendant.lineage[:len(delivered.lineage)] == delivered.lineage for delivered in earlier):
+        if descendant.scope_id in earlier:
             continue
         own = descendant.root_context != context.root_context
         if (not own and descendant.lineage[:len(context.lineage)] != context.lineage
@@ -82,15 +88,16 @@ def _delivery_scope_states(
     delivery: dict[str, Any], prefix: Sequence[dict[str, Any]],
 ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
     recorded = delivery["payload"]
-    preparations = [row for row in prefix if _kind(row) == "CancellationScopeDeliveryPrepared"
-                    and row.get("id") == recorded.get("preparation_history_event_id")]
+    prepared = [row for row in prefix if _kind(row) == "CancellationScopeDeliveryPrepared"]
+    preparations = [row for row in prepared if row.get("id") == recorded.get("preparation_history_event_id")]
     if len(preparations) != 1 or preparations[0]["sequence"] >= delivery["sequence"]:
         raise _invalid("cleanup operation lacks its original canonical preparation")
     context = ScopedCancellationContext.from_dict(recorded["cancellation"])
-    return _boundary_scope_states(context, preparations[0]["payload"], [
-        ScopedCancellationContext.from_dict(row["payload"]["cancellation"]) for row in prefix
-        if _kind(row) == "CancellationScopeDelivered" and row["sequence"] < delivery["sequence"]
-    ])
+    earlier = {row["payload"]["preparation_history_event_id"] for row in prefix
+               if _kind(row) == "CancellationScopeDelivered" and row["sequence"] < delivery["sequence"]}
+    return _boundary_scope_states(context, preparations[0]["payload"], _reached_scopes(
+        row["payload"] for row in prepared if row["id"] in earlier
+    ))
 
 
 def _cleanup_operation(
@@ -878,11 +885,9 @@ class CommittedCancellationScopeHistory:
                 context, boundary, deadline, event, None if ends is None else scope_timestamp(ends),
             )
             delivered_scopes.add(identity)
-        covered = {delivery.context.scope_id for delivery in deliveries.values()}
-        for delivery in deliveries.values():
-            covered.update(member["scope_id"] for member in preparations[delivery.context.scope_id].event[
-                "payload"
-            ]["descendant_members"])
+        covered = _reached_scopes(
+            preparations[delivery.context.scope_id].event["payload"] for delivery in deliveries.values()
+        )
         return cls(preparations, dict(sorted(deliveries.items())), {
             identity: request for identity, request in requests.items() if identity not in covered
         })
@@ -891,10 +896,10 @@ class CommittedCancellationScopeHistory:
         self, boundary: ScopeBoundary,
     ) -> dict[str, tuple[ScopedCancellationContext, datetime]]:
         preparation = self.preparations[boundary.context.scope_id].event
-        return _boundary_scope_states(boundary.context, preparation["payload"], [
-            delivery.context for delivery in self.deliveries.values()
+        return _boundary_scope_states(boundary.context, preparation["payload"], _reached_scopes(
+            self.preparations[delivery.context.scope_id].event["payload"] for delivery in self.deliveries.values()
             if delivery.event["sequence"] < preparation["sequence"]
-        ])
+        ))
 
     def pending_request_of_the_workflow(
         self, scope_id: str, scopes: CancellationScopeHistory, asked: Mapping[str, int], current: str,
