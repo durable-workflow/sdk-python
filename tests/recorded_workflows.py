@@ -638,5 +638,6 @@ class LateMembers(Recorded):
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen, LateMembers,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
+    LateMembers,
 ]
