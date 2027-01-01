@@ -505,8 +505,7 @@ async def test_protected_workflow_start_input_decode_failure_never_shows_the_pla
     )
     assert failure["stack_trace"] == failure["message"]
     assert failure["type"] == "PayloadProtectionError"
-    # The Server keys its replay-block classification on this message prefix.
-    assert failure["message"].startswith("cannot decode workflow start input")
+    assert failure["reason"] == "payload_type_mismatch"
 
 
 async def test_unprotected_workflow_start_input_decode_failure_report_is_unchanged(

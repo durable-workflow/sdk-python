@@ -367,19 +367,19 @@ async def test_ordinary_successful_tasks_are_admitted_without_any_hold() -> None
     assert len(worker._task_fault_backoff) == 0
 
 
-async def test_waiting_for_history_is_not_a_fault() -> None:
+async def test_a_reported_failure_is_a_fault_with_its_reason() -> None:
     client = AsyncMock(spec=Client)
     worker = Worker(client, task_queue="q")
     report = _WorkflowTaskReport({})
     token = _WORKFLOW_TASK_REPORT.set(report)
     try:
-        await worker._fail_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,
-                                         message="Workflow task waiting for scheduled history.",
-                                         failure_type="WorkflowTaskWaitingForHistory")
+        await worker._fail_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1, message="m",
+                                         failure_type="InvalidSignalArguments",
+                                         failure_reason="invalid_signal_arguments")
         assert report.fault is None
         await worker._fail_workflow_task(task_id="t", lease_owner="w", workflow_task_attempt=1,
-                                         message="m", failure_type="RuntimeDiscoveryUnavailable")
-        assert report.fault == ("RuntimeDiscoveryUnavailable", None)
+                                         message="m", failure_type="TypeError", failure_reason="workflow_task_failure")
+        assert report.fault == ("workflow_task_failure", None)
     finally:
         _WORKFLOW_TASK_REPORT.reset(token)
 

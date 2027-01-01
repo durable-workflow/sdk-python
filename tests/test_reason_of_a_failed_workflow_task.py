@@ -30,12 +30,18 @@ ANOTHER_STEP = [{
 }]
 
 
-@pytest.mark.parametrize(("definition", "history", "failure_type", "reason"), [
-    (Waits, ANOTHER_STEP, "NonDeterministicReplayError", "workflow_nondeterministic"),
-    (SendsWhatNothingCanEncode, [], "TypeError", "workflow_task_failure"),
+UNREADABLE = {"codec": "avro", "blob": "/////w=="}
+
+
+@pytest.mark.parametrize(("definition", "task", "failure_type", "reason"), [
+    (Waits, {"history_events": ANOTHER_STEP}, "NonDeterministicReplayError", "workflow_nondeterministic"),
+    (SendsWhatNothingCanEncode, {}, "TypeError", "workflow_task_failure"),
+    (Waits, {"arguments": UNREADABLE}, "ValueError", "payload_type_mismatch"),
+    (Waits, {"payload_codec": "json"}, "ValueError", "payload_type_mismatch"),
+    (Waits, {"workflow_type": "nobody's"}, None, "workflow_task_failure"),
 ])
 async def test_the_reason_tells_a_difference_from_history_from_an_ordinary_error(
-    definition: type, history: list[dict[str, Any]], failure_type: str, reason: str,
+    definition: type, task: dict[str, Any], failure_type: str | None, reason: str,
 ) -> None:
     requests: list[httpx.Request] = []
     async with Client("http://test", worker_token="worker") as client:
@@ -46,13 +52,13 @@ async def test_the_reason_tells_a_difference_from_history_from_an_ordinary_error
         worker = Worker(client, task_queue="q", workflows=[definition])
         await worker._dispatch_workflow_task({
             "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "wf", "run_id": "run",
-            "workflow_type": definition.__workflow_name__, "history_events": history,
-            "arguments": serializer.envelope([]), "payload_codec": "avro",
+            "workflow_type": definition.__workflow_name__, "history_events": [],
+            "arguments": serializer.envelope([]), "payload_codec": "avro", **task,
         })
 
     (request,) = [request for request in requests if request.url.path.endswith("/fail")]
     failure = json.loads(request.content)["failure"]
-    assert (failure["type"], failure["reason"]) == (failure_type, reason)
+    assert (failure.get("type"), failure["reason"]) == (failure_type, reason)
 
 
 def test_a_reason_of_its_own_stays() -> None:

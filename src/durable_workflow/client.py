@@ -7507,8 +7507,8 @@ class Client:
 
         Worker-plane endpoint. Task failures (e.g. non-determinism) are
         distinct from workflow failures (``FailWorkflow`` commands).
-        The runtime may block incompatible replay until compatible code and
-        a supported repair are available instead of automatically retrying it.
+        The Server offers the task again after a pause, whatever the reason is.
+        ``failure_reason`` tells it whether the code differs from the history.
         ``failure_codec_error`` is a fixed lower-case code that names a payload
         decode failure, such as ``value_kind_mismatch``.
         """
