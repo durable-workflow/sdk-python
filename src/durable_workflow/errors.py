@@ -1122,9 +1122,8 @@ class NonDeterministicReplayError(DurableWorkflowError):
         self.workflow_sequence = workflow_sequence
         self.expected_shape = expected_shape
         self.recorded_event_types = list(recorded_event_types)
-        #: The workflow-task failure reason, when the mismatch has a typed one
-        #: (for example ``recorded_command_detail_mismatch``). It blocks replay.
-        self.reason = reason
+        #: What the Server is told as the reason, for example ``recorded_command_detail_mismatch``.
+        self.reason = reason or "workflow_nondeterministic"
         #: The history sequence of the event the mismatch concerns, when it has
         #: one (for example the ``SignalReceived`` of a recorded signal application).
         self.history_sequence = history_sequence

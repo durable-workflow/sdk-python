@@ -310,6 +310,7 @@ _UPDATE_VALIDATION_FINAL_REJECTION_REASONS = {
 # never blocked: the task is retried with a growing delay. Without a reason the
 # Server searches the type and the message for words such as "InvalidArgument".
 WORKFLOW_TASK_COMPLETION_REFUSED = "workflow_task_completion_refused"
+WORKFLOW_TASK_FAILURE = "workflow_task_failure"
 # A run whose cleanup time is unknown gets this long for a stop confirmation: the default cleanup time.
 _STOP_CONFIRMATION_SECONDS = 600.0
 _WORKFLOW_TASK_COMPLETION_AMBIGUOUS_REJECTION_REASONS = {
@@ -3141,12 +3142,11 @@ class Worker:
                 )
             else:
                 log.exception("replay failed")
-            failure_details: dict[str, Any] = (
-                {"failure_reason": e.reason}
-                if isinstance(e, WorkflowEntryArgumentsMismatchError)
-                or isinstance(e, NonDeterministicReplayError) and e.reason is not None
-                else {}
-            )
+            failure_details: dict[str, Any] = {
+                "failure_reason": e.reason
+                if isinstance(e, (WorkflowEntryArgumentsMismatchError, NonDeterministicReplayError))
+                else WORKFLOW_TASK_FAILURE,
+            }
             if isinstance(e, NonDeterministicReplayError) and e.history_sequence is not None:
                 failure_details["failure_sequence"] = e.history_sequence
             message = f"replay failed: {exception_message(e)}"
@@ -4651,6 +4651,7 @@ class Worker:
             await self._fail_workflow_task(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                 message=str(error), failure_type=type(error).__name__,
+                failure_reason=WORKFLOW_TASK_FAILURE,
             )
         except Exception as failure:
             log.warning("failed to report a refused workflow step: %s", failure)
@@ -4703,7 +4704,7 @@ class Worker:
         if dispatch is not None and report.get("failure_type") not in {
             "WorkflowTaskWaitingForHistory", UnfitSignal.task_failure_type,
         }:
-            reason = report.get("failure_reason") or report.get("failure_type") or "workflow_task_failed"
+            reason = report.get("failure_reason") or report.get("failure_type") or WORKFLOW_TASK_FAILURE
             sequence = report.get("failure_sequence")
             dispatch.fault = (str(reason), sequence if type(sequence) is int else None)
         return response
@@ -4987,6 +4988,7 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=f"unhandled workflow task execution error: {exception_message(error)}",
                 failure_type=type(error).__name__,
+                failure_reason=WORKFLOW_TASK_FAILURE,
                 stack_trace=failure_stack_trace(error),
             )
         except Exception as report_error:

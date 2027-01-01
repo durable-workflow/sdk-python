@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack trace are in the worker's log. If your workflow or client reads the message of a failed activity, workflow or
   update, go by its type instead. Nothing changes without payload protection. See
   [Errors stay in the worker](docs/guides/payload-protection.md#errors-stay-in-the-worker).
+### Fixed
+
+- **An ordinary error in a workflow task no longer counts as a difference from history.** The worker now tells the Server
+  which of the two it is. Until now, the Server guessed it from the error's text, and could mark a run as
+  blocked for replay, with up to five minutes between the tries, although the code only sent a value that can't be encoded.
 
 ## [2.72.0]
 
