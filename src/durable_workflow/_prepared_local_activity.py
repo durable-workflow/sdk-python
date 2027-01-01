@@ -220,24 +220,17 @@ class PreparedAttempt:
         _require("heartbeat_deadline_at" in receipt, "local control omitted the application heartbeat deadline")
         updated = receipt["heartbeat_deadline_at"]
         if heartbeat and active and self.heartbeat_timeout is not None:
-            _require(_timestamp(self.deadlines["heartbeat_deadline_at"]) > server_time
-                     and _timestamp(updated) >= _timestamp(self.deadlines["heartbeat_deadline_at"])
+            _require(_timestamp(updated) >= _timestamp(self.deadlines["heartbeat_deadline_at"])
                      and _timestamp(updated) <= server_time + timedelta(seconds=self.heartbeat_timeout)
                      and (self.cleanup is None
                           or _timestamp(updated) <= _cleanup_deadline(self.cleanup)),
-                     "application heartbeat extended a fixed budget or revived an expired deadline")
+                     "application heartbeat extended a fixed budget")
         else:
             _require(_same_deadline(updated, self.deadlines["heartbeat_deadline_at"]),
                      "local control changed an unacknowledged application heartbeat deadline")
         if active:
             for field in ("lease_expires_at", "workflow_lease_expires_at"):
                 _require(_timestamp(receipt.get(field)) > server_time, "local control returned an expired lease")
-            for deadline in (receipt[field] for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")):
-                _require(deadline is None or _timestamp(deadline) > server_time,
-                         "local control returned active after an execution deadline")
-            if self.cleanup is not None:
-                _require(_cleanup_deadline(self.cleanup) > server_time,
-                         "local control returned active after the original cleanup deadline")
         if heartbeat and active:
             self.deadlines["heartbeat_deadline_at"] = updated
 
@@ -270,19 +263,19 @@ class PreparedAttempt:
                         for value in values if value is not None), default=math.inf)
 
         self.limit = earliest(*(receipt.get(field) for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")))
-        self.authority_deadline = min(self.limit, earliest(
+        self.authority_deadline = earliest(
             receipt.get("lease_expires_at"), receipt.get("workflow_lease_expires_at"),
             self.cleanup["cleanup_deadline_at"] if self.cleanup is not None else None,
-        ))
+        )
 
     def remaining(self) -> float:
-        if self.overdue():
-            raise AttemptOverdue("a time limit of the prepared local activity has passed")
+        """How long a request may take. That has nothing to do with the time limits of the activity."""
         remaining = self.authority_deadline - time.monotonic()
         _require(remaining > 0, "prepared local original authority budget expired")
         return min(5.0, remaining)
 
     def overdue(self) -> bool:
+        """Whether a time limit may have passed. The Server decides whether it has."""
         return self.limit <= time.monotonic()
 
 
@@ -401,7 +394,7 @@ class PreparedLocalRunner:
                                                {"progress": {"details": details} if details else {}}
                                                if heartbeat else {"renew_lease": True})
             except Exception as error:
-                if self.attempt.overdue():  # There was no time left for an answer.
+                if self.attempt.overdue():  # The time is up, whatever the answer would have been.
                     raise AttemptOverdue("a time limit of the prepared local activity has passed") from error
                 raise
             self.attempt.validate_control(receipt, heartbeat=heartbeat)
@@ -433,7 +426,8 @@ class PreparedLocalRunner:
         """Run the activity and report its end. ``None`` means that the Server has already ended the attempt itself."""
         async def observe() -> None:
             while True:
-                await asyncio.sleep(min(1.0, self.attempt.remaining()))
+                until_the_limit = max(0.1, self.attempt.limit - time.monotonic())
+                await asyncio.sleep(min(1.0, self.attempt.remaining(), until_the_limit))
                 await self.control()
 
         async def heartbeat(details: dict[str, Any] | None) -> None:
@@ -444,12 +438,6 @@ class PreparedLocalRunner:
                     raise heartbeat_too_large() from error
                 raise
 
-        try:
-            await self.control()
-        except PreparedCancellationObserved:
-            # Admission was fenced before the function started.
-            await self.acknowledge_stop()
-            raise
         self.callback = callback
         callbacks.add(callback)
         background: list[asyncio.Task[Any]] = []
@@ -460,13 +448,18 @@ class PreparedLocalRunner:
                 raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
 
         try:
-            result = asyncio.create_task(callback.result(heartbeat))
-            observer = asyncio.create_task(observe())
             shutdown = asyncio.create_task(self.shutdown.wait())
-            background = [result, observer, shutdown]
+            background = [shutdown]
             report: dict[str, Any]
             timed_out = False
             try:
+                try:
+                    await self.control()  # If the time is up or the run cancelled, the function doesn't run.
+                finally:
+                    observer = asyncio.create_task(observe())
+                    background.append(observer)
+                result = asyncio.create_task(callback.result(heartbeat))
+                background.append(result)
                 await first_of(result, observer)
                 if observer.done():
                     await observer
@@ -578,7 +571,7 @@ class PreparedLocalRunner:
                 if reason == "local_activity_timeout_not_due":
                     await asyncio.sleep(0.1)  # The Server's clock decides.
                     continue
-                if overdue and reason in {"stale_activity_attempt", "local_activity_outcome_mismatch"}:
+                if self.attempt.overdue() and reason in {"stale_activity_attempt", "local_activity_outcome_mismatch"}:
                     return None
                 message = _activity_result_too_large_message(error)
                 if message is None or report["outcome"] != "completed":
