@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker that had to stop an activity signs off at the Server.** If a task ran longer than `shutdown_timeout`, the
+  worker stopped it, but had no time left to remove its registration, and `run()` ended with an error. The Server then
+  kept the worker's other tasks until their leases ended. The worker now has up to five seconds more for it. It still
+  doesn't sign off while a thread of a stopped activity runs, and that now also holds for local activities: another
+  worker can't start the activity again before the lease ends.
+
 - **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
   that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
   at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery

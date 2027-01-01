@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 import uuid
+from datetime import datetime
+from typing import Any
 
 import httpx
 import pytest
 
 from durable_workflow import Client, Worker, WorkflowHandle, activity
-from tests.stopping_workflows import OrderWhileAWorkerStops
+from tests.stopping_workflows import LocalWorkWhileAWorkerStops, OrderWhileAWorkerStops
 
 
 class SlowNetwork(httpx.AsyncBaseTransport):
@@ -87,3 +91,54 @@ async def test_a_busy_worker_keeps_no_run_waiting(server_url: str, server_token:
         assert "RepairRequested" not in events
         assert events.count("ActivityStarted") == 1
         assert network.brought == 1, "the held answer didn't reach the worker"
+
+
+async def test_no_other_worker_starts_a_local_activity_whose_thread_still_runs(
+    server_url: str, server_token: str,
+) -> None:
+    """The stopping worker can't stop the thread. It keeps its registration, so the lease of the task has to end."""
+    queue = f"py-stop-thread-{uuid.uuid4().hex[:8]}"
+    began: list[float] = []
+    thread_ends = threading.Event()
+
+    @activity.defn(name="tests.wait-in-a-thread")
+    def wait_in_a_thread() -> str:
+        began.append(time.time())
+        if len(began) == 1:
+            thread_ends.wait(60)
+        return "done"
+
+    async with Client(server_url, token=server_token, namespace="default") as client:
+        first, second = (
+            Worker(client, task_queue=queue, workflows=[LocalWorkWhileAWorkerStops], activities=[wait_in_a_thread],
+                   shutdown_timeout=1)
+            for _ in range(2)
+        )
+        lease_ends: list[float] = []
+        renewed = asyncio.Event()
+        renew = client.heartbeat_workflow_task
+
+        async def renewing(**arguments: Any) -> Any:
+            answer = await renew(**arguments)
+            lease_ends.append(datetime.fromisoformat(answer["lease_expires_at"].replace("Z", "+00:00")).timestamp())
+            renewed.set()
+            return answer
+
+        client.heartbeat_workflow_task = renewing  # type: ignore[method-assign]
+        running = [asyncio.create_task(first.run())]
+        try:
+            handle = await client.start_workflow(
+                workflow_type="tests.local-work-while-a-worker-stops", workflow_id=queue, task_queue=queue)
+            await asyncio.wait_for(renewed.wait(), 20)
+            stopping = asyncio.create_task(first.stop())
+            running.append(asyncio.create_task(second.run()))
+            with pytest.raises(RuntimeError, match="activity thread.*registration remains active"):
+                await stopping
+            held_until = lease_ends[-1]
+            assert await handle.result(timeout=40) == "done"
+            assert len(began) == 2
+            assert began[1] >= held_until
+        finally:
+            thread_ends.set()
+            await asyncio.gather(second.stop(), return_exceptions=True)
+            await asyncio.gather(*running, return_exceptions=True)

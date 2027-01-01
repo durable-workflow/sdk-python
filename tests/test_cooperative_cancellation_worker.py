@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from copy import deepcopy
 from typing import Any
@@ -560,8 +561,9 @@ async def test_worker_stop_drains_shielded_local_cleanup_within_its_grace_period
 
 @pytest.mark.parametrize("handler_kind", ["async", "sync"])
 async def test_shutdown_timeout_abandons_cleanup_and_replacement_replays_original_delivery(
-    handler_kind: str,
+    handler_kind: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("durable_workflow.worker._REPORT_GRACE_SECONDS", 0.1)
     server = ClaimServer()
     entered = asyncio.Event()
     discarded = asyncio.Event()
@@ -613,7 +615,10 @@ async def test_shutdown_timeout_abandons_cleanup_and_replacement_replays_origina
     heartbeats_before_stop = server.client.heartbeat_workflow_task.await_count
     stopping = worker.stop()
     try:
-        with pytest.raises(RuntimeError, match="deadline exhausted.*registration.*unconfirmed"):
+        # The registration stays while the thread of the activity still runs.
+        with contextlib.nullcontext() if handler_kind == "async" else pytest.raises(
+            RuntimeError, match="activity thread.*registration remains active",
+        ):
             await asyncio.wait_for(stopping, timeout=1)
     finally:
         release_thread.set()
@@ -624,8 +629,7 @@ async def test_shutdown_timeout_abandons_cleanup_and_replacement_replays_origina
     assert server.history == original_history
     server.client.complete_workflow_task.assert_not_awaited()
     server.client.fail_workflow_task.assert_not_awaited()
-    assert worker._registered
-    server.client.deregister_worker_registration.assert_not_awaited()
+    assert worker._registered is (handler_kind == "sync")
 
     replacement = ClaimServer(history=original_history, lease_owner="replacement-worker", workflow_task_attempt=5)
     cleanup_ids: list[str] = []

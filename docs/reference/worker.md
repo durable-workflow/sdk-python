@@ -377,7 +377,8 @@ Use them to find a change before you deploy it.
 before polling. After registration succeeds, shutdown stops every poller and
 waits for accepted work within the shared `shutdown_timeout` deadline before
 removing that worker-plane registration. Work still running at the deadline is
-cancelled. Calling `stop()` more than once shares the same shutdown operation
+cancelled, and the worker then has up to five seconds more to remove the
+registration. Calling `stop()` more than once shares the same shutdown operation
 and result. No deregistration is sent if registration failed.
 
 The final HTTP call and any recovery use the

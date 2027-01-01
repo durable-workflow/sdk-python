@@ -113,7 +113,7 @@ Server is unreachable does not help, so don't probe liveness with `/readyz`.
 Three different timers apply. Keep them distinct:
 
 - `Worker(shutdown_timeout=...)` is how long `stop()` drains in-flight work
-  before cancelling it and removing the registration.
+  before cancelling it. Removing the registration then takes up to five seconds more.
 - The orchestrator's stop grace (`terminationGracePeriodSeconds`) is how long
   the process may run after SIGTERM before it is killed. Make it at least 15
   seconds longer than `shutdown_timeout`, for the last reports and deregistration.
