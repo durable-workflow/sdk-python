@@ -1894,6 +1894,7 @@ class Worker:
         payload_protection: NamespacePayloadProtection | None = None,
         ran_locally: RanLocally | None = None,
         size_check: Callable[[], Callable[[list[Command]], bool]] | None = None,
+        serialize_answers: Callable[[ReplayOutcome, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> tuple[ReplayOutcome, list[dict[str, Any]]]:
         observation = task.get("cancellation_request")
         if observation is not None:
@@ -1942,10 +1943,16 @@ class Worker:
                     next_step = outcome.prepared_local_activity_group.base_sequence
                 elif next_step is None and outcome.prepared_local_activity is not None:
                     next_step = outcome.prepared_local_activity.sequence
-                if outcome.commands and next_step is not None:
+                # An update's answer doesn't wait for an attempt of a local activity.
+                answers = None
+                if outcome.update_answers and serialize_answers is not None and (
+                    outcome.prepared_local_activity is not None or outcome.prepared_local_activity_group is not None
+                ):
+                    answers = functools.partial(serialize_answers, outcome, history)
+                if (outcome.commands or answers is not None) and next_step is not None:
                     try:
                         committed_prefix = await self._checkpoint_scope_prefix(
-                            task, outcome, next_step, payload_codec, payload_protection,
+                            task, outcome, next_step, payload_codec, payload_protection, answers,
                         )
                     except (ServerError, InvalidArgument) as error:
                         ran_locally.commands = []  # The Server keeps them from a request that it refuses.
@@ -2227,17 +2234,23 @@ class Worker:
     async def _checkpoint_scope_prefix(
         self, task: dict[str, Any], outcome: ReplayOutcome, next_sequence: int, payload_codec: str | None,
         payload_protection: NamespacePayloadProtection | None,
+        serialize_answers: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Commit the steps before a scope or a local activity, and return the history with them.
+        """Commit the steps and answers before a scope or a local activity, and return the history with them.
 
         Without this the task would complete with the steps alone. Steps that
         start no work, such as a side effect, bring the run no new task, so it
         would wait forever (sdk-python#638). ``None`` means that these commands
         belong to a completion, whose own follow-up task goes on.
         """
-        start = next_sequence - _steps_of(outcome.commands)
+        # The next attempt belongs to a step that history has. Others can follow it, such as the rest of its list.
+        start = (next_sequence - _steps_of(outcome.commands) if outcome.commands
+                 else outcome.last_recorded_sequence + 1)
         try:
-            token = await self._checkpoint_steps(task, outcome.commands, start, payload_codec, payload_protection)
+            answers = serialize_answers() if serialize_answers is not None else []
+            token = await self._checkpoint_steps(
+                task, outcome.commands, start, payload_codec, payload_protection, answers,
+            )
         except ExternalPayloadError as error:
             raise LocalActivityExecutionAborted(f"the steps so far can't be recorded: {error}") from error
         if token is None:
@@ -2246,6 +2259,10 @@ class Worker:
         recorded = {event.get("payload", {}).get("sequence") for event in history}
         if any(sequence not in recorded for sequence in range(start, next_sequence)):
             raise LocalActivityExecutionAborted("scope checkpoint history omits a step that it committed")
+        answered = {event.get("payload", {}).get("update_id") for event in history
+                    if event.get("event_type", event.get("type")) == "UpdateCompleted"}
+        if any(answer["update_id"] not in answered for answer in answers):
+            raise LocalActivityExecutionAborted("scope checkpoint history omits an answer that it committed")
         return history
 
     async def _record_ran_locally(
@@ -2271,7 +2288,7 @@ class Worker:
 
     async def _checkpoint_steps(
         self, task: dict[str, Any], commands: Sequence[Command], start: int, payload_codec: str | None,
-        payload_protection: NamespacePayloadProtection | None,
+        payload_protection: NamespacePayloadProtection | None, answers: Sequence[dict[str, Any]] = (),
     ) -> str | None:
         """Commit the steps on this task's claim, and return the token for the history with them."""
         wire = commands_to_server_commands(
@@ -2283,7 +2300,7 @@ class Worker:
         )
         if start < 1 or any(command["type"] in _RUN_ENDING_COMMANDS for command in wire):
             return None
-        for part in _checkpoint_parts(wire, _payload_limit(self.client)):
+        for part in _checkpoint_parts([*answers, *wire], _payload_limit(self.client)):
             receipt = await _claim_request(self._while_leased(task, "scope checkpoint", functools.partial(
                 self.client.checkpoint_cancellation_scope_prefix_on_claim,
                 task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
@@ -3064,6 +3081,10 @@ class Worker:
                 payload_protection=payload_protection,
             )
 
+        def serialize_answers(outcome: ReplayOutcome, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [command for answer in outcome.update_answers
+                    for command in self._serialize_update_answer(task, history, answer, serialize_commands)]
+
         def size_check() -> Callable[[list[Command]], bool]:
             """Adds up the steps of one replay, and says whether they are more than one payload may have, or many."""
             size = events = 0
@@ -3086,6 +3107,7 @@ class Worker:
             outcome, history = await self._replay_workflow_claim(
                 cls, task, history, start_input, payload_codec=codec, execute_local=execute_local,
                 ran_locally=ran_locally, size_check=size_check, payload_protection=payload_protection,
+                serialize_answers=serialize_answers,
             )
         except _WorkflowClaimDeferred:
             log.info("workflow task %s released for durable successor work", task_id)
@@ -3182,10 +3204,8 @@ class Worker:
             return None
 
         workflow_commands = list(outcome.commands)
-        answers: list[dict[str, Any]] = []
         try:
-            for answer in outcome.update_answers:
-                answers += self._serialize_update_answer(task, history, answer, serialize_commands)
+            answers = serialize_answers(outcome, history)
             commands = serialize_commands(workflow_commands)
         except ExternalPayloadError as error:
             await self._give_up_workflow_task(task_id, attempt, error)

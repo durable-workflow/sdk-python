@@ -4118,6 +4118,8 @@ class ReplayOutcome:
     commands: list[Command]
     #: The answers to the applied updates that have none, in order. They go before ``commands``.
     update_answers: list[Command] = field(default_factory=list)
+    #: The sequence number of the last step in history.
+    last_recorded_sequence: int = 0
     message_stream_cursors: list[dict[str, Any]] = field(default_factory=list)
     message_stream_waits: list[dict[str, Any]] = field(default_factory=list)
     recorded_message_streams: frozenset[str] = frozenset()
@@ -6834,6 +6836,7 @@ def _replay_state(
         outcome = ReplayOutcome(
             commands=[_snapshot_command(command) for command in commands],
             update_answers=update_answers,
+            last_recorded_sequence=last_recorded_sequence,
             cancellation_delivery=cancellation_intent,
             prepared_local_activity=prepared_local_activity,
             prepared_local_activity_group=prepared_local_activity_group,
