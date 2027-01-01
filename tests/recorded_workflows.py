@@ -642,6 +642,9 @@ class FailedGroup(Recorded):
             yield from ctx.cancellation_scope(body)
         except CancellationScopeCancelled:
             self.mark(ctx, "scope cancelled")
+        return (yield from self.finish(ctx))
+
+
 @workflow.defn(name="recorded.late-members")
 class LateMembers(Recorded):
     """A cancelled scope had races with members that start only when the workflow waits for them, outside of it."""
