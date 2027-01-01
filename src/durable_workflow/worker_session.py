@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ._activity_lease import _transient
+from .errors import ServerError
+
 if TYPE_CHECKING:
     from .client import Client
+
+log = logging.getLogger("durable_workflow.worker")
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,9 @@ class WorkerSession:
         self._active = False
         self._close_response: dict[str, Any] | None = None
         self._lock = asyncio.Lock()
+        # Each run that has used the session, with the task and the attempt of its latest activity there.
+        self._runs: dict[str, tuple[str, str]] = {}
+        self._keeper: asyncio.Task[None] | None = None
 
     @property
     def active(self) -> bool:
@@ -111,6 +121,57 @@ class WorkerSession:
     def rebuild_required_after_holder_loss(self) -> bool:
         return True
 
-    def _track_leased_task(self) -> None:
+    def _track_leased_task(self, task: Mapping[str, Any]) -> None:
         self._active = True
         self._close_response = None
+        run, attempt = task.get("run_id"), task.get("activity_attempt_id")
+        if isinstance(run, str) and isinstance(attempt, str):
+            self._runs[run] = (task["task_id"], attempt)
+            if self._keeper is None or self._keeper.done():
+                self._keeper = asyncio.create_task(self._keep())
+
+    async def _keep(self) -> None:
+        """Renew the lease while a run that has used the session is open, also between its activities.
+
+        A request without an answer is repeated. Only the Server says that the session is over.
+        """
+        period = max(0.25, (self.options.lease_seconds - 1) / 2)  # The Server cuts the end of a lease to whole seconds.
+        pause = period
+        while self._active:
+            await asyncio.sleep(pause)
+            pause = min(period, 1.0)
+            try:
+                for run, attempt in list(self._runs.items()):
+                    if await self._has_ended(*attempt) and self._runs.get(run) == attempt:
+                        del self._runs[run]
+                if not self._runs or not self._active:
+                    break
+                await self.renew()
+                pause = period
+            except Exception as error:
+                if not _transient(error):
+                    log.warning("worker %s no longer holds session %s: %s",
+                                self.worker_id, self.options.session_id, error)
+                    break
+                log.debug("worker session %s was not renewed yet: %s", self.options.session_id, error)
+        self._active = False
+
+    async def _has_ended(self, task_id: str, attempt_id: str) -> bool:
+        """Whether the run of this activity has ended, or the Server doesn't know it any more."""
+        try:
+            status = await self.client.activity_task_status(
+                task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id,
+            )
+        except ServerError as error:
+            if _transient(error):
+                raise
+            return True
+        return bool(status.get("run_closed_at"))
+
+    @property
+    def _over(self) -> bool:
+        return self._keeper is not None and not self._active
+
+    def _stop_keeping(self) -> None:
+        if self._keeper is not None:
+            self._keeper.cancel()

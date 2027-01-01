@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import pytest_asyncio
 
 from durable_workflow import Client, Worker, WorkerSessionOptions
+from durable_workflow.errors import ServerError
 from durable_workflow.worker_session import WorkerSession
 from durable_workflow.workflow import ScheduleActivity, commands_to_server_commands
 
@@ -111,6 +118,7 @@ async def test_claimed_session_is_tracked_and_closed_without_explicit_create() -
     client = Client("https://server.example", worker_token="worker-only", namespace="ns")
     worker = Worker(client, task_queue="gpu", worker_id="replacement-holder")
     worker._track_worker_session_from_task({
+        "task_id": "task", "run_id": "run", "activity_attempt_id": "attempt",
         "worker_session": {
             "session_id": "render",
             "queue": "gpu",
@@ -126,3 +134,109 @@ async def test_claimed_session_is_tracked_and_closed_without_explicit_create() -
         await worker.stop()
     close.assert_awaited_once_with("replacement-holder", "render", "worker_shutdown")
     await client.aclose()
+
+
+class SessionServer:
+    """Answers for one session whose lease lasts for a second."""
+
+    def __init__(self) -> None:
+        self.renewals: list[float] = []
+        self.looked_at: list[str] = []
+        self.closed_runs: set[str] = set()
+        self.refusals: list[Exception] = []  # the answers to the next renewals
+
+    async def renew(self, worker_id: str, session_id: str, lease_seconds: int) -> dict[str, Any]:
+        if self.refusals:
+            raise self.refusals.pop(0)
+        self.renewals.append(time.monotonic())
+        return {"outcome": "heartbeat_recorded"}
+
+    async def status(self, *, task_id: str, activity_attempt_id: str, lease_owner: str) -> dict[str, Any]:
+        self.looked_at.append(task_id)
+        run = task_id.split("/")[0]
+        if run == "pruned":
+            raise ServerError(404, {"reason": "task_not_found"})
+        return {"run_closed_at": "2027-01-01T00:00:00Z" if run in self.closed_runs else None}
+
+
+def used_by(task_id: str) -> dict[str, Any]:
+    return {"task_id": task_id, "run_id": task_id.split("/")[0], "activity_attempt_id": "attempt",
+            "worker_session": {"session_id": "render", "lease_seconds": 1}}
+
+
+@pytest_asyncio.fixture
+async def kept() -> AsyncIterator[tuple[Worker, SessionServer]]:
+    server = SessionServer()
+    client = AsyncMock(spec=Client)
+    client.renew_worker_session.side_effect = server.renew
+    client.activity_task_status.side_effect = server.status
+    worker = Worker(client, task_queue="gpu", worker_id="holder")
+    yield worker, server
+    for session in worker._worker_sessions.values():
+        session._stop_keeping()
+
+
+async def test_a_session_is_kept_while_its_run_is_open_and_not_longer(kept: tuple[Worker, SessionServer]) -> None:
+    worker, server = kept
+    worker._track_worker_session_from_task(used_by("run/1"))
+    worker._track_worker_session_from_task(used_by("run/2"))
+    await asyncio.sleep(1.2)
+    assert len(server.renewals) >= 3
+    assert set(server.looked_at) == {"run/2"}
+    assert worker._current_task_slots()["session_available"] == 9
+    server.closed_runs.add("run")
+    await asyncio.sleep(0.4)
+    renewed = len(server.renewals)
+    await asyncio.sleep(0.5)
+    assert len(server.renewals) == renewed
+    # Its slot is free, and the worker forgets it with the next one.
+    assert worker._current_task_slots()["session_available"] == 10
+    other = used_by("another/1")
+    other["worker_session"]["session_id"] = "another"
+    worker._track_worker_session_from_task(other)
+    assert list(worker._worker_sessions) == ["another"]
+
+
+async def test_a_session_that_several_runs_use_is_kept_for_the_last_one(kept: tuple[Worker, SessionServer]) -> None:
+    worker, server = kept
+    for run in ("one", "pruned", "two"):
+        worker._track_worker_session_from_task(used_by(f"{run}/1"))
+    server.closed_runs.add("one")
+    await asyncio.sleep(0.4)
+    server.looked_at.clear()
+    await asyncio.sleep(0.5)
+    assert set(server.looked_at) == {"two/1"}
+    assert worker._worker_sessions["render"].active
+
+
+@pytest.mark.parametrize("no_answer", [
+    ServerError(503, {"reason": "storage_unavailable"}), httpx.ConnectError("refused"), TimeoutError(),
+], ids=["503", "refused", "timeout"])
+async def test_a_renewal_without_an_answer_is_repeated(
+    kept: tuple[Worker, SessionServer], no_answer: Exception,
+) -> None:
+    worker, server = kept
+    server.refusals = [no_answer] * 2
+    worker._track_worker_session_from_task(used_by("run/1"))
+    await asyncio.sleep(1.1)
+    assert server.renewals and not server.refusals
+    assert worker._worker_sessions["render"].active
+
+
+@pytest.mark.parametrize(("status", "reason"), [
+    (409, "session_not_active"), (409, "session_owner_mismatch"), (404, "session_not_found"),
+    (409, "stale_worker_registration"), (412, "worker_not_registered"),
+])
+async def test_the_servers_refusal_ends_the_renewals(
+    kept: tuple[Worker, SessionServer], status: int, reason: str,
+) -> None:
+    worker, server = kept
+    server.refusals = [ServerError(status, {"reason": reason})]
+    worker._track_worker_session_from_task(used_by("run/1"))
+    await asyncio.sleep(0.8)
+    assert not server.renewals and not server.refusals
+    assert not worker._worker_sessions["render"].active
+    # The next activity gets a session again.
+    worker._track_worker_session_from_task(used_by("run/2"))
+    await asyncio.sleep(0.4)
+    assert server.renewals and worker._worker_sessions["render"].active
