@@ -85,7 +85,8 @@ def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did()
                 before = before if cancelled < asked else cancelled
             delivery = cold(run, before).cancellation_scope_delivery
             assert delivery is not None, (name, index)
-            assert delivery.boundary.sequence == event["payload"]["sequence"], (name, index)
+            for key in ("sequence", "call_kind"):
+                assert getattr(delivery.boundary, key) == event["payload"][key], (name, index)
             found += 1
     assert found
 

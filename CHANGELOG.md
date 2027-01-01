@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if its scope is cancelled after a group that ran in a race failed.** That is a list of
+  child workflows in `ctx.select()` that lost the race, or won it, and that the workflow awaits with its handle. If one
+  of the children has failed, the workflow goes on with that failure. But the worker delivered the cancellation at the
+  handle, which the Server refused with `cancellation_delivery_sequence_mismatch` or
+  `cancellation_delivery_not_eligible`. If the cancellation was already there, a later replay failed with `scoped
+  delivery changes its original call kind or range`, for a run that is cancelled as well.
+
 - **Two cancellations in scopes inside each other no longer get in each other's way.** The workflow cancels a scope and
   leaves it while a child workflow in it is still open. If the run was cancelled just then, the worker began to deliver
   the run's cancellation before the scope's had ended, and the Server refused it with
