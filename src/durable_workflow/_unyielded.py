@@ -15,6 +15,7 @@ import dis
 import functools
 import re
 import sys
+import weakref
 from collections.abc import Callable
 from types import CodeType, FrameType
 from typing import Any, ParamSpec, TypeVar
@@ -50,6 +51,7 @@ class StepOrigin:
     name: str | None
     filename: str
     line: int
+    context: weakref.ref[Any] = dataclasses.field(compare=False, repr=False)
 
     def error(self, problem: str = "was never yielded", raised: Exception | None = None) -> StepNeverYielded:
         """The error that names this step. The missing result is often why the code *raised* something, too."""
@@ -111,6 +113,7 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
         first = args[1] if len(args) > 1 and not diagnostics_protected() else None
         origin = StepOrigin(
             method.__name__, first if isinstance(first, str) else None, frame.f_code.co_filename, frame.f_lineno,
+            weakref.ref(context),
         )
         try:
             command = method(*args, **kwargs)
@@ -136,9 +139,13 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
 
 
 def used_as_truth_value(command: Any, context: Any) -> bool:
-    """``if ctx.patched("x"):`` without ``yield`` would always be true."""
+    """``if ctx.patched("x"):`` without ``yield`` would always be true.
+
+    *context* is the run that is being replayed. The step can be another run's: the garbage collector can end a
+    dropped generator at any time, and then its ``finally`` runs.
+    """
     origin = getattr(command, _ORIGIN, None)
-    if origin is None or context is None or not context._beyond_history:
+    if origin is None or context is None or origin.context() is not context or not context._beyond_history:
         return True
     error = origin.error("was used as a condition but never yielded")
     context._unyielded_steps.append(origin)

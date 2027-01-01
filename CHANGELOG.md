@@ -4,6 +4,15 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
+  `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
+  workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
+  then failed with `StepNeverYielded` and was tried again. Nothing else that such a block does reaches another run.
+
 ## [2.73.0]
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
