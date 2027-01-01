@@ -11,8 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A step that its scope's cancellation found open gives the workflow that cancellation at each await.** Until now it
   depended on how the step ended and on the moment: the workflow could still get the step's result, or its failure, at a
   later await. The step at which the workflow gets the cancellation counts as open, and the cancellation of the run does
-  the same. Any other step that had ended by itself before keeps its result or its failure. Update the workers when no
-  workflow that waits again for such a step is running.
+  the same. Any other step that had ended by itself before keeps its result or its failure.
 
 ### Fixed
 
