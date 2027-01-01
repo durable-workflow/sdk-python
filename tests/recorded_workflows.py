@@ -490,6 +490,7 @@ class LimitedCleanup(Recorded):
         return (yield from self.finish(ctx))
 
 
+
 @workflow.defn(name="recorded.nested")
 class Nested(Recorded):
     """Scopes inside each other, 1 is the innermost. Each "stop" cancels the next ones of ``stops``, in this order."""
@@ -530,6 +531,53 @@ class Nested(Recorded):
                 yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
             raise
         return (yield from self.finish(ctx))
+
+
+
+@workflow.defn(name="recorded.winner")
+class Winner(Recorded):
+    """The workflow cancels its scope, and then waits for a race's member that has ended already, twice."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        kept: list[Any] = []
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            yield scope.cancel("the workflow's own")
+            with ctx.cancellation_shield():
+                won = yield ctx.select({
+                    "work": ctx.schedule_activity("recorded.work", [0, "done"]), "limit": ctx.start_timer(60),
+                })
+            kept.append(won.handles["work"])
+            yield kept[0]
+
+        try:
+            yield from ctx.cancellation_scope(body)
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+        self.mark(ctx, (yield kept[0]))
+        return (yield from self.finish(ctx))
+
+
+
+@workflow.defn(name="recorded.two-groups")
+class TwoGroups(Recorded):
+    """The first group has a policy, and is cancelled with its scope. The second one has none."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        def group() -> list[Any]:
+            return [ctx.schedule_activity("recorded.work", [0, value]) for value in "ab"]
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            yield scope.cancel("the workflow's own")
+            yield ctx.parallel(group(), on_failure="cancel_remaining")
+
+        try:
+            yield from ctx.cancellation_scope(body)
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+        self.mark(ctx, (yield group()))
+        return (yield from self.finish(ctx))
+
 
 
 @workflow.defn(name="recorded.left-open")
@@ -589,53 +637,9 @@ class LateMembers(Recorded):
         return (yield from self.finish(ctx))
 
 
-@workflow.defn(name="recorded.winner")
-class Winner(Recorded):
-    """The workflow cancels its scope, and then waits for a race's member that has ended already, twice."""
-
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-        kept: list[Any] = []
-
-        def body(scope: Any):  # type: ignore[no-untyped-def]
-            yield scope.cancel("the workflow's own")
-            with ctx.cancellation_shield():
-                won = yield ctx.select({
-                    "work": ctx.schedule_activity("recorded.work", [0, "done"]), "limit": ctx.start_timer(60),
-                })
-            kept.append(won.handles["work"])
-            yield kept[0]
-
-        try:
-            yield from ctx.cancellation_scope(body)
-        except CancellationScopeCancelled:
-            self.mark(ctx, "scope cancelled")
-        self.mark(ctx, (yield kept[0]))
-        return (yield from self.finish(ctx))
-
-
-@workflow.defn(name="recorded.two-groups")
-class TwoGroups(Recorded):
-    """The first group has a policy, and is cancelled with its scope. The second one has none."""
-
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
-        def group() -> list[Any]:
-            return [ctx.schedule_activity("recorded.work", [0, value]) for value in "ab"]
-
-        def body(scope: Any):  # type: ignore[no-untyped-def]
-            yield scope.cancel("the workflow's own")
-            yield ctx.parallel(group(), on_failure="cancel_remaining")
-
-        try:
-            yield from ctx.cancellation_scope(body)
-        except CancellationScopeCancelled:
-            self.mark(ctx, "scope cancelled")
-        self.mark(ctx, (yield group()))
-        return (yield from self.finish(ctx))
-
-
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup,
-    Nested, LeftOpen, LateMembers, Winner, TwoGroups,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
+    LateMembers,
 ]
