@@ -144,6 +144,7 @@ from tests.test_worker_status import RecoveryWorkflow as StatusRecoveryWorkflow
 from tests.test_worker_transient_5xx_retry import FailoverCompletionWorkflow
 from tests.test_workflow_identity import IdentityAcrossReplay, IdentityContinueAsNew
 from tests.unencodable_workflow import (
+    AbandonedWithoutALimit,
     ArgumentNestedTooDeeply,
     HeartbeatsTooLarge,
     ResultTooLarge,
@@ -841,7 +842,8 @@ WORKFLOW_TYPES[SCOPE_WAITS] = ScopeWaitsWorkflow
 WORKFLOW_TYPES[SCOPE_UPDATE] = ScopeUpdateWorkflow
 WORKFLOW_TYPES[SELECTION_PAIRS] = SelectionPairsWorkflow
 WORKFLOW_TYPES.update({cls.__workflow_name__: cls for cls in (
-    ArgumentNestedTooDeeply, NameOfSpaces, PatchWithASpace, SpaceAroundAName, CleanupLongerThanItsTime,
+    AbandonedWithoutALimit, ArgumentNestedTooDeeply, NameOfSpaces, PatchWithASpace,
+    SpaceAroundAName, CleanupLongerThanItsTime,
     HeartbeatsTooLarge, ResultTooLarge, StreamItemWithoutAPayload, TimerForTheRestOfTheCleanup,
     LocalActivityInACleanup, LocalActivityAndTheCleanupTime, StepsInACleanup, OuterScopeAfterInner,
     OrderWhileAWorkerStops, ScopeWithTwoChildren, RefundsInAShield, SagaInAScope,

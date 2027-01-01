@@ -1,4 +1,4 @@
-"""Workflows that go on after a value that can't be encoded."""
+"""Workflows that go on after a call that the SDK refuses."""
 
 from __future__ import annotations
 
@@ -26,6 +26,14 @@ class StreamItemWithoutAPayload:
         with suppress(TypeError):
             yield ctx.append_workflow_stream("orders", [WorkflowStreamAppendItem(payload=object())])
         return (yield ctx.schedule_activity("charge", []))
+
+
+@workflow.defn(name="tests.replay.abandoned-without-a-limit")
+class AbandonedWithoutALimit:
+    def run(self, ctx: workflow.WorkflowContext) -> Any:
+        with suppress(ValueError):
+            yield ctx.schedule_activity("charge", ["first"], cancellation_policy="abandon")
+        return (yield ctx.schedule_activity("charge", ["second"]))
 
 
 @workflow.defn(name="tests.replay.heartbeats-too-large")
