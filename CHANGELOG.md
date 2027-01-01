@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
+  while it waited, and the workflow's next step was such a list, every workflow task failed with
+  `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.
+- **A single local activity right after an update runs at once again**, without asking the Server first. In
+  `ctx.cancellation_shield()`, the Server stopped it if the run was cancelled meanwhile.
 - **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
   cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
   since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.

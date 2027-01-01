@@ -6424,6 +6424,7 @@ def _replay_state(
     child_policies_by_sequence: dict[int, dict[str, str]] = {}
     activity_policies_by_sequence: dict[int, str] = {}
     resolved_sequences: set[int] = set()
+    # The recorded steps. The events of an update have a sequence, too: the one of the workflow's next step.
     command_kinds_by_sequence: dict[int, frozenset[str]] = {}
     search_attribute_sequences: set[int] = set()
     upsert_sequences: set[int] = set()
@@ -8765,7 +8766,7 @@ def _replay_state(
         is cancelled. The Server would end its local activities at the run's cancellation.
         """
         if (not isinstance(operation, list) or ctx._cancellation_shield_depth == 0 or cancellation_consumed
-                or authored_sequence in event_types_by_sequence):
+                or authored_sequence in command_kinds_by_sequence):
             return None
         local = [isinstance(leaf, RecordLocalActivity) for leaf in _parallel_leaves(operation)]
         if all(local) or not any(local):
@@ -8885,7 +8886,7 @@ def _replay_state(
         shield: the Server doesn't know of the shield, and ends an admitted one if the run is
         cancelled.
         """
-        if sequence in event_types_by_sequence:
+        if sequence in command_kinds_by_sequence:
             return False
         leaves = _parallel_leaves(command) if isinstance(command, list) else [command]
         if all(isinstance(leaf, RecordLocalActivity) and leaf.cancellation_policy is None for leaf in leaves):
@@ -8942,7 +8943,7 @@ def _replay_state(
             )
         # Never reinterpret terminal/started history without its atomic opening.
         group_sequences = set(range(current_call_sequence, current_call_sequence + len(commands)))
-        if not present and group_sequences.intersection(event_types_by_sequence):
+        if not present and group_sequences.intersection(command_kinds_by_sequence):
             raise NonDeterministicReplayError(
                 current_call_sequence, "complete atomic group opening", [],
                 detail="prepared group history lacks its original scheduling batch",
@@ -10019,7 +10020,7 @@ def _replay_state(
                 elif local_group and result_cursor + needed > len(resolved_results):
                     ended = len(resolved_results) - result_cursor
                     if not all(isinstance(command, RecordLocalActivity) for command in cmd) or any(
-                        current_call_sequence + offset in event_types_by_sequence for offset in range(ended, needed)
+                        current_call_sequence + offset in command_kinds_by_sequence for offset in range(ended, needed)
                     ):
                         raise LocalActivityExecutionAborted(
                             "a list of local activities and other steps can't run in the cleanup of a cancelled scope. "
