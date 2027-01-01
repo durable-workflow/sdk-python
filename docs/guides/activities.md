@@ -132,8 +132,9 @@ raised. If the run is cancelled meanwhile, the list still finishes, and the next
 
 A list can also hold local activities and other kinds of steps, for example a timer. The Server
 then admits each local activity before it runs, which takes a few more requests. The same goes
-for a local activity with a `cancellation_policy`. There are two differences:
+for a local activity with a `cancellation_policy`. There are three differences:
 
+- If one fails and gets another attempt, that begins when the others that are running have ended.
 - If the worker dies during an attempt, the attempt has failed. The function runs again only if
   its `retry_policy` allows it.
 - If the run is cancelled meanwhile, a coroutine is cancelled at once. Python can't stop any

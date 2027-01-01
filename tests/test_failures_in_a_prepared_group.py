@@ -1,0 +1,173 @@
+"""Local activities of a list that run together, when some of them fail.
+
+With the report of a failure that gets a retry, the Server takes the workflow task back. What still runs then would be
+stopped halfway.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import Counter
+from copy import deepcopy
+from typing import Any
+
+import pytest
+
+from durable_workflow import serializer, workflow
+from durable_workflow.errors import NonRetryableError, ServerError
+from durable_workflow.worker import Worker
+from tests.test_prepared_local_activity_groups import GroupServer, local_event
+from tests.test_prepared_local_activity_worker import admission, control, timestamp
+
+
+@workflow.defn(name="prepared.two-that-fail")
+class TwoThatFail:
+    def run(self, ctx: workflow.WorkflowContext, *attempts: int):  # type: ignore[no-untyped-def]
+        return (yield [ctx.local_activity("prepared.group", [number], cancellation_policy="try_cancel",
+                                          retry_policy={"max_attempts": most})
+                       for number, most in enumerate(attempts, 1)])
+
+
+class RetryServer(GroupServer):
+    """It takes the task back with a retry, or only if no other attempt runs (``keeps``)."""
+
+    def __init__(self, attempts: tuple[int, int], *, keeps: bool = False, lease: float = 30, limit: float = 0) -> None:
+        super().__init__(())  # type: ignore[arg-type]
+        self.attempts_allowed, self.keeps, self.lease, self.limit = attempts, keeps, lease, limit
+        self.running: dict[int, float] = {}  # when the lease of each attempt ends
+        self.released = False
+        self.ran: Counter[int] = Counter()
+        self.ended: Counter[int] = Counter()
+        self.reports: list[tuple[int, str]] = []
+
+    async def operation(self, **kwargs: Any) -> dict[str, Any]:
+        name, body = kwargs["operation"], kwargs["body"]
+        if name == "checkpoint-group":
+            return await super().operation(**kwargs)
+        if self.released:
+            raise ServerError(409, {"reason": "workflow_claim_mismatch"})
+        if name == "prepare":
+            sequence = body["sequence"]
+            if any(event["id"] == f"ActivityRetryScheduled{sequence}" for event in self.history):
+                raise ServerError(409, {"reason": "local_activity_retry_not_due"})
+            self.attempts[f"attempt-{sequence}"] = admission(
+                activity_execution_id=f"execution-{sequence}", activity_attempt_id=f"attempt-{sequence}",
+                worker_attempt_id=body["worker_attempt_id"], lease_expires_at=timestamp(self.lease),
+                start_to_close_deadline_at=timestamp(self.limit) if self.limit and sequence == 2 else None,
+            )
+            self.running[sequence] = time.monotonic() + self.lease
+            self.history.append(local_event("ActivityStarted", sequence))
+            return self.attempts[f"attempt-{sequence}"]
+        sequence = int(kwargs["activity_attempt_id"][-1])
+        receipt = {**self.attempts[f"attempt-{sequence}"], "server_time": timestamp()}
+        overdue = self.limit and sequence == 2 and timestamp() >= receipt["start_to_close_deadline_at"]
+        if name == "control":
+            if self.stop:
+                return await super().operation(**kwargs)
+            assert self.running[sequence] > time.monotonic(), "the lease has ended"
+            if overdue:
+                return control(receipt, active=False, renewed=False, stop_required=True,
+                               reason="local_activity_deadline_expired")
+            self.running[sequence] = time.monotonic() + self.lease
+            return control({**receipt, "lease_expires_at": timestamp(self.lease)})
+        if name == "acknowledge-cancellation":
+            self.trace.append((name, sequence))
+            return {"acknowledged": True, "duplicate": False, "reason": None, "history_event_id": f"joined-{sequence}"}
+        report = body["report"]
+        if report["outcome"] == "timed_out" and not overdue:
+            raise ServerError(409, {"reason": "local_activity_timeout_not_due"})
+        del self.running[sequence]
+        self.reports.append((sequence, report["outcome"]))
+        kind = "ActivityCompleted" if report["outcome"] == "completed" else (
+            "ActivityRetryScheduled" if self.attempts_allowed[sequence - 1] > 1 and not report.get("non_retryable")
+            else "ActivityTimedOut" if overdue else "ActivityFailed")
+        retry = kind == "ActivityRetryScheduled"
+        self.released = retry and not (self.keeps and self.running)
+        said = {name: report[name] for name in ("result", "message") if name in report}
+        self.history.append(local_event(kind, sequence, **said))
+        return {**receipt, "recorded": True, "event_id": kind + str(sequence), "event_type": kind,
+                "workflow_run_id": "run-1", "recorded_at": timestamp(), "claim_released": self.released,
+                "created_task_ids": ["retry"] if retry else [], "history_refresh_page_token": "canonical-page"}
+
+    async def run(self, *seconds: float, fails: tuple[int, ...], final: tuple[int, ...] = ()) -> Any:
+        async def member(number: int) -> str:
+            self.ran[number] += 1
+            await asyncio.sleep(seconds[number - 1])
+            self.ended[number] += 1
+            if number in final:
+                raise NonRetryableError(f"{number} fails for good")
+            if number in fails:
+                raise RuntimeError(f"{number} fails")
+            return f"{number} ends"
+
+        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoThatFail])
+        await worker._register()
+        worker.activities["prepared.group"] = member
+        commands = await worker._run_workflow_task({
+            "task_id": "task", "workflow_type": "prepared.two-that-fail", "workflow_id": "workflow-1",
+            "run_id": "run-1", "workflow_task_attempt": 3, "payload_codec": "avro",
+            "arguments": serializer.envelope(list(self.attempts_allowed)), "history_events": deepcopy(self.history),
+        })
+        assert not worker._prepared_local_callbacks
+        return commands
+
+
+@pytest.mark.parametrize("keeps", [False, True])
+@pytest.mark.parametrize("allowed", [1, 3])
+async def test_a_failure_with_a_retry_is_reported_when_the_others_have_ended(keeps: bool, allowed: int) -> None:
+    server = RetryServer((allowed, 2), keeps=keeps)
+    assert not await server.run(0.3, 0, fails=(2,))
+    assert server.reports == [(1, "completed"), (2, "failed")]
+    assert server.ran == server.ended == {1: 1, 2: 1}
+    server.client.fail_workflow_task.assert_not_awaited()
+
+
+async def test_the_workers_lease_lasts_while_a_failure_waits_to_be_reported() -> None:
+    server = RetryServer((1, 2), lease=1.5)
+    assert not await server.run(3, 0, fails=(2,))
+    assert server.reports == [(1, "completed"), (2, "failed")] and server.ended == {1: 1, 2: 1}
+
+
+@pytest.mark.parametrize("first", [{"fails": (1, 2)}, {"fails": (2,), "final": (1,)}])
+async def test_a_failure_for_good_is_reported_before_one_with_a_retry(first: dict[str, Any]) -> None:
+    server = RetryServer((3 if "final" in first else 1, 2))
+    assert not await server.run(0.2, 0, **first)
+    assert [event["event_type"] for event in server.history[-2:]] == ["ActivityFailed", "ActivityRetryScheduled"]
+    assert "1 fails" in server.history[-2]["payload"]["message"]
+
+
+async def test_each_failure_is_reported_if_the_server_keeps_the_task_until_then() -> None:
+    server = RetryServer((2, 2), keeps=True)
+    assert not await server.run(0.2, 0, fails=(1, 2))
+    assert sorted(server.reports) == [(1, "failed"), (2, "failed")] and server.released
+    assert {event["payload"]["message"] for event in server.history[-2:]} == {"1 fails", "2 fails"}
+
+
+async def test_a_task_that_the_server_keeps_after_a_retry_waits_for_it() -> None:
+    server = RetryServer((1, 2), keeps=True)
+    server.running[0] = 0  # Something else still runs, so the last report doesn't end the task either.
+    assert await server.run(0.1, 0, fails=(2,)) == []
+    server.client.fail_workflow_task.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("allowed", "kind"), [(1, "ActivityTimedOut"), (2, "ActivityRetryScheduled")])
+async def test_one_that_exceeds_its_time_limit_does_not_stop_the_others(allowed: int, kind: str) -> None:
+    server = RetryServer((1, allowed), limit=0.5)
+    await server.run(1.2, 30, fails=())
+    assert server.ran == {1: 1, 2: 1} and server.ended == {1: 1}
+    assert sorted(server.reports) == [(1, "completed"), (2, "timed_out")]
+    assert kind in {event["event_type"] for event in server.history}
+
+
+async def test_one_whose_time_limit_passes_while_its_failure_waits_is_still_reported() -> None:
+    server = RetryServer((1, 2), limit=0.5)
+    assert not await server.run(1.5, 0, fails=(2,))
+    assert server.reports == [(1, "completed"), (2, "failed")]
+
+
+async def test_a_cancellation_stops_what_runs_and_nothing_else_is_reported() -> None:
+    server = RetryServer((1, 2))
+    asyncio.get_running_loop().call_later(0.5, setattr, server, "stop", True)
+    await asyncio.wait_for(server.run(30, 0, fails=(2,)), timeout=8)
+    assert not server.reports and server.ended == {2: 1}
+    assert sorted(one for name, one in server.trace if name == "acknowledge-cancellation") == [1, 2]
