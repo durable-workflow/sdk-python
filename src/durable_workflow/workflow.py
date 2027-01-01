@@ -4026,6 +4026,11 @@ def _snapshot_local_call(call: PreparedLocalActivityCall) -> PreparedLocalActivi
     return replace(call, command=_snapshot_command(call.command), cleanup=detached(call.cleanup))
 
 
+#: How often a dropped workflow is told to end, in all its nested generators together. One that catches
+#: ``BaseException`` around a step and goes on would never end (``while True: try: yield ... except BaseException:``).
+_MOST_EXITS = 100
+
+
 class _ReplayLifetime:
     """Own one suspended replay until its result or handler is consumed."""
 
@@ -4048,7 +4053,9 @@ class _ReplayLifetime:
         # instead of advancing or submitting that discarded durable command.
         pending = [generator]
         finished: list[Any] = []
-        while pending:
+        for _ in range(_MOST_EXITS):
+            if not pending:
+                return
             current = pending[-1]
             child = getattr(current, "gi_yieldfrom", None)
             if child is not None and callable(getattr(child, "close", None)) and not any(
