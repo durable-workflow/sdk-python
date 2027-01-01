@@ -2206,7 +2206,7 @@ class Worker:
             try:
                 ended = await runner.execute(callback, self._prepared_local_callbacks, RunningTogether(1))
             finally:
-                if runner.callback is not None and runner.callback in self._prepared_local_callbacks:
+                if runner.holds(self._prepared_local_callbacks):
                     self._abandoned_prepared_local_claims.add(task_id)
             if ended is not None and ended["claim_released"]:
                 raise _WorkflowClaimDeferred("durable prepared local retry released the original workflow claim")
@@ -2358,7 +2358,8 @@ class Worker:
             task["_prepared_cancellation_context"] = dict(value)
 
         runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe,
-                                     attempts=(call.command.retry_policy or {}).get("max_attempts", 1))
+                                     attempts=(call.command.retry_policy or {}).get("max_attempts", 1),
+                                     activity_type=call.command.activity_type)
         info = ActivityInfo(
             task_id, call.command.activity_type, attempt.attempt_id, attempt.attempt_number,
             self.task_queue, self.worker_id,
@@ -2514,8 +2515,7 @@ class Worker:
             if not execution.done():
                 execution.cancel()
         await asyncio.gather(*executions, return_exceptions=True)
-        if any(runner.callback is not None and runner.callback in self._prepared_local_callbacks
-               for runner, _ in members):
+        if any(runner.holds(self._prepared_local_callbacks) for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
 

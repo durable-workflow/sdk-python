@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first. So the next attempt of the one that failed also begins only after that.
   If two members get another attempt at the same time, the second one still loses its error and waits for more than a
   minute, or the run stands still. That needs a change in the Server, which this version is ready for.
+- **A local activity whose function hangs past its time limit no longer keeps the workflow waiting for its lease.** This
+  is about local activities with a `cancellation_policy` or in a list with other steps. Python can't stop such a
+  function, unless it's a coroutine. The worker gives it five more seconds, writes a line to the log, and goes on without
+  it.
 
 ## [2.75.0]
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import re
 import time
@@ -24,6 +25,8 @@ from .cancellation import CancellationContext
 from .client import Client
 from .errors import ActivityCancelled, ExternalPayloadOversized, ServerError
 from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
+
+log = logging.getLogger("durable_workflow.worker")
 
 _STOP_TIMEOUT = 5.0
 Heartbeat = Callable[[dict[str, Any] | None], Awaitable[None]]
@@ -79,9 +82,13 @@ class RunningTogether:
         self._turn = asyncio.Lock()
 
     def ended(self) -> None:
+        """Called once by each, when it has ended or its time is up."""
         self._running -= 1
         if not self._running:
             self._all_ended.set()
+
+    async def all_ended(self) -> None:
+        await self._all_ended.wait()
 
     async def turn(self) -> None:
         """Wait until nothing runs, and then for the other reports. Who has the turn passes it on."""
@@ -285,6 +292,7 @@ class LocalCallback:
         self._lost: asyncio.Future[None] | None = None
         self._task: asyncio.Task[CallbackOutcome] | None = None
         self._stopping = False
+        self.left = False  # Its time is up, it still runs, and the worker goes on without it.
 
     @property
     def stopped(self) -> bool:
@@ -352,9 +360,10 @@ class LocalCallback:
 class PreparedLocalRunner:
     def __init__(
         self, client: Client, attempt: PreparedAttempt, *, observe: Callable[[Mapping[str, Any]], Any],
-        shutdown: asyncio.Event, attempts: int = 1,
+        shutdown: asyncio.Event, attempts: int = 1, activity_type: str = "",
     ) -> None:
         self.client = client
+        self.activity_type = activity_type
         self.attempts = attempts  # how many the activity may have
         self.attempt = attempt
         self.observe = observe
@@ -436,8 +445,8 @@ class PreparedLocalRunner:
         callbacks.add(callback)
         background: list[asyncio.Task[Any]] = []
 
-        async def first_of(*tasks: asyncio.Task[Any]) -> None:
-            await asyncio.wait([*tasks, shutdown], return_when=asyncio.FIRST_COMPLETED)
+        async def first_of(*tasks: asyncio.Task[Any], timeout: float | None = None) -> None:
+            await asyncio.wait([*tasks, shutdown], return_when=asyncio.FIRST_COMPLETED, timeout=timeout)
             if shutdown.done():
                 raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
 
@@ -447,6 +456,7 @@ class PreparedLocalRunner:
             shutdown = asyncio.create_task(self.shutdown.wait())
             background = [result, observer, shutdown]
             report: dict[str, Any]
+            timed_out = False
             try:
                 await first_of(result, observer)
                 if observer.done():
@@ -462,14 +472,25 @@ class PreparedLocalRunner:
                     report = {"outcome": "failed", "message": failure.message, "exception_type": failure.failure_type,
                               "non_retryable": failure.non_retryable or failure.cancelled}
             except AttemptOverdue:
-                # It counts as running until it has ended, and meanwhile the others go on.
                 callback.give_up()
-                background.append(asyncio.create_task(callback.wait_until_stopped()))
-                await first_of(background[-1])
+                timed_out = True
+                together.ended()
+                # It may go on beside the others, and after them it has a little time left to end.
+                stopped = asyncio.create_task(callback.wait_until_stopped())
+                alone = asyncio.create_task(together.all_ended())
+                background += [stopped, alone]
+                await first_of(stopped, alone)
+                if not stopped.done():
+                    await first_of(stopped, timeout=_STOP_TIMEOUT)
+                if not callback.stopped:
+                    callback.left = True
+                    log.warning("the time of the local activity %r is up, but its function still runs, and Python "
+                                "can't stop it. The workflow goes on without it.", self.activity_type)
                 report = {"outcome": "timed_out"}
             waits = self._may_retry(report)
             if waits:
-                together.ended()
+                if not timed_out:
+                    together.ended()
                 turn = asyncio.create_task(together.turn())
                 background.append(turn)
                 # The Server still learns that the attempt is alive, and the worker of a cancellation.
@@ -485,7 +506,8 @@ class PreparedLocalRunner:
             async with self.lock:
                 receipt = await self._publish(report)
             if not waits:
-                together.ended()
+                if not timed_out:
+                    together.ended()
             elif receipt is None or not receipt["claim_released"]:
                 together.pass_on()
             return receipt
@@ -495,6 +517,9 @@ class PreparedLocalRunner:
                     if not pending.done():
                         pending.cancel()
                 await asyncio.gather(*background, return_exceptions=True)
+                if callback.left:
+                    release_when_stopped(callbacks, callback, self.acknowledge_stop)
+                    return
                 try:
                     await callback.stop()
                 except BaseException:
@@ -537,6 +562,10 @@ class PreparedLocalRunner:
                 continue
             self.attempt.validate_outcome(receipt)
             return receipt
+
+    def holds(self, callbacks: set[LocalCallback]) -> bool:
+        """Whether its function still runs although it had to stop."""
+        return self.callback is not None and not self.callback.left and self.callback in callbacks
 
     async def acknowledge_stop(self) -> None:
         if self.stop_request is None or self.stop_acknowledged:

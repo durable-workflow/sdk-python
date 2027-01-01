@@ -6,6 +6,7 @@ stopped halfway.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections import Counter
 from copy import deepcopy
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import serializer, workflow
+from durable_workflow import _prepared_local_activity, serializer, workflow
 from durable_workflow.errors import NonRetryableError, ServerError
 from durable_workflow.worker import Worker
 from tests.test_prepared_local_activity_groups import GroupServer, local_event
@@ -23,15 +24,19 @@ from tests.test_prepared_local_activity_worker import admission, control, timest
 @workflow.defn(name="prepared.two-that-fail")
 class TwoThatFail:
     def run(self, ctx: workflow.WorkflowContext, *attempts: int):  # type: ignore[no-untyped-def]
-        return (yield [ctx.local_activity("prepared.group", [number], cancellation_policy="try_cancel",
-                                          retry_policy={"max_attempts": most})
-                       for number, most in enumerate(attempts, 1)])
+        steps = [ctx.local_activity("prepared.group", [number], cancellation_policy="try_cancel",
+                                    retry_policy={"max_attempts": most})
+                 for number, most in enumerate(attempts, 1)]
+        return (yield steps if len(steps) > 1 else steps[0])
 
 
 class RetryServer(GroupServer):
-    """It takes the task back with a retry, or only if no other attempt runs (``keeps``)."""
+    """It takes the task back with a retry, or only if no other attempt runs (``keeps``).
 
-    def __init__(self, attempts: tuple[int, int], *, keeps: bool = False, lease: float = 30, limit: float = 0) -> None:
+    The last activity has the time limit.
+    """
+
+    def __init__(self, attempts: tuple[int, ...], *, keeps: bool = False, lease: float = 30, limit: float = 0) -> None:
         super().__init__(())  # type: ignore[arg-type]
         self.attempts_allowed, self.keeps, self.lease, self.limit = attempts, keeps, lease, limit
         self.running: dict[int, float] = {}  # when the lease of each attempt ends
@@ -39,6 +44,15 @@ class RetryServer(GroupServer):
         self.ran: Counter[int] = Counter()
         self.ended: Counter[int] = Counter()
         self.reports: list[tuple[int, str]] = []
+
+    def limited(self, sequence: int) -> bool:
+        return bool(self.limit) and sequence == len(self.attempts_allowed)
+
+    def event(self, kind: str, sequence: int, **said: Any) -> dict[str, Any]:
+        event = local_event(kind, sequence, **said)
+        if len(self.attempts_allowed) == 1:
+            event["payload"] = {name: value for name, value in event["payload"].items() if "group" not in name}
+        return event
 
     async def operation(self, **kwargs: Any) -> dict[str, Any]:
         name, body = kwargs["operation"], kwargs["body"]
@@ -53,14 +67,16 @@ class RetryServer(GroupServer):
             self.attempts[f"attempt-{sequence}"] = admission(
                 activity_execution_id=f"execution-{sequence}", activity_attempt_id=f"attempt-{sequence}",
                 worker_attempt_id=body["worker_attempt_id"], lease_expires_at=timestamp(self.lease),
-                start_to_close_deadline_at=timestamp(self.limit) if self.limit and sequence == 2 else None,
+                start_to_close_deadline_at=timestamp(self.limit) if self.limited(sequence) else None,
             )
             self.running[sequence] = time.monotonic() + self.lease
-            self.history.append(local_event("ActivityStarted", sequence))
+            if len(self.attempts_allowed) == 1:
+                self.history.append(self.event("ActivityScheduled", sequence))
+            self.history.append(self.event("ActivityStarted", sequence))
             return self.attempts[f"attempt-{sequence}"]
         sequence = int(kwargs["activity_attempt_id"][-1])
         receipt = {**self.attempts[f"attempt-{sequence}"], "server_time": timestamp()}
-        overdue = self.limit and sequence == 2 and timestamp() >= receipt["start_to_close_deadline_at"]
+        overdue = self.limited(sequence) and timestamp() >= receipt["start_to_close_deadline_at"]
         if name == "control":
             if self.stop:
                 return await super().operation(**kwargs)
@@ -84,12 +100,15 @@ class RetryServer(GroupServer):
         retry = kind == "ActivityRetryScheduled"
         self.released = retry and not (self.keeps and self.running)
         said = {name: report[name] for name in ("result", "message") if name in report}
-        self.history.append(local_event(kind, sequence, **said))
+        self.history.append(self.event(kind, sequence, **said))
         return {**receipt, "recorded": True, "event_id": kind + str(sequence), "event_type": kind,
                 "workflow_run_id": "run-1", "recorded_at": timestamp(), "claim_released": self.released,
                 "created_task_ids": ["retry"] if retry else [], "history_refresh_page_token": "canonical-page"}
 
-    async def run(self, *seconds: float, fails: tuple[int, ...], final: tuple[int, ...] = ()) -> Any:
+    async def run(
+        self, *seconds: float, fails: tuple[int, ...] = (), final: tuple[int, ...] = (),
+        hangs: threading.Event | None = None,
+    ) -> Any:
         async def member(number: int) -> str:
             self.ran[number] += 1
             await asyncio.sleep(seconds[number - 1])
@@ -102,13 +121,26 @@ class RetryServer(GroupServer):
 
         worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[TwoThatFail])
         await worker._register()
-        worker.activities["prepared.group"] = member
+        def function(number: int) -> str:
+            if number == len(seconds):
+                assert hangs is not None
+                hangs.wait(30)
+            else:
+                time.sleep(seconds[number - 1])
+            return f"{number} ends"
+
+        worker.activities["prepared.group"] = member if hangs is None else function
         commands = await worker._run_workflow_task({
             "task_id": "task", "workflow_type": "prepared.two-that-fail", "workflow_id": "workflow-1",
             "run_id": "run-1", "workflow_task_attempt": 3, "payload_codec": "avro",
             "arguments": serializer.envelope(list(self.attempts_allowed)), "history_events": deepcopy(self.history),
         })
-        assert not worker._prepared_local_callbacks
+        assert bool(worker._prepared_local_callbacks) is (hangs is not None)
+        if hangs is not None:
+            hangs.set()
+            async with asyncio.timeout(2):
+                while worker._prepared_local_callbacks:
+                    await asyncio.sleep(0.01)
         return commands
 
 
@@ -171,3 +203,19 @@ async def test_a_cancellation_stops_what_runs_and_nothing_else_is_reported() -> 
     await asyncio.wait_for(server.run(30, 0, fails=(2,)), timeout=8)
     assert not server.reports and server.ended == {2: 1}
     assert sorted(one for name, one in server.trace if name == "acknowledge-cancellation") == [1, 2]
+
+
+@pytest.mark.parametrize("allowed", [(1,), (2,), (1, 1), (1, 2)])
+async def test_the_worker_goes_on_without_a_function_that_hangs(
+    allowed: tuple[int, ...], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(_prepared_local_activity, "_STOP_TIMEOUT", 0.3)
+    server = RetryServer(allowed, limit=0.5)
+    begun = time.monotonic()
+    commands = await server.run(*[1.5, 0][-len(allowed):], hangs=threading.Event())
+    assert time.monotonic() - begun < 3
+    assert [outcome for _, outcome in server.reports] == ["completed", "timed_out"][-len(allowed):]
+    # Without another attempt, the workflow gets the failure in the same task.
+    assert [command["type"] for command in commands or []] == (["fail_workflow"] if allowed[-1] == 1 else [])
+    assert [record.getMessage().split(",")[0] for record in caplog.records if "is up" in record.getMessage()] == [
+        "the time of the local activity 'prepared.group' is up"]
