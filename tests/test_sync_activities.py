@@ -164,7 +164,10 @@ async def test_cancelled_awaiter_keeps_physical_thread_capacity_until_return() -
 
 
 @pytest.mark.asyncio
-async def test_shutdown_retains_registration_if_activity_thread_has_not_stopped() -> None:
+async def test_shutdown_retains_registration_if_activity_thread_has_not_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("durable_workflow.worker._REPORT_GRACE_SECONDS", 0.1)
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
