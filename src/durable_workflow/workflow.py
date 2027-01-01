@@ -2890,6 +2890,13 @@ class _OpenCancellationScope:
     shield_parent: bool
 
 
+#: After these steps, the workflow goes on in the same workflow task.
+_WAITS_FOR_NOTHING = (
+    _OpenCancellationScope, RequestScopeCancellation, RecordSideEffect, RecordVersionMarker, UpsertMemo,
+    UpsertSearchAttributes,
+)
+
+
 @dataclass(frozen=True)
 class _ReceiveRunCancellation:
     """The error of a scope left the outermost scope. If one of these requests is the run's own, it's delivered here."""
@@ -7832,14 +7839,15 @@ def _replay_state(
 
     lifetime.generator = gen
     waiting_alone: _WaitsAlone | None = None
+    cmd: Any = None
 
-    def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
+    def _resume_business(function: Callable[[Any], Any], value: Any, waited: bool = True) -> Any:
         nonlocal awaited_member, waiting_alone
         waiting_alone = None
         if awaited_member is not None:
             awaited_member.settle(value, failed=function == gen.throw)
             awaited_member = None
-        if not first:
+        if not first and waited:
             _apply_messages()
         _refresh_replay_logging()
         # A run that already passed a step without `yield` goes on as it did.
@@ -9543,7 +9551,10 @@ def _replay_state(
                 advanced_cmd = None
             else:
                 try:
-                    cmd = _resume_business(gen.send, None if first else next_value)
+                    # After a step that doesn't wait, the workflow went on in the same task. What was applied
+                    # later finds it where it waits next.
+                    waited = not isinstance(cmd, _WAITS_FOR_NOTHING)
+                    cmd = _resume_business(gen.send, None if first else next_value, waited)
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
                 first = False
