@@ -2047,6 +2047,9 @@ class Worker:
             delivery_attempts += 1
             if delivery_attempts > 3:
                 raise LocalActivityExecutionAborted("cancellation replay did not converge on its canonical delivery")
+            if task.get("cancellation_request") is None:
+                # The run was cancelled while this task delivered a scope's cancellation, and only the history says so.
+                await self._renew_local_workflow_lease(task)
             observed = self._observe_workflow_cancellation(task, task.get("cancellation_request"))
             delivery_error: Exception | None = None
             try:

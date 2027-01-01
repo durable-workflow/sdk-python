@@ -446,8 +446,52 @@ class StepAfterAHandle(Recorded):
         return self.log
 
 
+@workflow.defn(name="recorded.limited-cleanup")
+class LimitedCleanup(Recorded):
+    """The cleanup around a scope has a time limit, which passes while the workflow is at the next step."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scope: Any = None
+
+    @workflow.update("stop")
+    def stop(self) -> str:
+        self.ctx.request_scope_cancellation(self.scope.scope_id, "stopped")
+        return "stopping"
+
+    def run(self, ctx: WorkflowContext, nested: bool, seconds: int):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def inner(scope: Any):  # type: ignore[no-untyped-def]
+            self.scope = self.scope or scope
+            yield ctx.start_timer(600)
+
+        def outer(scope: Any):  # type: ignore[no-untyped-def]
+            self.scope = self.scope or scope
+            try:
+                yield from ctx.cancellation_scope(inner)
+            except WorkflowCancelled:
+                with ctx.cancellation_shield():
+                    won = yield ctx.select({
+                        "work": ctx.schedule_activity("recorded.work", [0, "undone"]),
+                        "limit": ctx.start_timer(seconds),
+                    })
+                    self.mark(ctx, won.key)
+                    yield ctx.schedule_activity("recorded.work", [seconds + 1, "slow"])
+                    self.mark(ctx, "cleaned up")
+                raise
+
+        try:
+            yield from (ctx.cancellation_scope(outer) if nested else outer(None))
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+            if ctx.is_cancellation_requested:
+                raise
+        return (yield from self.finish(ctx))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup,
 ]
