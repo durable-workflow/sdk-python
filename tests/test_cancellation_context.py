@@ -140,15 +140,17 @@ def test_context_must_match_canonical_local_request(field: str, value: Any) -> N
         read_cancellation_history([event], run_id="run-1")
 
 
-def test_context_must_name_local_run_and_not_postdate_admission() -> None:
+def test_context_must_name_local_run() -> None:
     event = request()
     event["payload"]["cancellation"]["lineage"][1]["workflow_run_id"] = "other"
     with pytest.raises(NonDeterministicReplayError):
         read_cancellation_history([event], run_id="run-1")
+
+
+def test_another_servers_clock_can_be_behind_the_one_that_took_the_request() -> None:
     event = request()
     event["recorded_at"] = "2026-09-30T23:59:59Z"
-    with pytest.raises(NonDeterministicReplayError):
-        read_cancellation_history([event], run_id="run-1")
+    assert read_cancellation_history([event], run_id="run-1")
 
 
 def test_delivery_cannot_change_accepted_context() -> None:
