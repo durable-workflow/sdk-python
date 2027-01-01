@@ -95,6 +95,7 @@ def exception_message(error: BaseException, *, fallback: str | None = None) -> s
 
     The text of an application's error can quote a value. Under payload protection it stays in the
     worker, and only an error of the SDK, whose text names no value, is sent as it is.
+    UTF-8 can't hold half an emoji, which cutting a text can leave. A question mark takes its place.
     """
     name = error.failure_type if isinstance(error, ActivityFailure) else type(error).__name__
     if diagnostics_protected() and not getattr(error, "_names_no_value", False):
@@ -103,7 +104,7 @@ def exception_message(error: BaseException, *, fallback: str | None = None) -> s
         )
     message = str(error)
     if message.strip():
-        return message
+        return _utf8(message).decode()
     return fallback or f"{name} was raised without a message."
 
 
@@ -111,7 +112,7 @@ def failure_stack_trace(error: BaseException) -> str | None:
     """The chained traceback. Under payload protection only what the SDK itself can say about the error."""
     if diagnostics_protected():
         return str(error) if getattr(error, "_names_no_value", False) else protected_decoder_text(error)
-    return "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    return _utf8("".join(traceback.format_exception(type(error), error, error.__traceback__))).decode()
 
 
 _CLASSIFIED_CAUSE_DEPTH = 64
