@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import itertools
 import json
 import json as json_module
 import logging
@@ -2899,7 +2900,7 @@ class Client:
                     and result.get("heartbeat_recorded") is True):
                 activity_authority.acknowledge_progress(result, request_started)
             if activity_poll and _activity_delivery.required(result):
-                result = await self._settle_activity_delivery(result, request_json["worker_id"], answered)
+                result = await self._settle_activity_delivery(result, request_json["worker_id"])
                 if result is None:
                     outcome = "ok"
                     return None
@@ -2907,6 +2908,7 @@ class Client:
                 activity_authority = await ActivityLeaseAuthority.confirm_delivery(
                     self, self.namespace, result["task"], owner=request_json["worker_id"],
                     task_queue=request_json["task_queue"], server_time=result.get("server_time"),
+                    answered=answered,
                 )
                 current_activity_authority.set(activity_authority)
             query_authority = None
@@ -8197,15 +8199,14 @@ class Client:
 
         return None
 
-    async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str,
-                                        answered: float) -> dict[str, Any] | None:
+    async def _settle_activity_delivery(self, answer: dict[str, Any], owner: str) -> dict[str, Any] | None:
         """Admit, or while draining release, a reserved activity delivery.
 
         Returns the answer with the admitted lease and deadlines in place of
         the reservation's, or ``None`` when nothing may run: the delivery was
-        released, its reservation ended, or the server refused it. Native
-        returns an unadmitted delivery to its queue on release, expiry or
-        fenced deregistration, without a failure or a retry.
+        released, or the server refused it. Native returns an unadmitted
+        delivery to its queue on release, expiry or fenced deregistration,
+        without a failure or a retry.
         """
         token = self._activity_delivery_tokens.get(owner)
         try:
@@ -8220,58 +8221,21 @@ class Client:
         release = release_provisional is not None and release_provisional()
         operation, outcome = ("release", "released") if release else ("admit", "admitted")
 
-        def refused(status: int, body: object, **_: Any) -> None:
-            raise ServerError(status, body)
-
-        # The Server may have started the attempt already, so giving up early
-        # would cost the attempt: an ambiguous answer is repeated until the
-        # reservation ends. A stopping worker asks twice.
-        receipt: Any = None
-        tries = 0
-
-        async def again() -> bool:
-            nonlocal tries
-            tries += 1
-            stopping = release_provisional is not None and release_provisional()
-            if tries > 1 and stopping:
-                return False
-            left = delivery.seconds_left(answered, time.monotonic())
-            await asyncio.sleep(max(0.0, min(left, 4.0, 0.25 * 2 ** min(tries - 1, 4))))
-            return True
-
-        while True:
-            remaining = delivery.seconds_left(answered, time.monotonic())
-            if remaining <= 0:
-                log.info("activity delivery %s reservation ended before it could be %s",
-                         delivery.task_id, outcome)
-                return None
-            try:
-                # The same fence and registration on a resend: an admit that
-                # already succeeded reports its existing grant.
-                receipt = await self._request(
-                    "POST", f"/worker/activity-tasks/{_path_segment(delivery.task_id)}/{operation}",
-                    worker=True, json=delivery.body(token),
-                    timeout=min(remaining, _activity_delivery.ADMIT_TIMEOUT_SECONDS),
-                    retry=False, raise_for_status=refused,
-                )
-                break
-            except ServerError as error:
-                if (error.status >= 500 or error.status == 429) and await again():
-                    continue
-                # 409: the reservation expired, was replaced, or the activity's
-                # deadline or cancellation won. Nothing ran.
-                reason = error.reason() or f"HTTP {error.status}"
-                if release:
-                    log.info("activity delivery %s was not released: %s", delivery.task_id, reason)
-                else:
-                    self._warn_refused_start(answer["task"], reason)
-                return None
-            except (httpx.TransportError, asyncio.TimeoutError) as error:
-                if await again():
-                    continue
-                log.warning("activity delivery %s %s outcome is unknown (%r); its reservation expires",
-                            delivery.task_id, operation, error)
-                return None
+        try:
+            receipt = await self._ask_about_delivery(delivery, operation, token)
+        except ServerError as error:
+            # 409: the reservation expired, was replaced, or the activity's
+            # deadline or cancellation won. Nothing ran.
+            reason = error.reason() or f"HTTP {error.status}"
+            if release:
+                log.info("activity delivery %s was not released: %s", delivery.task_id, reason)
+            else:
+                self._warn_refused_start(answer["task"], reason)
+            return None
+        except (httpx.TransportError, asyncio.TimeoutError) as error:
+            log.warning("activity delivery %s %s outcome is unknown (%r), and the worker stops",
+                        delivery.task_id, operation, error)
+            return None
         if not delivery.acknowledged(receipt, outcome):
             log.error("activity delivery %s: invalid %s receipt", delivery.task_id, operation)
             return None
@@ -8290,6 +8254,32 @@ class Client:
         if reference is None:
             return {**answer, "task": task}
         return {**answer, "task": task, "server_time": reference}
+
+    async def _ask_about_delivery(self, delivery: _activity_delivery.Delivery, operation: str, token: str) -> Any:
+        """The Server's receipt for an admission or a release. Raises what the last request did.
+
+        Without an answer, the attempt may have started, and nobody else runs
+        it until its lease ends. So only the Server says that it's lost: the
+        same request gets the same grant again, or a refusal. A process that
+        stood still asks again, too. A stopping worker asks twice.
+        """
+        def refused(status: int, body: object, **_: Any) -> None:
+            raise ServerError(status, body)
+
+        stopping = _activity_delivery_draining.get()
+        for tries in itertools.count(1):
+            try:
+                return await self._request(
+                    "POST", f"/worker/activity-tasks/{_path_segment(delivery.task_id)}/{operation}",
+                    worker=True, json=delivery.body(token), timeout=_activity_delivery.ADMIT_TIMEOUT_SECONDS,
+                    retry=False, raise_for_status=refused,
+                )
+            except (ServerError, httpx.TransportError, asyncio.TimeoutError) as error:
+                if isinstance(error, ServerError) and error.status < 500 and error.status != 429:
+                    raise
+                if tries > 1 and stopping is not None and stopping():
+                    raise
+            await asyncio.sleep(0.25 * 2 ** min(tries - 1, 4))
 
     def _warn_refused_start(self, task: dict[str, Any], reason: str) -> None:
         """Say why an activity didn't run. The Server may offer it again and again: say it once a minute."""

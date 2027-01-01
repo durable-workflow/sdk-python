@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,6 +17,7 @@ import httpx
 import pytest
 
 from durable_workflow import PayloadProtection, Worker, _activity_delivery, _avro, _avro_json_transport, activity
+from durable_workflow._activity_lease import current_activity_authority
 from tests.test_avro_json import (
     ADVERTISED,
     ADVERTISED_V2,
@@ -229,10 +231,9 @@ async def test_a_slow_server_does_not_cost_the_attempt() -> None:
     assert len(server.bodies(ADMIT)) == 4
 
 
-@pytest.mark.parametrize("stopping", [False, True])
-async def test_ambiguous_admissions_end_with_the_reservation_or_the_worker(stopping: bool) -> None:
+async def test_a_stopping_worker_asks_for_an_admission_twice() -> None:
     server = DeliveryServer()
-    server.answers[POLL] = reserved(lease=300 if stopping else 1)
+    server.answers[POLL] = reserved()
     server.refuse = lambda path, body: (
         httpx.Response(503, json={"reason": "backend_unavailable"}) if path == ADMIT else None)
     client, _ = await registered(server)
@@ -240,10 +241,50 @@ async def test_ambiguous_admissions_end_with_the_reservation_or_the_worker(stopp
         answer = await client.poll_activity_task(
             worker_id="worker", task_queue="queue", timeout=1,
             # The worker starts to stop while its first admission is on the way.
-            release_provisional=lambda: stopping and bool(server.bodies(ADMIT)),
+            release_provisional=lambda: bool(server.bodies(ADMIT)),
         )
     assert answer is None
-    assert len(server.bodies(ADMIT)) == 2 if stopping else len(server.bodies(ADMIT)) > 2
+    assert len(server.bodies(ADMIT)) == 2
+
+
+@pytest.mark.parametrize("repeat", [
+    httpx.Response(200, json=admitted()),
+    httpx.Response(409, json={"reason": "stale_activity_delivery"}),
+])
+async def test_only_the_server_says_that_a_delivery_is_lost(repeat: httpx.Response) -> None:
+    """The process stood still after it had asked, until the reservation was over."""
+    server = DeliveryServer()
+    server.answers[POLL] = reserved(lease=0.2)
+    client, _ = await registered(server)
+    send = client._http.request
+    asked = 0
+
+    async def frozen(method: str, url: str, **options: Any) -> httpx.Response:
+        nonlocal asked
+        if url.endswith("/renew-lease"):
+            raise httpx.ReadTimeout("")
+        if not url.endswith("/admit"):
+            return await send(method, url, **options)
+        asked += 1
+        if asked == 1:
+            await asyncio.sleep(0.4)
+            raise httpx.ReadTimeout("")
+        return httpx.Response(repeat.status_code, json=repeat.json(), request=httpx.Request(method, url))
+
+    client._http.request = frozen  # type: ignore[method-assign]
+    began = time.monotonic()
+    async with client:
+        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=5)
+    assert asked == 2
+    if repeat.status_code == 409:
+        assert answer is None
+        return
+    assert answer is not None
+    assert answer["lease_expires_at"] == at(301)
+    # The lease counts from the poll's answer, so the time that the process stood still is over.
+    authority = current_activity_authority.get()
+    assert authority is not None
+    assert authority.lease_until - began == pytest.approx(301, abs=0.2)
 
 
 async def test_a_poll_that_waited_for_longer_than_the_reservation_lasts_is_admitted() -> None:
@@ -264,16 +305,6 @@ async def test_a_poll_that_waited_for_longer_than_the_reservation_lasts_is_admit
         answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=5)
     assert answer is not None and answer["lease_expires_at"] == at(301)
     assert len(server.bodies(ADMIT)) == 1
-
-
-async def test_an_expired_reservation_is_abandoned_without_a_request() -> None:
-    server = DeliveryServer()
-    server.answers[POLL] = reserved(lease=0)
-    client, _ = await registered(server)
-    async with client:
-        answer = await client.poll_activity_task(worker_id="worker", task_queue="queue", timeout=1)
-    assert answer is None
-    assert server.bodies(ADMIT) == [] and server.bodies(RELEASE) == []
 
 
 @pytest.mark.parametrize("receipt", [
@@ -325,8 +356,6 @@ def test_the_admitted_lease_is_measured_from_a_server_time_no_later_than_admissi
     # With one: the admission instant, the heartbeat deadline less its interval.
     task = {"retry_policy": {"heartbeat_timeout": 30}}
     assert delivery.lease_reference(task, {"heartbeat": at(30.25)}) == at(0.25)
-    # The reservation is counted from the arrival of the answer.
-    assert delivery.seconds_left(answered=10.0, now=12.0) == pytest.approx(298.0)
 
 
 async def test_an_admitted_heartbeat_activity_confirms_its_lease_from_the_admission_instant() -> None:
