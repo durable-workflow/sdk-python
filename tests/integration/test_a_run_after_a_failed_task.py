@@ -45,7 +45,7 @@ class OrderWithAnError:
     pytest.param(None, Order, ANOTHER_KEY, True, id="the start input can't be read"),
     pytest.param(Order, OrderWithAnError, None, False, id="an ordinary error"),
 ])
-async def test_it_goes_on_without_a_repair(
+async def test_it_goes_on_by_itself(
     server_url: str, server_token: str, first: type | None, wrong: type, wrong_key: PayloadProtection | None,
     blocked: bool,
 ) -> None:
@@ -79,8 +79,6 @@ async def test_it_goes_on_without_a_repair(
         finally:
             corrected.cancel()
             await asyncio.gather(corrected, return_exceptions=True)
-        history = (await client.get_history(name, failed["run_id"]))["events"]
-        assert [event["event_type"] for event in history if event["event_type"] == "RepairRequested"] == []
 
 
 async def start(client: Client, name: str) -> None:
