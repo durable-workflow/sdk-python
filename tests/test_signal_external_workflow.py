@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from durable_workflow import ExternalSignalResult, SignalExternalWorkflow, Worker, serializer, workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import InvalidSignalName, NonDeterministicReplayError
 from durable_workflow.workflow import (
     CompleteWorkflow,
-    FailWorkflow,
     WorkflowContext,
     commands_to_server_commands,
     replay,
@@ -161,10 +161,8 @@ class TestCommand:
         assert not any(key.startswith("parallel_group") for key in wire)
 
     def test_parallel_group_member_is_refused(self) -> None:
-        outcome = replay(ParallelSignalWorkflow, [], [], run_id=SENDER_RUN)
-        [command] = outcome.commands
-        assert isinstance(command, FailWorkflow)
-        assert "external workflow signals must be yielded one at a time" in command.message
+        with pytest.raises(RefusedCall, match="external workflow signals must be yielded one at a time"):
+            replay(ParallelSignalWorkflow, [], [], run_id=SENDER_RUN)
 
     @pytest.mark.parametrize(
         ("kwargs", "message"),
@@ -194,27 +192,21 @@ class TestCommand:
         ],
     )
     def test_refuses_signal_names_the_server_refuses(self, signal_name: str, reason: str) -> None:
-        with pytest.raises(InvalidSignalName) as captured:
+        with pytest.raises(RefusedCall) as refused:
             WorkflowContext().signal_external_workflow("order-42", signal_name)
-        assert captured.value.reason == reason
-        assert captured.value.signal_name == signal_name
-        assert isinstance(captured.value, ValueError)
+        cause = refused.value.__cause__
+        assert isinstance(cause, InvalidSignalName)
+        assert (cause.reason, cause.signal_name) == (reason, signal_name)
 
     @pytest.mark.parametrize("signal_name", ["s" * 191, "é" * 127, "€" * 85, "approve\x80", "ok-name"])
     def test_accepts_signal_names_at_the_limits(self, signal_name: str) -> None:
         command = WorkflowContext().signal_external_workflow("order-42", signal_name)
         assert command.to_server_command("orders")["signal_name"] == signal_name
 
-    def test_bad_name_raises_in_workflow_code_before_any_command(self) -> None:
-        outcome = replay(BadNameWorkflow, [], ["approve\n"], run_id=SENDER_RUN)
-        assert outcome.commands == [CompleteWorkflow(result="control_character")]
-
-    def test_uncaught_bad_name_fails_the_workflow_without_a_signal(self) -> None:
-        outcome = replay(BadNameWorkflow, [], ["s" * 192, False], run_id=SENDER_RUN)
-        [command] = outcome.commands
-        assert isinstance(command, FailWorkflow)
-        assert command.exception_type == "InvalidSignalName"
-        assert "too_many_characters" in command.message
+    @pytest.mark.parametrize("arguments", [["approve\n"], ["s" * 192, False]])
+    def test_bad_name_fails_the_task(self, arguments: list[Any]) -> None:
+        with pytest.raises(RefusedCall, match="invalid signal name"):
+            replay(BadNameWorkflow, [], arguments, run_id=SENDER_RUN)
 
 
 class TestReplay:

@@ -68,13 +68,13 @@ def test_a_whole_number_goes_out_as_an_integer(name: str, value: Any) -> None:
 @pytest.mark.parametrize("name", steps())
 @pytest.mark.parametrize("value", [0.5, 1.5, float("inf"), "soon", "1.5", True, timedelta(seconds=60)])
 def test_the_workflow_gets_an_error_that_names_the_option(name: str, value: Any) -> None:
-    with pytest.raises(ValueError, match=f"^{name} must be a whole number, not "):
+    with pytest.raises(ValueError, match=f": {name} must be a whole number, not "):
         sent(steps()[name](value))
 
 
 @pytest.mark.parametrize("name", steps())
 def test_a_number_that_is_too_small_is_refused(name: str) -> None:
-    with pytest.raises(ValueError, match=f"^{name} must be >= "):
+    with pytest.raises(ValueError, match=f": {name} must be >= "):
         sent(steps()[name](-1))
 
 

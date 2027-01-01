@@ -17,12 +17,14 @@ import re
 import sys
 import weakref
 from collections.abc import Callable
+from contextvars import ContextVar
 from types import CodeType, FrameType
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar, cast
 
 from ._avro import get_decode_limits
 from ._failure_reporting import exception_message
 from ._typed_values import diagnostics_protected
+from ._whole_numbers import WrongCall
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -30,9 +32,12 @@ R = TypeVar("R")
 _POP_TOP = dis.opmap["POP_TOP"]
 _ORIGIN = "_dw_origin"
 
+#: The ``WorkflowContext`` whose workflow runs now.
+ACTIVE_REPLAY: ContextVar[Any] = ContextVar("active_workflow_replay", default=None)
 
-class UnencodableValue(ValueError):
-    """No payload can hold a value that the workflow gave to a step. The task fails."""
+
+class RefusedCall(ValueError):
+    """The SDK refused a call of the workflow. The task fails, whatever the workflow does with the error."""
 
     _names_no_value = True
 
@@ -65,13 +70,44 @@ class StepOrigin:
             f"Write `yield ctx.{self.method}({call})`: without `yield` the step doesn't run{also}"
         )
 
-    def unencodable(self, error: Exception) -> UnencodableValue:
-        """The error that names the step whose value can't be encoded."""
-        name = "..." if self.name is None else repr(self.name)
-        reason = "it's nested too deeply" if isinstance(error, RecursionError) else exception_message(error)
-        return UnencodableValue(
-            f"ctx.{self.method}({name}) has a value that can't be encoded, at {self.filename}:{self.line}: {reason}"
-        )
+
+def refuse(context: Any, call: str, error: Exception) -> RefusedCall:
+    """The error for a *call* that the SDK refused. The task of *context* fails with the first one."""
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__package__") == __package__:
+        frame = frame.f_back
+    # It fails even if the workflow handles this.
+    context._refused = context._refused or refused(call, frame, error)
+    return cast(RefusedCall, context._refused)
+
+
+def refused(call: str, frame: FrameType | None, error: Exception) -> RefusedCall:
+    """The error that names the *call*, its place in the workflow's code and the reason."""
+    where = f", at {frame.f_code.co_filename}:{frame.f_lineno}" if frame is not None else ""
+    return RefusedCall(f"{call} was refused{where}: {refusal(error)}")
+
+
+def refusing(method: Callable[P, R]) -> Callable[P, R]:
+    """Fail the task if the SDK refuses this call, which isn't a method of ``WorkflowContext``."""
+
+    @functools.wraps(method)
+    def call(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return method(*args, **kwargs)
+        except Exception as error:
+            context = ACTIVE_REPLAY.get()
+            if context is None or context._handler_scope_access is not None:
+                raise  # The handler of an update or a query fails with it.
+            raise refuse(context, f"{method.__qualname__}()", error) from error
+
+    return call
+
+
+def refusal(error: Exception) -> str:
+    """Why the SDK refused something. The worker logs *error* itself, too."""
+    if isinstance(error, RecursionError):
+        return "it's nested too deeply"
+    return error.rule if isinstance(error, WrongCall) and diagnostics_protected() else exception_message(error)
 
 
 @functools.lru_cache(maxsize=512)
@@ -120,10 +156,9 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
             # Only groups are made of steps. An argument is a plain value.
             plain = () if method.__name__ in ("parallel", "select") else (*args[1:], *kwargs.values())
             inner = next(filter(None, map(step_origin, plain)), None) if context._beyond_history else None
-        except (UnencodableValue, RecursionError) as error:
-            # The task fails even if the workflow handles this.
-            context._unencodable = context._unencodable or origin.unencodable(error)
-            raise context._unencodable from error
+        except Exception as error:
+            name = "..." if origin.name is None else repr(origin.name)
+            raise refuse(context, f"ctx.{origin.method}({name})", error) from error
         object.__setattr__(command, _ORIGIN, origin)
         context._latest_steps[type(command).__name__] = origin
         if context._entry_steps is not None:

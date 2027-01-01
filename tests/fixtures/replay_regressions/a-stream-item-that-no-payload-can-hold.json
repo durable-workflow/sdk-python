@@ -379,6 +379,6 @@
     }
   ],
   "expected": {
-    "error": "ctx\\.append_workflow_stream\\('orders'\\) has a value that can't be encoded.*item 0"
+    "error": "ctx\\.append_workflow_stream\\('orders'\\) was refused.*item 0"
   }
 }

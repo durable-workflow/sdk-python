@@ -52,6 +52,20 @@ workers before you turn that on.
 What is cut off is marked with `[truncated ...]`. The type and the retry decision always
 arrive. More in the [worker reference](../reference/worker.md#bounded-failure-reports).
 
+## A call that the SDK refuses
+
+`ctx.schedule_activity("charge", [], cancellation_policy="abandon")` is a mistake in the code: an activity that
+outlives the workflow's interest in it needs a `schedule_to_close_timeout`. The workflow task fails with the call, its
+line and the reason:
+
+```text
+ctx.schedule_activity('charge') was refused, at billing.py:42: remote activity Abandon requires a finite
+positive schedule_to_close_timeout
+```
+
+The run stays open and goes on once a worker has the corrected code. An `except` block around the call changes
+nothing about that, so a mistake never looks like an activity that failed.
+
 ## A worker that disappeared
 
 If a worker dies or loses its connection for too long, the attempt fails. In the workflow,

@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.cancellation import ScopedCancellationContext
 from durable_workflow.errors import NonDeterministicReplayError, WorkflowCancelled
 from durable_workflow.workflow import LocalActivityExecutionAborted
@@ -165,10 +166,12 @@ def test_a_shield_holds_back_the_cancellation_of_its_scope(prepared: bool) -> No
     value = fixture("populated-scope-groups.json", "nested")
     value["history"] = [row for row in value["history"] if row["event_type"] != "CancellationScopeDelivered"
                         and (prepared or row["event_type"] != "CancellationScopeDeliveryPrepared")]
-    outcome = run(probe(value, [], change="shield"), value)
     if not prepared:
-        assert outcome.cancellation_scope_delivery is None
+        # The workflow goes on to its next step, which the SDK doesn't take.
+        with pytest.raises(RefusedCall, match="ordinary parallel list groups"):
+            run(probe(value, [], change="shield"), value)
         return
+    outcome = run(probe(value, [], change="shield"), value)
     assert outcome.cancellation_scope_delivery is not None
     assert "root" not in [entry.scope_id for entry in outcome.cancellation_scope_delivery.context.lineage]
 

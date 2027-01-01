@@ -367,6 +367,6 @@
     }
   ],
   "expected": {
-    "error": "ctx\\.schedule_activity\\('charge'\\) has a value that can't be encoded.*nested too deeply"
+    "error": "ctx\\.schedule_activity\\('charge'\\) was refused.*nested too deeply"
   }
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -11,12 +12,12 @@ from typing import Any, ClassVar
 import pytest
 
 from durable_workflow import serializer, workflow
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError
 from durable_workflow.workflow import (
     CancelDurableOperation,
     CompleteWorkflow,
     DurableOperationHandle,
-    FailWorkflow,
     ScheduleActivity,
     SelectionResult,
     WorkflowContext,
@@ -285,24 +286,23 @@ class DurableSelectionMemberKindsWorkflow:
 
 @workflow.defn(name="durable-selection-child-identity")
 class DurableSelectionChildIdentityWorkflow:
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+    def run(self, ctx: WorkflowContext, cancels: bool = False):  # type: ignore[no-untyped-def]
         selected: SelectionResult = yield ctx.select(
             {
                 "child": ctx.start_child_workflow("child-workflow", []),
                 "deadline": ctx.start_timer(5),
             }
         )
-        for _ in range(2):
-            try:
+        if cancels:
+            # The task fails all the same.
+            with contextlib.suppress(ValueError):
                 yield selected.handles["child"].cancel()
-            except ValueError as error:
-                refused = str(error)
-        return [selected.handles["child"].identity, refused]
+        return selected.handles["child"].identity
 
 
 @workflow.defn(name="durable-selection-nested-failure")
 class DurableSelectionNestedFailureWorkflow:
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+    def run(self, ctx: WorkflowContext, cancels: bool = False):  # type: ignore[no-untyped-def]
         selected: SelectionResult = yield ctx.select(
             {
                 "nested": [
@@ -312,7 +312,7 @@ class DurableSelectionNestedFailureWorkflow:
                 "deadline": ctx.start_timer(0),
             }
         )
-        with pytest.raises(ValueError, match="can't cancel the group 'nested' of a race"):
+        if cancels:
             selected.handles["nested"].cancel()
         try:
             yield selected.handles["nested"].await_result()
@@ -759,16 +759,8 @@ def test_selected_condition_replay_drains_its_satisfying_signal_before_resuming(
 
 
 def test_ordinary_parallel_group_rejects_wait_condition_locally() -> None:
-    outcome = replay(OrdinaryParallelConditionGroupWorkflow, [], [])
-
-    assert len(outcome.commands) == 1
-    failure = outcome.commands[0]
-    assert isinstance(failure, FailWorkflow)
-    assert failure.exception_type == "TypeError"
-    assert failure.message == (
-        "ordinary parallel list groups do not support WaitCondition; "
-        "use WorkflowContext.select() for durable condition selection"
-    )
+    with pytest.raises(RefusedCall, match="ordinary parallel list groups do not support WaitCondition"):
+        replay(OrdinaryParallelConditionGroupWorkflow, [], [])
 
 
 def test_selection_key_domain_rejects_empty_and_negative_keys_but_preserves_valid_keys() -> None:
@@ -904,9 +896,9 @@ def test_child_handle_uses_run_identity_when_instance_and_run_are_present() -> N
     ]
 
     # The Server refuses to cancel a child like that, so nothing is sent.
-    (done,) = replay(DurableSelectionChildIdentityWorkflow, history, []).commands
-    assert isinstance(done, CompleteWorkflow) and done.result[0] == "child-run"
-    assert "start the race in ctx.cancellation_scope()" in done.result[1]
+    with pytest.raises(RefusedCall, match="start the race in ctx.cancellation_scope"):
+        replay(DurableSelectionChildIdentityWorkflow, history, [True])
+    assert replay(DurableSelectionChildIdentityWorkflow, history, []).commands == [CompleteWorkflow("child-run")]
 
 
 def test_activity_selection_identity_requires_canonical_execution_id() -> None:
@@ -1115,12 +1107,8 @@ def test_selection_handles_are_bound_to_the_replay_that_authored_them() -> None:
         assert isinstance(authored.commands[0], CompleteWorkflow)
         assert authored.commands[0].result == "winner-value"
 
-        rejected = replay(DurableSelectionForeignHandleWorkflow, history, [])
-        assert len(rejected.commands) == 1
-        failure = rejected.commands[0]
-        assert isinstance(failure, FailWorkflow)
-        assert failure.exception_type == "ValueError"
-        assert "current workflow replay" in failure.message
+        with pytest.raises(RefusedCall, match="current workflow replay"):
+            replay(DurableSelectionForeignHandleWorkflow, history, [])
 
 
 def test_cancellation_marker_is_bound_to_every_authored_handle_field() -> None:
@@ -1260,6 +1248,8 @@ def test_nested_later_failure_before_cancel_remains_the_awaited_failure() -> Non
         ]
     )
 
+    with pytest.raises(RefusedCall, match="can't cancel the group 'nested' of a race"):
+        replay(DurableSelectionNestedFailureWorkflow, histories, [True])
     outcome = replay(DurableSelectionNestedFailureWorkflow, histories, [])
 
     assert [type(command) for command in outcome.commands] == [CompleteWorkflow]

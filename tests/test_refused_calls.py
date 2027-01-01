@@ -1,0 +1,151 @@
+"""A call that the SDK refuses fails the workflow task with its reason, whatever the workflow does with the error."""
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import re
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+import pytest
+
+from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
+from durable_workflow._payload_protection import NamespacePayloadProtection
+from durable_workflow._unyielded import RefusedCall
+from durable_workflow.workflow import FailWorkflow, WorkflowContext, replay
+
+NAMESPACE = "refused-calls"
+CUSTOMER = "Ada Lovelace"
+
+
+# What the workflow yields, and the start of the reason.
+CALLS: dict[str, tuple[Callable[[WorkflowContext], Any], str]] = {
+    "an option that isn't a number": (
+        lambda ctx: ctx.schedule_activity("charge", [], heartbeat_timeout=CUSTOMER),  # type: ignore[arg-type]
+        "ctx.schedule_activity('charge') was refused, at {here}: heartbeat_timeout must be a whole number"),
+    "an abandoned activity without a limit": (
+        lambda ctx: ctx.schedule_activity("charge", [], cancellation_policy="abandon"),
+        "ctx.schedule_activity('charge') was refused, at {here}: remote activity Abandon requires"),
+    "a search attribute": (
+        lambda ctx: ctx.upsert_search_attributes({"customer": {"name": CUSTOMER}}),  # type: ignore[dict-item]
+        "ctx.upsert_search_attributes(...) was refused, at {here}: search attribute [customer] must be"),
+    "a child's ID": (
+        lambda ctx: ctx.start_child_workflow("child", [], workflow_id="a b"),
+        "ctx.start_child_workflow('child') was refused, at {here}: child workflow_id must be"),
+    "a race without members": (lambda ctx: ctx.select({}), "ctx.select(...) was refused, at {here}: "),
+    "a message stream": (
+        lambda ctx: ctx.message_stream("a b"),
+        "WorkflowContext.message_stream() was refused, at {here}: message stream name contains"),
+    "a compensation": (
+        lambda ctx: ctx.saga().add_compensation(" "),
+        "Saga.add_compensation() was refused, at {here}: compensation activity_type must be"),
+    "something that isn't a step": (lambda ctx: CUSTOMER, "`yield` was refused, at {here}: "),
+    "a condition in a group": (
+        lambda ctx: [ctx.wait_condition(lambda: False, key="paid"), ctx.start_timer(1)],
+        "`yield` was refused, at {here}: ordinary parallel list groups do not support WaitCondition"),
+}
+
+
+@workflow.defn(name="calls")
+class Flow:
+    """Makes the call and then goes on, in one of the ways in which code can miss its error."""
+
+    def run(self, ctx: WorkflowContext, call: str, how: str) -> Any:
+        make, _ = CALLS[call]
+        if how == "uncaught":
+            yield make(ctx)
+        elif how == "finally":
+            try:
+                yield make(ctx)
+            finally:
+                return "done"  # noqa: B012
+        elif how == "its own error":
+            try:
+                yield make(ctx)
+            except ValueError:
+                raise KeyError(CUSTOMER) from None
+        else:
+            with contextlib.suppress(Exception if how == "exception" else BaseException):
+                yield make(ctx)
+        yield ctx.schedule_activity("next", [])
+        return "done"
+
+
+def pattern(reason: str) -> str:
+    return "^" + rf"{re.escape(__file__)}:\d+".join(map(re.escape, reason.split("{here}")))
+
+
+@pytest.mark.parametrize("how", ["uncaught", "exception", "base", "finally", "its own error"])
+@pytest.mark.parametrize("call", CALLS)
+def test_a_refused_call_fails_the_task(call: str, how: str) -> None:
+    with pytest.raises(RefusedCall, match=pattern(CALLS[call][1])):
+        replay(Flow, [], [call, how])
+
+
+def test_the_first_refused_call_is_reported() -> None:
+    @workflow.defn(name="two-calls")
+    class Two:
+        def run(self, ctx: WorkflowContext) -> Any:
+            for policy in ("first", "second"):
+                try:
+                    yield ctx.schedule_activity(policy, [], cancellation_policy="abandon")
+                except ValueError:
+                    continue
+
+    with pytest.raises(RefusedCall, match="first"):
+        replay(Two, [], [])
+
+
+def test_an_error_of_the_workflow_itself_still_fails_the_run() -> None:
+    @workflow.defn(name="own-error")
+    class Own:
+        def run(self, ctx: WorkflowContext) -> Any:
+            yield ctx.side_effect(lambda: 1)
+            raise ValueError("no stock")
+
+    command = replay(Own, [], []).commands[-1]
+    assert isinstance(command, FailWorkflow)
+    assert command.message == "no stock"
+
+
+@pytest.mark.parametrize("protected", [True, False], ids=["protected", "unprotected"])
+@pytest.mark.parametrize("call", CALLS)
+async def test_the_server_gets_the_reason_and_under_protection_no_value(
+    call: str, protected: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    if protected:
+        pytest.importorskip("nacl.bindings")
+    protection = PayloadProtection({"v1": bytes(range(32))}, active_key_id="v1")
+    sealing = NamespacePayloadProtection(protection, NAMESPACE)
+    arguments = [call, "exception"]
+    sent: list[tuple[str, str]] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.path, request.content.decode()))
+        return httpx.Response(200, json={"recorded": True})
+
+    options: dict[str, Any] = {"payload_protection": protection} if protected else {}
+    async with Client("http://test", worker_token="worker", namespace=NAMESPACE, **options) as client:
+        client._cluster_info = {}
+        client._http._transport = httpx.MockTransport(server)
+        worker = Worker(client, task_queue="q", workflows=[Flow])
+        with caplog.at_level(logging.DEBUG, logger="durable_workflow"):
+            await worker._run_workflow_task({
+                "task_id": "task", "workflow_task_attempt": 1, "workflow_id": "w", "run_id": "r",
+                "namespace": NAMESPACE, "workflow_type": "calls", "history_events": [], "payload_codec": "avro",
+                "arguments": serializer.envelope(
+                    arguments, **({"protection": sealing.bind("workflow_input")} if protected else {})),
+            })
+    ((path, body),) = sent
+    assert path.endswith("/fail")
+    message = json.loads(body)["failure"]["message"].removeprefix("replay failed: ")
+    # Under protection the first argument of a call stays in the worker, too.
+    reason = re.sub(r"\('\w+'\)", "(...)", CALLS[call][1]) if protected else CALLS[call][1]
+    assert re.search(pattern(reason), message), message
+    if protected:
+        assert CUSTOMER not in body
+    if call == "an option that isn't a number":
+        assert (f"not {CUSTOMER!r}" in message) == (not protected)
+        assert f"not {CUSTOMER!r}" in caplog.text

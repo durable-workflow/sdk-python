@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   depended on how the step ended and on the moment: the workflow could still get the step's result, or its failure, at a
   later await. The step at which the workflow gets the cancellation counts as open, and the cancellation of the run does
   the same. Any other step that had ended by itself before keeps its result or its failure.
+- **A call that the SDK refuses always fails the workflow task, and the run waits for corrected code.** Until now a wrong
+  option, a race without members or a condition in a group raised an ordinary error in the workflow. Without an `except`
+  block the run failed for good, and with one it went on without the step. Now it makes no difference what the code does
+  with the error. The reason names the call, its line and the wrong value, and with payload protection on, the value
+  stays in the worker's log. A step that protection doesn't cover fails the task like this, too. An update handler that
+  makes a wrong call still fails only its update.
+- A wrong search attribute is refused at the call. Before, only the Server refused it.
 
 ### Fixed
 

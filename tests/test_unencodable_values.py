@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from durable_workflow import WorkflowStreamAppendItem, workflow
-from durable_workflow._unyielded import UnencodableValue
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.workflow import CompleteWorkflow, WorkflowContext, replay
 
 SCHEDULED: list[dict[str, Any]] = [
@@ -52,26 +52,26 @@ class Flow:
 @pytest.mark.parametrize("ignores", [False, True])
 @pytest.mark.parametrize("name", STEPS)
 def test_a_step_with_a_value_nested_too_deeply_fails_the_task(name: str, ignores: bool) -> None:
-    with pytest.raises(UnencodableValue, match="nested too deeply|nesting exceeds 1024 levels"):
+    with pytest.raises(RefusedCall, match="nested too deeply|nesting exceeds 1024 levels"):
         replay(Flow, [], [STEPS[name], nested(), ignores])
 
 
 @pytest.mark.parametrize("bad", [object(), 2**63, float("nan")])
 @pytest.mark.parametrize("ignores", [False, True])
 def test_a_memo_with_a_value_that_avro_does_not_know_fails_the_task(bad: Any, ignores: bool) -> None:
-    with pytest.raises(UnencodableValue, match="memo value 'note'"):
+    with pytest.raises(RefusedCall, match="memo value 'note'"):
         replay(Flow, [], [STEPS["memo"], bad, ignores])
 
 
 @pytest.mark.parametrize("bad", [object(), 2**63, float("nan")])
 @pytest.mark.parametrize("ignores", [False, True])
 def test_a_stream_item_that_avro_does_not_know_fails_the_task(bad: Any, ignores: bool) -> None:
-    with pytest.raises(UnencodableValue, match="item 0"):
+    with pytest.raises(RefusedCall, match="item 0"):
         replay(Flow, [], [STEPS["stream"], bad, ignores])
 
 
 def test_the_failed_call_never_takes_the_record_of_the_next_step() -> None:
-    with pytest.raises(UnencodableValue):
+    with pytest.raises(RefusedCall):
         replay(Flow, SCHEDULED, [STEPS["activity"], nested(), True])
 
 
@@ -84,7 +84,7 @@ def test_a_result_nested_too_deeply_fails_the_task(waits: bool) -> None:
                 yield ctx.side_effect(lambda: 1)
             return nested()
 
-    with pytest.raises(UnencodableValue, match="workflow's result"):
+    with pytest.raises(RefusedCall, match="workflow's result"):
         replay(Result, [], [])
 
 

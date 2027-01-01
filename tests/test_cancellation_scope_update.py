@@ -15,6 +15,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._cancellation_scope import update_scope_requests, waited_scope
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.client import Client
 from durable_workflow.errors import NonDeterministicReplayError, QueryFailed
 from durable_workflow.worker import Worker
@@ -155,8 +156,8 @@ def test_a_failed_update_commits_no_request() -> None:
 
 
 @pytest.mark.parametrize("mode,error", [
-    ("unknown", "ValueError"),
-    ("bad_timeout", "ValueError"),
+    ("unknown", "WrongCall"),
+    ("bad_timeout", "WrongCall"),
 ])
 def test_a_refused_request_fails_the_update(mode: str, error: str) -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", [mode])
@@ -177,9 +178,8 @@ def test_requests_keep_their_order() -> None:
 
 @pytest.mark.parametrize("misuse", ["read", "request"])
 def test_run_code_cannot_use_the_handler_api(misuse: str) -> None:
-    outcome = workflow.replay(RootWorkflow, [{"event_type": "WorkflowStarted", "payload": {}}], [misuse])
-    assert isinstance(outcome.commands[0], workflow.FailWorkflow)
-    assert outcome.commands[0].exception_type == "RuntimeError"
+    with pytest.raises(RefusedCall, match="only an update handler|in update and query handlers"):
+        workflow.replay(RootWorkflow, [{"event_type": "WorkflowStarted", "payload": {}}], [misuse])
 
 
 def test_a_query_reads_the_waited_scope_and_stays_read_only() -> None:
