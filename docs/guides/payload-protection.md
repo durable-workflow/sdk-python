@@ -193,18 +193,32 @@ The reason that you give a cancelled workflow or scope is text that isn't encryp
   the reason. The worker leaves it out, and its log says so once. The workflow
   finds `None` as the reason of the cancellation.
 
-Workflow IDs, type and command names, namespace, task queue, searchable fields,
-memo and application error text remain visible. Keep sensitive values out of
-these fields and logs. When the SDK itself cannot decode a protected value into its
-declared type, the failure it sends shows only the field path, the declared
-type and the sequence numbers, for example
-`card: expected Card; the protected value is not shown`. Decoder detail,
-messages from dataclass constructors and `__post_init__`, and tracebacks are
-left out, because they can quote the decrypted value. A message your own code
-raises is still sent as written.
+Workflow IDs, type and command names, namespace, task queue, searchable fields
+and memo remain visible. Keep sensitive values out of them.
 
-The details of a heartbeat and of a failed activity aren't covered. The worker sends the
-heartbeat or the failure without them, and its log says so once. An activity that reads
+## Errors stay in the worker
+
+An error often quotes the value that it is about, also when a library raises it. With protection
+on, the Server gets only the error's type and a fixed sentence:
+
+```text
+CardDeclined was raised. Payload protection is on, so its message is only in the worker's log.
+```
+
+The message, the causes, the details and the stack trace stay in the worker, which writes them to its log. So
+keep that log as safe as the values. This holds for a failed activity, workflow, query, update and
+update validation.
+
+- **A workflow or client that handles such a failure goes by its type.** The type is the name of the exception's class,
+  or the first argument of `ActivityFailure`, for example `"CardDeclined"`. Put no value into it.
+- **The SDK's own errors keep their text,** because they name only steps, handlers and sequence
+  numbers. If a value doesn't decode into its declared type, the error names the field and the
+  type: `card: expected Card; the protected value is not shown`.
+- **A message that you pass yourself is sent as written,** for example to
+  `client.fail_activity_task(message=...)`.
+
+The details of a heartbeat aren't covered either. The worker sends the
+heartbeat without them, and its log says so once. An activity that reads
 `last_heartbeat_details()` when it's tried again gets `None`, so it starts from the beginning.
 
 Checkpoints, managed ingress and

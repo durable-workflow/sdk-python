@@ -100,7 +100,6 @@ from ._failure_reporting import (
     failure_cause_candidates,
     failure_stack_trace,
     normalize_local_failure,
-    protected_decoder_text,
     require_matching_arguments,
 )
 from ._payload_protection import (
@@ -169,7 +168,6 @@ from .errors import (
     ServerError,
     SignalHandlerFailed,
     SignalHandlerUnavailable,
-    TypedValueError,
     Unauthorized,
     UnfitSignal,
     UpdateHandlerUnavailable,
@@ -1631,7 +1629,7 @@ class Worker:
                         "Verify the start input bytes match the declared codec and writer schema."
                     ),
                     failure_type=type(e).__name__,
-                    stack_trace=traceback.format_exc(),
+                    stack_trace=failure_stack_trace(e),
                 )
             except Exception as failure_error:
                 log.warning("failed to report start input decode failure: %s", failure_error)
@@ -1843,7 +1841,7 @@ class Worker:
         except Exception as error:
             if kind == "query":
                 raise QueryFailed(f"workflow replay failed before query: {error}") from error
-            raise UpdateValidationFailed(f"the workflow history can't be read: {error}") from error
+            raise UpdateValidationFailed(f"the workflow history can't be read: {exception_message(error)}") from error
 
     async def _workflow_history_page(self, task: dict[str, Any], token: str) -> Any:
         try:
@@ -3131,7 +3129,7 @@ class Worker:
                     await self._fail_workflow_task(
                         task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=attempt,
                         message=f"The Server refused a request of this workflow task: {e}",
-                        failure_type="WorkflowTaskRequestFailed", stack_trace=traceback.format_exc(),
+                        failure_type="WorkflowTaskRequestFailed", stack_trace=failure_stack_trace(e),
                         failure_reason="workflow_task_request_failed",
                     )
                 except Exception as fe:
@@ -3151,11 +3149,10 @@ class Worker:
             }
             if isinstance(e, NonDeterministicReplayError) and e.history_sequence is not None:
                 failure_details["failure_sequence"] = e.history_sequence
-            protected = protected_decoder_text(e)
-            message = f"replay failed: {protected or e}"
+            message = f"replay failed: {exception_message(e)}"
             failure_type = type(e).__name__
             replay_stack_trace: str | None = (
-                None if isinstance(e, NonDeterministicReplayError) else protected or traceback.format_exc()
+                None if isinstance(e, NonDeterministicReplayError) else failure_stack_trace(e)
             )
             if isinstance(e, SignalHandlerFailed):
                 # The handler's detail goes only in the bounded stack trace.
@@ -3429,10 +3426,12 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=(
                     "The promoted build is unavailable for the successor workflow." if promoted_unavailable
-                    else f"The Server refused the workflow task's completion: {error}{_refusal_hint(error)}"
+                    else "The Server refused the workflow task's completion: "
+                    f"{error if isinstance(error, (ServerError, InvalidArgument)) else exception_message(error)}"
+                    f"{_refusal_hint(error)}"
                 ),
                 failure_type="PromotedBuildUnavailable" if promoted_unavailable else "WorkflowTaskCompletionRefused",
-                stack_trace=None if promoted_unavailable else traceback.format_exc(),
+                stack_trace=None if promoted_unavailable else failure_stack_trace(error),
                 failure_reason=failure_reason or WORKFLOW_TASK_COMPLETION_REFUSED,
             )
         except Exception as fail_error:
@@ -3910,8 +3909,8 @@ class Worker:
 
     async def _refuse_activity_result(self, task_id: str, attempt_id: str, error: Exception) -> str:
         """Fail an activity whose result no payload can hold. Another attempt would return such a value again."""
-        reason = "it's nested too deeply" if isinstance(error, RecursionError) else str(error)
-        log.error("the result of activity task %s can't be encoded: %s", task_id, reason)
+        reason = "it's nested too deeply" if isinstance(error, RecursionError) else exception_message(error)
+        log.error("the result of activity task %s can't be encoded: %s", task_id, error)
         await self._report_activity_task_failure(
             task_id, attempt_id, "unencodable activity result",
             message=f"the activity's result can't be encoded: {reason}",
@@ -4357,7 +4356,7 @@ class Worker:
                 f"cannot decode query payload with codec {codec!r}: {e}.",
                 reason="query_payload_decode_failed",
                 failure_type=type(e).__name__,
-                stack_trace=traceback.format_exc(),
+                stack_trace=failure_stack_trace(e),
                 client=client,
             )
             return "failed"
@@ -4409,6 +4408,8 @@ class Worker:
             failure_type: str | None = None, stack_trace: str | None = None,
         ) -> None:
             if private:
+                log.error("query %r of workflow type %r failed: %s", query_name, wf_type, message,
+                          exc_info=sys.exc_info()[0] is not None)
                 message = "Protected query execution failed."
                 failure_type = None
                 stack_trace = None
@@ -4980,20 +4981,12 @@ class Worker:
         if not isinstance(attempt, int) or attempt < 1:
             attempt = 1
 
-        # Under payload protection a decode failure is reported by structure
-        # only; everything else is reported exactly as before.
-        protected = (
-            protected_decoder_text(error) if isinstance(error, TypedValueError | PayloadTypeMismatch) else None
-        )
         try:
             await self._fail_workflow_task(
                 task_id=task_id,
                 lease_owner=self.worker_id,
                 workflow_task_attempt=attempt,
-                message=(
-                    "unhandled workflow task execution error: "
-                    f"{protected or str(error) or type(error).__name__}"
-                ),
+                message=f"unhandled workflow task execution error: {exception_message(error)}",
                 failure_type=type(error).__name__,
                 failure_reason=WORKFLOW_TASK_FAILURE,
                 stack_trace=failure_stack_trace(error),
@@ -5203,18 +5196,25 @@ class Worker:
         protected_update = task.get("protected_update")
 
         async def reject(reason: str, error: Exception) -> str:
+            protected = diagnostics_protected()
+            if protected:
+                log.error("the validation of update %r failed", update_name, exc_info=error)
             if isinstance(protected_update, dict):
                 return await self._reject_update_validation_task(
                     task_id, attempt, "Protected update validation failed.", reason=reason,
                 )
             fallback = None if reason == "update_validation_worker_failed" else "update validator rejected the request"
+            # The worker itself raises this one, before the validator runs.
+            own = isinstance(error, UpdateValidationFailed)
             return await self._reject_update_validation_task(
-                task_id, attempt, exception_message(error, fallback=fallback),
+                task_id, attempt, str(error) if own else exception_message(error, fallback=fallback),
                 reason=reason,
                 failure_type=(error.exception_type if isinstance(error, UpdateRejected) else None)
                 or type(error).__name__,
-                validation_errors=error.validation_errors if isinstance(error, UpdateRejected) else None,
-                stack_trace=traceback.format_exc(),
+                validation_errors=(
+                    error.validation_errors if isinstance(error, UpdateRejected) and not protected else None
+                ),
+                stack_trace=failure_stack_trace(error),
             )
 
         try:

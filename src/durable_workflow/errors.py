@@ -32,6 +32,10 @@ from .cancellation import CancellationContext, ScopedCancellationContext
 class DurableWorkflowError(Exception):
     """Base class for every exception raised by the SDK."""
 
+    #: Whether the message has only names, numbers and kinds of steps. Payload protection keeps any other message
+    #: in the worker.
+    _names_no_value = False
+
     #: Seconds the Server asked the client to wait before retrying, parsed
     #: from the ``Retry-After`` header of the HTTP response this error was
     #: raised for (delta-seconds or HTTP-date). ``None`` when there was none.
@@ -44,6 +48,8 @@ class PayloadProtectionError(DurableWorkflowError, ValueError):
     ``reason`` is a fixed code. The message is the same code, or says which
     step of the workflow payload protection doesn't cover.
     """
+
+    _names_no_value = True
 
     def __init__(self, reason: str, message: str | None = None) -> None:
         self.reason = reason
@@ -173,6 +179,8 @@ _LEASE_LOSS_REASONS = ("lease_expired", "worker_deregistered")
 
 class InvalidWorkflowDefinition(DurableWorkflowError, ValueError):
     """Workflow authoring uses an unsupported entry point or result."""
+
+    _names_no_value = True
 
 
 class NonDeterministicCallWarning(UserWarning):
@@ -1059,6 +1067,8 @@ class WorkflowPayloadDecodeError(DurableWorkflowError):
 class WorkflowEntryArgumentsMismatchError(DurableWorkflowError):
     """Recorded input cannot bind to the deployed entry method before it runs."""
 
+    _names_no_value = True
+
     reason = "workflow_entry_arguments_mismatch"
 
     def __init__(self, workflow_type: str, binding_reason: str) -> None:
@@ -1081,6 +1091,8 @@ class WorkflowSourceLocation(TypedDict):
 
 class NonDeterministicReplayError(DurableWorkflowError):
     """Current workflow code yielded a command shape that does not match history."""
+
+    _names_no_value = True
 
     def __init__(
         self,
@@ -1132,6 +1144,8 @@ class ChangedArgumentsError(NonDeterministicReplayError):
     another workflow. The message shows the recorded and the current values.
     Accept an intended change with ``Replayer(..., accept_changed_arguments=[...])``.
     """
+
+    _names_no_value = False
 
     def __init__(
         self, workflow_sequence: int, step: str, recorded_event_types: list[str], *, text: str,
@@ -1487,6 +1501,8 @@ class SagaCompensationFailed(DurableWorkflowError):
     formatted text.
     """
 
+    _names_no_value = True
+
     def __init__(
         self,
         initiating_failure: BaseException,
@@ -1823,6 +1839,7 @@ class UpdateHandlerUnavailable(DurableWorkflowError):
     worker that registers the handler.
     """
 
+    _names_no_value = True
     reason = "update_handler_unavailable"
     #: The reported workflow-task failure type. Fixed SDK text, never a class name.
     task_failure_type = "UpdateHandlerUnavailable"
@@ -1862,6 +1879,7 @@ class SignalHandlerUnavailable(DurableWorkflowError):
     worker that registers the handler.
     """
 
+    _names_no_value = True
     reason = "signal_handler_unavailable"
     #: The reported workflow-task failure type. Fixed SDK text, never a class name.
     task_failure_type = "SignalHandlerUnavailable"

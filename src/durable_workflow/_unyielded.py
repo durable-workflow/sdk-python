@@ -21,6 +21,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from ._avro import get_decode_limits
 from ._failure_reporting import exception_message
+from ._typed_values import diagnostics_protected
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -32,9 +33,13 @@ _ORIGIN = "_dw_origin"
 class UnencodableValue(ValueError):
     """No payload can hold a value that the workflow gave to a step. The task fails."""
 
+    _names_no_value = True
+
 
 class StepNeverYielded(RuntimeError):
     """The workflow created a step and didn't yield it. The task fails."""
+
+    _names_no_value = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,7 +107,8 @@ def step(method: Callable[P, R]) -> Callable[P, R]:
     def call(*args: P.args, **kwargs: P.kwargs) -> R:
         context: Any = args[0]
         frame = sys._getframe(1)
-        first = args[1] if len(args) > 1 else None
+        # The first argument of continue_as_new() is a value of the workflow.
+        first = args[1] if len(args) > 1 and not diagnostics_protected() else None
         origin = StepOrigin(
             method.__name__, first if isinstance(first, str) else None, frame.f_code.co_filename, frame.f_lineno,
         )
