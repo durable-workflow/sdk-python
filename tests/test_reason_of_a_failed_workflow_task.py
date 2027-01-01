@@ -32,7 +32,7 @@ ANOTHER_STEP = [{
 
 @pytest.mark.parametrize(("definition", "history", "failure_type", "reason"), [
     (Waits, ANOTHER_STEP, "NonDeterministicReplayError", "workflow_nondeterministic"),
-    (SendsWhatNothingCanEncode, [], "TypeError", "workflow_task_failed"),
+    (SendsWhatNothingCanEncode, [], "TypeError", "workflow_task_failure"),
 ])
 async def test_the_reason_tells_a_difference_from_history_from_an_ordinary_error(
     definition: type, history: list[dict[str, Any]], failure_type: str, reason: str,
