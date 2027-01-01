@@ -18,6 +18,7 @@ from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import serializer
+from ._typed_values import diagnostics_protected
 from .errors import ChangedArgumentsError
 
 if TYPE_CHECKING:
@@ -210,6 +211,11 @@ class ArgumentCheck:
             self.on_change(change)
 
 
+def where(found: Sequence[tuple[str, Any, Any]]) -> str:
+    """Names the places to the Server. Not under payload protection, because the keys of a map are values, too."""
+    return "" if diagnostics_protected() else f" at {paths(found)}"
+
+
 def fail_test(change: ChangedArguments) -> None:
     """End a replay test, and show what changed and how to accept it."""
     raise ChangedArgumentsError(
@@ -222,11 +228,13 @@ def fail_test(change: ChangedArguments) -> None:
 
 def block_run(change: ChangedArguments) -> None:
     """Fail the workflow task so that the Server holds the run. Names no values."""
-    raise ChangedArgumentsError(
+    error = ChangedArgumentsError(
         change.workflow_sequence, change.kind, [change.recorded_event], reason=BLOCK_REASON,
-        text=f"The arguments of {change.step} differ from the recorded ones at {change.paths()}. "
+        text=f"The arguments of {change.step} differ from the recorded ones{where(change.differences)}. "
              "Deploy workflow code that passes the recorded arguments, and then repair the run.",
     )
+    error._names_no_value = True
+    raise error
 
 
 class ChangedArgumentsSetting:

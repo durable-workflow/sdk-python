@@ -1288,8 +1288,6 @@ class UpdateRejected(DurableWorkflowError):
 class UpdateValidationFailed(DurableWorkflowError):
     """A worker could not safely evaluate an update validator."""
 
-    _names_no_value = True
-
     def __init__(
         self,
         message: str,

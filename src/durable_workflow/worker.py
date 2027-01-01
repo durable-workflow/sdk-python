@@ -5202,8 +5202,10 @@ class Worker:
                     task_id, attempt, "Protected update validation failed.", reason=reason,
                 )
             fallback = None if reason == "update_validation_worker_failed" else "update validator rejected the request"
+            # The worker itself raises this one, before the validator runs.
+            own = isinstance(error, UpdateValidationFailed)
             return await self._reject_update_validation_task(
-                task_id, attempt, exception_message(error, fallback=fallback),
+                task_id, attempt, str(error) if own else exception_message(error, fallback=fallback),
                 reason=reason,
                 failure_type=(error.exception_type if isinstance(error, UpdateRejected) else None)
                 or type(error).__name__,

@@ -98,6 +98,23 @@ class ForgetsToYield:
         yield ctx.start_timer(1)
 
 
+@workflow.defn(name="undoes")
+class Undoes:
+    def run(self, ctx: workflow.WorkflowContext, card: str) -> Any:
+        def book(saga: Any) -> Any:
+            saga.add_compensation("refund", [])
+            yield ctx.start_timer(0)
+            refuse(card)
+
+        return (yield from ctx.saga().run(book))
+
+
+@workflow.defn(name="passes-a-map")
+class PassesAMap:
+    def run(self, ctx: workflow.WorkflowContext, card: str) -> Any:
+        yield ctx.schedule_activity("charge", [{card: 1}])
+
+
 @workflow.defn(name="handles")
 class Handles:
     def run(self, ctx: workflow.WorkflowContext, card: str) -> Any:
@@ -145,7 +162,7 @@ async def sent_by(run: Callable[[Worker], Any], protected: bool, **options: Any)
         )
         worker = Worker(
             client, task_queue="q", worker_id="owner",
-            workflows=[Raises, RaisesWithACause, ComparesInACondition, ForgetsToYield, Handles],
+            workflows=[Raises, RaisesWithACause, ComparesInACondition, ForgetsToYield, Undoes, PassesAMap, Handles],
             activities=[raises, raises_with_a_cause, exits, wants_a_number],
             **options,
         )
@@ -180,6 +197,16 @@ def messages(name: str, protected: bool) -> list[dict[str, Any]]:
         "update": [{**event("UpdateAccepted", **update), "sequence": 3},
                    {**event("UpdateApplied", **update, workflow_sequence=1), "sequence": 4}],
     }.get(name, [])
+
+
+def undone() -> list[dict[str, Any]]:
+    """The workflow raised after the timer, and the refund failed with an error that quotes the value, too."""
+    timer = {"sequence": 1, "timer_id": "t1", "delay_seconds": 0}
+    refund = {"sequence": 2, "activity_type": "refund", "activity_execution_id": "a1"}
+    return [
+        event("TimerScheduled", **timer), event("TimerFired", **timer), event("ActivityScheduled", **refund),
+        event("ActivityFailed", **refund, message=f"can't refund {SECRET}", exception_type="BankError"),
+    ]
 
 
 def workflow_task(name: str, protected: bool, history: list[dict[str, Any]] | None = None) -> Callable[[Worker], Any]:
@@ -220,6 +247,7 @@ ROUTES: dict[str, Callable[[bool], Callable[[Worker], Any]]] = {
     **{f"workflow {name}": lambda protected, name=name: workflow_task(name, protected) for name in (
         "raises", "raises-with-a-cause", "compares-in-a-condition",
     )},
+    "saga": lambda protected: workflow_task("undoes", protected, undone()),
     "signal": lambda protected: workflow_task("handles", protected, messages("signal", protected)),
     "update": lambda protected: workflow_task("handles", protected, messages("update", protected)),
     "update validation": validation_task,
@@ -248,6 +276,31 @@ async def test_a_step_that_was_not_yielded_is_named_without_its_argument() -> No
     assert SECRET in await sent_by(workflow_task("forgets-to-yield", False), protected=False)
     sent = await sent_by(workflow_task("forgets-to-yield", True), protected=True)
     assert "ctx.continue_as_new(...) was never yielded, at " in sent and SECRET not in sent
+
+
+async def test_a_failed_compensation_is_named_without_either_message() -> None:
+    sent = await sent_by(workflow_task("undoes", True, undone()), protected=True)
+    (command,) = json.loads(sent.split(" ", 1)[1])["commands"]
+    assert command["message"] == (
+        f"saga compensation 'refund' failed: ActivityFailed was raised. {NOT_SENT} "
+        f"(after CardRefused: CardRefused was raised. {NOT_SENT})"
+    )
+    assert command["exception"]["initiating_failure"]["type"] == "CardRefused"
+
+
+async def test_a_run_that_waits_for_its_recorded_arguments_names_only_the_step() -> None:
+    def history(protected: bool) -> list[dict[str, Any]]:
+        recorded = envelope([{"another": 1}], "activity_input", protected)
+        return [event("ActivityScheduled", sequence=1, activity_type="charge", activity={
+            "id": "a1", "type": "charge", "arguments": recorded,
+        })]
+
+    plain = await sent_by(workflow_task("passes-a-map", False, history(False)), False, changed_arguments="block")
+    assert SECRET in plain
+    sent = await sent_by(workflow_task("passes-a-map", True, history(True)), True, changed_arguments="block")
+    assert SECRET not in sent and "another" not in sent
+    failure = json.loads(sent.split(" ", 1)[1])["failure"]
+    assert 'The arguments of activity "charge" (step 1) differ from the recorded ones. ' in failure["message"]
 
 
 async def test_the_server_gets_the_type_and_a_fixed_sentence() -> None:

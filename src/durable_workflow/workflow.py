@@ -1805,13 +1805,16 @@ class SignalExternalWorkflow:
                 recorded_arguments, _argument_comparison.as_recorded(self.arguments),
             ))
         except Exception as error:
-            return f"external_signal_arguments_changed: recorded arguments cannot be compared: {error}"
+            return (
+                "external_signal_arguments_changed: recorded arguments cannot be compared: "
+                f"{exception_message(error)}"
+            )
         if argument_check is not None and argument_check.signals:
             argument_check.compared("signal", self.signal_name, sequence, found)
         elif found:
             return (
-                "external_signal_arguments_changed: recorded arguments differ from the workflow command at "
-                + _argument_comparison.paths(found)
+                "external_signal_arguments_changed: recorded arguments differ from the workflow command"
+                + _argument_comparison.where(found)
             )
         return None
 
@@ -2018,7 +2021,7 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
             canonical = _canonical_memo_value(value)
             size = len(_memo_avro_bytes(canonical))
         except (TypeError, ValueError) as error:
-            raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {error}") from error
+            raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {exception_message(error)}") from error
         if size > _MAX_MEMO_VALUE_SIZE_BYTES:
             raise ValueError(
                 f"workflow memo value {key!r} exceeds the {_MAX_MEMO_VALUE_SIZE_BYTES}-byte limit"
@@ -2029,7 +2032,7 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
     try:
         size = len(_memo_avro_bytes(normalized))
     except ValueError as error:  # The map around the entries is one more level.
-        raise _unyielded.UnencodableValue(f"workflow memo: {error}") from error
+        raise _unyielded.UnencodableValue(f"workflow memo: {exception_message(error)}") from error
     if size > _MAX_MEMO_TOTAL_SIZE_BYTES:
         raise ValueError(
             f"workflow memo update exceeds the {_MAX_MEMO_TOTAL_SIZE_BYTES}-byte total limit"
@@ -3604,7 +3607,7 @@ class WorkflowContext:
             try:
                 wire_item["payload"] = serializer.envelope(item.payload)
             except (TypeError, ValueError) as error:
-                raise _unyielded.UnencodableValue(f"item {item_index}: {error}") from error
+                raise _unyielded.UnencodableValue(f"item {item_index}: {exception_message(error)}") from error
             if item.item_type is not None:
                 wire_item["item_type"] = item.item_type
             if item.content_type is not None:
