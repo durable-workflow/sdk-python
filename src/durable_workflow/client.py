@@ -67,6 +67,7 @@ from ._failure_reporting import (
     DETAIL_BYTES,
     REQUEST_BYTES,
     UNENCODABLE_DETAILS,
+    UnwritableRequest,
     bound_failure_request,
     encoded_json,
     prepare_failure_request,
@@ -2809,6 +2810,10 @@ class Client:
             except (httpx.TransportError, asyncio.CancelledError):
                 lost = True
                 raise
+            except UnicodeEncodeError:
+                if not worker:
+                    raise
+                raise UnwritableRequest(wire_json) from None
             except httpx.HTTPStatusError as exc:
                 lost = exc.response.status_code == 429 or exc.response.status_code >= 500
                 status_code = str(exc.response.status_code)

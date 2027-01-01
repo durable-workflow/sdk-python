@@ -250,3 +250,23 @@ def test_a_checkpoint_is_split_only_behind_a_local_activity_that_ran() -> None:
     assert _checkpoint_parts([step] * 9 + [ran] * 2, limit) == [[step] * 9 + [ran], [ran]]
     assert _checkpoint_parts([ran] * 5, 1_000_000) == [[ran] * 5]
     assert list(map(len, _checkpoint_parts([ran] * 1_000, 1_000_000))) == [833, 167]  # three events each
+
+
+@pytest.mark.parametrize("queue, field", [("a\ud83d", "queue"), ({"a\ud83d": 1}, "queue.a\\ud83d")])
+@pytest.mark.asyncio
+async def test_a_text_that_json_cannot_hold_fails_the_task_with_its_field(queue: Any, field: str) -> None:
+    @workflow.defn(name="completion-fan-out-wf")
+    class HalfAnEmoji:
+        def run(self, ctx):  # type: ignore[no-untyped-def]
+            yield ctx.schedule_activity("act", [], queue=queue)
+
+    requests: list[httpx.Request] = []
+    client, worker = worker_for([], requests)
+    worker.workflows["completion-fan-out-wf"] = HalfAnEmoji
+    async with client:
+        assert await worker._run_workflow_task(task()) is None
+
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["fail"]
+    assert body(requests[0])["failure"]["message"] == (
+        f"The worker can't send the workflow task's completion: The commands.0.{field} field must be valid Unicode."
+    )

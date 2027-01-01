@@ -8,18 +8,20 @@ from __future__ import annotations
 import inspect
 import json
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from ._avro_json import has_surrogate
 from ._typed_values import diagnostics_protected
 from .errors import (
     ActivityCancelled,
     ActivityFailure,
     FailureCause,
     FailureReportTooLarge,
+    InvalidArgument,
     NonRetryableError,
     PayloadTypeMismatch,
     TypedValueError,
@@ -291,6 +293,25 @@ def bounded_failure_causes(
 def encoded_json(value: Any) -> bytes:
     """Use HTTPX's actual JSON settings, including escaping and NaN refusal."""
     return httpx.Request("POST", "https://failure.invalid", json=value).content
+
+
+class UnwritableRequest(InvalidArgument):
+    """A request has a text that UTF-8 can't hold, such as half an emoji. It names the field and not the text."""
+
+    def __init__(self, body: Any) -> None:
+        field = next((field for field, text in _texts(body) if has_surrogate(text)), "unknown")
+        super().__init__(f"The {ascii(field)[1:-1]} field must be valid Unicode.")
+
+
+def _texts(value: Any, field: str = "") -> Iterator[tuple[str, str]]:
+    """Each text of this JSON, and each name in it, with the place where it stands."""
+    if isinstance(value, str):
+        yield field, value
+    elif isinstance(value, Mapping | list | tuple):
+        for name, member in value.items() if isinstance(value, Mapping) else enumerate(value):
+            inner = f"{field}.{name}" if field else str(name)
+            yield from _texts(name, inner)
+            yield from _texts(member, inner)
 
 
 def _size(value: Any) -> int | None:

@@ -24,6 +24,8 @@ from tests.applied_messages import applied
 from tests.integration.test_cancellation_scope_update import ScopeUpdateWorkflow
 
 FIXTURES = Path(__file__).parent / "fixtures" / "replay_regressions"
+#: Reasons that the Server can't take.
+UNWRITABLE = {"nul": "a\0b", "half an emoji": "a\ud83d"}
 
 
 def fixture(name: str) -> dict[str, Any]:
@@ -101,8 +103,8 @@ class ProbeWorkflow(ScopeUpdateWorkflow):
             self.ctx.request_scope_cancellation("not-a-scope-of-this-run")
         elif mode == "bad_timeout":
             self.ctx.request_scope_cancellation(str(scope_id), cleanup_timeout_seconds=0)
-        elif mode == "nul":
-            self.ctx.request_scope_cancellation(str(scope_id), "a\0b")
+        elif mode in UNWRITABLE:
+            self.ctx.request_scope_cancellation(str(scope_id), UNWRITABLE[mode])
         elif mode == "twice":
             self.ctx.request_scope_cancellation(str(scope_id), "first")
             self.ctx.request_scope_cancellation(str(scope_id))
@@ -160,7 +162,7 @@ def test_a_failed_update_commits_no_request() -> None:
 @pytest.mark.parametrize("mode,error", [
     ("unknown", "WrongCall"),
     ("bad_timeout", "WrongCall"),
-    ("nul", "WrongCall"),
+    *((mode, "WrongCall") for mode in UNWRITABLE),
 ])
 def test_a_refused_request_fails_the_update(mode: str, error: str) -> None:
     history = accepted(claim()[:-1], "probe-update", "probe", [mode])
