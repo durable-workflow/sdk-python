@@ -9198,10 +9198,12 @@ def _replay_state(
                 for event in events[:request.history_index]
             ) or member_sequence in cancellation.passed.sequences
                 for member_sequence in range(range_start, range_start + range_span))
-            if isinstance(cmd, list) and requested_parallel_policy != "settle":
-                # A failed member ends an ordinary group for the workflow. Its
-                # other members stay open in the scope, and the cancellation
-                # is delivered at the call the workflow waits for now.
+            awaited_group = isinstance(cmd, DurableOperationHandle) and isinstance(cmd.operation, list)
+            if awaited_group or isinstance(cmd, list) and requested_parallel_policy != "settle":
+                # A failed member ends an ordinary group for the workflow, also
+                # one that ran in a race. Its other members stay open in the
+                # scope, and the cancellation is delivered at the call the
+                # workflow waits for now.
                 resolved_before_request = resolved_before_request or any(
                     _history_event_type(event) in {
                         "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
@@ -9648,8 +9650,7 @@ def _replay_state(
                     and not _same_call(delivery, boundary)
                     for delivery in (scoped_here.boundary if scoped_here else None, cancellation.delivery)
                 ) and (
-                    all(member in selection_resolutions
-                        for member in range(cmd.base_sequence, cmd.base_sequence + cmd.size))
+                    _selection_member_value(cmd.base_sequence, cmd.size, None)[0]
                     or _selection_cancellation_for_handle(cmd) is not None
                     or _abandoned_activity_cancellation_for_handle(cmd) is not None
                     or (
