@@ -237,6 +237,42 @@ def test_awaiting_a_condition_that_lost_its_race_waits_for_it_again() -> None:
     assert done == CompleteWorkflow(result=["timer", True])
 
 
+@pytest.mark.parametrize("first_limit_passes", ["before the second wait", "during the second wait"])
+def test_a_second_wait_for_a_condition_that_lost_its_race_has_a_new_time_limit(first_limit_passes: str) -> None:
+    @workflow.defn(name="tests.limited-loser")
+    class LimitedLoser(Races):
+        def run(self, ctx: WorkflowContext) -> Any:
+            won = yield ctx.select({
+                "timer": ctx.start_timer(30), "go": ctx.wait_condition(lambda: self.go, key="go", timeout=60),
+            })
+            return [won.key, (yield won.handles["go"])]
+
+    def limit(sequence: int, kind: str, wait: dict[str, Any] | None = None) -> Events:
+        return [{"event_type": kind, "payload": {
+            **(wait or {}), "sequence": sequence, "timer_id": f"limit-{sequence}", "timer_kind": "condition_timeout",
+            "condition_wait_id": f"w{sequence}", "condition_key": "go", "delay_seconds": 60,
+        }}]
+
+    race = lost_race()
+    first = race[1]["payload"]
+    first |= {"timeout_seconds": 60, "condition_wait_id": "w2"}
+    race[2:2] = limit(2, "TimerScheduled", first)
+    passed = limit(2, "TimerFired", first)
+    for before in (race, [*race, *passed]):
+        (wait,) = sent(LimitedLoser, before)
+        assert (wait["type"], wait["timeout_seconds"]) == ("open_condition_wait", 60)
+    opened = [{"event_type": "ConditionWaitOpened", "payload": {**wait, "sequence": 3, "condition_wait_id": "w3"}}]
+    opened += limit(3, "TimerScheduled")
+    second = [*passed, *opened] if first_limit_passes == "before the second wait" else [*opened, *passed]
+    assert replay(LimitedLoser, [*race, *second], []).commands == []
+    ended = [*limit(3, "TimerFired"), {"event_type": "ConditionWaitTimedOut", "payload": {
+        "sequence": 3, "condition_wait_id": "w3", "condition_key": "go", "timer_id": "limit-3",
+    }}]
+    assert replay(LimitedLoser, [*race, *second, *ended], []).commands == [CompleteWorkflow(result=["timer", False])]
+    _, done = replay(LimitedLoser, [*race, *second, *signal()], []).commands
+    assert done == CompleteWorkflow(result=["timer", True])
+
+
 def test_every_member_starts_when_no_condition_holds() -> None:
     assert [type(command) for command in replay(Race, activity(1), []).commands] == [
         StartChildWorkflow, WaitCondition, WaitCondition,
