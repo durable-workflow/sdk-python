@@ -279,10 +279,12 @@ async def test_only_the_server_says_that_a_delivery_is_lost(repeat: httpx.Respon
     if repeat.status_code == 409:
         assert answer is None
         return
-    assert answer is not None and answer["lease_expires_at"] == at(301)
+    assert answer is not None
+    assert answer["lease_expires_at"] == at(301)
     # The lease counts from the poll's answer, so the time that the process stood still is over.
     authority = current_activity_authority.get()
-    assert authority is not None and authority.lease_until - began == pytest.approx(301, abs=0.2)
+    assert authority is not None
+    assert authority.lease_until - began == pytest.approx(301, abs=0.2)
 
 
 async def test_a_poll_that_waited_for_longer_than_the_reservation_lasts_is_admitted() -> None:
