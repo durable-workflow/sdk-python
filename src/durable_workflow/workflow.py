@@ -7960,10 +7960,12 @@ def _replay_state(
         """The failure-order marker, if it is the next recorded step."""
         # An open select() loser or condition wait recorded earlier can still be unconsumed.
         step = recorded_steps[result_cursor] if result_cursor < len(recorded_steps) else None
-        return step if (
-            step is not None and step.shape == "version marker"
-            and step.details.get("change_id") == PARALLEL_FAILURE_ORDER_MARKER
-        ) else None
+        if (step is None or step.shape != "version marker"
+                or step.details.get("change_id") != PARALLEL_FAILURE_ORDER_MARKER):
+            return None
+        # A scope's cancellation that the workflow still has to receive ended a group before the marker.
+        before = (sequence for sequence in committed_scopes.deliveries if sequence not in consumed_scope_deliveries)
+        return None if any(sequence < step.workflow_sequence for sequence in before) else step
 
     def _resolve_failure_order() -> bool:
         """Read or record the run's failure-order marker at its first all-group.
