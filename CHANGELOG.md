@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if a member of a race starts late in a cancelled scope.** Such a member starts only when
+  the workflow awaits it: the condition that lost, or the other member if a condition was already true. If the workflow
+  had left the scope by then, and its cancellation had reached a child workflow that was still open there, the worker
+  tried to start the member in the cancelled scope. The Server refused that, and each later task did the same. The
+  workflow now gets the scope's cancellation.
+
 - **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
   that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
   at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery

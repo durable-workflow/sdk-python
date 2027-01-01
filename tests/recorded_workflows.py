@@ -604,8 +604,39 @@ class LeftOpen(Recorded):
             raise
 
 
+@workflow.defn(name="recorded.late-members")
+class LateMembers(Recorded):
+    """A cancelled scope had races with members that start only when the workflow waits for them, outside of it."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        kept: dict[str, Any] = {}
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            lost = yield ctx.select({
+                "condition": ctx.wait_condition(lambda: "never" in self.items, key="lost", timeout=600),
+                "timer": ctx.start_timer(1),
+            })
+            decided = yield ctx.select({
+                "condition": ctx.wait_condition(lambda: True, key="held"), "timer": ctx.start_timer(600),
+            })
+            kept.update({"lost condition": lost.handles["condition"], "timer": decided.handles["timer"]})
+            yield ctx.select({
+                "child": ctx.start_child_workflow("recorded.child", []), "timer": ctx.start_timer(1),
+            })
+            yield scope.cancel("no longer needed")
+
+        yield from ctx.cancellation_scope(body)
+        yield ctx.start_timer(1)
+        for name, handle in kept.items():
+            try:
+                yield handle
+            except CancellationScopeCancelled:
+                self.mark(ctx, f"{name} cancelled")
+        return (yield from self.finish(ctx))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen, LateMembers,
 ]
