@@ -153,9 +153,12 @@ class RetryServer(GroupServer):
         assert bool(worker._prepared_local_callbacks) is (hangs is not None)
         if hangs is not None:
             hangs.set()
-            async with asyncio.timeout(2):
-                while worker._prepared_local_callbacks:
-                    await asyncio.sleep(0.01)
+            for _ in range(200):
+                if not worker._prepared_local_callbacks:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("a callback is still open")
         return commands
 
 
