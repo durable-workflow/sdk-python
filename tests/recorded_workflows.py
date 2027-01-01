@@ -584,7 +584,7 @@ class TwoGroups(Recorded):
 class LeftOpen(Recorded):
     """The workflow cancels a scope, leaves it, and waits elsewhere while one of its steps is still open."""
 
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+    def run(self, ctx: WorkflowContext, inside: bool = False):  # type: ignore[no-untyped-def]
         def inner(scope: Any):  # type: ignore[no-untyped-def]
             yield ctx.select({
                 "child": ctx.start_child_workflow("recorded.child", []), "timer": ctx.start_timer(1),
@@ -593,9 +593,11 @@ class LeftOpen(Recorded):
 
         def outer(_: Any):  # type: ignore[no-untyped-def]
             yield from ctx.cancellation_scope(inner)
+            if inside:
+                yield ctx.start_timer(600)
 
-        yield from ctx.cancellation_scope(outer)
         try:
+            yield from ctx.cancellation_scope(outer)
             yield ctx.start_timer(600)
         except WorkflowCancelled:
             self.mark(ctx, "run cancelled")

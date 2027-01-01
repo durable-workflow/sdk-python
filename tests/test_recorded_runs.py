@@ -98,6 +98,18 @@ def test_a_step_gets_only_one_cancellation() -> None:
         assert cold(run, events).cancellation_scope_delivery is None, events
 
 
+def test_a_delivery_that_began_ends_before_the_next_one_begins() -> None:
+    """The run is cancelled just before the worker delivers the cancellation of a scope inside another one."""
+    run = recorded("run-cancelled-between-two-deliveries")
+    kinds = [event["event_type"] for event in run["history"]]
+    began, next_began = [place for place, kind in enumerate(kinds) if kind == "CancellationScopeDeliveryPrepared"]
+    ended = kinds.index("CancellationScopeDelivered")
+    for events in range(began + 1, next_began + 1):
+        delivery = cold(run, events).cancellation_scope_delivery
+        expected = began if events <= ended else next_began
+        assert delivery is not None and delivery.boundary.sequence == run["history"][expected]["payload"]["sequence"]
+
+
 def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:
     run = recorded("scope")
     history = [{name: value for name, value in event.items() if name != "namespace"} for event in run["history"]]

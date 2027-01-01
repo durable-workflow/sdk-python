@@ -6691,16 +6691,25 @@ def _replay_state(
             scope_id = openings[scope_id]["parent_scope_id"]
         return found
 
-    def _delivery_at_a_step_left_open() -> CancellationScopeDeliveryIntent | None:
-        for prepared in began_left_open.values():
-            if prepared.context.scope_id in committed_scopes.pending_requests:
-                return CancellationScopeDeliveryIntent(prepared.context, prepared.boundary, prepared)
-        around = ctx._cancellation_scope_id
+    def _scope_and_around(scope_id: str) -> set[str]:
         parents = {opening["scope_id"]: opening["parent_scope_id"] for opening in scope_history.openings.values()}
-        inside = {around}
-        while around in parents:
-            around = parents[around]
-            inside.add(around)
+        found = {scope_id}
+        while scope_id in parents:
+            scope_id = parents[scope_id]
+            found.add(scope_id)
+        return found
+
+    def _delivery_that_began(scope_id: str = "root") -> CancellationScopeDeliveryIntent | None:
+        """A delivery at a step left open in this scope, or in one inside it, that has begun, but not ended."""
+        return next((CancellationScopeDeliveryIntent(prepared.context, prepared.boundary, prepared)
+                     for prepared in began_left_open.values()
+                     if prepared.context.scope_id in committed_scopes.pending_requests
+                     and scope_id in _scope_and_around(prepared.context.scope_id)), None)
+
+    def _delivery_at_a_step_left_open() -> CancellationScopeDeliveryIntent | None:
+        if (began_before := _delivery_that_began()) is not None:
+            return began_before
+        inside = _scope_and_around(ctx._cancellation_scope_id)
         for sequence, (membership, kind, began) in left_open.items():
             request = committed_scopes.pending_request_for_scope(membership, scope_history)
             if request is None or sequence in ended_steps or began < delivered_scopes.get(membership, 0):
@@ -9227,7 +9236,9 @@ def _replay_state(
                         detail="prepared scope boundary changed its authored position or operation",
                     )
                 _assert_cancellation_call_matches(cmd, scope_boundary)
-                scope_intent = CancellationScopeDeliveryIntent(request.context, scope_boundary, preparation)
+                # The Server takes this delivery only after one that already began in a scope inside this one.
+                scope_intent = _delivery_that_began(request.context.scope_id) or CancellationScopeDeliveryIntent(
+                    request.context, scope_boundary, preparation)
                 return True
         return False
 
