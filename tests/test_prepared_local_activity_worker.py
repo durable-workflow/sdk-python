@@ -15,7 +15,7 @@ import pytest
 from durable_workflow import _prepared_local_activity, activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved
 from durable_workflow.client import Client
-from durable_workflow.errors import WorkflowCancelled
+from durable_workflow.errors import ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
@@ -410,6 +410,18 @@ async def test_worker_runs_only_an_admitted_callback_then_replays_canonical_resu
     assert server.history[0]["payload"].get("activity", {}).get("cancellation_policy") == policy
     assert not worker._prepared_local_callbacks
     server.client.fail_workflow_task.assert_not_awaited()
+
+
+async def test_a_task_before_the_retry_is_due_ends_as_a_wait(tmp_path: Path) -> None:
+    server = PreparedServer()
+    worker = await server.worker()
+    server.client.prepared_local_activity_operation.side_effect = ServerError(
+        409, {"reason": "local_activity_retry_not_due"},
+    )
+    assert await worker._run_workflow_task(server.task(tmp_path / "callback")) == []
+    assert server.client.complete_workflow_task.await_args.kwargs["commands"] == []
+    server.client.fail_workflow_task.assert_not_awaited()
+    assert not (tmp_path / "callback").exists()
 
 
 async def test_without_a_policy_it_runs_with_the_task_and_costs_no_request(tmp_path: Path) -> None:

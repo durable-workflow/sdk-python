@@ -409,6 +409,10 @@ class _WorkflowClaimDeferred(WorkflowClaimLost):
     """Server released this claim until cancellation acknowledgments resolve."""
 
 
+class _LocalRetryNotDue(Exception):
+    """A local activity's next attempt is due later. Another step's end brought this task."""
+
+
 class _WorkflowClaimRequestFailed(Exception):
     """A request for this workflow task got no usable answer; the run's code is not at fault."""
 
@@ -2015,6 +2019,9 @@ class Worker:
                 if outcome.prepared_local_activity is not None:
                     history = await self._execute_prepared_local_activity(task, history, outcome)
                     continue
+            except _LocalRetryNotDue:
+                # The task ends as at any open step. The retry has a task of its own.
+                return outcome, history
             except PreparedCancellationObserved as error:
                 # Control carries the root request time. Workflow observations
                 # carry this run's local admission time, which can be later in a
@@ -2189,7 +2196,7 @@ class Worker:
                     or payload.get("activity_attempt_id") != attempt.attempt_id):
                 raise LocalActivityExecutionAborted("prepared outcome is absent from this claim's canonical history")
             return refreshed
-        except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
+        except (_WorkflowClaimDeferred, _LocalRetryNotDue, LocalActivityExecutionAborted):
             raise
         except (ServerError, InvalidArgument) as error:
             if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
@@ -2308,10 +2315,15 @@ class Worker:
             [task_id, task["run_id"], self.worker_id, epoch, call.sequence],
         ).encode()).hexdigest()
         started = time.monotonic()
-        receipt = await self.client.prepared_local_activity_operation(
-            task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
-            body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
-        )
+        try:
+            receipt = await self.client.prepared_local_activity_operation(
+                task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
+                body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
+            )
+        except ServerError as error:
+            if error.reason() == "local_activity_retry_not_due":
+                raise _LocalRetryNotDue from error
+            raise
         attempt = PreparedAttempt.admitted(
             receipt, task_id=task_id, run_id=task["run_id"], owner=self.worker_id, epoch=epoch, nonce=nonce,
             heartbeat_timeout=call.command.heartbeat_timeout, cleanup=call.cleanup, request_started=started,
@@ -2357,6 +2369,7 @@ class Worker:
             raise LocalActivityExecutionAborted("prepared replay did not identify its authored local group")
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
         members: list[tuple[PreparedLocalRunner, LocalCallback]] = []
+        admitted: list[PreparedLocalActivityCall] = []  # the call of each member
         executions: dict[asyncio.Task[dict[str, Any]], int] = {}
         receipts: dict[int, dict[str, Any]] = {}
         try:
@@ -2410,7 +2423,13 @@ class Worker:
                         task, history, ReplayOutcome([], prepared_local_activity=call),
                     )
             for call in group.calls:
-                members.append(await self._prepare_local_callback(task, call, codec))
+                try:
+                    members.append(await self._prepare_local_callback(task, call, codec))
+                except _LocalRetryNotDue:
+                    continue  # The others run. After that, the Server is asked again for this one.
+                admitted.append(call)
+            if not members:
+                raise _LocalRetryNotDue
             for index, (runner, callback) in enumerate(members):
                 execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks))
                 executions[execution] = index
@@ -2426,7 +2445,7 @@ class Worker:
             last = next(reversed(receipts.values()))
             refreshed = await self._refresh_prepared_local_history(task, last)
             for index, receipt in receipts.items():
-                call = group.calls[index]
+                call = admitted[index]
                 attempt = members[index][0].attempt
                 event = next((event for event in refreshed if event.get("id") == receipt["event_id"]), None)
                 payload = event.get("payload", {}) if event is not None else {}
@@ -2468,7 +2487,7 @@ class Worker:
             raise LocalActivityExecutionAborted(
                 f"the Server refused a list with local activities in this workflow task: {_refusal(error)}",
             ) from error
-        except (_WorkflowClaimDeferred, LocalActivityExecutionAborted):
+        except (_WorkflowClaimDeferred, _LocalRetryNotDue, LocalActivityExecutionAborted):
             raise
         except Exception as error:
             raise LocalActivityExecutionAborted(
