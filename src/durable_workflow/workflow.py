@@ -6728,6 +6728,12 @@ def _replay_state(
                 request.context, CancellationDelivery(request.context.request_id, sequence, kind))
         return None
 
+    def _next_step_is_in(scope: str) -> bool:
+        """Whether the next recorded step was started in this scope. Timers of its cleanup name it, too."""
+        recorded = _next_unconsumed_recorded_step()
+        return (recorded is not None and recorded.details.get("cancellation_scope_id") == scope
+                and recorded.details.get("cancellation_cleanup") is None)
+
     def _cancelled_while_left_open(command: Any) -> ScopeBoundary | None:
         """The cancellation of the awaited member's scope, if it began at a step that the workflow had left open.
 
@@ -6742,9 +6748,7 @@ def _replay_state(
         if prepared is None:
             return None
         if not isinstance(command, DurableOperationHandle):
-            recorded = _next_unconsumed_recorded_step()
-            return None if recorded is not None and recorded.details.get(
-                "cancellation_scope_id") == membership else prepared
+            return None if _next_step_is_in(membership) else prepared
         began = next(index for index, event in enumerate(events) if event.get("id") == prepared.event.get("id"))
         members = range(command.base_sequence, command.base_sequence + command.size)
         return None if all(ended_steps.get(sequence, began) < began for sequence in members) else prepared
@@ -8641,10 +8645,7 @@ def _replay_state(
         cancelled = next((scope for scope in scopes if scope in ctx._scope_cancellation_states), None)
         if cancelled is None:
             return None
-        recorded = _next_unconsumed_recorded_step()
-        if recorded is not None and recorded.details.get("cancellation_scope_id") == cancelled:
-            return None
-        return ctx._scope_cancellation_states[cancelled]
+        return None if _next_step_is_in(cancelled) else ctx._scope_cancellation_states[cancelled]
 
     def _cancelled_scope_step(operation: Any) -> ScopedCancellationContext | None:
         """The cancellation that a new step returns, because its scope is cancelled.

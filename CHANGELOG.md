@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   around it in another scope that was cancelled too, no worker could replay the run once both members of the race had
   ended. Each workflow task then failed with `cancellation_scope_cleanup_changed`. A run that stands still like that goes
   on once a worker of this version takes it. Groups, and a cleanup outside of all scopes, were all right.
+- **A run no longer stands still if a step gets the cancellation of its scope again, and the scope's own cleanup has a
+  timer.** That is a step that the workflow starts after it caught the cancellation, or a condition that lost its race,
+  awaited there. The replay took the timer of the cleanup for that step, and each workflow task failed with
+  `cancellation_scope_cleanup_changed` or with a timer where the code waits for a condition. Cleanup outside of the
+  scope was all right. A run that stands still like that goes on once a worker of this version takes it.
 - **No workflow task fails any more if a run is cancelled while the worker delivers the cancellation of a scope.** The
   task failed with "workflow cancellation observation is malformed", and the run went on with the next one.
 
