@@ -114,6 +114,7 @@ from ._prepared_local_activity import (
     PreparedAttempt,
     PreparedCancellationObserved,
     PreparedLocalRunner,
+    RunningTogether,
 )
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history, gapless
@@ -2122,6 +2123,27 @@ class Worker:
             raise LocalActivityExecutionAborted("prepared operation lacks a Server-issued canonical history cursor")
         return await self._load_workflow_claim_history(task, first_page_token=token)
 
+    async def _history_with_ends(
+        self, task: dict[str, Any],
+        ends: list[tuple[PreparedLocalActivityCall, PreparedAttempt, dict[str, Any] | None]],
+    ) -> list[dict[str, Any]]:
+        """Load the history, which must hold each reported end. Without a receipt, the Server ended the attempt."""
+        # A cursor from a later receipt includes all that was recorded before.
+        last = next((receipt for _, _, receipt in reversed(ends) if receipt is not None),
+                    {"history_refresh_page_token": HISTORY_START})
+        refreshed = await self._refresh_prepared_local_history(task, last)
+        for call, attempt, receipt in ends:
+            if receipt is None:
+                continue
+            event = next((event for event in refreshed if event.get("id") == receipt["event_id"]), None)
+            payload = event.get("payload", {}) if event is not None else {}
+            if (event is None or event.get("event_type", event.get("type")) != receipt["event_type"]
+                    or payload.get("sequence", payload.get("workflow_sequence")) != call.sequence
+                    or payload.get("activity_execution_id") != attempt.execution_id
+                    or payload.get("activity_attempt_id") != attempt.attempt_id):
+                raise LocalActivityExecutionAborted("the end of a local activity is absent from this claim's history")
+        return refreshed
+
     async def _execute_prepared_local_activity(
         self, task: dict[str, Any], history: list[dict[str, Any]], outcome: ReplayOutcome,
     ) -> list[dict[str, Any]]:
@@ -2156,12 +2178,13 @@ class Worker:
                         or receipt["activity_attempt_id"] != original.get("activity_attempt_id")
                         or receipt.get("callback_stop_state") != "unknown"
                         or kind not in {"ActivityRetryScheduled", "ActivityFailed", "ActivityTimedOut"}
-                        or receipt.get("claim_released") is not retry
+                        or type(receipt.get("claim_released")) is not bool
+                        or (receipt["claim_released"] and not retry)
                         or not isinstance(created, list) or len(created) != int(retry)
                         or any(not isinstance(value, str) or not value.strip() for value in created)
                         or not isinstance(receipt.get("event_id"), str) or not receipt["event_id"].strip()):
                     raise LocalActivityExecutionAborted("prepared recovery lacks its canonical unknown-stop receipt")
-                if retry:
+                if receipt["claim_released"]:
                     raise _WorkflowClaimDeferred("durable prepared local retry released the original workflow claim")
                 refreshed = await self._refresh_prepared_local_history(task, receipt)
                 event = next((event for event in refreshed if event.get("id") == receipt["event_id"]), None)
@@ -2178,24 +2201,16 @@ class Worker:
                         "prepared recovery is absent from this claim's canonical history",
                     )
                 return refreshed
-            runner, callback = await self._prepare_local_callback(task, call, codec)
+            runner, callback = await self._prepare_local_callback(task, history, call, codec)
             attempt = runner.attempt
             try:
-                receipt = await runner.execute(callback, self._prepared_local_callbacks)
+                ended = await runner.execute(callback, self._prepared_local_callbacks, RunningTogether(1))
             finally:
-                if runner.callback is not None and runner.callback in self._prepared_local_callbacks:
+                if runner.holds(self._prepared_local_callbacks):
                     self._abandoned_prepared_local_claims.add(task_id)
-            if receipt["claim_released"]:
+            if ended is not None and ended["claim_released"]:
                 raise _WorkflowClaimDeferred("durable prepared local retry released the original workflow claim")
-            refreshed = await self._refresh_prepared_local_history(task, receipt)
-            event = next((event for event in refreshed if event.get("id") == receipt["event_id"]), None)
-            payload = event.get("payload", {}) if event is not None else {}
-            if (event is None or event.get("event_type", event.get("type")) != receipt["event_type"]
-                    or payload.get("sequence", payload.get("workflow_sequence")) != call.sequence
-                    or payload.get("activity_execution_id") != attempt.execution_id
-                    or payload.get("activity_attempt_id") != attempt.attempt_id):
-                raise LocalActivityExecutionAborted("prepared outcome is absent from this claim's canonical history")
-            return refreshed
+            return await self._history_with_ends(task, [(call, attempt, ended)])
         except (_WorkflowClaimDeferred, _LocalRetryNotDue, LocalActivityExecutionAborted):
             raise
         except (ServerError, InvalidArgument) as error:
@@ -2307,12 +2322,16 @@ class Worker:
         return receipt
 
     async def _prepare_local_callback(
-        self, task: dict[str, Any], call: PreparedLocalActivityCall, codec: str,
+        self, task: dict[str, Any], history: list[dict[str, Any]], call: PreparedLocalActivityCall, codec: str,
     ) -> tuple[PreparedLocalRunner, LocalCallback]:
         task_id = task["task_id"]
         epoch = task.get("workflow_task_attempt", 1)
+        # One workflow task can run several attempts, and the Server tells them apart by this.
+        before = sum(event.get("event_type", event.get("type")) == "ActivityStarted"
+                     and event.get("payload", {}).get("sequence", event.get("payload", {}).get(
+                         "workflow_sequence")) == call.sequence for event in history)
         nonce = hashlib.sha256(json.dumps(
-            [task_id, task["run_id"], self.worker_id, epoch, call.sequence],
+            [task_id, task["run_id"], self.worker_id, epoch, call.sequence, before],
         ).encode()).hexdigest()
         started = time.monotonic()
         try:
@@ -2338,7 +2357,9 @@ class Worker:
                 raise LocalActivityExecutionAborted("prepared group members observed different cancellation authority")
             task["_prepared_cancellation_context"] = dict(value)
 
-        runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe)
+        runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe,
+                                     attempts=(call.command.retry_policy or {}).get("max_attempts", 1),
+                                     activity_type=call.command.activity_type)
         info = ActivityInfo(
             task_id, call.command.activity_type, attempt.attempt_id, attempt.attempt_number,
             self.task_queue, self.worker_id,
@@ -2370,8 +2391,8 @@ class Worker:
         codec = _validate_payload_codec(task.get("payload_codec")) or serializer.AVRO_CODEC
         members: list[tuple[PreparedLocalRunner, LocalCallback]] = []
         admitted: list[PreparedLocalActivityCall] = []  # the call of each member
-        executions: dict[asyncio.Task[dict[str, Any]], int] = {}
-        receipts: dict[int, dict[str, Any]] = {}
+        executions: dict[asyncio.Task[dict[str, Any] | None], int] = {}
+        receipts: dict[int, dict[str, Any] | None] = {}
         try:
             if not group.committed:
                 calls = {call.sequence: call for call in group.calls}
@@ -2424,37 +2445,27 @@ class Worker:
                     )
             for call in group.calls:
                 try:
-                    members.append(await self._prepare_local_callback(task, call, codec))
+                    members.append(await self._prepare_local_callback(task, history, call, codec))
                 except _LocalRetryNotDue:
                     continue  # The others run. After that, the Server is asked again for this one.
                 admitted.append(call)
             if not members:
                 raise _LocalRetryNotDue
+            together = RunningTogether(len(members))
             for index, (runner, callback) in enumerate(members):
-                execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks))
+                execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks, together))
                 executions[execution] = index
             pending = set(executions)
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for execution in done:
-                    receipt = await execution
-                    if receipt["claim_released"]:
+                    ended = await execution
+                    if ended is not None and ended["claim_released"]:
                         raise _WorkflowClaimDeferred("Native released the group claim for a durable local retry")
-                    receipts[executions[execution]] = receipt
-            # A cursor from a later-settled receipt includes all prior commits.
-            last = next(reversed(receipts.values()))
-            refreshed = await self._refresh_prepared_local_history(task, last)
-            for index, receipt in receipts.items():
-                call = admitted[index]
-                attempt = members[index][0].attempt
-                event = next((event for event in refreshed if event.get("id") == receipt["event_id"]), None)
-                payload = event.get("payload", {}) if event is not None else {}
-                if (event is None or event.get("event_type", event.get("type")) != receipt["event_type"]
-                        or payload.get("sequence", payload.get("workflow_sequence")) != call.sequence
-                        or payload.get("activity_execution_id") != attempt.execution_id
-                        or payload.get("activity_attempt_id") != attempt.attempt_id):
-                    raise LocalActivityExecutionAborted("prepared group outcome is absent from canonical history")
-            return refreshed
+                    receipts[executions[execution]] = ended
+            return await self._history_with_ends(task, [
+                (admitted[index], members[index][0].attempt, ended) for index, ended in receipts.items()
+            ])
         except PreparedCancellationObserved:
             # Stop every sibling first, including admitted members that did not
             # spawn. Only then report their canonical cancellation fences.
@@ -2497,15 +2508,14 @@ class Worker:
             await self._join_prepared_group(executions, members, task)
 
     async def _join_prepared_group(
-        self, executions: Mapping[asyncio.Task[dict[str, Any]], int],
+        self, executions: Mapping[asyncio.Task[dict[str, Any] | None], int],
         members: list[tuple[PreparedLocalRunner, LocalCallback]], task: dict[str, Any],
     ) -> None:
         for execution in executions:
             if not execution.done():
                 execution.cancel()
         await asyncio.gather(*executions, return_exceptions=True)
-        if any(runner.callback is not None and runner.callback in self._prepared_local_callbacks
-               for runner, _ in members):
+        if any(runner.holds(self._prepared_local_callbacks) for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
 

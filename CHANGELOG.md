@@ -30,6 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text that came as UTF-16, can leave half a character, which a request can't hold. If such an attempt failed, a later one
   succeeded and the workflow then opened a cancellation scope, the worker couldn't record the activity. Each new try of the
   workflow task ran it again. Now a question mark takes the place of that half, in each report of an error.
+- **A failing local activity no longer stops the others in its list.** This is about lists that also hold other steps or
+  a local activity with a `cancellation_policy`. If a member failed and was to get another attempt, or if its time was up,
+  the worker stopped the members that were still running. They ran a second time after more than a minute, and one with
+  a single attempt counted as failed, although nothing was wrong with it. Now the worker lets them end and records them
+  first. So the next attempt of the one that failed also begins only after that.
+  If two members get another attempt at the same time, the second one still loses its error and waits for more than a
+  minute, or the run stands still. That needs a change in the Server, which this version is ready for.
+- **A local activity whose function hangs past its time limit no longer keeps the workflow waiting for its lease.** This
+  is about local activities with a `cancellation_policy` or in a list with other steps. Python can't stop such a
+  function, unless it's a coroutine. The worker gives it five more seconds, writes a line to the log, and goes on without
+  it.
 - **A run that is cancelled while a local activity in a list waits for its next attempt no longer stands still.** If one
   of these lists had a member that had failed, every workflow task failed with "prepared cleanup requires
   the canonical cancellation delivery".
