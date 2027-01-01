@@ -12,7 +12,13 @@ import pytest
 from durable_workflow import activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedCancellationObserved
 from durable_workflow.client import Client
-from durable_workflow.errors import InvalidArgument, NonDeterministicReplayError, ServerError, WorkflowCancelled
+from durable_workflow.errors import (
+    ActivityFailed,
+    InvalidArgument,
+    NonDeterministicReplayError,
+    ServerError,
+    WorkflowCancelled,
+)
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
@@ -129,6 +135,31 @@ def test_partial_cold_replay_skips_a_completed_member_and_recovers_only_the_star
     history.append(local_event("ActivityCompleted", 2, result=serializer.envelope("second")))
     outcome = capture(history=history)
     assert outcome.prepared_local_activity_group is None and outcome.commands[0].result == ["first", "second"]
+
+
+@workflow.defn(name="prepared.goes-on-after-a-failure")
+class GoesOnAfterAFailure:
+    def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            yield [ctx.local_activity("prepared.group", [], cancellation_policy="try_cancel"),
+                   ctx.local_activity("prepared.group", [])]
+        except ActivityFailed as failed:
+            yield ctx.upsert_memo({"failed": str(failed)})
+            yield ctx.start_timer(60)
+
+
+def test_a_group_ends_with_its_first_failed_member_while_another_one_waits_for_its_retry() -> None:
+    history = [
+        local_event("ActivityScheduled", 1), local_event("ActivityScheduled", 2), local_event("ActivityStarted", 1),
+        local_event("ActivityStarted", 2), local_event("ActivityRetryScheduled", 1),
+        local_event("ActivityFailed", 2, message="boom", exception_type="RuntimeError"),
+    ]
+    # The run is cancelled while the other member waits, and nothing of the group has to be admitted again for that.
+    for cancelled in ([], [request()]):
+        outcome = capture(GoesOnAfterAFailure, [*history, *cancelled], inputs=[])
+        assert outcome.prepared_local_activity_group is None
+        memo = next(command for command in outcome.commands if isinstance(command, workflow.UpsertMemo))
+        assert "boom" in memo.entries["failed"]
 
 
 def test_reverse_completion_order_replays_results_at_the_authored_positions() -> None:
