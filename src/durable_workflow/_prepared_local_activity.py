@@ -31,8 +31,8 @@ log = logging.getLogger("durable_workflow.worker")
 _STOP_TIMEOUT = 5.0
 Heartbeat = Callable[[dict[str, Any] | None], Awaitable[None]]
 _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at")
-# The Server says this about an attempt that isn't running any more, mostly because its time was up. Whether the workflow
-# task is lost, too, is in its next answer.
+# The Server says this about an attempt that isn't running any more, mostly because its time was up. Whether the
+# workflow task is lost, too, is in its next answer.
 _ENDED = {"local_activity_deadline_expired", "stale_activity_attempt"}
 
 
