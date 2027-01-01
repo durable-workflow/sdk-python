@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if a group with `on_failure` is cancelled with its scope and another group follows.** If
+  the later list of steps had no `on_failure`, each workflow task after that failed with `workflow skipped or crossed
+  its original scoped cancellation boundary`. A run that stands still like that goes on once a worker of this version
+  takes it.
 - **A run no longer stands still if its scope is cancelled while the workflow reads the winner of a race.** That is a
   member of `ctx.select()` that has already ended, awaited as in `yield race.handles["work"]`. Each later workflow task
   failed with `the committed winner has no terminal member history`. The run's cancellation at that place did the same.
