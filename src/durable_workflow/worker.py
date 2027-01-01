@@ -93,6 +93,7 @@ from ._failure_reporting import (
     CAUSE_READER_CAPABILITY,
     COMPLETION_BYTES,
     CauseChainBounds,
+    UnwritableRequest,
     bounded_failure_causes,
     cause_chain_bounds,
     classify_activity_failure,
@@ -3390,7 +3391,8 @@ class Worker:
                 workflow_task_attempt=attempt,
                 message=(
                     "The promoted build is unavailable for the successor workflow." if promoted_unavailable
-                    else "The Server refused the workflow task's completion: "
+                    else ("The worker can't send" if isinstance(error, UnwritableRequest) else "The Server refused")
+                    + " the workflow task's completion: "
                     f"{error if isinstance(error, (ServerError, InvalidArgument)) else exception_message(error)}"
                     f"{_refusal_hint(error)}"
                 ),

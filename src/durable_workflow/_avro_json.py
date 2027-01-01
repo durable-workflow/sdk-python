@@ -267,7 +267,7 @@ class _Reader:
             decoded = json.loads(token)
         except ValueError:
             raise AvroJsonError("invalid_datum") from None
-        if not isinstance(decoded, str) or _has_surrogate(decoded):
+        if not isinstance(decoded, str) or has_surrogate(decoded):
             raise AvroJsonError("invalid_datum")
         return decoded
 
@@ -316,7 +316,7 @@ def _next_quote_or_escape(text: str, start: int) -> int:
     return escape if escape >= 0 else quote
 
 
-def _has_surrogate(text: str) -> bool:
+def has_surrogate(text: str) -> bool:
     return any("\ud800" <= character <= "\udfff" for character in text)
 
 
@@ -395,11 +395,11 @@ def _parsed_native(datum: Any, depth: int, counter: list[int]) -> Any:
             raise AvroJsonError("invalid_double")
         return value
     if field == "bytes":
-        if not isinstance(value, str) or _has_surrogate(value):
+        if not isinstance(value, str) or has_surrogate(value):
             raise AvroJsonError("invalid_datum")
         return _bytes(value)
     if field == "string":
-        if not isinstance(value, str) or _has_surrogate(value):
+        if not isinstance(value, str) or has_surrogate(value):
             raise AvroJsonError("invalid_datum")
         return value
     if field == "items":
@@ -409,6 +409,6 @@ def _parsed_native(datum: Any, depth: int, counter: list[int]) -> Any:
     if not isinstance(value, dict):
         raise AvroJsonError("invalid_datum")
     for key in value:
-        if _has_surrogate(key):
+        if has_surrogate(key):
             raise AvroJsonError("invalid_datum")
     return {key: _parsed_native(item, depth + 1, counter) for key, item in value.items()}

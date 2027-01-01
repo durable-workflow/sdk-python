@@ -50,6 +50,7 @@ from . import (
     replay_clock,
     serializer,
 )
+from ._avro_json import has_surrogate
 from ._cancellation_scope import (
     CancellationScopeHistory,
     opened_scopes,
@@ -2357,8 +2358,11 @@ class RequestScopeCancellation:
             raise WrongCall("scope cancellation needs an opened scope; cancel the run to cancel root")
         if self.reason is not None and (
             not isinstance(self.reason, str) or len(self.reason) > _MAX_SCOPE_REASON_LENGTH or "\0" in self.reason
+            or has_surrogate(self.reason)
         ):
-            raise WrongCall("scope cancellation reason must be a string of at most 1000 characters without NUL")
+            raise WrongCall(
+                "scope cancellation reason must be a string of at most 1000 characters in valid Unicode without NUL"
+            )
         timeout = self.cleanup_timeout_seconds
         if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 3600):
             raise WrongCall("scope cleanup_timeout_seconds must be an integer from 1 to 3600")
