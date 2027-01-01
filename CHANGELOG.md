@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
+  `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
+  workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
+  then failed with `StepNeverYielded` and was tried again. Nothing else that such a block does reaches another run.
 - **A run no longer stands still after a race in the cleanup of a cancelled scope.** An activity with a timer as its time
   limit is such a race, in `ctx.select()`. If the cleanup ran in the scope itself, in a `ctx.cancellation_shield()`, or
   around it in another scope that was cancelled too, no worker could replay the run once both members of the race had
