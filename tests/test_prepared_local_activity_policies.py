@@ -161,4 +161,4 @@ def test_queries_updates_and_validators_replay_explicit_local_policy_without_run
     assert validate_update(PolicyWorkflow, events, [policy], "inspect", []) == expected
     updated = answer_update(PolicyWorkflow, [*events, _update_accepted_event("inspect-1", "inspect", [])],
                            [policy], "inspect-1")
-    assert updated == CompleteUpdate("inspect-1", None)  # It runs before the workflow goes on.
+    assert updated == CompleteUpdate("inspect-1", expected)
