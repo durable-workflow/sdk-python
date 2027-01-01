@@ -77,18 +77,27 @@ class RunningTogether:
     """
 
     def __init__(self, running: int) -> None:
-        self._running = running
+        self._in_time = self._running = running
+        self._nothing_in_time = asyncio.Event()
         self._all_ended = asyncio.Event()
         self._turn = asyncio.Lock()
 
-    def ended(self) -> None:
-        """Called once by each, when it has ended or its time is up."""
+    def time_is_up(self) -> None:
+        self._in_time -= 1
+        if not self._in_time:
+            self._nothing_in_time.set()
+
+    def ended(self, timed_out: bool) -> None:
+        """Each one calls this once."""
+        if not timed_out:
+            self.time_is_up()
         self._running -= 1
         if not self._running:
             self._all_ended.set()
 
-    async def all_ended(self) -> None:
-        await self._all_ended.wait()
+    async def nothing_in_time(self) -> None:
+        """Wait until all others have ended or their time is up."""
+        await self._nothing_in_time.wait()
 
     async def turn(self) -> None:
         """Wait until nothing runs, and then for the other reports. Who has the turn passes it on."""
@@ -474,10 +483,10 @@ class PreparedLocalRunner:
             except AttemptOverdue:
                 callback.give_up()
                 timed_out = True
-                together.ended()
+                together.time_is_up()
                 # It may go on beside the others, and after them it has a little time left to end.
                 stopped = asyncio.create_task(callback.wait_until_stopped())
-                alone = asyncio.create_task(together.all_ended())
+                alone = asyncio.create_task(together.nothing_in_time())
                 background += [stopped, alone]
                 await first_of(stopped, alone)
                 if not stopped.done():
@@ -488,9 +497,11 @@ class PreparedLocalRunner:
                                 "can't stop it. The workflow goes on without it.", self.activity_type)
                 report = {"outcome": "timed_out"}
             waits = self._may_retry(report)
+            if timed_out and waits and await self._ended_by_the_server():
+                together.ended(timed_out)
+                return None
             if waits:
-                if not timed_out:
-                    together.ended()
+                together.ended(timed_out)
                 turn = asyncio.create_task(together.turn())
                 background.append(turn)
                 # The Server still learns that the attempt is alive, and the worker of a cancellation.
@@ -506,8 +517,7 @@ class PreparedLocalRunner:
             async with self.lock:
                 receipt = await self._publish(report)
             if not waits:
-                if not timed_out:
-                    together.ended()
+                together.ended(timed_out)
             elif receipt is None or not receipt["claim_released"]:
                 together.pass_on()
             return receipt
@@ -538,6 +548,22 @@ class PreparedLocalRunner:
     def _may_retry(self, report: Mapping[str, Any]) -> bool:
         return (report["outcome"] != "completed" and not report.get("non_retryable")
                 and self.attempt.attempt_number < self.attempts)
+
+    async def _ended_by_the_server(self) -> bool:
+        """Whether the Server soon records by itself that the time was up. Then the workflow task stays here."""
+        until = time.monotonic() + _STOP_TIMEOUT
+        while time.monotonic() < until:
+            try:
+                async with self.lock:
+                    reason = (await self.operation("control", {"renew_lease": True}, overdue=True)).get("reason")
+            except ServerError as error:
+                reason = error.reason()
+            if reason == "stale_activity_attempt":
+                return True
+            if reason not in {None, "local_activity_deadline_expired"}:
+                return False  # Such as a cancellation. The report gets the same answer.
+            await asyncio.sleep(0.2)
+        return False
 
     async def _publish(self, report: dict[str, Any]) -> dict[str, Any] | None:
         while True:

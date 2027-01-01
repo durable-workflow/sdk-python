@@ -33,7 +33,8 @@ class TwoThatFail:
 class RetryServer(GroupServer):
     """It takes the task back with a retry, or only if no other attempt runs (``keeps``).
 
-    The last activity has the time limit.
+    The last activity has the time limit. When it has passed, the Server ends the attempt by itself at the second look
+    and keeps the task.
     """
 
     def __init__(self, attempts: tuple[int, ...], *, keeps: bool = False, lease: float = 30, limit: float = 0) -> None:
@@ -41,6 +42,7 @@ class RetryServer(GroupServer):
         self.attempts_allowed, self.keeps, self.lease, self.limit = attempts, keeps, lease, limit
         self.running: dict[int, float] = {}  # when the lease of each attempt ends
         self.released = False
+        self.looks = 0
         self.ran: Counter[int] = Counter()
         self.ended: Counter[int] = Counter()
         self.reports: list[tuple[int, str]] = []
@@ -82,6 +84,15 @@ class RetryServer(GroupServer):
                 return await super().operation(**kwargs)
             assert self.running[sequence] > time.monotonic(), "the lease has ended"
             if overdue:
+                self.looks += 1
+                if self.looks == 2 and sequence in self.running:
+                    del self.running[sequence]
+                    self.reports.append((sequence, "ended by the Server"))
+                    self.history.append(self.event(
+                        "ActivityRetryScheduled" if self.attempts_allowed[-1] > 1 else "ActivityTimedOut", sequence,
+                        message="late"))
+                if sequence not in self.running:
+                    raise ServerError(409, {"reason": "stale_activity_attempt"})
                 return control(receipt, active=False, renewed=False, stop_required=True,
                                reason="local_activity_deadline_expired")
             self.running[sequence] = time.monotonic() + self.lease
@@ -92,6 +103,8 @@ class RetryServer(GroupServer):
         report = body["report"]
         if report["outcome"] == "timed_out" and not overdue:
             raise ServerError(409, {"reason": "local_activity_timeout_not_due"})
+        if sequence not in self.running:
+            raise ServerError(409, {"reason": "stale_activity_attempt"})
         del self.running[sequence]
         self.reports.append((sequence, report["outcome"]))
         kind = "ActivityCompleted" if report["outcome"] == "completed" else (
@@ -127,6 +140,8 @@ class RetryServer(GroupServer):
                 hangs.wait(30)
             else:
                 time.sleep(seconds[number - 1])
+            if number in fails:
+                raise RuntimeError(f"{number} fails")
             return f"{number} ends"
 
         worker.activities["prepared.group"] = member if hangs is None else function
@@ -187,7 +202,7 @@ async def test_one_that_exceeds_its_time_limit_does_not_stop_the_others(allowed:
     server = RetryServer((1, allowed), limit=0.5)
     await server.run(1.2, 30, fails=())
     assert server.ran == {1: 1, 2: 1} and server.ended == {1: 1}
-    assert sorted(server.reports) == [(1, "completed"), (2, "timed_out")]
+    assert sorted(server.reports) == [(1, "completed"), (2, "timed_out" if allowed == 1 else "ended by the Server")]
     assert kind in {event["event_type"] for event in server.history}
 
 
@@ -214,8 +229,22 @@ async def test_the_worker_goes_on_without_a_function_that_hangs(
     begun = time.monotonic()
     commands = await server.run(*[1.5, 0][-len(allowed):], hangs=threading.Event())
     assert time.monotonic() - begun < 3
-    assert [outcome for _, outcome in server.reports] == ["completed", "timed_out"][-len(allowed):]
+    assert [outcome for _, outcome in server.reports] == [
+        "completed", "timed_out" if allowed[-1] == 1 else "ended by the Server"][-len(allowed):]
     # Without another attempt, the workflow gets the failure in the same task.
     assert [command["type"] for command in commands or []] == (["fail_workflow"] if allowed[-1] == 1 else [])
     assert [record.getMessage().split(",")[0] for record in caplog.records if "is up" in record.getMessage()] == [
         "the time of the local activity 'prepared.group' is up"]
+
+
+@pytest.mark.parametrize(("allowed", "end"), [(1, "timed_out"), (2, "ended by the Server")])
+@pytest.mark.parametrize("hangs", [False, True])
+async def test_a_retry_waits_until_the_time_of_the_other_one_is_recorded(
+    allowed: int, end: str, hangs: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report with the retry takes the task back, and the end of the other attempt would wait for its lease."""
+    monkeypatch.setattr(_prepared_local_activity, "_STOP_TIMEOUT", 0.5)
+    server = RetryServer((2, allowed), limit=0.5)
+    assert not await server.run(0, 30, fails=(1,), hangs=threading.Event() if hangs else None)
+    assert server.reports == [(2, end), (1, "failed")]
+    assert server.released
