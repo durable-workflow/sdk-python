@@ -6421,7 +6421,7 @@ class Worker:
                 in_flight,
                 timeout=self._remaining_shutdown_time(deadline),
             )
-            if pending and self._pending_reports:
+            if pending:
                 while pending and (grace := self._report_grace()) > 0:
                     await asyncio.wait(pending, timeout=grace, return_when=asyncio.FIRST_COMPLETED)
                     pending = {task for task in pending if not task.done()}
