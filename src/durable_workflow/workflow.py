@@ -2153,7 +2153,11 @@ class DurableOperationHandle:
     _unstarted: _decided_selection.UnstartedMember | None = field(default=None, compare=False, repr=False)
 
     def await_result(self) -> DurableOperationHandle:
-        """Return the yieldable handle used to await this member later."""
+        """Return the yieldable handle used to await this member later.
+
+        The end of the race ended the wait for a condition that lost. Awaiting
+        its handle begins a new wait, and its time limit starts anew.
+        """
         return self
 
     def cancel(self) -> CancelDurableOperation:
@@ -9467,7 +9471,9 @@ def _replay_state(
     def _lost_conditions(handle: DurableOperationHandle) -> _WaitsAlone | None:
         """The conditions of a race's member that were still open when the race ended.
 
-        That ended their waits. If the workflow awaits the member, it waits for them again.
+        That ended their waits. If the workflow awaits the member, it waits for them again, also if
+        the time limit of the first wait has passed since: a worker that reads history before that
+        and one that reads it later have to do the same.
         """
         if (authored_selection_handles.get(id(handle)) is not handle
                 or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members):
@@ -9477,12 +9483,15 @@ def _replay_state(
         if isinstance(handle.operation, list):
             leaves, shape = _annotate_parallel_commands(handle.operation, handle.base_sequence)
         next_index = _next_index()
+        decided_index = next((index for marker, index in selection_markers
+                              if marker.get("selection_group_id") == handle.selection_group_id), None)
         waits: dict[int, WaitCondition] = {}
         for sequence, leaf in enumerate(leaves, start=handle.base_sequence):
             if isinstance(selection_resolutions.get(sequence), BaseException):
                 return None
             ended = selection_resolution_indexes.get(sequence)
-            if sequence in selection_resolutions and (ended is None or next_index is None or ended < next_index):
+            before = decided_index if isinstance(leaf, WaitCondition) else next_index
+            if sequence in selection_resolutions and (ended is None or before is None or ended < before):
                 continue
             if not isinstance(leaf, WaitCondition):
                 return None

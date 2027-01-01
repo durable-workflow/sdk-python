@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Waiting again for a condition that lost its race always starts its time limit anew.** That is `yield
+  first.handles["approved"]` after `ctx.select()`. If the first time limit had already passed, the wait ended at once
+  as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
+  failed with `NonDeterministicReplayError`. A run that stands still like that goes on once a worker of this version
+  takes it. A condition that is already true still returns `True` at once.
+
 - **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
   `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
   workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
