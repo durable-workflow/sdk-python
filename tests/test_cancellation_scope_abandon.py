@@ -11,6 +11,7 @@ import pytest
 
 from durable_workflow import Replayer, workflow
 from durable_workflow._cancellation_scope_history import CommittedCancellationScopeHistory
+from durable_workflow._unyielded import RefusedCall
 from tests.applied_messages import applied
 from tests.integration.test_cancellation_scope_abandon import ABANDON, ScopeAbandonWorkflow
 from tests.test_cancellation_scope_native import opening, started
@@ -75,10 +76,8 @@ def test_a_scoped_abandon_activity_needs_a_finite_schedule_to_close_timeout() ->
                 return "scheduled"
             return (yield from ctx.cancellation_scope(body))
 
-    outcome = author(NoDeadline, [started(), opening()])
-    assert outcome.commands == [workflow.CompleteWorkflow(
-        result="remote activity Abandon requires a finite positive schedule_to_close_timeout",
-    )]
+    with pytest.raises(RefusedCall, match="requires a finite positive schedule_to_close_timeout"):
+        author(NoDeadline, [started(), opening()])
 
 
 # Exports of Server 3.77.1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from durable_workflow import (
     workflow,
 )
 from durable_workflow._payload_protection import BoundaryKind, NamespacePayloadProtection
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.workflow import replay
 from tests.applied_messages import applied
 from tests.begun_without_protection import (
@@ -43,6 +45,11 @@ RECORDING = FIXTURES / "recorded_runs" / "scope-goes-on-3-83.json"
 
 def sealed(value: Any, kind: BoundaryKind) -> dict[str, str]:
     return serializer.envelope(value, protection=SEALING.bind(kind))
+
+
+def refused(reason: str) -> Any:
+    """The workflow task fails, and its text ends with the reason."""
+    return pytest.raises(RefusedCall, match=f"`yield` was refused, at .*: {re.escape(reason)}$")
 
 
 def recorded_until(event_type: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -71,7 +78,7 @@ NOT_COVERED = {
 
 @pytest.mark.parametrize("place", ["alone", "list", "parallel", "race", "parallel in a race", "scope"])
 @pytest.mark.parametrize("step", NOT_COVERED, ids=lambda step: step.__name__)
-def test_a_step_that_protection_does_not_cover_ends_the_run(step: Any, place: str) -> None:
+def test_a_step_that_protection_does_not_cover_fails_the_task(step: Any, place: str) -> None:
     @workflow.defn(name="recorded.scope-goes-on")
     class NotCovered:
         def run(self, ctx):  # type: ignore[no-untyped-def]
@@ -94,14 +101,11 @@ def test_a_step_that_protection_does_not_cover_ends_the_run(step: Any, place: st
                 return "the workflow's code got the error"
 
     run, events = recorded_until("CancellationScopeOpened")
-    outcome = replay(
-        NotCovered, events if place == "scope" else [], [], workflow_id=run["workflow_id"], run_id=run["run_id"],
-        payload_protection=SEALING,
-    )
-    (command,) = outcome.commands
-    assert isinstance(command, workflow.FailWorkflow)
-    assert (command.message, command.non_retryable) == (NOT_COVERED[step], True)
-    assert command.exception_type == "PayloadProtectionError"
+    with refused(NOT_COVERED[step]):
+        replay(
+            NotCovered, events if place == "scope" else [], [], workflow_id=run["workflow_id"], run_id=run["run_id"],
+            payload_protection=SEALING,
+        )
 
 
 READS_OLD_VALUES = NamespacePayloadProtection(
@@ -131,23 +135,22 @@ def woken(run: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("then", [None, *NOT_COVERED], ids=lambda then: getattr(then, "__name__", "nothing more"))
-def test_only_a_new_step_ends_a_run_that_began_without_protection(then: Any) -> None:
+def test_only_a_new_step_is_refused_in_a_run_that_began_without_protection(then: Any) -> None:
     run, options = turned_on("protection-turned-on.json")
     arguments = [then and then.__name__]
     assert replay(BegunWithoutProtection, run["history"], arguments, **options).commands == []
 
-    last = replay(BegunWithoutProtection, woken(run), arguments, **options).commands[-1]
     if then is None:
+        last = replay(BegunWithoutProtection, woken(run), arguments, **options).commands[-1]
         assert last == workflow.CompleteWorkflow([CUSTOMER, "target_not_found", "no endpoint", "scope cancelled"])
     else:
-        assert isinstance(last, workflow.FailWorkflow)
-        assert last.message == NOT_COVERED[then]
+        with refused(NOT_COVERED[then]):
+            replay(BegunWithoutProtection, woken(run), arguments, **options)
 
 
-def test_a_new_read_of_a_message_stream_ends_the_run() -> None:
-    (command,) = replay(ReadWithoutProtection, [], [], payload_protection=SEALING).commands
-    assert isinstance(command, workflow.FailWorkflow)
-    assert (command.message, command.non_retryable) == (READS_A_STREAM, True)
+def test_a_new_read_of_a_message_stream_is_refused() -> None:
+    with refused(READS_A_STREAM):
+        replay(ReadWithoutProtection, [], [], payload_protection=SEALING)
 
 
 @pytest.mark.parametrize("read_again", [False, True])
@@ -162,11 +165,11 @@ def test_the_messages_that_a_run_read_before_protection_stay_valid(read_again: b
         assert outcome.commands == []
         assert outcome.recorded_message_streams >= {"in"}
 
-    last = replay(ReadWithoutProtection, woken(run), [read_again], **options).commands[-1]
     if read_again:
-        assert isinstance(last, workflow.FailWorkflow)
-        assert last.message == READS_A_STREAM
+        with refused(READS_A_STREAM):
+            replay(ReadWithoutProtection, woken(run), [read_again], **options)
     else:
+        last = replay(ReadWithoutProtection, woken(run), [read_again], **options).commands[-1]
         assert last == workflow.CompleteWorkflow([["Ada"], ["Lovelace"]])
 
 
@@ -227,13 +230,11 @@ async def test_only_a_position_in_a_known_stream_leaves_a_protected_worker(
 def test_a_local_activity_between_two_attempts_does_not_run_again_under_protection() -> None:
     run, options = turned_on("protection-turned-on.json")
     scheduled = next(i for i, event in enumerate(run["history"]) if event["type"] == "ActivityStarted") + 1
-    outcome = replay(
-        BegunWithoutProtection, run["history"][:scheduled], [None], **options,
-        local_activity_executor=lambda command: pytest.fail("the local activity ran"),
-    )
-    (command,) = outcome.commands
-    assert isinstance(command, workflow.FailWorkflow)
-    assert command.message == NOT_COVERED[local]
+    with refused(NOT_COVERED[local]):
+        replay(
+            BegunWithoutProtection, run["history"][:scheduled], [None], **options,
+            local_activity_executor=lambda command: pytest.fail("the local activity ran"),
+        )
 
 
 def test_a_group_of_local_activities_does_not_run_under_protection() -> None:
@@ -242,13 +243,11 @@ def test_a_group_of_local_activities_does_not_run_under_protection() -> None:
         def run(self, ctx):  # type: ignore[no-untyped-def]
             yield [local(ctx), local(ctx)]
 
-    outcome = replay(
-        LocalGroup, [], [], payload_protection=SEALING,
-        local_activity_executor=lambda commands: pytest.fail("a local activity ran"),
-    )
-    (command,) = outcome.commands
-    assert isinstance(command, workflow.FailWorkflow)
-    assert command.message == NOT_COVERED[local]
+    with refused(NOT_COVERED[local]):
+        replay(
+            LocalGroup, [], [], payload_protection=SEALING,
+            local_activity_executor=lambda commands: pytest.fail("a local activity ran"),
+        )
 
 
 async def test_steps_that_are_sent_before_a_scope_opens_are_encrypted() -> None:
@@ -361,9 +360,7 @@ async def test_the_error_for_a_shape_that_is_not_supported_leaves_out_the_argume
     (body,) = await requests_of(
         UnsupportedShape, [], {"workflow_id": "w", "run_id": "r", "workflow": "unsupported-shape"}, protected,
     )
-    (command,) = json.loads(body)["commands"]
-    assert command["type"] == "fail_workflow"
-    assert command["message"].endswith(name)
+    assert json.loads(body)["failure"]["message"].endswith(name)
     assert CUSTOMER not in body
 
 

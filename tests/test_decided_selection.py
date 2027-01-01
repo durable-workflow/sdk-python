@@ -8,6 +8,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._cooperative_cancellation import CancellationDelivery
+from durable_workflow._unyielded import RefusedCall
 from durable_workflow.errors import ActivityFailed, DurableOperationCancelled, WorkflowCancelled
 from durable_workflow.workflow import (
     CompleteWorkflow,
@@ -286,9 +287,8 @@ def test_a_member_of_an_earlier_selection_cannot_race_again() -> None:
             first = yield ctx.select([ctx.wait_condition(lambda: True, key="ready"), ctx.start_timer(60)])
             yield ctx.select([first.handles[1], ctx.schedule_activity("charge", [])])
 
-    outcome = replay(RacedTwice, [], [])
-    assert isinstance(outcome.commands[-1], FailWorkflow)
-    assert "can't be a member again" in outcome.commands[-1].message
+    with pytest.raises(RefusedCall, match="can't be a member again"):
+        replay(RacedTwice, [], [])
 
 
 def test_a_cancellation_reaches_a_race_that_waits_for_a_condition() -> None:

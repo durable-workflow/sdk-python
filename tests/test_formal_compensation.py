@@ -68,7 +68,7 @@ def test_saga_follows_the_formal_compensation_model(scenario: dict[str, Any]) ->
             try:
                 saga.add_compensation(step["name"])
                 outcome = "registered"
-            except RuntimeError:
+            except ValueError:
                 outcome = "refused"
             assert outcome == step["expect"], at
             if outcome == "registered":
@@ -77,7 +77,7 @@ def test_saga_follows_the_formal_compensation_model(scenario: dict[str, Any]) ->
                 orders[id(saga._compensations[-1].command)] = len(saga._compensations)
         elif step["op"] == "compensate":
             if compensated:
-                with pytest.raises(RuntimeError, match="only compensate once"):
+                with pytest.raises(ValueError, match="only compensate once"):
                     _compensate(saga, orders, step["fails"], ran)
             else:
                 failed = _compensate(saga, orders, step["fails"], ran)

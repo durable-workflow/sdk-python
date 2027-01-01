@@ -96,7 +96,7 @@ from ._typed_values import (
     to_payload_values,
     validate_annotation,
 )
-from ._whole_numbers import whole, whole_policy
+from ._whole_numbers import WrongCall, whole, whole_policy
 from ._workflow_task_history import LOGICAL_TURNS_REFUSED
 from .cancellation import (
     CancellationContext,
@@ -220,12 +220,6 @@ def _step_name(value: object) -> str:
     named = getattr(value, "activity_type", None) or getattr(value, "workflow_type", None)
     ours = type(value).__module__ == __name__ and isinstance(named, str)
     return f"{type(value).__name__} {named!r}" if ours else type(value).__name__
-
-
-def _without_values(error: TypeError) -> TypeError:
-    """Mark the SDK's own error as one that is sent under payload protection, too."""
-    error._names_no_value = True  # type: ignore[attr-defined]
-    return error
 
 
 def _recorded_message_streams(events: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -574,7 +568,7 @@ class ActivityRetryPolicy:
             if not isinstance(value, int | float):
                 setattr(self, name, whole(name, value, minimum))
             elif value < minimum:
-                raise ValueError(f"{name} must be >= {minimum}")
+                raise WrongCall(f"{name} must be >= {minimum}")
         for wait in self.backoff_seconds or ():
             try:
                 int(wait)
@@ -611,7 +605,7 @@ class ActivityRetryPolicy:
             except OverflowError:
                 valid = False
             if not valid:
-                raise ValueError(f"{name} must be a finite number >= {minimum}")
+                raise WrongCall(f"{name} must be a finite number >= {minimum}")
         return cls(
             max_attempts=max_attempts,
             initial_interval_seconds=initial_interval_seconds,
@@ -756,7 +750,7 @@ class ScheduleActivity:
             or isinstance(self.schedule_to_close_timeout, bool)
             or self.schedule_to_close_timeout < 1
         ):
-            raise ValueError("remote activity Abandon requires a finite positive schedule_to_close_timeout")
+            raise WrongCall("remote activity Abandon requires a finite positive schedule_to_close_timeout")
 
     __hash__ = _unyielded.refuse_hash
 
@@ -813,7 +807,7 @@ class ScheduleActivity:
             and self.start_to_close_timeout is not None
             and self.heartbeat_timeout > self.start_to_close_timeout
         ):
-            raise ValueError("heartbeat_timeout must be <= start_to_close_timeout")
+            raise WrongCall("heartbeat_timeout must be <= start_to_close_timeout")
 
         if self.schedule_to_close_timeout is None:
             return
@@ -822,13 +816,13 @@ class ScheduleActivity:
             self.start_to_close_timeout is not None
             and self.start_to_close_timeout > self.schedule_to_close_timeout
         ):
-            raise ValueError("start_to_close_timeout must be <= schedule_to_close_timeout")
+            raise WrongCall("start_to_close_timeout must be <= schedule_to_close_timeout")
 
         if (
             self.schedule_to_start_timeout is not None
             and self.schedule_to_start_timeout > self.schedule_to_close_timeout
         ):
-            raise ValueError("schedule_to_start_timeout must be <= schedule_to_close_timeout")
+            raise WrongCall("schedule_to_start_timeout must be <= schedule_to_close_timeout")
 
 
 #: The start-to-close timeout of a local activity that sets no start-to-close,
@@ -870,19 +864,19 @@ class RecordLocalActivity:
         try:
             self.cancellation_policy = _canonical_activity_policy(self.cancellation_policy)
         except ValueError as error:
-            raise ValueError("local activity cancellation_policy must be a supported prepared policy") from error
+            raise WrongCall("local activity cancellation_policy must be a supported prepared policy") from error
         if self.cancellation_policy == CancellationPolicy.ABANDON.value:
-            raise ValueError("local activity abandon is not supported by prepared callback ownership")
+            raise WrongCall("local activity abandon is not supported by prepared callback ownership")
         if not isinstance(self.activity_type, str):
-            raise TypeError("local activity type must be a string")
+            raise WrongCall("local activity type must be a string")
         self.activity_type = self.activity_type.strip()
         if not self.activity_type:
-            raise ValueError("local activity type must be a non-empty string")
+            raise WrongCall("local activity type must be a non-empty string")
         self.arguments = _as_it_is_now(list(self.arguments))
         for name in ("start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
-                raise ValueError(f"local activity {name} must be a positive integer")
+                raise WrongCall(f"local activity {name} must be a positive integer")
         if (
             self.start_to_close_timeout is None
             and self.schedule_to_close_timeout is None
@@ -894,13 +888,13 @@ class RecordLocalActivity:
             and self.schedule_to_close_timeout is not None
             and self.start_to_close_timeout > self.schedule_to_close_timeout
         ):
-            raise ValueError("local activity schedule_to_close_timeout must be >= start_to_close_timeout")
+            raise WrongCall("local activity schedule_to_close_timeout must be >= start_to_close_timeout")
         if (
             self.start_to_close_timeout is not None
             and self.heartbeat_timeout is not None
             and self.heartbeat_timeout > self.start_to_close_timeout
         ):
-            raise ValueError("local activity heartbeat_timeout must be <= start_to_close_timeout")
+            raise WrongCall("local activity heartbeat_timeout must be <= start_to_close_timeout")
         if self.retry_policy is not None:
             self.retry_policy = _canonical_local_retry_policy(self.retry_policy)
 
@@ -1020,24 +1014,24 @@ class RanLocally:
 
 def _canonical_local_retry_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(policy, Mapping):
-        raise TypeError("local activity retry_policy must be an object")
+        raise WrongCall("local activity retry_policy must be an object")
     allowed = {"max_attempts", "backoff_seconds", "non_retryable_error_types"}
     unknown = {str(key) for key in policy if not isinstance(key, str) or key not in allowed}
     if unknown:
-        raise ValueError(f"local activity retry_policy does not accept {sorted(unknown)!r}")
+        raise WrongCall(f"local activity retry_policy takes only {sorted(allowed)}", sorted(unknown))
     max_attempts = policy.get("max_attempts", 1)
     if type(max_attempts) is not int or not 1 <= max_attempts <= 100:
-        raise ValueError("local activity max_attempts must be an integer from 1 to 100")
+        raise WrongCall("local activity max_attempts must be an integer from 1 to 100")
     backoff = policy.get("backoff_seconds", [])
     if not isinstance(backoff, list) or any(type(value) is not int or value < 0 for value in backoff):
-        raise ValueError("local activity backoff_seconds must be a list of non-negative integers")
+        raise WrongCall("local activity backoff_seconds must be a list of non-negative integers")
     if len(backoff) > max_attempts - 1:
-        raise ValueError("local activity backoff_seconds exceeds possible retries")
+        raise WrongCall("local activity backoff_seconds exceeds possible retries")
     error_types = policy.get("non_retryable_error_types", [])
     if not isinstance(error_types, list) or any(
         not isinstance(value, str) or not value.strip() for value in error_types
     ):
-        raise ValueError("local activity non_retryable_error_types must be a list of non-empty strings")
+        raise WrongCall("local activity non_retryable_error_types must be a list of non-empty strings")
     canonical: dict[str, Any] = {}
     if "max_attempts" in policy:
         canonical["max_attempts"] = max_attempts
@@ -1227,7 +1221,7 @@ class ContinueAsNew:
 
     def __post_init__(self) -> None:
         if self.target_build is not None and not _valid_continue_as_new_target(self.target_build):
-            raise ValueError("invalid_target_build: use the exact inherited or promoted target")
+            raise WrongCall("invalid_target_build: use the exact inherited or promoted target")
 
     def to_server_command(
         self,
@@ -1436,9 +1430,8 @@ def _validate_child_workflow_id(workflow_id: object) -> None:
         or workflow_id in {".", ".."}
         or not set(workflow_id) <= _CHILD_WORKFLOW_ID_CHARACTERS
     ):
-        raise ValueError(
-            f"child workflow_id {workflow_id!r} must be 1 to 128 ASCII letters, digits or ._:- "
-            "and not . or .."
+        raise WrongCall(
+            "child workflow_id must be 1 to 128 ASCII letters, digits or ._:- and not . or ..", workflow_id,
         )
 
 
@@ -1489,7 +1482,7 @@ class StartChildWorkflow:
         self._policies()
         _validate_child_workflow_id(self.workflow_id)
         if isinstance(self.retry_policy, ActivityRetryPolicy) and self.retry_policy.max_attempts is None:
-            raise ValueError("the retry policy of a child workflow needs a number for max_attempts")
+            raise WrongCall("the retry policy of a child workflow needs a number for max_attempts")
         self.execution_timeout_seconds = whole("execution_timeout_seconds", self.execution_timeout_seconds)
         self.run_timeout_seconds = whole("run_timeout_seconds", self.run_timeout_seconds)
         self.retry_policy = whole_policy(self.retry_policy)
@@ -1563,7 +1556,7 @@ class StartChildWorkflow:
             and self.run_timeout_seconds is not None
             and self.run_timeout_seconds > self.execution_timeout_seconds
         ):
-            raise ValueError("run_timeout_seconds must be <= execution_timeout_seconds")
+            raise WrongCall("run_timeout_seconds must be <= execution_timeout_seconds")
         self._validate_timeout_cleanup()
 
 
@@ -1739,11 +1732,11 @@ class SignalExternalWorkflow:
 
     def __post_init__(self) -> None:
         if not isinstance(self.workflow_id, str) or not self.workflow_id.strip():
-            raise ValueError("signal_external_workflow requires a non-blank target workflow_id")
+            raise WrongCall("signal_external_workflow requires a non-blank target workflow_id")
         if len(self.workflow_id) > 191:
-            raise ValueError("signal_external_workflow workflow_id must be at most 191 characters")
+            raise WrongCall("signal_external_workflow workflow_id must be at most 191 characters")
         if self.run_id is not None and (not isinstance(self.run_id, str) or not self.run_id.strip()):
-            raise ValueError("signal_external_workflow run_id must be None or a non-blank string")
+            raise WrongCall("signal_external_workflow run_id must be None or a non-blank string")
         # Refused here, in workflow code, rather than as a 422 that fails the task.
         validate_signal_name(self.signal_name)
         # Dataclass and Enum arguments travel as their neutral values.
@@ -1939,12 +1932,12 @@ def _tagged_search_attributes(attributes: Any, *, authored: bool = False) -> dic
     authored tuple is sent as the same JSON list, so it is checked as a list.
     """
     if not isinstance(attributes, Mapping) or not attributes:
-        raise ValueError("search attributes must be a non-empty object")
+        raise WrongCall("search attributes must be a non-empty object")
     tagged: dict[str, tuple[str, Any]] = {}
     for key, value in attributes.items():
         if not isinstance(key, str) or _SEARCH_ATTRIBUTE_KEY_PATTERN.fullmatch(key) is None:
             # Name only the type: an invalid key may carry arbitrary data.
-            raise ValueError(f"a search attribute key ({_json_type_name(key)}) is not 1-64 URL-safe characters")
+            raise WrongCall(f"a search attribute key ({_json_type_name(key)}) is not 1-64 URL-safe characters")
         if authored and type(value) is tuple:
             value = list(value)
         if value is None:
@@ -1953,20 +1946,20 @@ def _tagged_search_attributes(attributes: Any, *, authored: bool = False) -> dic
             tagged[key] = ("bool", value)
         elif isinstance(value, int):
             if not _INT64_MIN <= value <= _INT64_MAX:
-                raise ValueError(f"search attribute [{key}] integer is outside the 64-bit range")
+                raise WrongCall(f"search attribute [{key}] integer is outside the 64-bit range")
             tagged[key] = ("int", value)
         elif isinstance(value, float):
             if not math.isfinite(value):
-                raise ValueError(f"search attribute [{key}] must be a finite number")
+                raise WrongCall(f"search attribute [{key}] must be a finite number")
             tagged[key] = ("float", value)
         elif isinstance(value, str):
             tagged[key] = ("string", value)
         elif type(value) is list:
             if not all(isinstance(item, str) for item in value):
-                raise ValueError(f"search attribute [{key}] list values must contain only strings")
+                raise WrongCall(f"search attribute [{key}] list values must contain only strings")
             tagged[key] = ("list", tuple(value))
         else:
-            raise ValueError(f"search attribute [{key}] must be a string, number, boolean, string list or null")
+            raise WrongCall(f"search attribute [{key}] must be a string, number, boolean, string list or null")
     return tagged
 
 
@@ -2012,21 +2005,21 @@ def _search_attribute_types_mismatch(recorded: Any, authored: Mapping[str, Any])
 
 def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool = True) -> dict[str, Any]:
     if require_entries and not entries:
-        raise ValueError("workflow memo updates require at least one entry")
+        raise WrongCall("workflow memo updates require at least one entry")
     if len(entries) > _MAX_MEMO_ENTRIES:
-        raise ValueError(f"workflow memo updates may contain at most {_MAX_MEMO_ENTRIES} entries")
+        raise WrongCall(f"workflow memo updates may contain at most {_MAX_MEMO_ENTRIES} entries")
 
     normalized: dict[str, Any] = {}
     for key, value in entries.items():
         if not isinstance(key, str) or _MEMO_KEY_PATTERN.fullmatch(key) is None:
-            raise ValueError("workflow memo keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$")
+            raise WrongCall("workflow memo keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$")
         try:
             canonical = _canonical_memo_value(value)
             size = len(_memo_avro_bytes(canonical))
         except (TypeError, ValueError) as error:
-            raise _unyielded.UnencodableValue(f"workflow memo value {key!r}: {exception_message(error)}") from error
+            raise WrongCall(f"workflow memo value {key!r}: {exception_message(error)}") from error
         if size > _MAX_MEMO_VALUE_SIZE_BYTES:
-            raise ValueError(
+            raise WrongCall(
                 f"workflow memo value {key!r} exceeds the {_MAX_MEMO_VALUE_SIZE_BYTES}-byte limit"
             )
         normalized[key] = canonical
@@ -2035,9 +2028,9 @@ def _canonical_memo_entries(entries: Mapping[str, Any], *, require_entries: bool
     try:
         size = len(_memo_avro_bytes(normalized))
     except ValueError as error:  # The map around the entries is one more level.
-        raise _unyielded.UnencodableValue(f"workflow memo: {exception_message(error)}") from error
+        raise WrongCall(f"workflow memo: {exception_message(error)}") from error
     if size > _MAX_MEMO_TOTAL_SIZE_BYTES:
-        raise ValueError(
+        raise WrongCall(
             f"workflow memo update exceeds the {_MAX_MEMO_TOTAL_SIZE_BYTES}-byte total limit"
         )
     return normalized
@@ -2164,6 +2157,7 @@ class DurableOperationHandle:
         """
         return self
 
+    @_unyielded.refusing
     def cancel(self) -> CancelDurableOperation:
         """Return the void/unit cancellation request yieldable.
 
@@ -2176,7 +2170,7 @@ class DurableOperationHandle:
         member's handle. A condition has no wait left to cancel.
         """
         if self.kind not in ("activity", "timer", "condition"):
-            raise ValueError(
+            raise WrongCall(
                 f"cancel() can't cancel the {self.kind} {self.key!r} of a race, only an activity or a timer. To cancel "
                 "child workflows, start the race in ctx.cancellation_scope(), cancel the scope and await this handle."
             )
@@ -2352,14 +2346,14 @@ class RequestScopeCancellation:
 
     def __post_init__(self) -> None:
         if not scope_identity(self.scope_id) or self.scope_id == "root":
-            raise ValueError("scope cancellation needs an opened scope; cancel the run to cancel root")
+            raise WrongCall("scope cancellation needs an opened scope; cancel the run to cancel root")
         if self.reason is not None and (
             not isinstance(self.reason, str) or len(self.reason) > _MAX_SCOPE_REASON_LENGTH
         ):
-            raise ValueError("scope cancellation reason must be a string of at most 1000 characters")
+            raise WrongCall("scope cancellation reason must be a string of at most 1000 characters")
         timeout = self.cleanup_timeout_seconds
         if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 3600):
-            raise ValueError("scope cleanup_timeout_seconds must be an integer from 1 to 3600")
+            raise WrongCall("scope cleanup_timeout_seconds must be an integer from 1 to 3600")
 
     def to_server_command(self, task_queue: str, **_: Any) -> dict[str, Any]:
         command: dict[str, Any] = {"type": "request_scope_cancellation", "scope_id": self.scope_id}
@@ -2386,6 +2380,7 @@ class CancellationScope:
     parent_scope_id: str
     shield_parent: bool
 
+    @_unyielded.refusing
     def cancel(
         self, reason: str | None = None, *, cleanup_timeout_seconds: int | None = None,
     ) -> RequestScopeCancellation:
@@ -2722,7 +2717,9 @@ class MessageStream:
             or isinstance(max_items, bool)
             or not 1 <= max_items <= MESSAGE_STREAM_MAX_BATCH
         ):
-            raise ValueError(f"max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}")
+            raise _unyielded.refuse(self._context, "MessageStream.receive()", WrongCall(
+                f"max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}",
+            ))
 
         if self._context._protected_payloads:
             yield cast(Command, _ReadProtectedMessageStream(self.name))
@@ -2813,6 +2810,7 @@ class Saga:
         self._compensations: list[_SagaCompensation] = []
         self._closed = False
 
+    @_unyielded.refusing
     def add_compensation(
         self,
         activity_type: str,
@@ -2827,9 +2825,9 @@ class Saga:
     ) -> Saga:
         """Register one compensation at the current deterministic position."""
         if self._closed:
-            raise RuntimeError("cannot register a compensation after saga compensation has started")
+            raise WrongCall("cannot register a compensation after saga compensation has started")
         if not isinstance(activity_type, str) or not activity_type.strip():
-            raise ValueError("compensation activity_type must be a non-empty string")
+            raise WrongCall("compensation activity_type must be a non-empty string")
         command = self._context.schedule_activity(
             activity_type,
             list(arguments or []),
@@ -2850,7 +2848,8 @@ class Saga:
         :class:`SagaCompensationFailed`, preserving both typed causes.
         """
         if self._closed:
-            raise RuntimeError("a saga instance can only compensate once")
+            raise _unyielded.refuse(
+                self._context, "Saga.compensate()", WrongCall("a saga instance can only compensate once"))
         self._closed = True
         with self._context.cancellation_shield():
             for compensation in reversed(self._compensations):
@@ -2873,7 +2872,7 @@ class Saga:
     def run(self, forward: Callable[[Saga], Any]) -> Any:
         """Run ``forward`` and compensate if it fails or is cancelled."""
         if self._closed:
-            raise RuntimeError("a saga instance can only be run once")
+            raise _unyielded.refuse(self._context, "Saga.run()", WrongCall("a saga instance can only be run once"))
         try:
             result = forward(self)
             if hasattr(result, "send"):
@@ -2887,7 +2886,7 @@ class Saga:
             raise
 
 
-_ACTIVE_WORKFLOW_REPLAY: ContextVar[WorkflowContext | None] = ContextVar("active_workflow_replay", default=None)
+_ACTIVE_WORKFLOW_REPLAY: ContextVar[WorkflowContext | None] = _unyielded.ACTIVE_REPLAY
 
 
 @dataclass(frozen=True)
@@ -3046,8 +3045,8 @@ class WorkflowContext:
         # The replay of a query failed before the last recorded step.
         self._recorded_steps_left = False
         self._unyielded_steps: list[_unyielded.StepOrigin] = []
-        # The first step whose value no payload can hold. The task fails with it.
-        self._unencodable: _unyielded.UnencodableValue | None = None
+        # The first call that the SDK refused. The task fails with it.
+        self._refused: _unyielded.RefusedCall | None = None
         # The steps created before `run` returned its generator. A `run` without
         # `yield` returns its result instead, so none of them was yielded.
         self._entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None
@@ -3119,7 +3118,9 @@ class WorkflowContext:
                 "a cancellation scope can only be opened by the code of a running workflow",
             )
         if type(shield_parent) is not bool or not callable(body):
-            raise TypeError("cancellation_scope requires a callable body and boolean shield_parent")
+            raise _unyielded.refuse(self, "ctx.cancellation_scope()", WrongCall(
+                "cancellation_scope requires a callable body and boolean shield_parent",
+            ))
         takes_scope = _body_takes_scope(body)
         parent = self._cancellation_scope_id
         prior = (self._cancel_requested, self._cancellation_request_id, self._cancellation_context)
@@ -3181,6 +3182,7 @@ class WorkflowContext:
             scope_id = self._cancellation_scope_parents.get(scope_id, "root")
         return scope_id
 
+    @_unyielded.refusing
     def cancellation_scope_id(self) -> str | None:
         """The scope of the operation the run is waiting on, from an update or query handler.
 
@@ -3190,17 +3192,17 @@ class WorkflowContext:
         identity to :meth:`request_scope_cancellation` to cancel the scope.
 
         Workflow code knows its scope from :meth:`cancellation_scope`, so
-        calling this from ``run()`` or a signal handler raises
-        ``RuntimeError``.
+        the workflow task fails if ``run()`` or a signal handler calls this.
         """
         access = self._handler_scope_access
         if access is None:
-            raise RuntimeError(
+            raise WrongCall(
                 "cancellation_scope_id() is available in update and query handlers; workflow code receives "
                 "its CancellationScope from ctx.cancellation_scope()",
             )
         return waited_scope(access.history, access.run_id)
 
+    @_unyielded.refusing
     def request_scope_cancellation(
         self, scope_id: str, reason: str | None = None, *, cleanup_timeout_seconds: int | None = None,
     ) -> None:
@@ -3221,22 +3223,23 @@ class WorkflowContext:
         """
         access = self._handler_scope_access
         if access is None or access.kind == "query":
-            raise RuntimeError(
+            raise WrongCall(
                 "only an update handler can request a cancellation scope's cancellation; query handlers are "
                 "read-only, and workflow code yields scope.cancel()",
             )
         request = RequestScopeCancellation(scope_id, reason, cleanup_timeout_seconds)
         if scope_id not in opened_scopes(access.history, access.run_id):
-            raise ValueError(f"an update handler can only cancel a scope this run opened; {scope_id!r} is not one")
+            raise WrongCall(f"an update handler can only cancel a scope this run opened; {scope_id!r} is not one")
         access.requests.append(request)
 
+    @_unyielded.refusing
     def message_stream(self, name: str) -> MessageStream:
         """Open an instance-scoped durable input stream by its portable name."""
         if not isinstance(name, str) or not name or len(name) > 128:
-            raise ValueError("message stream name must contain 1-128 characters")
+            raise WrongCall("message stream name must contain 1-128 characters")
         allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
         if any(character not in allowed for character in name):
-            raise ValueError("message stream name contains unsupported characters")
+            raise WrongCall("message stream name contains unsupported characters")
         return MessageStream(self, name)
 
     def _message_stream_pending(self, name: str) -> bool:
@@ -3531,10 +3534,10 @@ class WorkflowContext:
         returns a :class:`ParallelOutcome` per member in authored order.
         """
         if on_failure not in _PARALLEL_FAILURE_POLICIES:
-            raise ValueError(f"unknown parallel group failure policy {on_failure!r}")
+            raise WrongCall(f"on_failure must be one of {sorted(_PARALLEL_FAILURE_POLICIES)}", on_failure)
         members = tuple(operations)
         if not members:
-            raise ValueError("explicit parallel groups require at least one operation")
+            raise WrongCall("explicit parallel groups require at least one operation")
         return _ParallelGroup(members, on_failure)
 
     @_unyielded.step
@@ -3555,16 +3558,16 @@ class WorkflowContext:
         """
         entries = tuple(operations.items()) if isinstance(operations, Mapping) else tuple(enumerate(operations))
         if not entries:
-            raise ValueError("durable selection requires at least one operation")
+            raise WrongCall("durable selection requires at least one operation")
         keys = [key for key, _ in entries]
         if any(isinstance(key, bool) or not isinstance(key, int | str) for key in keys):
-            raise TypeError("durable selection member keys must be strings or integers")
+            raise WrongCall("durable selection member keys must be strings or integers")
         if any(not _valid_selection_key(key) for key in keys):
-            raise ValueError(
+            raise WrongCall(
                 "durable selection member keys must be non-empty strings or non-negative integers"
             )
         if len(set(keys)) != len(keys):
-            raise ValueError("durable selection member keys must be unique")
+            raise WrongCall("durable selection member keys must be unique")
         return SelectGroup(entries)
 
     @_unyielded.step
@@ -3613,9 +3616,9 @@ class WorkflowContext:
         keys.
         """
         if not stream_name:
-            raise ValueError("stream_name must not be empty")
+            raise WrongCall("stream_name must not be empty")
         if not items:
-            raise ValueError("items must not be empty")
+            raise WrongCall("items must not be empty")
 
         command_ordinal = self._workflow_stream_command_counter
         self._workflow_stream_command_counter += 1
@@ -3623,12 +3626,12 @@ class WorkflowContext:
         wire_items: list[dict[str, Any]] = []
         for item_index, item in enumerate(items):
             if not isinstance(item, WorkflowStreamAppendItem):
-                raise TypeError("workflow stream items must be WorkflowStreamAppendItem instances")
+                raise WrongCall("workflow stream items must be WorkflowStreamAppendItem instances")
             wire_item: dict[str, Any] = {"payload_codec": serializer.AVRO_CODEC}
             try:
                 wire_item["payload"] = serializer.envelope(item.payload)
             except (TypeError, ValueError) as error:
-                raise _unyielded.UnencodableValue(f"item {item_index}: {exception_message(error)}") from error
+                raise WrongCall(f"item {item_index}: {exception_message(error)}") from error
             if item.item_type is not None:
                 wire_item["item_type"] = item.item_type
             if item.content_type is not None:
@@ -3645,7 +3648,7 @@ class WorkflowContext:
         }
         if max_pending_items is not None:
             if max_pending_items < 1:
-                raise ValueError("max_pending_items must be at least 1")
+                raise WrongCall("max_pending_items must be at least 1")
             directive["max_pending_items"] = max_pending_items
         return RecordSideEffect(result=None, workflow_stream=directive)
 
@@ -3673,7 +3676,7 @@ class WorkflowContext:
     ) -> RecordSideEffect:
         """Mark a run-scoped output stream errored at a replay-safe boundary."""
         if not error_reason:
-            raise ValueError("error_reason must not be empty")
+            raise WrongCall("error_reason must not be empty")
         return self._finish_workflow_stream(
             stream_name,
             error_reason=error_reason,
@@ -3688,7 +3691,7 @@ class WorkflowContext:
         retention_seconds: int | None,
     ) -> RecordSideEffect:
         if not stream_name:
-            raise ValueError("stream_name must not be empty")
+            raise WrongCall("stream_name must not be empty")
         retention_seconds = whole("retention_seconds", retention_seconds)
         command_ordinal = self._workflow_stream_command_counter
         self._workflow_stream_command_counter += 1
@@ -3816,7 +3819,7 @@ class WorkflowContext:
         participates in the durable call identity and replay checks.
         """
         if target_namespace is not None and not target_namespace.strip():
-            raise ValueError("target_namespace must be nonempty")
+            raise WrongCall("target_namespace must be nonempty")
         args = list(arguments) if arguments is not None else []
         if idempotency_key is None:
             idempotency_key = stable_nexus_idempotency_key(
@@ -3973,7 +3976,7 @@ class WorkflowContext:
     ) -> ContinueAsNew:
         """Start the successor on the inherited build or opt into the promotion."""
         if target_build is not None and not _valid_continue_as_new_target(target_build):
-            raise ValueError("invalid_target_build: use the exact inherited or promoted target")
+            raise WrongCall("invalid_target_build: use the exact inherited or promoted target")
         return ContinueAsNew(
             workflow_type=workflow_type, arguments=list(args), task_queue=task_queue, target_build=target_build,
         )
@@ -4011,10 +4014,11 @@ class WorkflowContext:
         rand_bytes = self._rng.getrandbits(128).to_bytes(16, "big")
         return uuid.UUID(bytes=rand_bytes, version=4)
 
+    @_unyielded.refusing
     def uuid7(self) -> uuid.UUID:
         timestamp_ms = int(self.start_time.timestamp() * 1000)
         if timestamp_ms < 0 or timestamp_ms >= (1 << 48):
-            raise ValueError("ctx.uuid7() requires ctx.start_time within the UUIDv7 timestamp range")
+            raise WrongCall("ctx.uuid7() requires ctx.start_time within the UUIDv7 timestamp range")
 
         rand_a = self._uuid7_counter & 0xFFF
         self._uuid7_counter += 1
@@ -4357,7 +4361,18 @@ class _ReplayState:
 
 
 def _authored_source(generator: Any) -> WorkflowSourceLocation | None:
-    location: WorkflowSourceLocation | None = None
+    """Where the workflow's own code waits, with the file's name only."""
+    waiting = _authored_generator(generator)
+    if waiting is None:
+        return None
+    code = waiting.gi_frame.f_code
+    return {"function": getattr(code, "co_qualname", waiting.__qualname__), "file": PureWindowsPath(
+        code.co_filename).name, "line": waiting.gi_frame.f_lineno}
+
+
+def _authored_generator(generator: Any) -> Any:
+    """The innermost generator of the workflow's own code."""
+    found = None
     while inspect.isgenerator(generator) and inspect.getgeneratorstate(generator) == inspect.GEN_SUSPENDED:
         frame = generator.gi_frame
         if frame is None:
@@ -4367,9 +4382,9 @@ def _authored_source(generator: Any) -> WorkflowSourceLocation | None:
             filename = PureWindowsPath(frame.f_code.co_filename).name
             function = getattr(frame.f_code, "co_qualname", generator.__qualname__)
             if filename.endswith((".py", ".pyw")) and filename.isprintable() and function.isprintable():
-                location = {"function": function, "file": filename, "line": frame.f_lineno}
+                found = generator
         generator = generator.gi_yieldfrom
-    return location
+    return found
 
 
 def _consume_replay_result(state: _ReplayState, result: Any) -> Any:
@@ -7812,7 +7827,9 @@ def _replay_state(
     entry_steps: list[tuple[Any, _unyielded.StepOrigin]] | None = None if finished else []
 
     def _refuse_entry_steps(result: Any, raised: Exception | None = None) -> None:
-        """Fail the task when a `run` without `yield` created a step that it doesn't return as its end."""
+        """Fail the task when a `run` without `yield` made a wrong call, or a step that it doesn't return as its end."""
+        if ctx._refused is not None:
+            raise ctx._refused
         for command, origin in entry_steps or ():
             if not (command is result and isinstance(result, ContinueAsNew)):
                 raise origin.error(raised=raised)
@@ -7851,8 +7868,10 @@ def _replay_state(
     waiting_alone: _WaitsAlone | None = None
     waited = True  # Whether the workflow stopped at its last step, and went on in a later task.
 
+    raised_by_the_code: Exception | None = None
+
     def _resume_business(function: Callable[[Any], Any], value: Any) -> Any:
-        nonlocal awaited_member, waiting_alone
+        nonlocal awaited_member, waiting_alone, raised_by_the_code
         waiting_alone = None
         if awaited_member is not None:
             awaited_member.settle(value, failed=function == gen.throw)
@@ -7864,15 +7883,19 @@ def _replay_state(
         ctx._beyond_history = not ctx.logger._replaying and all(
             sequence in consumed_selection_sequences for sequence in selection_steps
         )
-        command = function(value)
+        try:
+            command = function(value)
+        except Exception as error:
+            raised_by_the_code = error
+            raise
         _refuse_unyielded_steps(None)
         return command
 
     def _refuse_unyielded_steps(value: Any, raised: Exception | None = None) -> None:
-        """Fail the task when a step was dropped, stands where a plain value belongs, or can't be encoded."""
+        """Fail the task when a step was dropped, stands where a plain value belongs, or was refused."""
         nonlocal refused_step
-        if ctx._unencodable is not None:
-            refused_step = ctx._unencodable
+        if ctx._refused is not None:
+            refused_step = ctx._refused
             raise refused_step
         if not ctx._beyond_history:
             return
@@ -8059,22 +8082,22 @@ def _replay_state(
         if isinstance(command, WaitCondition):
             return "condition"
         if isinstance(command, NexusServiceCall):
-            raise TypeError("Nexus service calls must be yielded one at a time")
+            raise WrongCall("Nexus service calls must be yielded one at a time")
         if isinstance(command, DurableOperationHandle):
-            raise TypeError(
+            raise WrongCall(
                 f"member {command.key!r} of an earlier selection can't be a member again: "
                 "await its handle, or pass a new operation"
             )
         if isinstance(command, SignalExternalWorkflow):
-            raise TypeError("external workflow signals must be yielded one at a time")
-        raise _without_values(TypeError(
+            raise WrongCall("external workflow signals must be yielded one at a time")
+        raise WrongCall(
             "parallel groups support activities, timers, child workflows, "
             f"conditions, and nested lists, not {_step_name(command)}"
-        ))
+        )
 
     def _parallel_leaves(commands: list[Any], *, nested: bool = False) -> list[Any]:
         if nested and not commands:
-            raise ValueError("nested parallel workflow groups must contain at least one operation")
+            raise WrongCall("nested parallel workflow groups must contain at least one operation")
         leaves: list[Any] = []
         for command in commands:
             if isinstance(command, list):
@@ -8083,7 +8106,7 @@ def _replay_state(
                 _parallel_leaf_kind(command)
                 leaves.append(command)
         if len(leaves) > 1000:
-            raise ValueError("parallel workflow group exceeds the deterministic limit of 1000 operations")
+            raise WrongCall("parallel workflow group exceeds the deterministic limit of 1000 operations")
         return leaves
 
     def _parallel_group_kind(commands: list[Any]) -> str:
@@ -8345,7 +8368,7 @@ def _replay_state(
 
     def _assert_authored_selection_handle(handle: DurableOperationHandle) -> None:
         if authored_selection_handles.get(id(handle)) is not handle:
-            raise ValueError("durable operation handle was not authored by the current workflow replay")
+            raise WrongCall("durable operation handle was not authored by the current workflow replay")
 
     def _validate_selection_cancellations(
         handles: Mapping[int | str, DurableOperationHandle],
@@ -8493,14 +8516,14 @@ def _replay_state(
                 annotated = [occurrence]
                 shape = None
             if not annotated:
-                raise ValueError("durable selection members must contain at least one operation")
+                raise WrongCall("durable selection members must contain at least one operation")
             member_kind = "group" if isinstance(operation, list) else _parallel_leaf_kind(operation)
             member_specs.append((key, member_index, member_base, member_kind, operation, shape, annotated))
             all_leaves.extend(annotated)
             flat_cursor += len(annotated)
 
         if not all_leaves:
-            raise ValueError("durable selection requires at least one operation")
+            raise WrongCall("durable selection requires at least one operation")
         group_kind = _parallel_group_kind([operation for _, operation in group.operations])
         group_id = f"select-calls:{base_sequence}:{len(all_leaves)}"
         if marker is not None and marker.get("selection_group_id") != group_id:
@@ -9052,12 +9075,16 @@ def _replay_state(
             _awaits_member(command) and not ctx._in_shielded_scope)
 
     def _terminal_state(value: Any, *, include_pending: bool) -> _ReplayState:
-        nonlocal refused_step
+        nonlocal raised_by_the_code, refused_step
         try:
             _refuse_unyielded_steps(None if isinstance(value, ContinueAsNew) else value)
-            _validate_workflow_result(value, workflow_cls)
+            try:
+                _validate_workflow_result(value, workflow_cls)
+            except Exception as error:
+                raised_by_the_code = error
+                raise
         except RecursionError as error:
-            refused_step = _unyielded.UnencodableValue(
+            refused_step = _unyielded.RefusedCall(
                 "the workflow's result can't be encoded: it's nested too deeply"
             )
             raise refused_step from error
@@ -9893,7 +9920,7 @@ def _replay_state(
                 continue
             if isinstance(cmd, list):
                 if any(isinstance(leaf, WaitCondition) for leaf in _parallel_leaves(cmd)):
-                    raise TypeError(
+                    raise WrongCall(
                         "ordinary parallel list groups do not support WaitCondition; "
                         "use WorkflowContext.select() for durable condition selection"
                     )
@@ -10368,7 +10395,7 @@ def _replay_state(
                     continue
                 pending.append(cmd)
                 return _state(pending)
-            raise _without_values(TypeError(f"workflow yielded unsupported command: {_step_name(cmd)}"))
+            raise WrongCall(f"workflow yielded unsupported command: {_step_name(cmd)}")
     except StopIteration as stop:
         try:
             return _terminal_state(stop.value, include_pending=True)
@@ -10401,8 +10428,10 @@ def _replay_state(
     except WorkflowCancelled as exc:
         return _state(pending + [ctx._workflow_failure(exc, cancellation.request)])
     except Exception as exc:
-        if exc is refused_step or exc is ctx._unencodable:
+        if exc is refused_step or exc is ctx._refused:
             raise
+        if exc is not raised_by_the_code:
+            raise _unyielded.refused("`yield`", getattr(_authored_generator(gen), "gi_frame", None), exc) from exc
         _refuse_unyielded_steps(None, exc)
         return _state(pending + [_fail_workflow_from_exception(exc, logger=ctx.logger)])
     finally:

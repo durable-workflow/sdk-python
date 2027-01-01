@@ -180,10 +180,10 @@ tools can hold or display the protected envelope and its public key ID without
 access to the key.
 
 **Five steps aren't covered: local activities, signals to other workflows, Nexus operations,
-writing to a workflow stream and reading from a message stream.** With protection on, such a step ends the workflow, and compensation for earlier
-steps doesn't run. No `except` block in the workflow catches it. The run fails, for example with
+writing to a workflow stream and reading from a message stream.** With protection on, the workflow task fails at such a step, for example with
 `Payload protection doesn't cover local activities, so this workflow can't run one while
-protection is on.` Use an ordinary activity instead: its arguments and result are encrypted.
+protection is on.` The run waits until you change the code. Use an ordinary activity instead: its
+arguments and result are encrypted.
 
 The reason that you give a cancelled workflow or scope is text that isn't encrypted:
 
@@ -214,6 +214,8 @@ update validation.
 - **The SDK's own errors keep their text,** because they name only steps, handlers and sequence
   numbers. If a value doesn't decode into its declared type, the error names the field and the
   type: `card: expected Card; the protected value is not shown`.
+- **A call that the SDK refuses** is reported with its rule, such as `heartbeat_timeout must be a whole
+  number`. The wrong value itself is only in the worker's log.
 - **A message that you pass yourself is sent as written,** for example to
   `client.fail_activity_task(message=...)`.
 
