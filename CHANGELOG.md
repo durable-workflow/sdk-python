@@ -4,6 +4,18 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A run no longer stands still after a race in the cleanup of a cancelled scope.** An activity with a timer as its time
+  limit is such a race, in `ctx.select()`. If the cleanup ran in the scope itself, in a `ctx.cancellation_shield()`, or
+  around it in another scope that was cancelled too, no worker could replay the run once both members of the race had
+  ended. Each workflow task then failed with `cancellation_scope_cleanup_changed`. A run that stands still like that goes
+  on once a worker of this version takes it. Groups, and a cleanup outside of all scopes, were all right.
+- **No workflow task fails any more if a run is cancelled while the worker delivers the cancellation of a scope.** The
+  task failed with "workflow cancellation observation is malformed", and the run went on with the next one.
+
 ## [2.73.0]
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
