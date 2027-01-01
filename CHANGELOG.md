@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
+  that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
+  at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery
+  changes its original prepared boundary`. The child now gets one cancellation. A run that already has both in its
+  history can't go on: end it and start it again.
 - **A run no longer stands still if a group with `on_failure` is cancelled with its scope and another group follows.** If
   the later list of steps had no `on_failure`, each workflow task after that failed with `workflow skipped or crossed
   its original scoped cancellation boundary`. A run that stands still like that goes on once a worker of this version
