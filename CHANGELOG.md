@@ -4,7 +4,7 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.72.0]
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
 start with an older one, and says why. Its runs wait until a worker can start.
@@ -14,6 +14,10 @@ start with an older one, and says why. Its runs wait until a worker can start.
 - **A workflow can pass on large values.** With external payload storage, the arguments of a child workflow, of
   `continue_as_new()` and of a signal to another workflow may now have more than 2 MB. Until now, they failed the
   workflow task ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)).
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
+  long with it, out of the value. If the Server refuses a value, the run waits, its description names the attribute and
+  the reason, and it goes on with corrected code. An open run that recorded a date without the space that its workflow
+  writes can't go on: write the date without it.
 
 ### Removed
 
@@ -63,13 +67,6 @@ start with an older one, and says why. Its runs wait until a worker can start.
 - **After a restart of the Server, a worker logged "Check proxy and HTTP timeout budgets"** for each kind of poll, just
   before the message that it lost the Server. The advice now comes only if something cuts polls again and again while
   the Server answers.
-
-### Changed
-
-- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a text that is too
-  long with it, out of the value. If the Server refuses a value, the run waits, its description names the attribute and
-  the reason, and it goes on with corrected code. An open run that recorded a date without the space that its workflow
-  writes can't go on: write the date without it.
 
 ## [2.71.0]
 
