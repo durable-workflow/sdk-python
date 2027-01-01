@@ -406,6 +406,18 @@ async def test_cold_replacement_replays_marker_without_redelivery() -> None:
     assert server.trace == ["completion"]
 
 
+async def test_a_request_that_comes_during_the_task_is_delivered_in_it() -> None:
+    """For example while the task delivers the cancellation of a scope, and reads the history again."""
+    server = ClaimServer()
+    server.client.heartbeat_workflow_task.return_value = lease_ack(observed=True)
+    worker = await server.worker()
+    commands = await worker._run_workflow_task(claimed_task(observed=False) | {"history_events": [request()]})
+    assert commands is not None
+    assert [command["type"] for command in commands] == ["start_timer"]
+    assert server.trace == ["delivery", "history", "completion"]
+    server.client.fail_workflow_task.assert_not_awaited()
+
+
 async def test_a_local_activity_that_ends_after_the_request_has_passed() -> None:
     server = ClaimServer(history=[])
 

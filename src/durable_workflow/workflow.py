@@ -6934,10 +6934,11 @@ def _replay_state(
             event_types = ["<unknown>"]
         sequence_details = details_by_sequence.get(workflow_sequence, {})
         details = dict(sequence_details) if include_sequence_details else {}
-        # Native records a member's scope on its admission only. A selection
-        # member's resolution keeps that membership.
-        if "cancellation_scope_id" in sequence_details:
-            details["cancellation_scope_id"] = sequence_details["cancellation_scope_id"]
+        # The Server records only with a member's start which scope it's in and whose
+        # cleanup it belongs to. That also holds for the event that ends the member.
+        for name in ("cancellation_scope_id", "cancellation_cleanup"):
+            if name in sequence_details:
+                details[name] = sequence_details[name]
         details.update(_recorded_step_details(payload))
         if shape == "child workflow":
             details.update(child_policies_by_sequence.get(workflow_sequence, {}))
