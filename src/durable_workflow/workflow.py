@@ -38,7 +38,6 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import PureWindowsPath
-from types import FrameType
 from typing import Any, ClassVar, TypeVar, cast
 
 from . import (
@@ -4363,15 +4362,17 @@ class _ReplayState:
 
 def _authored_source(generator: Any) -> WorkflowSourceLocation | None:
     """Where the workflow's own code waits, with the file's name only."""
-    frame = _authored_frame(generator)
-    if frame is None:
+    waiting = _authored_generator(generator)
+    if waiting is None:
         return None
-    function = getattr(frame.f_code, "co_qualname", frame.f_code.co_name)
-    return {"function": function, "file": PureWindowsPath(frame.f_code.co_filename).name, "line": frame.f_lineno}
+    code = waiting.gi_frame.f_code
+    return {"function": getattr(code, "co_qualname", waiting.__qualname__), "file": PureWindowsPath(
+        code.co_filename).name, "line": waiting.gi_frame.f_lineno}
 
 
-def _authored_frame(generator: Any) -> FrameType | None:
-    found: FrameType | None = None
+def _authored_generator(generator: Any) -> Any:
+    """The innermost generator of the workflow's own code."""
+    found = None
     while inspect.isgenerator(generator) and inspect.getgeneratorstate(generator) == inspect.GEN_SUSPENDED:
         frame = generator.gi_frame
         if frame is None:
@@ -4379,9 +4380,9 @@ def _authored_frame(generator: Any) -> FrameType | None:
         module = frame.f_globals.get("__name__", "")
         if isinstance(module, str) and not (module == "durable_workflow" or module.startswith("durable_workflow.")):
             filename = PureWindowsPath(frame.f_code.co_filename).name
-            function = getattr(frame.f_code, "co_qualname", frame.f_code.co_name)
+            function = getattr(frame.f_code, "co_qualname", generator.__qualname__)
             if filename.endswith((".py", ".pyw")) and filename.isprintable() and function.isprintable():
-                found = frame
+                found = generator
         generator = generator.gi_yieldfrom
     return found
 
@@ -10430,7 +10431,7 @@ def _replay_state(
         if exc is refused_step or exc is ctx._refused:
             raise
         if exc is not raised_by_the_code:
-            raise _unyielded.refused("`yield`", _authored_frame(gen), exc) from exc
+            raise _unyielded.refused("`yield`", getattr(_authored_generator(gen), "gi_frame", None), exc) from exc
         _refuse_unyielded_steps(None, exc)
         return _state(pending + [_fail_workflow_from_exception(exc, logger=ctx.logger)])
     finally:
