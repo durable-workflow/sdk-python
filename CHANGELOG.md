@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed with `the committed winner has no terminal member history`. The run's cancellation at that place did the same.
   The workflow gets the cancellation there, and can wait for the member again in its cleanup, which returns its result.
   A run that stands still like that goes on once a worker of this version takes it.
+- **A run no longer stands still after scopes inside each other are cancelled from the inside out.** It took at least
+  three: if two inner ones were cancelled together, and the outer one later, each workflow task failed with
+  `overlapping subtree deliveries require their qualified replay consumer`. The run's cancellation instead of the outer
+  scope's did the same. A run that stands still like that goes on once a worker of this version takes it.
 
 - **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
   `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
