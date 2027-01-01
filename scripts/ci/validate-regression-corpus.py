@@ -1230,8 +1230,8 @@ def _retire_replay_cases(
     """Take the replay cases whose files are gone out of the base, and return them.
 
     A replay case may go when the release that recorded it is older than the
-    previous release. The change's description names that release. Codec cases
-    stay, because the wire format doesn't age.
+    previous release, or when a decision changes what it holds. The change's
+    description says which. Codec cases stay, because the wire format doesn't age.
     """
     replay = _object(policy["categories"], "categories").get("replay")
     if replay is None:

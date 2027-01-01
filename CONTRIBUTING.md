@@ -32,8 +32,10 @@ in `tests/fixtures/codec_regressions/` and copy it to every applicable official
 binding.
 
 Fixtures preserve the value and type, framing, and stable failure policy.
-A recorded replay case may be removed, whole, when the release that recorded it
-is older than the previous release; it may never be changed. A change to the replay
+A recorded replay case may never be changed. It's removed, whole, when the release
+that recorded it is older than the previous release. If a decision changes what it
+holds, remove it or record it again under a new name, whatever its age, and name the
+change in the changelog. A change to the replay
 passes if every recorded history still replays as recorded. If you remove a case in
 the same change, or change a result on purpose, add a new one. Codec cases stay. A
 new fixture can replace an older one with a `supersedes` identity. Run:

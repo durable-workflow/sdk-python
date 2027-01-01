@@ -119,6 +119,9 @@ next step outside raises `WorkflowCancelled`.
 - After the shield, a waiting cancellation arrives at the next wait and stops all open steps that
   it covers, including those that were started in the shield. A step that must go on belongs in a
   scope that you open with `shield_parent=True`.
+- If you wait later for a step that was still open when the cancellation arrived, you get the error again, also if the
+  step has ended by then. The step that the workflow was waiting for counts as open. A step that had ended by itself
+  before keeps its result or its error.
 - After the error, no new step starts in the scope, except in a shield. A condition that is
   already true still returns `True`.
 - The scope's cleanup time is 30 seconds, or what you set with

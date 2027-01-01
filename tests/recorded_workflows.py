@@ -585,9 +585,48 @@ class Winner(Recorded):
             yield from ctx.cancellation_scope(body)
         except CancellationScopeCancelled:
             self.mark(ctx, "scope cancelled")
-        self.mark(ctx, (yield kept[0]))
+        try:
+            self.mark(ctx, (yield kept[0]))
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled again")
         return (yield from self.finish(ctx))
 
+
+@workflow.defn(name="recorded.awaited-later")
+class AwaitedLater(Recorded):
+    """A scope or the run is cancelled. Later the workflow waits for two of its steps, which have ended by then."""
+
+    def run(self, ctx: WorkflowContext, scoped: bool):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+        kept: dict[str, Any] = {}
+
+        def body(_: Any):  # type: ignore[no-untyped-def]
+            for name, seconds in (("open", 8), ("ended", 2)):
+                race = yield ctx.select({
+                    name: ctx.schedule_activity("recorded.work", [seconds, name]), "timer": ctx.start_timer(1),
+                })
+                kept[name] = race.handles[name]
+            yield ctx.start_timer(600)
+
+        try:
+            yield from (ctx.cancellation_scope(body) if scoped else body(None))
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+            return (yield from self.wait_again(ctx, kept))
+        except WorkflowCancelled:
+            self.mark(ctx, "run cancelled")
+            yield from self.wait_again(ctx, kept)
+            raise
+
+    def wait_again(self, ctx: WorkflowContext, kept: dict[str, Any]):  # type: ignore[no-untyped-def]
+        with ctx.cancellation_shield():
+            yield ctx.start_timer(5)
+            for name in ("open", "ended", "open"):
+                try:
+                    self.mark(ctx, [name, (yield kept[name])])
+                except WorkflowCancelled as error:
+                    self.mark(ctx, [name, type(error).__name__])
+            return (yield from self.finish(ctx))
 
 
 @workflow.defn(name="recorded.two-groups")
@@ -711,6 +750,7 @@ WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
     CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
+    AwaitedLater,
     FailingChild, FailedGroup,
     LateMembers,
 ]

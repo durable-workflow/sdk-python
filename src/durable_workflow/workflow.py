@@ -61,7 +61,6 @@ from ._cancellation_scope_history import (
     CancellationScopeDeliveryIntent,
     CommittedCancellationScopeHistory,
     ScopeBoundary,
-    scoped_wait_cancellation,
 )
 from ._command_contract import CommandArgumentsError, command_arguments, command_handler_contract
 from ._condition_fingerprint import fingerprint as _stable_condition_fingerprint
@@ -3095,10 +3094,11 @@ class WorkflowContext:
         A condition wait joins the scope, and its timeout joins with it. With a
         local activity in a scope, the workflow task fails.
 
-        The scope's cancellation leaves an activity with the ``abandon`` policy
-        running. Awaiting its selection handle
-        after the delivery returns a result recorded before the delivery, and
-        otherwise raises the scoped cancellation.
+        A step that was open when the cancellation arrived raises it at each
+        later await too, however it ends. The one that the workflow was waiting
+        for counts as open. Any other step that had ended by itself keeps its
+        result or its error. The cancellation leaves an activity or a child with
+        the ``abandon`` policy running, but the workflow never gets its result.
 
         The body starts only after replay proves the scope's recorded opening.
 
@@ -6358,8 +6358,9 @@ def _replay_state(
     for place, event in enumerate(events):
         if _history_event_type(event) == "ScopeCancellationRequested":
             asked_scopes.setdefault(event["payload"].get("scope_id"), place)
-    # Each scope a consumed delivery reached, with that delivery's history index.
-    scope_delivery_indexes: dict[str, int] = {}
+    # Each cancelled scope, with the one whose delivery reached it.
+    reached_by: dict[str, str] = {}
+    run_cancellation_context: CancellationContext | ScopedCancellationContext | None = None
     workflow_id = workflow_id or _workflow_id_from_history(events)
     try:
         committed_scopes = CommittedCancellationScopeHistory.read(
@@ -6776,8 +6777,7 @@ def _replay_state(
         if not isinstance(command, DurableOperationHandle):
             return None if _next_step_is_in(membership) else prepared
         began = next(index for index, event in enumerate(events) if event.get("id") == prepared.event.get("id"))
-        members = range(command.base_sequence, command.base_sequence + command.size)
-        return None if all(ended_steps.get(sequence, began) < began for sequence in members) else prepared
+        return None if _ended_before(command, began) else prepared
 
     def _state(
         commands: list[Command], prepared_local_activity: PreparedLocalActivityCall | None = None,
@@ -8281,59 +8281,40 @@ def _replay_state(
             return True, values[0], None
         return True, _parallel_result_shape(shape, values), None
 
-    def _scope_cancelled_member(handle: DurableOperationHandle) -> int | None:
-        """The sequence of a member's wait or timer that its scope cancelled."""
-        for event in events:
-            payload = event.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            sequence = _workflow_sequence(payload)
-            if sequence is None or not (handle.base_sequence <= sequence < handle.base_sequence + handle.size):
-                continue
-            if scoped_wait_cancellation(event) or (
-                _history_event_type(event) == "TimerCancelled"
-                and _internal_timeout_timer_kind(payload) is None
-                and "cancellation_scope" in payload
-            ):
-                return sequence
-        return None
+    def _cancellation_of_member(handle: DurableOperationHandle) -> WorkflowCancelled | None:
+        """The cancellation that awaiting a member raises, because it was open when its scope got that cancellation.
 
-    def _scoped_wait_cancellation_for_handle(handle: DurableOperationHandle) -> ScopedCancellationContext | None:
-        """The delivered scope context of a member wait its scope cancelled (Server #1808)."""
-        sequence = _scope_cancelled_member(handle)
-        if sequence is None:
-            return None
-        context = ctx._scope_cancellation_states.get(scope_history.memberships.get(sequence, "root"))
-        if context is None:
-            raise NonDeterministicReplayError(
-                sequence, "consumed scope delivery", ["CancellationScopeDelivered"],
-                detail="a selection member's scoped wait cancellation precedes its scope's delivery",
-            )
-        return context
-
-    def _abandoned_activity_cancellation_for_handle(
-        handle: DurableOperationHandle,
-    ) -> ScopedCancellationContext | None:
-        """The delivered scope context of an abandoned member activity (Server #1808).
-
-        A scope's delivery leaves a scoped ``abandon`` activity running. An
-        outcome recorded before the delivery is the await's result; without
-        one, the await raises the scoped cancellation, and an outcome
-        recorded later never changes that.
+        It does so each time, however the member ends later. A member that had ended before keeps its outcome,
+        but the one at which the workflow got the cancellation counts as open.
         """
-        if (not isinstance(handle.operation, ScheduleActivity)
-                or details_by_sequence.get(handle.base_sequence, {}).get("cancellation_policy") != "abandon"):
+        membership = _scope_call_membership(handle)
+        if membership == "root":
+            if not cancellation_consumed or cancellation.delivery is None or cancellation.delivery_index is None:
+                return None
+            at, began = cancellation.delivery, cancellation.delivery_index
+        elif membership in ctx._scope_cancellation_states:
+            prepared = committed_scopes.preparations[reached_by[membership]]
+            at, began = prepared.boundary, places[prepared.event.get("id")]
+        else:
             return None
-        scope_id = scope_history.memberships.get(handle.base_sequence, "root")
-        delivered_at = scope_delivery_indexes.get(scope_id)
-        context = ctx._scope_cancellation_states.get(scope_id)
-        if scope_id == "root" or delivered_at is None or context is None:
+        members = range(handle.base_sequence, handle.base_sequence + handle.size)
+        if first_command_index_by_sequence.get(handle.base_sequence, began) >= began:
+            return None  # It's a step of the cleanup.
+        here = at.sequence not in began_left_open and any(at.interrupts(sequence) for sequence in members)
+        if not here and _ended_before(handle, began):
             return None
-        if any(_history_event_type(event) in _ACTIVITY_OUTCOMES
-               and _workflow_sequence(event.get("payload") or {}) == handle.base_sequence
-               for event in events[:delivered_at]):
-            return None
-        return context
+        if membership != "root":
+            return ctx._delivered_scope_cancellation(ctx._scope_cancellation_states[membership])
+        return ctx._delivered_cancellation(
+            "workflow cancellation was requested", request_id=at.request_id, context=run_cancellation_context,
+        )
+
+    def _ended_before(handle: DurableOperationHandle, place: int) -> bool:
+        """Whether history has a member's outcome before this place. One failure ends a list."""
+        ended = [sequence for sequence in range(handle.base_sequence, handle.base_sequence + handle.size)
+                 if ended_steps.get(sequence, place) < place]
+        return len(ended) == handle.size or any(
+            isinstance(selection_resolutions.get(sequence), BaseException) for sequence in ended)
 
     def _selection_cancellation_for_handle(
         handle: DurableOperationHandle,
@@ -9129,7 +9110,7 @@ def _replay_state(
             return _terminal_state(stop.value, include_pending=True)
 
     def _accept_run_cancellation(boundary: CancellationDelivery) -> None:
-        nonlocal cancellation_consumed
+        nonlocal cancellation_consumed, run_cancellation_context
         _pass(boundary.sequence + boundary.sequence_span - 1)
         cancellation_consumed = True
         ctx._cancel_requested = True
@@ -9138,7 +9119,7 @@ def _replay_state(
         if metadata is not None:
             if cancellation.delivery_index is not None:
                 ctx._clock.advance(_history_event_time(events[cancellation.delivery_index]))
-            ctx._cancellation_context = ctx._bind_cancellation_context(metadata)
+            ctx._cancellation_context = run_cancellation_context = ctx._bind_cancellation_context(metadata)
         if ctx._cancellation_scope_id != "root":
             ctx._run_cancelled_in_scope = (True, boundary.request_id, metadata)
 
@@ -9332,9 +9313,8 @@ def _replay_state(
         if not isinstance(delivery_id, str) or not delivery_id:
             raise LocalActivityExecutionAborted("scoped cleanup requires its canonical delivery identity")
         ctx._clock.advance(_history_event_time(delivery.event))
-        delivery_index = next(index for index, event in enumerate(events) if event.get("id") == delivery_id)
         for scope_id, (original_context, authority_deadline) in scope_states[delivery.context.scope_id].items():
-            scope_delivery_indexes[scope_id] = delivery_index
+            reached_by[scope_id] = delivery.context.scope_id
             if original_context.root_context == delivery.context.root_context:
                 # The Server takes no other proof for a timer of the cleanup.
                 ctx._scope_cleanup_proofs[scope_id] = {
@@ -9611,17 +9591,21 @@ def _replay_state(
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
                 cmd = list(cmd.operations)
-            cancelled_scope = None
             if _awaits_member(cmd) and (began := _cancelled_while_left_open(cmd)) is not None:
                 delivery_there = committed_scopes.deliveries.get(began.boundary.sequence)
                 if delivery_there is None:
                     return _state(pending)
-                membership = _scope_call_membership(cmd)
-                if membership not in ctx._scope_cancellation_states:
+                if _scope_call_membership(cmd) not in ctx._scope_cancellation_states:
                     _cancel_scopes(delivery_there)
-                if isinstance(cmd, DurableOperationHandle):
-                    cancelled_scope = ctx._scope_cancellation_states[membership]
-            cancelled_scope = cancelled_scope or _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
+            if isinstance(cmd, DurableOperationHandle) and _selection_cancellation_for_handle(cmd) is None:
+                member_cancelled = _cancellation_of_member(cmd)
+                if member_cancelled is not None:
+                    try:
+                        advanced_cmd = _resume_business(gen.throw, member_cancelled)
+                        continue
+                    except StopIteration as stop:
+                        return _terminal_state(stop.value, include_pending=True)
+            cancelled_scope = _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
             if cancelled_scope is not None:
                 if cancelled_scope_steps_at != authored_sequence:
                     cancelled_scope_steps, cancelled_scope_steps_at = 0, authored_sequence
@@ -9694,11 +9678,6 @@ def _replay_state(
                 ) and (
                     _selection_member_value(cmd.base_sequence, cmd.size, None)[0]
                     or _selection_cancellation_for_handle(cmd) is not None
-                    or _abandoned_activity_cancellation_for_handle(cmd) is not None
-                    or (
-                        (cancelled_seq := _scope_cancelled_member(cmd)) is not None
-                        and scope_history.memberships.get(cancelled_seq, "root") in ctx._scope_cancellation_states
-                    )
                 )
             if (cancellation.delivery is not None and not cancellation_consumed and not already_held
                 and cancellation.delivery.sequence == current_call_sequence
@@ -10122,16 +10101,6 @@ def _replay_state(
                         continue
                     except StopIteration as stop:
                         return _terminal_state(stop.value, include_pending=False)
-                fenced = _scoped_wait_cancellation_for_handle(cmd) or _abandoned_activity_cancellation_for_handle(cmd)
-                if fenced is not None:
-                    # Its scope's delivery cancelled the member's wait, or
-                    # left its abandoned activity without an outcome, at an
-                    # earlier call; awaiting it raises that cancellation.
-                    try:
-                        advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(fenced))
-                        continue
-                    except StopIteration as stop:
-                        return _terminal_state(stop.value, include_pending=True)
                 selection_shape: list[Any] | None = None
                 selection_leaves: list[Any]
                 if isinstance(cmd.operation, list):
