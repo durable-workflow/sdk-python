@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A list with a local activity and other steps ends with its first failure**, like every other list. The same goes for a
+  list of local activities alone if one of them has a `cancellation_policy`. Until now both waited for all their members.
+  A local activity that is running then still runs to its end first. One that waits for its next attempt doesn't get it
+  any more.
+
 ### Fixed
 
 - **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
@@ -34,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is about local activities with a `cancellation_policy` or in a list with other steps. Python can't stop such a
   function, unless it's a coroutine. The worker gives it five more seconds, writes a line to the log, and goes on without
   it.
+- **A run that is cancelled while a local activity in a list waits for its next attempt no longer stands still.** If one
+  of these lists had a member that had failed, every workflow task failed with "prepared cleanup requires
+  the canonical cancellation delivery".
 
 ## [2.75.0]
 

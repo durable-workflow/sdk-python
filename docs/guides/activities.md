@@ -127,12 +127,13 @@ Register the activity on the same worker.
 
 `yield [ctx.local_activity(...), ctx.local_activity(...)]` runs several at the same time. If
 one fails, the others still run to their end, and then the first failure in the list is
-raised. If the run is cancelled meanwhile, the list still finishes, and the next step raises
+raised. The reason is that the worker records them together when all have ended, and nothing that
+ran may be missing from the history. If the run is cancelled meanwhile, the list still finishes, and the next step raises
 `WorkflowCancelled`.
 
 A list can also hold local activities and other kinds of steps, for example a timer. The Server
 then admits each local activity before it runs, which takes a few more requests. The same goes
-for a local activity with a `cancellation_policy`. There are three differences:
+for a local activity with a `cancellation_policy`. There are four differences:
 
 - If one fails and gets another attempt, that begins when the others that are running have ended.
 - If the worker dies during an attempt, the attempt has failed. The function runs again only if
@@ -140,6 +141,8 @@ for a local activity with a `cancellation_policy`. There are three differences:
 - If the run is cancelled meanwhile, a coroutine is cancelled at once. Python can't stop any
   other function, so it gets `ActivityCancelled` at its next `heartbeat_sync()`. Without
   heartbeats it runs to its end, and only then does the run go on.
+- The list ends with its first failure, like one without local activities. A local activity that
+  is running then still runs to its end first. One that waits for its next attempt doesn't get it.
 
 A list with other steps can't run in `ctx.cancellation_shield()`, except in the cleanup after the whole run
 was cancelled. The workflow task then fails, and the run shows the reason. Put the local
