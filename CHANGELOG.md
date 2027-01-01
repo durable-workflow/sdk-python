@@ -4,15 +4,15 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.74.0]
+
+This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't
+start with an older one, and says why. Its runs wait until a worker can start.
+
+Most of the faults below were about the cancellation of scopes, runs and races at an unlucky moment. Random workflow
+programs found them while their workers were stopped, killed and frozen.
 
 ### Fixed
-
-- **A worker that had to stop an activity signs off at the Server.** If a task ran longer than `shutdown_timeout`, the
-  worker stopped it, but had no time left to remove its registration, and `run()` ended with an error. The Server then
-  kept the worker's other tasks until their leases ended. The worker now has up to five seconds more for it. It still
-  doesn't sign off while a thread of a stopped activity runs, and that now also holds for local activities: another
-  worker can't start the activity again before the lease ends.
 
 - **A run no longer stands still if its scope is cancelled after a group that ran in a race failed.** That is a list of
   child workflows in `ctx.select()` that lost the race, or won it, and that the workflow awaits with its handle. If one
@@ -20,24 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handle, which the Server refused with `cancellation_delivery_sequence_mismatch` or
   `cancellation_delivery_not_eligible`. If the cancellation was already there, a later replay failed with `scoped
   delivery changes its original call kind or range`, for a run that is cancelled as well.
-
-- **Two cancellations in scopes inside each other no longer get in each other's way.** The workflow cancels a scope and
-  leaves it while a child workflow in it is still open. If the run was cancelled just then, the worker began to deliver
-  the run's cancellation before the scope's had ended, and the Server refused it with
-  `cancellation_scope_descendant_delivery_pending`. The workflow task failed, and the run went on only with its next
-  attempt. The worker now ends the first delivery before it begins the next one.
-
 - **A run no longer stands still if a member of a race starts late in a cancelled scope.** Such a member starts only when
   the workflow awaits it: the condition that lost, or the other member if a condition was already true. If the workflow
   had left the scope by then, and its cancellation had reached a child workflow that was still open there, the worker
   tried to start the member in the cancelled scope. The Server refused that, and each later task did the same. The
   workflow now gets the scope's cancellation.
-
-- **Waiting again for a condition that lost its race always starts its time limit anew.** That is `yield
-  first.handles["approved"]` after `ctx.select()`. If the first time limit had already passed, the wait ended at once
-  as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
-  failed with `NonDeterministicReplayError`. A run that stands still like that goes on once a worker of this version
-  takes it. A condition that is already true still returns `True` at once.
 - **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
   that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
   at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery
@@ -56,11 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   three: if two inner ones were cancelled together, and the outer one later, each workflow task failed with
   `overlapping subtree deliveries require their qualified replay consumer`. The run's cancellation instead of the outer
   scope's did the same. A run that stands still like that goes on once a worker of this version takes it.
-
-- **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
-  `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
-  workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
-  then failed with `StepNeverYielded` and was tried again. Nothing else that such a block does reaches another run.
 - **A run no longer stands still after a race in the cleanup of a cancelled scope.** An activity with a timer as its time
   limit is such a race, in `ctx.select()`. If the cleanup ran in the scope itself, in a `ctx.cancellation_shield()`, or
   around it in another scope that was cancelled too, no worker could replay the run once both members of the race had
@@ -71,6 +53,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   awaited there. The replay took the timer of the cleanup for that step, and each workflow task failed with
   `cancellation_scope_cleanup_changed` or with a timer where the code waits for a condition. Cleanup outside of the
   scope was all right. A run that stands still like that goes on once a worker of this version takes it.
+- **Waiting again for a condition that lost its race always starts its time limit anew.** That is `yield
+  first.handles["approved"]` after `ctx.select()`. If the first time limit had already passed, the wait ended at once
+  as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
+  failed with `NonDeterministicReplayError`. A run that stands still like that goes on once a worker of this version
+  takes it. A condition that is already true still returns `True` at once.
+- **A worker that had to stop an activity signs off at the Server.** If a task ran longer than `shutdown_timeout`, the
+  worker stopped it, but had no time left to remove its registration, and `run()` ended with an error. The Server then
+  kept the worker's other tasks until their leases ended. The worker now has up to five seconds more for it. It still
+  doesn't sign off while a thread of a stopped activity runs, and that now also holds for local activities: another
+  worker can't start the activity again before the lease ends.
+- **Two cancellations in scopes inside each other no longer get in each other's way.** The workflow cancels a scope and
+  leaves it while a child workflow in it is still open. If the run was cancelled just then, the worker began to deliver
+  the run's cancellation before the scope's had ended, and the Server refused it with
+  `cancellation_scope_descendant_delivery_pending`. The workflow task failed, and the run went on only with its next
+  attempt. The worker now ends the first delivery before it begins the next one.
+- **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
+  `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
+  workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task
+  then failed with `StepNeverYielded` and was tried again. Nothing else that such a block does reaches another run.
 - **No workflow task fails any more if a run is cancelled while the worker delivers the cancellation of a scope.** The
   task failed with "workflow cancellation observation is malformed", and the run went on with the next one.
 
