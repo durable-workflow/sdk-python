@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The duration of a timer and the time limit of a wait take any number.** `ctx.start_timer(1.5)` was refused, and
   `ctx.sleep(1.5)` was rounded up. Now both round up, and so does the `timeout` of `ctx.wait_condition(...)`. A number
   below 0 counts as 0. Infinity and NaN are refused.
+- **A list in a race takes only child workflows.** `ctx.select()` also took lists with activities, timers or conditions,
+  which the Server refuses at every attempt. Now the call itself is refused, and the reason names the member. A
+  `ctx.parallel()` group in a race made the whole run fail. It's refused too: use a plain list.
 
 ### Fixed
 

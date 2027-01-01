@@ -76,7 +76,7 @@ NOT_COVERED = {
 }
 
 
-@pytest.mark.parametrize("place", ["alone", "list", "parallel", "race", "parallel in a race", "scope"])
+@pytest.mark.parametrize("place", ["alone", "list", "parallel", "race", "scope"])
 @pytest.mark.parametrize("step", NOT_COVERED, ids=lambda step: step.__name__)
 def test_a_step_that_protection_does_not_cover_fails_the_task(step: Any, place: str) -> None:
     @workflow.defn(name="recorded.scope-goes-on")
@@ -94,8 +94,6 @@ def test_a_step_that_protection_does_not_cover_fails_the_task(step: Any, place: 
                     "list": lambda: [timer, step(ctx)],
                     "parallel": lambda: ctx.parallel([timer, step(ctx)], on_failure="propagate"),
                     "race": lambda: ctx.select({"timer": timer, "step": step(ctx)}),
-                    "parallel in a race": lambda: ctx.select(
-                        {"timer": timer, "steps": ctx.parallel([step(ctx)], on_failure="propagate")}),
                 }[place]()
             except Exception:
                 return "the workflow's code got the error"

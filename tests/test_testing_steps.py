@@ -267,12 +267,17 @@ def test_a_signal_during_a_race_decides_it() -> None:
 
 def test_a_group_in_a_race_ends_with_its_last_member() -> None:
     def body(state: Any, ctx: WorkflowContext) -> Any:
-        both = [ctx.schedule_activity("charge", []), ctx.start_timer(20)]
-        first = yield ctx.select({"both": both, "timer": ctx.start_timer(10)})
-        second = yield ctx.select({"both": both, "timer": ctx.start_timer(30)})
-        return first.key, second.key, second.value
+        keys = []
+        for last in ("invoice", "open"):
+            both = [ctx.start_child_workflow("invoice", []), ctx.start_child_workflow(last, [])]
+            keys.append((yield ctx.select({"both": both, "timer": ctx.start_timer(10)})).key)
+        return keys
 
-    assert run(body)[0] == ("timer", "both", ["charge done", None])
+    def prepare(env: WorkflowEnvironment) -> None:
+        env.register_child_workflow_result("invoice", "sent")
+        env.register_child_workflow_result("open", NEVER_FINISHES)
+
+    assert run(body, prepare)[0] == ["both", "timer"]
 
 
 def test_consecutive_races_stay_apart() -> None:
