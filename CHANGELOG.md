@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker session outlasts a pause between two activities.** The worker renewed the session's lease only while an
+  activity ran in it. After a pause longer than `lease_seconds`, 120 by default, another worker could get the next
+  activity, without the file or the model that the first one holds. With `allow_reacquire_after_failure=False`, the
+  activity never started. Now the worker renews the lease until the workflow ends, the session is closed or its
+  `ttl_seconds` are over.
 - **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
   happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
   The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the
