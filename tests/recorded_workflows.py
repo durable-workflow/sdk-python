@@ -8,6 +8,7 @@ from typing import Any
 
 from durable_workflow import (
     CancellationScopeCancelled,
+    ChildWorkflowFailed,
     WorkflowCancelled,
     activity,
     workflow,
@@ -584,7 +585,7 @@ class TwoGroups(Recorded):
 class LeftOpen(Recorded):
     """The workflow cancels a scope, leaves it, and waits elsewhere while one of its steps is still open."""
 
-    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+    def run(self, ctx: WorkflowContext, inside: bool = False, first: bool = False):  # type: ignore[no-untyped-def]
         def inner(scope: Any):  # type: ignore[no-untyped-def]
             yield ctx.select({
                 "child": ctx.start_child_workflow("recorded.child", []), "timer": ctx.start_timer(1),
@@ -593,9 +594,13 @@ class LeftOpen(Recorded):
 
         def outer(_: Any):  # type: ignore[no-untyped-def]
             yield from ctx.cancellation_scope(inner)
+            if first:
+                yield ctx.side_effect(lambda: "first")
+            if inside:
+                yield ctx.start_timer(600)
 
-        yield from ctx.cancellation_scope(outer)
         try:
+            yield from ctx.cancellation_scope(outer)
             yield ctx.start_timer(600)
         except WorkflowCancelled:
             self.mark(ctx, "run cancelled")
@@ -604,8 +609,77 @@ class LeftOpen(Recorded):
             raise
 
 
+@workflow.defn(name="recorded.failing-child")
+class FailingChild:
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        yield ctx.start_timer(2)
+        raise ValueError("no luck")
+
+
+@workflow.defn(name="recorded.failed-group")
+class FailedGroup(Recorded):
+    """A group loses a race, and then one of its members fails. Its scope is cancelled before that, or while the
+    workflow waits for the next step."""
+
+    def run(self, ctx: WorkflowContext, before: bool):  # type: ignore[no-untyped-def]
+        self.ctx = ctx
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            if before:
+                yield scope.cancel("no longer needed")
+            with ctx.cancellation_shield() if before else contextlib.nullcontext():
+                first = yield ctx.select({
+                    "timer": ctx.start_timer(1),
+                    "group": [ctx.start_child_workflow(f"recorded.{kind}", []) for kind in ("failing-child", "child")],
+                })
+                try:
+                    yield first.handles["group"]
+                except ChildWorkflowFailed:
+                    self.mark(ctx, "group failed")
+            yield ctx.start_timer(600)
+
+        try:
+            yield from ctx.cancellation_scope(body)
+        except CancellationScopeCancelled:
+            self.mark(ctx, "scope cancelled")
+        return (yield from self.finish(ctx))
+
+
+@workflow.defn(name="recorded.late-members")
+class LateMembers(Recorded):
+    """A cancelled scope had races with members that start only when the workflow waits for them, outside of it."""
+
+    def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
+        kept: dict[str, Any] = {}
+
+        def body(scope: Any):  # type: ignore[no-untyped-def]
+            lost = yield ctx.select({
+                "condition": ctx.wait_condition(lambda: "never" in self.items, key="lost", timeout=600),
+                "timer": ctx.start_timer(1),
+            })
+            decided = yield ctx.select({
+                "condition": ctx.wait_condition(lambda: True, key="held"), "timer": ctx.start_timer(600),
+            })
+            kept.update({"lost condition": lost.handles["condition"], "timer": decided.handles["timer"]})
+            yield ctx.select({
+                "child": ctx.start_child_workflow("recorded.child", []), "timer": ctx.start_timer(1),
+            })
+            yield scope.cancel("no longer needed")
+
+        yield from ctx.cancellation_scope(body)
+        yield ctx.start_timer(1)
+        for name, handle in kept.items():
+            try:
+                yield handle
+            except CancellationScopeCancelled:
+                self.mark(ctx, f"{name} cancelled")
+        return (yield from self.finish(ctx))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
     CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
+    FailingChild, FailedGroup,
+    LateMembers,
 ]

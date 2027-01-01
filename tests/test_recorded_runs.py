@@ -85,7 +85,8 @@ def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did()
                 before = before if cancelled < asked else cancelled
             delivery = cold(run, before).cancellation_scope_delivery
             assert delivery is not None, (name, index)
-            assert delivery.boundary.sequence == event["payload"]["sequence"], (name, index)
+            for key in ("sequence", "call_kind"):
+                assert getattr(delivery.boundary, key) == event["payload"][key], (name, index)
             found += 1
     assert found
 
@@ -96,6 +97,31 @@ def test_a_step_gets_only_one_cancellation() -> None:
     kinds = [event["event_type"] for event in run["history"]]
     for events in range(kinds.index("CancellationScopeDelivered") + 1, len(kinds)):
         assert cold(run, events).cancellation_scope_delivery is None, events
+
+
+def test_a_delivery_that_began_ends_before_the_next_one_begins() -> None:
+    """The run is cancelled just before the worker delivers the cancellation of a scope inside another one."""
+    run = recorded("run-cancelled-between-two-deliveries")
+    kinds = [event["event_type"] for event in run["history"]]
+    began, next_began = [place for place, kind in enumerate(kinds) if kind == "CancellationScopeDeliveryPrepared"]
+    ended = kinds.index("CancellationScopeDelivered")
+    for events in range(began + 1, next_began + 1):
+        delivery = cold(run, events).cancellation_scope_delivery
+        expected = began if events <= ended else next_began
+        assert delivery is not None and delivery.boundary.sequence == run["history"][expected]["payload"]["sequence"]
+
+
+def test_the_steps_of_a_task_are_sent_before_a_delivery_that_began() -> None:
+    """The delivery is at step 3, and the task has a new step 6 before its wait, which is step 7."""
+    run = recorded("run-cancelled-between-two-deliveries")
+    timer = next(place for place, event in enumerate(run["history"]) if event["payload"].get("sequence") == 6)
+    began = next(place for place, event in enumerate(run["history"])
+                 if event["event_type"] == "CancellationScopeDeliveryPrepared")
+    history = run["history"][:timer] + run["history"][timer + 1:began + 1]
+    outcome = cold(run | {"arguments": [True, True], "history": history}, len(history))
+    assert [type(command).__name__ for command in outcome.commands] == ["RecordSideEffect"]
+    assert outcome.cancellation_scope_delivery is not None
+    assert (outcome.cancellation_scope_delivery.boundary.sequence, outcome.record_before) == (3, 7)
 
 
 def test_an_export_of_a_run_with_scopes_replays_without_naming_the_run() -> None:
