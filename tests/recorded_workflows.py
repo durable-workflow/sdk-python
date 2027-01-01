@@ -490,8 +490,51 @@ class LimitedCleanup(Recorded):
         return (yield from self.finish(ctx))
 
 
+
+@workflow.defn(name="recorded.nested")
+class Nested(Recorded):
+    """Scopes inside each other, 1 is the innermost. Each "stop" cancels the next ones of ``stops``, in this order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scopes: dict[int, str] = {}
+        self.stops: list[list[int]] = []
+
+    @workflow.update("stop")
+    def stop(self) -> str:
+        for number in self.stops.pop(0):
+            self.ctx.request_scope_cancellation(self.scopes[number], f"stop {number}")
+        return "stopping"
+
+    def run(self, ctx: WorkflowContext, depth: int, stops: list[list[int]]):  # type: ignore[no-untyped-def]
+        self.ctx, self.stops = ctx, list(stops)
+
+        def scope(number: int):  # type: ignore[no-untyped-def]
+            def body(opened: Any):  # type: ignore[no-untyped-def]
+                self.scopes[number] = opened.scope_id
+                if number > 1:
+                    yield from scope(number - 1)
+                yield ctx.start_timer(600)
+
+            try:
+                yield from ctx.cancellation_scope(body)
+            except CancellationScopeCancelled:
+                self.mark(ctx, f"{number} cancelled")
+                if ctx.is_cancellation_requested:
+                    raise
+
+        try:
+            yield from scope(depth)
+        except WorkflowCancelled:
+            self.mark(ctx, "run cancelled")
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+        return (yield from self.finish(ctx))
+
+
 WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
-    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup,
+    CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested,
 ]
