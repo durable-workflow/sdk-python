@@ -2153,7 +2153,11 @@ class DurableOperationHandle:
     _unstarted: _decided_selection.UnstartedMember | None = field(default=None, compare=False, repr=False)
 
     def await_result(self) -> DurableOperationHandle:
-        """Return the yieldable handle used to await this member later."""
+        """Return the yieldable handle used to await this member later.
+
+        The end of the race ended the wait for a condition that lost. Awaiting
+        its handle begins a new wait, and its time limit starts anew.
+        """
         return self
 
     def cancel(self) -> CancelDurableOperation:
@@ -6733,20 +6737,25 @@ def _replay_state(
                 request.context, CancellationDelivery(request.context.request_id, sequence, kind))
         return None
 
-    def _cancelled_while_left_open(handle: DurableOperationHandle) -> ScopeBoundary | None:
-        """The cancellation of the member's scope, if it began at a step that the workflow had left open.
+    def _cancelled_while_left_open(command: Any) -> ScopeBoundary | None:
+        """The cancellation of the awaited member's scope, if it began at a step that the workflow had left open.
 
-        A member that ended before that still has its own result.
+        A member that ended before that still has its own result. One that starts only now, because its race
+        didn't start it or ended its wait, can't start any more, unless history has it.
         """
-        membership = _scope_call_membership(handle)
+        membership = _scope_call_membership(command)
         prepared = next((
             prepared for prepared in began_left_open.values()
             if membership in scope_states[prepared.context.scope_id]
         ), None)
         if prepared is None:
             return None
+        if not isinstance(command, DurableOperationHandle):
+            recorded = _next_unconsumed_recorded_step()
+            return None if recorded is not None and recorded.details.get(
+                "cancellation_scope_id") == membership else prepared
         began = next(index for index, event in enumerate(events) if event.get("id") == prepared.event.get("id"))
-        members = range(handle.base_sequence, handle.base_sequence + handle.size)
+        members = range(command.base_sequence, command.base_sequence + command.size)
         return None if all(ended_steps.get(sequence, began) < began for sequence in members) else prepared
 
     def _state(
@@ -9480,7 +9489,9 @@ def _replay_state(
     def _lost_conditions(handle: DurableOperationHandle) -> _WaitsAlone | None:
         """The conditions of a race's member that were still open when the race ended.
 
-        That ended their waits. If the workflow awaits the member, it waits for them again.
+        That ended their waits. If the workflow awaits the member, it waits for them again, also if
+        the time limit of the first wait has passed since: a worker that reads history before that
+        and one that reads it later have to do the same.
         """
         if (authored_selection_handles.get(id(handle)) is not handle
                 or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members):
@@ -9490,12 +9501,15 @@ def _replay_state(
         if isinstance(handle.operation, list):
             leaves, shape = _annotate_parallel_commands(handle.operation, handle.base_sequence)
         next_index = _next_index()
+        decided_index = next((index for marker, index in selection_markers
+                              if marker.get("selection_group_id") == handle.selection_group_id), None)
         waits: dict[int, WaitCondition] = {}
         for sequence, leaf in enumerate(leaves, start=handle.base_sequence):
             if isinstance(selection_resolutions.get(sequence), BaseException):
                 return None
             ended = selection_resolution_indexes.get(sequence)
-            if sequence in selection_resolutions and (ended is None or next_index is None or ended < next_index):
+            before = decided_index if isinstance(leaf, WaitCondition) else next_index
+            if sequence in selection_resolutions and (ended is None or before is None or ended < before):
                 continue
             if not isinstance(leaf, WaitCondition):
                 return None
@@ -9575,7 +9589,17 @@ def _replay_state(
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
                 cmd = list(cmd.operations)
-            cancelled_scope = _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
+            cancelled_scope = None
+            if _awaits_member(cmd) and (began := _cancelled_while_left_open(cmd)) is not None:
+                delivery_there = committed_scopes.deliveries.get(began.boundary.sequence)
+                if delivery_there is None:
+                    return _state(pending)
+                membership = _scope_call_membership(cmd)
+                if membership not in ctx._scope_cancellation_states:
+                    _cancel_scopes(delivery_there)
+                if isinstance(cmd, DurableOperationHandle):
+                    cancelled_scope = ctx._scope_cancellation_states[membership]
+            cancelled_scope = cancelled_scope or _cancelled_scope_step(cmd) or _skipped_cleanup(cmd)
             if cancelled_scope is not None:
                 if cancelled_scope_steps_at != authored_sequence:
                     cancelled_scope_steps, cancelled_scope_steps_at = 0, authored_sequence
@@ -9620,19 +9644,6 @@ def _replay_state(
                     "local_activity_race_not_supported: a race can't have a local activity. "
                     "Use a normal activity in it.",
                 )
-            if isinstance(cmd, DurableOperationHandle) and (began := _cancelled_while_left_open(cmd)) is not None:
-                delivery_there = committed_scopes.deliveries.get(began.boundary.sequence)
-                if delivery_there is None:
-                    return _state(pending)
-                membership = _scope_call_membership(cmd)
-                if membership not in ctx._scope_cancellation_states:
-                    _cancel_scopes(delivery_there)
-                try:
-                    advanced_cmd = _resume_business(gen.throw, ctx._delivered_scope_cancellation(
-                        ctx._scope_cancellation_states[membership]))
-                    continue
-                except StopIteration as stop:
-                    return _terminal_state(stop.value, include_pending=True)
             authored_sequence_before_call = authored_sequence
             boundary = _cancellation_boundary(cmd)
             if boundary is not None and isinstance(cmd, SelectGroup | list) and (
