@@ -72,7 +72,12 @@ class StepOrigin:
 
 
 def refuse(context: Any, call: str, error: Exception) -> RefusedCall:
-    """The error for a *call* that the SDK refused. The task of *context* fails with the first one."""
+    """The error for a *call* that the SDK refused. The task of *context* fails with the first one.
+
+    In the handler of an update or a query, *error* itself is raised: only the handler fails, not the run.
+    """
+    if context._handler_scope_access is not None:
+        raise error
     frame: FrameType | None = sys._getframe(1)
     while frame is not None and frame.f_globals.get("__package__") == __package__:
         frame = frame.f_back
@@ -96,8 +101,8 @@ def refusing(method: Callable[P, R]) -> Callable[P, R]:
             return method(*args, **kwargs)
         except Exception as error:
             context = ACTIVE_REPLAY.get()
-            if context is None or context._handler_scope_access is not None:
-                raise  # The handler of an update or a query fails with it.
+            if context is None:
+                raise
             raise refuse(context, f"{method.__qualname__}()", error) from error
 
     return call

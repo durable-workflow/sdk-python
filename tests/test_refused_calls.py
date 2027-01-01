@@ -14,7 +14,7 @@ import pytest
 from durable_workflow import Client, PayloadProtection, Worker, serializer, workflow
 from durable_workflow._payload_protection import NamespacePayloadProtection
 from durable_workflow._unyielded import RefusedCall
-from durable_workflow.workflow import FailWorkflow, WorkflowContext, replay
+from durable_workflow.workflow import CompleteUpdate, FailUpdate, FailWorkflow, WorkflowContext, replay
 
 NAMESPACE = "refused-calls"
 CUSTOMER = "Ada Lovelace"
@@ -146,3 +146,47 @@ async def test_the_server_gets_the_reason_and_under_protection_no_value(
     if call == "an option that isn't a number":
         assert (f"not {CUSTOMER!r}" in message) == (not protected)
         assert f"not {CUSTOMER!r}" in caplog.text
+
+
+@workflow.defn(name="pays")
+class Pays:
+    """An update makes the call while the workflow waits."""
+
+    @workflow.update("pay")
+    def pay(self, catches: bool) -> str:
+        try:
+            self.ctx.schedule_activity("charge", [], heartbeat_timeout="x")  # type: ignore[arg-type]
+        except ValueError:
+            if not catches:
+                raise
+        return "caught"
+
+    def run(self, ctx: WorkflowContext) -> Any:
+        self.ctx = ctx
+        yield ctx.start_timer(60)
+        yield ctx.start_timer(61)
+
+
+@pytest.mark.parametrize("catches", [True, False])
+def test_a_refused_call_in_an_update_never_holds_up_the_run(catches: bool) -> None:
+    timer = {"sequence": 1, "timer_id": "t", "delay_seconds": 60}
+    update = {"update_id": "u", "update_name": "pay", "arguments": serializer.envelope([catches])}
+    history = [
+        {"event_type": "TimerScheduled", "payload": timer},
+        {"event_type": "UpdateAccepted", "payload": update},
+        {"event_type": "UpdateApplied", "payload": update},
+    ]
+
+    def answer(events: list[dict[str, Any]]) -> tuple[Any, list[Any]]:
+        outcome = replay(Pays, events, [])
+        (said,) = outcome.update_answers
+        if catches:
+            assert isinstance(said, CompleteUpdate) and said.result == "caught"
+        else:
+            assert isinstance(said, FailUpdate)
+            assert said.message.endswith("heartbeat_timeout must be a whole number, not 'x'")
+        return said, outcome.commands
+
+    answer(history)
+    _, commands = answer([*history, {"event_type": "TimerFired", "payload": timer}])
+    assert [getattr(command, "delay_seconds", None) for command in commands] == [61]
