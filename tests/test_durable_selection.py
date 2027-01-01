@@ -776,12 +776,13 @@ def test_selection_replay_rejects_out_of_domain_recorded_member_keys() -> None:
             raise AssertionError(f"selection replay accepted invalid member key {key!r}")
 
 
-def list_members(ctx: WorkflowContext) -> dict[str, list[Any]]:
+def list_members(ctx: WorkflowContext) -> dict[str, Any]:
     child, activity = ctx.start_child_workflow("child", []), ctx.schedule_activity("work", [])
     paid = ctx.wait_condition(lambda: True, key="paid")
     return {
         "activities": [activity, ctx.schedule_activity("work", [])], "conditions": [paid], "mixed": [child, activity],
         "nested": [child, [activity]], "empty": [], "nested empty": [child, []],
+        "parallel": ctx.parallel([child]), "nested parallel": [child, ctx.parallel([child])],
     }
 
 
@@ -794,7 +795,9 @@ def test_a_list_in_a_race_takes_only_child_workflows(name: str) -> None:
                 yield ctx.select({"orders": list_members(ctx)[name], "late": ctx.start_timer(1)})
             yield ctx.schedule_activity("next", [])
 
-    with pytest.raises(RefusedCall, match="the member 'orders' of this race is a list. Such a list takes only child"):
+    reason = "the list is empty" if "empty" in name else "can't be part of a race. Use a plain list of child" \
+        if "parallel" in name else "a list takes only child workflows"
+    with pytest.raises(RefusedCall, match=f"the member 'orders' of this race: .*{reason}"):
         replay(Race, [], [])
 
 

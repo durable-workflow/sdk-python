@@ -2314,11 +2314,13 @@ class _WaitAlone:
     finish: Callable[[bool], Any]
 
 
-def _has_only_children(member: Any) -> bool:
-    """Whether this member of a race is a child workflow, or a list that isn't empty and has nothing else."""
-    if isinstance(member, list):
-        return bool(member) and all(map(_has_only_children, member))
-    return isinstance(member, StartChildWorkflow)
+def _unfit_for_a_list_in_a_race(member: Any) -> str | None:
+    """What the Server doesn't take in this list of a race. It takes child workflows, and lists of them."""
+    if isinstance(member, _ParallelGroup):
+        return "ctx.parallel(...) can't be part of a race. Use a plain list of child workflows"
+    if not isinstance(member, list):
+        return None if isinstance(member, StartChildWorkflow) else "a list takes only child workflows"
+    return next(filter(None, map(_unfit_for_a_list_in_a_race, member)), None) if member else "the list is empty"
 
 
 def _condition_predicate_fingerprint(predicate: Callable[[], bool]) -> str | None:
@@ -3570,8 +3572,8 @@ class WorkflowContext:
         if len(set(keys)) != len(keys):
             raise WrongCall("durable selection member keys must be unique")
         for key, member in entries:
-            if isinstance(member, list | _ParallelGroup) and not _has_only_children(member):
-                raise WrongCall(f"the member {key!r} of this race is a list. Such a list takes only child workflows")
+            if isinstance(member, list | _ParallelGroup) and (reason := _unfit_for_a_list_in_a_race(member)):
+                raise WrongCall(f"the member {key!r} of this race: {reason}")
         return SelectGroup(entries)
 
     @_unyielded.step
