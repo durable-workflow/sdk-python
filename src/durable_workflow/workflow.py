@@ -2165,7 +2165,7 @@ class DurableOperationHandle:
         awaiting a member that completed first still returns that completion.
 
         Only an activity and a timer can be cancelled like this. For a child
-        or a group this raises ``ValueError``, also when it has ended: start
+        or a list the workflow task fails, also when it has ended: start
         the race in a cancellation scope, cancel the scope and await the
         member's handle. A condition has no wait left to cancel.
         """
@@ -2306,13 +2306,19 @@ class _ConditionRaised(BaseException):
 
 
 @dataclass(eq=False)
-class _WaitsAlone:
-    """Conditions that the workflow awaits one by one, for a step that starts nothing else."""
+class _WaitAlone:
+    """A condition of a race that the workflow awaits without the other members."""
 
-    waits: list[WaitCondition]
-    #: What the workflow gets for the values of all these waits.
-    finish: Callable[[list[bool]], Any]
-    values: list[bool] = field(default_factory=list)
+    wait: WaitCondition
+    #: What the workflow gets for the value of this wait.
+    finish: Callable[[bool], Any]
+
+
+def _has_only_children(member: Any) -> bool:
+    """Whether this member of a race is a child workflow, or a list that isn't empty and has nothing else."""
+    if isinstance(member, list):
+        return bool(member) and all(map(_has_only_children, member))
+    return isinstance(member, StartChildWorkflow)
 
 
 def _condition_predicate_fingerprint(predicate: Callable[[], bool]) -> str | None:
@@ -3544,7 +3550,7 @@ class WorkflowContext:
 
         A mapping preserves application-defined member keys. A sequence uses
         stable integer indexes. Supported members are activities, child
-        workflows, timers, conditions, and nested ordinary parallel lists.
+        workflows, timers, conditions, and lists of child workflows.
 
         A condition that already holds wins at once, the first one in the list,
         and no member is started: when the signal has already arrived, the
@@ -3563,6 +3569,9 @@ class WorkflowContext:
             )
         if len(set(keys)) != len(keys):
             raise WrongCall("durable selection member keys must be unique")
+        for key, member in entries:
+            if isinstance(member, list | _ParallelGroup) and not _has_only_children(member):
+                raise WrongCall(f"the member {key!r} of this race is a list. Such a list takes only child workflows")
         return SelectGroup(entries)
 
     @_unyielded.step
@@ -7115,10 +7124,9 @@ def _replay_state(
     def _decided_member(group: SelectGroup) -> int | None:
         """The first member that is decided when this selection begins, or None if its members were or will be opened.
 
-        That is a condition that is true or has no time to wait, or a group of
-        them. The workflow awaits it alone, and no other member starts.
+        That is a condition that is true or has no time to wait. The workflow
+        awaits it alone, and no other member starts.
         """
-        members = [operation for _, operation in group.operations]
         if _next_sequence() in selection_opening_payloads:
             return None
 
@@ -7131,9 +7139,7 @@ def _replay_state(
                 # The opened wait reports it.
                 return False
 
-        return next((index for index, member in enumerate(members) if all(
-            map(decided, _parallel_leaves(member) if isinstance(member, list) else [member]),
-        )), None)
+        return next((index for index, (_, member) in enumerate(group.operations) if decided(member)), None)
 
     def _left_nothing(command: Any) -> bool:
         """Whether this condition is already true in a scope whose cancellation the workflow received.
@@ -7860,7 +7866,7 @@ def _replay_state(
         return _state([CompleteWorkflow(result=gen)])
 
     lifetime.generator = gen
-    waiting_alone: _WaitsAlone | None = None
+    waiting_alone: _WaitAlone | None = None
     waited = True  # Whether the workflow stopped at its last step, and went on in a later task.
 
     raised_by_the_code: Exception | None = None
@@ -8990,7 +8996,7 @@ def _replay_state(
     def _awaits_member(command: Any) -> bool:
         """Whether the workflow awaits a member of an earlier race. It can do that outside of the race's scope."""
         return isinstance(command, DurableOperationHandle) or awaited_member is not None or (
-            waiting_alone is not None and any(command is wait for wait in waiting_alone.waits))
+            waiting_alone is not None and command is waiting_alone.wait)
 
     def _scope_call_membership(command: Any) -> str:
         """The scope whose cancellation can end the wait for this step."""
@@ -9494,60 +9500,38 @@ def _replay_state(
             indexes = [index for index in indexes if index <= failure_index]
         _observe_replay_outcomes(indexes)
 
-    def _decided_conditions(group: SelectGroup, winner_index: int) -> _WaitsAlone:
-        operation = group.operations[winner_index][1]
+    def _decided_condition(group: SelectGroup, winner_index: int) -> _WaitAlone:
+        return _WaitAlone(group.operations[winner_index][1], lambda value: _decided_selection_result(
+            group, winner_index, value, _start_after_selection, _parallel_leaf_kind,
+        ))
 
-        def finish(values: list[bool]) -> SelectionResult:
-            remaining = iter(values)
+    def _lost_condition(handle: DurableOperationHandle) -> _WaitAlone | None:
+        """The condition of a race that was still open when the race ended.
 
-            def shaped(member: Any) -> Any:
-                return [shaped(leaf) for leaf in member] if isinstance(member, list) else next(remaining)
-
-            return _decided_selection_result(
-                group, winner_index, shaped(operation), _start_after_selection, _parallel_leaf_kind,
-            )
-
-        return _WaitsAlone(_parallel_leaves(operation) if isinstance(operation, list) else [operation], finish)
-
-    def _lost_conditions(handle: DurableOperationHandle) -> _WaitsAlone | None:
-        """The conditions of a race's member that were still open when the race ended.
-
-        That ended their waits. If the workflow awaits the member, it waits for them again, also if
-        the time limit of the first wait has passed since: a worker that reads history before that
-        and one that reads it later have to do the same.
+        That ended its wait. If the workflow awaits the member, it waits for it again, also if the
+        time limit of the first wait has passed since: a worker that reads history before that and
+        one that reads it later have to do the same.
         """
-        if (authored_selection_handles.get(id(handle)) is not handle
+        if (not isinstance(handle.operation, WaitCondition) or authored_selection_handles.get(id(handle)) is not handle
                 or (handle.selection_group_id, handle.base_sequence) in cancelled_selection_members):
             return None
-        shape = None
-        leaves = [handle.operation]
-        if isinstance(handle.operation, list):
-            leaves, shape = _annotate_parallel_commands(handle.operation, handle.base_sequence)
-        next_index = _next_index()
-        decided_index = next((index for marker, index in selection_markers
-                              if marker.get("selection_group_id") == handle.selection_group_id), None)
-        waits: dict[int, WaitCondition] = {}
-        for sequence, leaf in enumerate(leaves, start=handle.base_sequence):
-            if isinstance(selection_resolutions.get(sequence), BaseException):
-                return None
+        sequence = handle.base_sequence
+        if sequence in selection_resolutions:
+            decided_index = next((index for marker, index in selection_markers
+                                  if marker.get("selection_group_id") == handle.selection_group_id), None)
             ended = selection_resolution_indexes.get(sequence)
-            before = decided_index if isinstance(leaf, WaitCondition) else next_index
-            if sequence in selection_resolutions and (ended is None or before is None or ended < before):
-                continue
-            if not isinstance(leaf, WaitCondition):
+            if (isinstance(selection_resolutions[sequence], BaseException)
+                    or ended is None or decided_index is None or ended < decided_index):
                 return None
-            waits[sequence] = replace(leaf)
-            waits[sequence]._cancellation_scope_id = leaf._cancellation_scope_id
-        if not waits:
-            return None
+        wait = replace(handle.operation)
+        wait._cancellation_scope_id = handle.operation._cancellation_scope_id
 
-        def finish(values: list[bool]) -> Any:
-            for sequence, value in zip(waits, values, strict=True):
-                selection_resolutions[sequence] = value
-                selection_resolution_indexes.pop(sequence, None)
-            return _selection_member_value(handle.base_sequence, handle.size, shape, leaves=leaves)[1]
+        def finish(value: bool) -> bool:
+            selection_resolutions[sequence] = value
+            selection_resolution_indexes.pop(sequence, None)
+            return value
 
-        return _WaitsAlone(list(waits.values()), finish)
+        return _WaitAlone(wait, finish)
 
     #: Members the workflow cancelled after their race: conditions that lost, by group and first sequence.
     cancelled_lost_conditions: set[tuple[str, int]] = set()
@@ -9606,9 +9590,9 @@ def _replay_state(
                     continue
                 except StopIteration as stop:
                     return _terminal_state(stop.value, include_pending=True)
-            if isinstance(cmd, DurableOperationHandle) and (lost := _lost_conditions(cmd)) is not None:
+            if isinstance(cmd, DurableOperationHandle) and (lost := _lost_condition(cmd)) is not None:
                 waiting_alone = lost
-                cmd = lost.waits[0]
+                cmd = lost.wait
             requested_parallel_policy: ParallelFailurePolicy | None = None
             if isinstance(cmd, _ParallelGroup):
                 requested_parallel_policy = cmd.on_failure
@@ -9682,10 +9666,10 @@ def _replay_state(
                     return _state(pending, record_before=boundary.sequence)
                 decided = _decided_member(cmd)
                 if decided is not None:
-                    # Only the decided member's conditions are steps of the workflow.
+                    # Only the decided condition is a step of the workflow.
                     authored_sequence = authored_sequence_before_call
-                    waiting_alone = _decided_conditions(cmd, decided)
-                    advanced_cmd = waiting_alone.waits[0]
+                    waiting_alone = _decided_condition(cmd, decided)
+                    advanced_cmd = waiting_alone.wait
                     continue
             # These leave no step: a condition that is held, the cancellation of a member, an empty list.
             already_held = boundary is None and isinstance(cmd, WaitCondition | CancelDurableOperation | list)
@@ -10153,7 +10137,7 @@ def _replay_state(
                 continue
             if isinstance(cmd, CancelDurableOperation):
                 _assert_authored_selection_handle(cmd.handle)
-                if cmd.handle.kind == "condition" and _lost_conditions(cmd.handle) is not None:
+                if _lost_condition(cmd.handle) is not None:
                     # The end of the race ended this wait. The Server has nothing left to cancel.
                     cancelled_lost_conditions.add((cmd.handle.selection_group_id, cmd.handle.base_sequence))
                     next_value = None
@@ -10327,11 +10311,7 @@ def _replay_state(
                     ended, waited = True, False
                 next_value = ended
                 if waiting_alone is not None:
-                    waiting_alone.values.append(ended)
-                    if len(waiting_alone.values) < len(waiting_alone.waits):
-                        advanced_cmd = waiting_alone.waits[len(waiting_alone.values)]
-                        continue
-                    next_value = waiting_alone.finish(waiting_alone.values)
+                    next_value = waiting_alone.finish(ended)
                     waiting_alone = None
                 continue
             if isinstance(cmd, ScheduleActivity | RecordLocalActivity | StartTimer | StartChildWorkflow):

@@ -13,7 +13,7 @@ import pytest
 
 from durable_workflow import serializer, workflow
 from durable_workflow._unyielded import RefusedCall
-from durable_workflow.errors import ActivityFailed, NonDeterministicReplayError
+from durable_workflow.errors import NonDeterministicReplayError
 from durable_workflow.workflow import (
     CancelDurableOperation,
     CompleteWorkflow,
@@ -276,8 +276,8 @@ class DurableSelectionMemberKindsWorkflow:
                     "timer": ctx.start_timer(5),
                     "condition": ctx.wait_condition(lambda: False, key="ready"),
                     "nested": [
-                        ctx.schedule_activity("nested-activity", []),
-                        ctx.start_timer(10),
+                        ctx.start_child_workflow("nested-first", []),
+                        ctx.start_child_workflow("nested-second", []),
                     ],
                 }
             )
@@ -300,35 +300,14 @@ class DurableSelectionChildIdentityWorkflow:
         return selected.handles["child"].identity
 
 
-@workflow.defn(name="durable-selection-nested-failure")
-class DurableSelectionNestedFailureWorkflow:
-    def run(self, ctx: WorkflowContext, cancels: bool = False):  # type: ignore[no-untyped-def]
-        selected: SelectionResult = yield ctx.select(
-            {
-                "nested": [
-                    ctx.schedule_activity("nested-first", []),
-                    ctx.schedule_activity("nested-second", []),
-                ],
-                "deadline": ctx.start_timer(0),
-            }
-        )
-        if cancels:
-            selected.handles["nested"].cancel()
-        try:
-            yield selected.handles["nested"].await_result()
-        except ActivityFailed as failure:
-            return {"winner": selected.key, "failure": str(failure)}
-        return {"winner": selected.key, "failure": None}
-
-
 @workflow.defn(name="durable-selection-missing-nested-member")
 class DurableSelectionMissingNestedMemberWorkflow:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
         selected: SelectionResult = yield ctx.select(
             {
                 "nested": [
-                    ctx.schedule_activity("nested-first", []),
-                    ctx.schedule_activity("nested-second", []),
+                    ctx.start_child_workflow("nested-first", []),
+                    ctx.start_child_workflow("nested-second", []),
                 ],
                 "winner": ctx.schedule_activity("winner", []),
             }
@@ -797,6 +776,41 @@ def test_selection_replay_rejects_out_of_domain_recorded_member_keys() -> None:
             raise AssertionError(f"selection replay accepted invalid member key {key!r}")
 
 
+def list_members(ctx: WorkflowContext) -> dict[str, list[Any]]:
+    child, activity = ctx.start_child_workflow("child", []), ctx.schedule_activity("work", [])
+    paid = ctx.wait_condition(lambda: True, key="paid")
+    return {
+        "activities": [activity, ctx.schedule_activity("work", [])], "conditions": [paid], "mixed": [child, activity],
+        "nested": [child, [activity]], "empty": [], "nested empty": [child, []],
+    }
+
+
+@pytest.mark.parametrize("name", list_members(WorkflowContext()))
+def test_a_list_in_a_race_takes_only_child_workflows(name: str) -> None:
+    @workflow.defn(name="list-in-a-race")
+    class Race:
+        def run(self, ctx: WorkflowContext) -> Any:
+            with contextlib.suppress(ValueError):
+                yield ctx.select({"orders": list_members(ctx)[name], "late": ctx.start_timer(1)})
+            yield ctx.schedule_activity("next", [])
+
+    with pytest.raises(RefusedCall, match="the member 'orders' of this race is a list. Such a list takes only child"):
+        replay(Race, [], [])
+
+
+def test_a_list_of_a_race_cannot_be_cancelled_by_its_handle() -> None:
+    @workflow.defn(name="cancels-a-list")
+    class Cancels:
+        def run(self, ctx: WorkflowContext) -> Any:
+            race = yield ctx.select({
+                "paid": ctx.wait_condition(lambda: True, key="paid"), "orders": [ctx.start_child_workflow("order", [])],
+            })
+            yield race.handles["orders"].cancel()
+
+    with pytest.raises(RefusedCall, match="can't cancel the group 'orders' of a race"):
+        replay(Cancels, [], [])
+
+
 def test_selection_supports_child_timer_condition_and_nested_group_members() -> None:
     outcome = replay(DurableSelectionMemberKindsWorkflow, [], [])
     wire = commands_to_server_commands(outcome.commands, "default")
@@ -805,8 +819,8 @@ def test_selection_supports_child_timer_condition_and_nested_group_members() -> 
         "start_child_workflow",
         "start_timer",
         "open_condition_wait",
-        "schedule_activity",
-        "start_timer",
+        "start_child_workflow",
+        "start_child_workflow",
     ]
     assert [command["parallel_group_path"][0]["selection_member_key"] for command in wire] == [
         "child",
@@ -1147,110 +1161,3 @@ def test_cancellation_marker_is_bound_to_every_authored_handle_field() -> None:
         except NonDeterministicReplayError:
             continue
         raise AssertionError(f"corrupt cancellation field {field_name} was accepted")
-
-
-def test_nested_later_failure_before_cancel_remains_the_awaited_failure() -> None:
-    def outer(flat_index: int) -> dict[str, Any]:
-        return {
-            "parallel_group_id": "select-calls:1:3",
-            "parallel_group_kind": "mixed",
-            "parallel_group_mode": "select",
-            "parallel_group_base_sequence": 1,
-            "parallel_group_size": 3,
-            "parallel_group_index": flat_index,
-            "selection_member_key": "nested",
-            "selection_member_index": 0,
-            "selection_member_base_sequence": 1,
-            "selection_member_size": 2,
-            "selection_member_kind": "group",
-        }
-
-    def inner(index: int) -> dict[str, Any]:
-        return {
-            "parallel_group_id": "parallel-activities:1:2",
-            "parallel_group_kind": "activity",
-            "parallel_group_base_sequence": 1,
-            "parallel_group_size": 2,
-            "parallel_group_index": index,
-        }
-
-    deadline = {
-        "parallel_group_id": "select-calls:1:3",
-        "parallel_group_kind": "mixed",
-        "parallel_group_mode": "select",
-        "parallel_group_base_sequence": 1,
-        "parallel_group_size": 3,
-        "parallel_group_index": 2,
-        "selection_member_key": "deadline",
-        "selection_member_index": 1,
-        "selection_member_base_sequence": 3,
-        "selection_member_size": 1,
-        "selection_member_kind": "timer",
-    }
-    histories: list[dict[str, Any]] = []
-    for index, activity_type in enumerate(["nested-first", "nested-second"]):
-        path = [outer(index), inner(index)]
-        histories.append(
-            {
-                "id": f"scheduled-{index + 1}",
-                "event_type": "ActivityScheduled",
-                "payload": {
-                    "sequence": index + 1,
-                    "activity_type": activity_type,
-                    "activity_execution_id": f"activity-{index + 1}",
-                    **inner(index),
-                    "parallel_group_path": path,
-                },
-            }
-        )
-    histories.extend(
-        [
-            {
-                "id": "timer-open",
-                "event_type": "TimerScheduled",
-                "payload": {"sequence": 3, "timer_id": "timer-3", **deadline, "parallel_group_path": [deadline]},
-            },
-            {
-                "id": "timer-fired",
-                "event_type": "TimerFired",
-                "payload": {"sequence": 3, "timer_id": "timer-3", **deadline, "parallel_group_path": [deadline]},
-            },
-            {
-                "event_type": "SelectionResolved",
-                "payload": {
-                    "selection_group_id": "select-calls:1:3",
-                    "selection_group_base_sequence": 1,
-                    "selection_group_size": 3,
-                    "member_key": "deadline",
-                    "member_index": 1,
-                    "member_base_sequence": 3,
-                    "member_size": 1,
-                    "operation_kind": "timer",
-                    "operation_identity": "timer-3",
-                    "outcome": "completed",
-                    "resolution_event_id": "timer-fired",
-                    "resolution_event_type": "TimerFired",
-                },
-            },
-            {
-                "id": "nested-failure",
-                "event_type": "ActivityFailed",
-                "payload": {
-                    "sequence": 2,
-                    "activity_type": "nested-second",
-                    "activity_execution_id": "activity-2",
-                    "message": "nested later failure",
-                    "exception_type": "NestedFailure",
-                    **inner(1),
-                    "parallel_group_path": [outer(1), inner(1)],
-                },
-            },
-        ]
-    )
-
-    with pytest.raises(RefusedCall, match="can't cancel the group 'nested' of a race"):
-        replay(DurableSelectionNestedFailureWorkflow, histories, [True])
-    outcome = replay(DurableSelectionNestedFailureWorkflow, histories, [])
-
-    assert [type(command) for command in outcome.commands] == [CompleteWorkflow]
-    assert outcome.commands[0].result == {"winner": "deadline", "failure": "nested later failure"}
