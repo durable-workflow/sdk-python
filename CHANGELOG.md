@@ -13,6 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as timed out. And if it passed just while the worker began the new wait, the run stood still: each workflow task
   failed with `NonDeterministicReplayError`. A run that stands still like that goes on once a worker of this version
   takes it. A condition that is already true still returns `True` at once.
+- **A run no longer stands still if it is cancelled just after the workflow cancelled and left a scope.** It happened if
+  that scope was inside another one, and a child workflow in it was still open. The worker delivered both cancellations
+  at the child, and after that no worker could read the run's history: each workflow task failed with `scope delivery
+  changes its original prepared boundary`. The child now gets one cancellation. A run that already has both in its
+  history can't go on: end it and start it again.
+- **A run no longer stands still if a group with `on_failure` is cancelled with its scope and another group follows.** If
+  the later list of steps had no `on_failure`, each workflow task after that failed with `workflow skipped or crossed
+  its original scoped cancellation boundary`. A run that stands still like that goes on once a worker of this version
+  takes it.
+- **A run no longer stands still if its scope is cancelled while the workflow reads the winner of a race.** That is a
+  member of `ctx.select()` that has already ended, awaited as in `yield race.handles["work"]`. Each later workflow task
+  failed with `the committed winner has no terminal member history`. The run's cancellation at that place did the same.
+  The workflow gets the cancellation there, and can wait for the member again in its cleanup, which returns its result.
+  A run that stands still like that goes on once a worker of this version takes it.
+- **A run no longer stands still after scopes inside each other are cancelled from the inside out.** It took at least
+  three: if two inner ones were cancelled together, and the outer one later, each workflow task failed with
+  `overlapping subtree deliveries require their qualified replay consumer`. The run's cancellation instead of the outer
+  scope's did the same. A run that stands still like that goes on once a worker of this version takes it.
 
 - **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
   `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
