@@ -9945,7 +9945,8 @@ def _replay_state(
                         "wait_cancellation_completed",
                     )
                 fails_fast, marked, record_decision = (
-                    _absent_policy_failure_decision(cmd) if cmd and not local_group and explicit_policy is None
+                    _absent_policy_failure_decision(cmd)
+                    if cmd and (prepared_group or not local_group) and explicit_policy is None
                     else (False, None, False)
                 )
                 settling = explicit_policy == "settle"
