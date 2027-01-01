@@ -375,7 +375,11 @@ async def test_a_failure_with_details_is_reported_without_them(
     requests = await protected_activity_requests(declined, sealed([], "activity_input"), activity_processes=processes)
     (fail,) = [r for r in requests if r.url.path.endswith("/fail")]
     failure = json.loads(fail.content)["failure"]
-    assert (failure["type"], failure["message"]) == ("CardDeclined", "declined")
+    assert (failure["type"], failure["message"]) == (
+        "CardDeclined",
+        "CardDeclined was raised. Payload protection is on, so its message is only in the worker's log.",
+    )
+    assert "stack_trace" not in failure
     assert "details" not in failure and SECRET not in fail.content.decode()
     assert "reported a failure without its details" in caplog.text
 

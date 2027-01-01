@@ -4,6 +4,17 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **With payload protection on, the text of an error stays in the worker**
+  ([durable-workflow/.github#1095](https://github.com/durable-workflow/.github/issues/1095)). An error often quotes the
+  value that it is about. The Server now gets the error's type and a fixed sentence. The message, the causes and the
+  stack trace are in the worker's log. If your workflow or client reads the message of a failed activity, workflow or
+  update, go by its type instead. Nothing changes without payload protection. See
+  [Errors stay in the worker](docs/guides/payload-protection.md#errors-stay-in-the-worker).
+
 ## [2.72.0]
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version doesn't

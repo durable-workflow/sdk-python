@@ -90,7 +90,13 @@ from ._payload_protection import (
     NamespacePayloadProtection,
     PayloadProtection,
 )
-from ._typed_values import decode_payload_value, to_payload_value, to_payload_values, validate_annotation
+from ._typed_values import (
+    decode_payload_value,
+    diagnostics_protected,
+    to_payload_value,
+    to_payload_values,
+    validate_annotation,
+)
 from ._whole_numbers import whole, whole_policy
 from ._workflow_task_history import LOGICAL_TURNS_REFUSED
 from .cancellation import (
@@ -215,6 +221,12 @@ def _step_name(value: object) -> str:
     named = getattr(value, "activity_type", None) or getattr(value, "workflow_type", None)
     ours = type(value).__module__ == __name__ and isinstance(named, str)
     return f"{type(value).__name__} {named!r}" if ours else type(value).__name__
+
+
+def _without_values(error: TypeError) -> TypeError:
+    """Mark the SDK's own error as one that is sent under payload protection, too."""
+    error._names_no_value = True  # type: ignore[attr-defined]
+    return error
 
 
 def _recorded_message_streams(events: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -3297,7 +3309,7 @@ class WorkflowContext:
 
     def _workflow_failure(self, exception: BaseException, request: CancellationRequest | None) -> FailWorkflow:
         """The ``fail_workflow`` command for an exception that escaped workflow code."""
-        command = _fail_workflow_from_exception(exception)
+        command = _fail_workflow_from_exception(exception, logger=self.logger)
         command.interruption = _timeout_cleanup.failure_interruption(
             exception, delivered=self._delivered_cancellations, request=request,
         )
@@ -5028,7 +5040,7 @@ def _prepare_update_validation(
         )
     except Exception as exc:
         raise UpdateValidationFailed(
-            f"workflow replay failed before update validation: {str(exc) or type(exc).__name__}"
+            f"workflow replay failed before update validation: {exception_message(exc)}"
         ) from exc
 
     if state.outcome.commands and isinstance(state.outcome.commands[0], FailWorkflow):
@@ -5135,7 +5147,11 @@ def _exception_class_name(exc: BaseException) -> str:
     return f"{type(exc).__module__}.{type(exc).__qualname__}"
 
 
-def _fail_workflow_from_exception(exc: BaseException, *, prefix: str | None = None) -> FailWorkflow:
+def _fail_workflow_from_exception(
+    exc: BaseException, *, prefix: str | None = None, logger: _ReplayLogger | None = None,
+) -> FailWorkflow:
+    if logger is not None and diagnostics_protected():
+        logger.error("the workflow failed", exc_info=exc)
     message = exception_message(exc)
     if prefix:
         message = f"{prefix}: {message}"
@@ -7625,6 +7641,8 @@ def _replay_state(
         except PayloadTypeMismatch:
             raise
         except Exception as error:
+            if diagnostics_protected():
+                ctx.logger.error("update %r failed", message.name, exc_info=error)
             answer = _fail_update_from_exception(message.update_id, "update handler failed", error)
         finally:
             ctx._handler_scope_access = None
@@ -7766,10 +7784,10 @@ def _replay_state(
     except LocalActivityExecutionAborted:
         raise
     except WorkflowCancelled as exc:
-        return _state([_fail_workflow_from_exception(exc)])
+        return _state([_fail_workflow_from_exception(exc, logger=ctx.logger)])
     except Exception as exc:
         _refuse_entry_steps(None, exc)
-        return _state([_fail_workflow_from_exception(exc)])
+        return _state([_fail_workflow_from_exception(exc, logger=ctx.logger)])
     if not hasattr(gen, "__next__"):
         _refuse_entry_steps(gen)
         _validate_workflow_result(gen, workflow_cls)
@@ -7996,10 +8014,10 @@ def _replay_state(
             )
         if isinstance(command, SignalExternalWorkflow):
             raise TypeError("external workflow signals must be yielded one at a time")
-        raise TypeError(
+        raise _without_values(TypeError(
             "parallel groups support activities, timers, child workflows, "
             f"conditions, and nested lists, not {_step_name(command)}"
-        )
+        ))
 
     def _parallel_leaves(commands: list[Any], *, nested: bool = False) -> list[Any]:
         if nested and not commands:
@@ -10323,7 +10341,7 @@ def _replay_state(
                     continue
                 pending.append(cmd)
                 return _state(pending)
-            raise TypeError(f"workflow yielded unsupported command: {_step_name(cmd)}")
+            raise _without_values(TypeError(f"workflow yielded unsupported command: {_step_name(cmd)}"))
     except StopIteration as stop:
         try:
             return _terminal_state(stop.value, include_pending=True)
@@ -10333,12 +10351,12 @@ def _replay_state(
                 PayloadTypeMismatch, UpdateHandlerUnavailable, SignalHandlerUnavailable, SignalHandlerFailed,
             )):
                 raise
-            return _state(pending + [_fail_workflow_from_exception(exc)])
+            return _state(pending + [_fail_workflow_from_exception(exc, logger=ctx.logger)])
     except _GoOnInTheNextTask:
         return _state([])
     except _ConditionRaised as raised:
         return _state([_fail_workflow_from_exception(
-            cast(Exception, raised.__cause__), prefix="wait_condition predicate raised",
+            cast(Exception, raised.__cause__), prefix="wait_condition predicate raised", logger=ctx.logger,
         )])
     except _WORKFLOW_TASK_FAULTS:
         # A recorded value that cannot bind, a recorded update or signal
@@ -10359,6 +10377,6 @@ def _replay_state(
         if exc is refused_step or exc is ctx._unencodable:
             raise
         _refuse_unyielded_steps(None, exc)
-        return _state(pending + [_fail_workflow_from_exception(exc)])
+        return _state(pending + [_fail_workflow_from_exception(exc, logger=ctx.logger)])
     finally:
         _ACTIVE_WORKFLOW_REPLAY.reset(replay_token)

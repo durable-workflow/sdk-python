@@ -89,23 +89,26 @@ def protected_decoder_text(error: BaseException) -> str | None:
 
 
 def exception_message(error: BaseException, *, fallback: str | None = None) -> str:
-    """Keep useful diagnostic text; blank exceptions still need a valid report."""
-    if isinstance(error, TypedValueError | PayloadTypeMismatch):
-        protected = protected_decoder_text(error)
-        if protected is not None:
-            return protected
+    """What the Server is told about *error*.
+
+    The text of an application's error can quote a value. Under payload protection it stays in the
+    worker, and only an error of the SDK, whose text names no value, is sent as it is.
+    """
+    name = error.failure_type if isinstance(error, ActivityFailure) else type(error).__name__
+    if diagnostics_protected() and not getattr(error, "_names_no_value", False):
+        return protected_decoder_text(error) or (
+            f"{name} was raised. Payload protection is on, so its message is only in the worker's log."
+        )
     message = str(error)
     if message.strip():
         return message
-    name = error.failure_type if isinstance(error, ActivityFailure) else type(error).__name__
     return fallback or f"{name} was raised without a message."
 
 
-def failure_stack_trace(error: BaseException) -> str:
-    """The chained traceback, or value-free decode text under payload protection."""
-    protected = protected_decoder_text(error)
-    if protected is not None:
-        return protected
+def failure_stack_trace(error: BaseException) -> str | None:
+    """The chained traceback. Under payload protection only what the SDK itself can say about the error."""
+    if diagnostics_protected():
+        return str(error) if getattr(error, "_names_no_value", False) else protected_decoder_text(error)
     return "".join(traceback.format_exception(type(error), error, error.__traceback__))
 
 
@@ -226,7 +229,10 @@ def failure_cause_candidates(source: BaseException) -> tuple[tuple[str, str], ..
     Follows the explicit ``__cause__`` chain, as classification does, and ends
     at the first link that is not a :class:`FailureCause` or at a cycle. The
     result is unbounded; :func:`bounded_failure_causes` applies the limits.
+    Under payload protection the causes stay in the worker, as the message does.
     """
+    if diagnostics_protected():
+        return ()
     candidates: list[tuple[str, str]] = []
     seen = {id(source)}
     current = source.__cause__

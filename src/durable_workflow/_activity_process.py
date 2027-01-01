@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import math
 import multiprocessing
 import os
@@ -22,7 +23,6 @@ import socket
 import sys
 import tempfile
 import threading
-import traceback
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
@@ -34,7 +34,7 @@ from ._failure_reporting import (
     classify_activity_failure,
     exception_message,
     failure_cause_candidates,
-    protected_decoder_text,
+    failure_stack_trace,
     require_matching_arguments,
 )
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
@@ -52,6 +52,8 @@ ACTIVITY_SPAWN_TIMEOUT_ENV = "DURABLE_WORKFLOW_ACTIVITY_SPAWN_TIMEOUT"
 ACTIVITY_SPAWN_READINESS_TIMEOUT = "activity_spawn_readiness_timeout"
 _CLOSE_JOIN_TIMEOUT = 5.0
 _STOP_TIMEOUT = 5.0
+
+_LOGGER = logging.getLogger("durable_workflow.worker")
 
 
 def validate_spawn_readiness_timeout(value: float, name: str = "activity_spawn_timeout") -> float:
@@ -131,7 +133,7 @@ class CallbackFailure:
     failure_type: str
     failure_class: str
     failure_code: int | None
-    stack_trace: str
+    stack_trace: str | None
     non_retryable: bool
     cancelled: bool = False
     details: Any = None
@@ -165,6 +167,8 @@ def _portable_failure_details(details: Any) -> tuple[Any, bool]:
 
 def failed_outcome(error: BaseException) -> CallbackOutcome:
     """What the activity's error, which is being handled, tells the Server."""
+    if diagnostics_protected() and not isinstance(error, ActivityCancelled):
+        _LOGGER.error("the activity failed; payload protection keeps its error out of the report", exc_info=error)
     code = getattr(error, "code", None)
     classification = classify_activity_failure(error)
     details, details_unencodable = _portable_failure_details(classification.details)
@@ -172,7 +176,7 @@ def failed_outcome(error: BaseException) -> CallbackOutcome:
         message=exception_message(classification.source), failure_type=classification.failure_type,
         failure_class=f"{type(error).__module__}.{type(error).__qualname__}",
         failure_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
-        stack_trace=protected_decoder_text(error) or traceback.format_exc(),
+        stack_trace=failure_stack_trace(error),
         non_retryable=classification.non_retryable,
         cancelled=isinstance(error, ActivityCancelled),
         details=details, details_unencodable=details_unencodable,
