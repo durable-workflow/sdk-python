@@ -18,7 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the error. The reason names the call, its line and the wrong value, and with payload protection on, the value
   stays in the worker's log. A step that protection doesn't cover fails the task like this, too. An update handler that
   makes a wrong call still fails only its update.
-- A wrong search attribute is refused at the call. Before, only the Server refused it.
 
 ### Fixed
 

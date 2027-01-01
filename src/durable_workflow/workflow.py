@@ -3960,9 +3960,7 @@ class WorkflowContext:
         and underscores with a letter first. If it refuses an attribute, the run waits, its
         description says why under ``task_attention``, and it goes on with corrected code.
         """
-        attributes = _as_it_is_now(attributes)
-        _tagged_search_attributes(attributes, authored=True)
-        return UpsertSearchAttributes(attributes=attributes)
+        return UpsertSearchAttributes(attributes=_as_it_is_now(attributes))
 
     @_unyielded.step
     def upsert_memo(self, entries: Mapping[str, Any]) -> UpsertMemo:
@@ -6062,7 +6060,10 @@ def _recorded_detail_mismatch(
     elif isinstance(command, UpsertSearchAttributes):
         if "search_attributes" not in step.details:
             return "search_attribute_update_missing: SearchAttributesUpserted history is missing its attributes."
-        authored_attributes = _tagged_search_attributes(command.attributes, authored=True)
+        try:
+            authored_attributes = _tagged_search_attributes(command.attributes, authored=True)
+        except ValueError as exc:
+            return f"search_attribute_value_mismatch: the current search attribute update is invalid: {exc}"
         try:
             recorded_attributes = _tagged_search_attributes(step.details["search_attributes"])
         except ValueError as exc:

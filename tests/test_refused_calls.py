@@ -28,9 +28,6 @@ CALLS: dict[str, tuple[Callable[[WorkflowContext], Any], str]] = {
     "an abandoned activity without a limit": (
         lambda ctx: ctx.schedule_activity("charge", [], cancellation_policy="abandon"),
         "ctx.schedule_activity('charge') was refused, at {here}: remote activity Abandon requires"),
-    "a search attribute": (
-        lambda ctx: ctx.upsert_search_attributes({"customer": {"name": CUSTOMER}}),  # type: ignore[dict-item]
-        "ctx.upsert_search_attributes(...) was refused, at {here}: search attribute [customer] must be"),
     "a child's ID": (
         lambda ctx: ctx.start_child_workflow("child", [], workflow_id="a b"),
         "ctx.start_child_workflow('child') was refused, at {here}: child workflow_id must be"),
