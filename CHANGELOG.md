@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run no longer stands still if its scope is cancelled while the workflow reads the winner of a race.** That is a
+  member of `ctx.select()` that has already ended, awaited as in `yield race.handles["work"]`. Each later workflow task
+  failed with `the committed winner has no terminal member history`. The run's cancellation at that place did the same.
+  The workflow gets the cancellation there, and can wait for the member again in its cleanup, which returns its result.
+  A run that stands still like that goes on once a worker of this version takes it.
+
 - **A mistake in a dropped workflow no longer fails a task of another run.** A `finally` block that has
   `if ctx.patched("x"):` without `yield` could run late, while the worker replayed another run, if an object of the
   workflow kept its own generator. Python's garbage collector ends such a generator at any time. The other run's task

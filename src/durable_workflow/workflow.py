@@ -7256,10 +7256,8 @@ def _replay_state(
                 "SignalApplied", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed",
                 "ServiceCallCancelled",
             }
-            and not (interruption.call_kind == "selection_handle" and etype in {
-                "ActivityScheduled", "ActivityStarted", "TimerScheduled", "ChildWorkflowScheduled",
-                "ChildRunStarted", "ConditionWaitOpened", "SignalWaitOpened",
-            })
+            # A handle can be waited for again, or its member has won the race before this call.
+            and interruption.call_kind != "selection_handle"
             and not (interruption.call_kind == "condition" and etype == "ConditionWaitOpened")
         ):
             # The delivery marker owns the interruption. Its operation rows
