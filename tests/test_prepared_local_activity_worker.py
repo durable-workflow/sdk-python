@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from copy import deepcopy
@@ -90,6 +91,14 @@ def deaf_function(marker: str) -> None:
     Path(marker).touch()
     while not Path(marker + ".release").exists():
         time.sleep(0.02)
+
+
+async def deaf_coroutine(marker: str) -> None:
+    """It goes on when it's cancelled."""
+    Path(marker).touch()
+    while not Path(marker + ".release").exists():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0.02)
 
 
 def timestamp(seconds: float = 0) -> str:
@@ -572,12 +581,16 @@ async def test_descendant_stop_keeps_local_observation_time_and_canonical_root_t
     assert server.client.deliver_workflow_cancellation.await_count == 1
 
 
+@pytest.mark.parametrize(("handler", "runs_on"), [
+    (deaf_function, "activity thread"), (deaf_coroutine, "prepared local callback"),
+])
 async def test_a_function_that_cant_be_stopped_keeps_the_capacity_until_it_ends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handler: Any, runs_on: str,
 ) -> None:
     monkeypatch.setattr(_prepared_local_activity, "_STOP_TIMEOUT", 0.1)
     server = PreparedServer()
-    worker = await server.worker(handler=deaf_function)
+    worker = await server.worker(handler=handler)
+    worker._shutdown_timeout = 0.1
     worker.max_concurrent_workflow_tasks = 1
     worker._wf_semaphore = asyncio.Semaphore(1)
     marker = tmp_path / "callback"
@@ -593,7 +606,7 @@ async def test_a_function_that_cant_be_stopped_keeps_the_capacity_until_it_ends(
         assert "acknowledge-cancellation" not in server.trace and "outcome" not in server.trace
         server.client.complete_workflow_task.assert_not_awaited()
         server.client.fail_workflow_task.assert_not_awaited()
-        with pytest.raises(RuntimeError, match="unconfirmed prepared local callback stop.*registration remains active"):
+        with pytest.raises(RuntimeError, match=f"unconfirmed {runs_on} stop.*registration remains active"):
             await worker._shutdown()
         server.client.deregister_worker_registration.assert_not_awaited()
     finally:
