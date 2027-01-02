@@ -825,7 +825,7 @@ class CommittedCancellationScopeHistory:
                 if boundary.call_kind == "selection_handle":
                     # The handle sits at the next sequence; its member's
                     # range was admitted below it, in the frozen subtree.
-                    _assert_selection_handle(boundary, prefix, scopes, set(by_scope))
+                    _assert_selection_handle(boundary, prefix)
                 elif boundary.call_kind == "parallel":
                     _assert_complete_group(boundary, operation_scope, prefix, scopes)
                 elif boundary.call_kind not in {"activity", "local_activity", "timer", "condition", "child"}:
@@ -940,10 +940,9 @@ class CommittedCancellationScopeHistory:
 
 
 def _assert_selection_handle(
-    boundary: CancellationDelivery, prefix: Sequence[dict[str, Any]], scopes: CancellationScopeHistory,
-    subtree: set[str],
+    boundary: CancellationDelivery, prefix: Sequence[dict[str, Any]],
 ) -> None:
-    """A selection handle names one selection member admitted in the frozen subtree."""
+    """A selection handle names one admitted selection member, of any scope."""
     start = boundary.operation_sequence
     if start is None:
         raise _invalid("scope selection handle omits its member range")
@@ -954,8 +953,8 @@ def _assert_selection_handle(
         if (kind not in _ADMISSIONS or not _positive(sequence) or not boundary.interrupts(sequence)
             or kind == "TimerScheduled" and payload.get("timer_kind") in {"condition_timeout", "signal_timeout"}):
             continue
-        if scopes.memberships.get(sequence, "root") not in subtree or sequence in admitted:
-            raise _invalid("scope selection handle names an operation outside its frozen subtree")
+        if sequence in admitted:
+            raise _invalid("scope selection handle names a member operation twice")
         admitted[sequence] = payload
     if start not in admitted or len(admitted) != boundary.operation_sequence_span:
         raise _invalid("scope selection handle omits an admitted member operation")
