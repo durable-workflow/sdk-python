@@ -66,6 +66,7 @@ start first python examples/order.py
 until_logged first "waits for tasks"
 python examples/order.py 1001
 until_logged first "Charging for order 1001"
+sleep 5 # until the wait has begun: a crash before it costs the lease of a task, which is 60 seconds
 kill -KILL "${running[0]}"
 start second python examples/order.py
 until_logged second "Shipping order 1001"
