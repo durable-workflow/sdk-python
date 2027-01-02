@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from durable_workflow import CancellationScopeCancelled, workflow
+from durable_workflow import CancellationScopeCancelled, WorkflowCancelled, workflow
 from durable_workflow.workflow import CompleteWorkflow, ReplayOutcome, WorkflowContext
 from durable_workflow.workflow import replay as replay_run
 
@@ -57,12 +57,19 @@ class AwaitsAStepFromOutside:
 
         if where == "shielded":
             step = yield from ctx.cancellation_scope(shielded)
-        elif where == "around":
+        elif where in ("around", "crossed"):
             step = yield from ctx.cancellation_scope(around)
         else:
             early = (yield from start()) if where == "run" else None
             step = yield from ctx.cancellation_scope(lambda scope: cancelled(scope, early))
-        yield from see(step)
+        if where != "crossed":
+            yield from see(step)
+            return said
+        try:
+            yield ctx.start_timer(60)
+        except WorkflowCancelled:
+            with ctx.cancellation_shield():
+                yield ctx.start_timer(1)
         return said
 
 
@@ -97,3 +104,10 @@ def test_only_a_step_of_the_scope_itself_stays_cancelled(name: str) -> None:
     [command] = up_to(name, "WorkflowCompleted").commands
     assert isinstance(command, CompleteWorkflow)
     assert command.result == ["cancelled", "cancelled" if name == "scope" else "ended"]
+
+
+def test_a_delivery_just_after_the_run_was_cancelled_stays_where_history_has_it() -> None:
+    """The run was cancelled just before. Its cancellation then stops the step that the outer scope left open."""
+    [command] = up_to("crossed", "WorkflowCancelled").commands
+    assert isinstance(command, CompleteWorkflow)
+    assert command.result == ["cancelled"]
