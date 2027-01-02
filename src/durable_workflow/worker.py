@@ -5762,10 +5762,13 @@ class Worker:
         """Send one heartbeat; return its acknowledgement, or ``None`` after a logged failure."""
         self._status.request_started("heartbeat")
         asked_at = time.perf_counter()
+        slots = self._current_task_slots()
+        if self._stop.is_set():
+            slots = dict.fromkeys(slots, 0)
         try:
             ack = await self.client.heartbeat_worker(
                 worker_id=self.worker_id,
-                task_slots=self._current_task_slots(),
+                task_slots=slots,
                 process_metrics=self._current_process_metrics(),
             )
         except asyncio.CancelledError:
@@ -5811,8 +5814,6 @@ class Worker:
             await asyncio.gather(reports, return_exceptions=True)
 
     def _current_task_slots(self) -> dict[str, int]:
-        if self._stop.is_set():
-            return {"workflow_available": 0, "activity_available": 0, "session_available": 0}
         return {
             "workflow_available": max(
                 0, self.max_concurrent_workflow_tasks - self._workflow_reserved
