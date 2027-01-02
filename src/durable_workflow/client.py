@@ -73,6 +73,7 @@ from ._failure_reporting import (
     encoded_json,
     prepare_failure_request,
 )
+from ._heartbeats import patience, workflow_lease_left
 from ._history_export import PORTABLE_BUNDLE_SCHEMA
 from ._metric_routes import route_for_metrics as _route_for_metrics
 from ._nesting import detached, maps_in, placed_maps
@@ -2751,8 +2752,12 @@ class Client:
                 raise PayloadProtectionError("payload_authentication_failed")
             request_started = time.monotonic()
             request_timeout = self.timeout if timeout is None else timeout
+            lease_left = workflow_lease_left.get()() if worker else None
             if worker and activity_authority is not None and activity_authority.governs(self, self.namespace, path):
-                request_timeout = min(request_timeout, activity_authority.remaining())
+                lease_left = activity_authority.remaining()
+                request_timeout = min(request_timeout, lease_left)
+            if lease_left is not None:
+                request_timeout = patience(lease_left, request_timeout)
             headers = self._discovery_headers() if discovery else self._headers(worker=worker)
             if worker and worker_protocol_version is not None:
                 headers["X-Durable-Workflow-Protocol-Version"] = worker_protocol_version

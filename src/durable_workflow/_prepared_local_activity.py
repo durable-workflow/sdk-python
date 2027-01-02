@@ -1,14 +1,16 @@
 """Prepared local admission and the execution of the activity in the worker's process.
 
 Native owns retry policy, execution deadlines and terminal history. Control
-observes authority independently of application heartbeats. A lost receipt
-abandons the claim and never authorizes another callback or publication.
+observes authority independently of application heartbeats. A request without
+an answer is repeated while the worker has the workflow task, always for the
+same attempt, so a lost receipt never leads to another callback.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import re
@@ -16,10 +18,11 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from . import serializer
 from ._activity_process import CallbackOutcome, CallbackProcessLost, failed_outcome, release_when_stopped
+from ._heartbeats import Heartbeats, patience, pause_before
 from ._server_time import ends_at
 from .activity import heartbeat_too_large
 from .cancellation import CancellationContext
@@ -30,6 +33,7 @@ from .workflow import LocalActivityExecutionAborted, WorkflowClaimLost
 log = logging.getLogger("durable_workflow.worker")
 
 _STOP_TIMEOUT = 5.0
+_T = TypeVar("_T")
 Heartbeat = Callable[[dict[str, Any] | None], Awaitable[None]]
 _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at")
 # The Server says this about an attempt that isn't running any more, mostly because its time was up. Whether the
@@ -270,6 +274,10 @@ class PreparedAttempt:
         _require(remaining > 0, "prepared local original authority budget expired")
         return min(5.0, remaining)
 
+    def patience(self) -> float:
+        """How long one request waits for its answer. A silent one leaves time for another before the limit."""
+        return min(self.remaining(), patience(self.limit - time.monotonic(), 5.0))
+
     def overdue(self) -> bool:
         """Whether a time limit may have passed. The Server decides whether it has."""
         return self.limit <= time.monotonic()
@@ -377,10 +385,35 @@ class PreparedLocalRunner:
         return await self.client.prepared_local_activity_operation(
             task_id=self.attempt.task_id, lease_owner=self.attempt.owner, workflow_task_attempt=self.attempt.epoch,
             activity_attempt_id=self.attempt.attempt_id, operation=operation, body=body,
-            timeout_seconds=_STOP_TIMEOUT if overdue else self.attempt.remaining(),
+            timeout_seconds=_STOP_TIMEOUT if overdue else self.attempt.patience(),
         )
 
-    async def control(self, details: dict[str, Any] | None = None, *, heartbeat: bool = False) -> None:
+    async def _until_answered(self, request: Callable[[], Awaitable[_T]]) -> _T:
+        """Repeat ``request`` while the Server gives no answer and the worker has the workflow task."""
+        # Imported here because worker imports this module.
+        from .worker import _unanswered
+
+        failures = 0
+        while True:
+            try:
+                return await request()
+            except Exception as error:
+                failures += 1
+                delay = pause_before(failures, error)
+                if (not _unanswered(error) or self.shutdown.is_set()
+                        or self.attempt.authority_deadline - time.monotonic() <= delay):
+                    raise
+                if failures == 1:
+                    log.warning("the Server doesn't answer for the local activity %r, which goes on meanwhile: %r",
+                                self.activity_type, error)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.shutdown.wait(), timeout=delay)
+
+    async def control(self) -> None:
+        """Renew the lease, and learn whether the attempt goes on."""
+        await self._until_answered(self._ask)
+
+    async def _ask(self, details: dict[str, Any] | None = None, *, heartbeat: bool = False) -> None:
         async with self.lock:
             if self.shutdown.is_set():
                 raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
@@ -426,12 +459,13 @@ class PreparedLocalRunner:
 
         async def heartbeat(details: dict[str, Any] | None) -> None:
             try:
-                await self.control(details, heartbeat=True)
+                await self._ask(details, heartbeat=True)
             except ServerError as error:
                 if error.status == 413:
                     raise heartbeat_too_large() from error
                 raise
 
+        heartbeats = Heartbeats(heartbeat)
         self.callback = callback
         callbacks.add(callback)
         background: list[asyncio.Task[Any]] = []
@@ -452,7 +486,7 @@ class PreparedLocalRunner:
                 finally:
                     observer = asyncio.create_task(observe())
                     background.append(observer)
-                result = asyncio.create_task(callback.result(heartbeat))
+                result = asyncio.create_task(callback.result(heartbeats.send))
                 background.append(result)
                 await first_of(result, observer)
                 if observer.done():
@@ -499,6 +533,7 @@ class PreparedLocalRunner:
                 await first_of(turn)
             # Cancel the observer before publication. No control may race a
             # committed result and mistake its closed attempt for lost authority.
+            heartbeats.stop()
             observer.cancel()
             await asyncio.gather(observer, return_exceptions=True)
             async with self.lock:
@@ -509,6 +544,8 @@ class PreparedLocalRunner:
                 together.pass_on()
             return receipt
         finally:
+            heartbeats.stop()
+
             async def finish() -> None:
                 for pending in background:
                     if not pending.done():
@@ -538,13 +575,20 @@ class PreparedLocalRunner:
 
     async def _ended_by_the_server(self) -> bool:
         """Whether the Server soon records by itself that the time was up. Then the workflow task stays here."""
+        from .worker import _unanswered
+
         until = time.monotonic() + _STOP_TIMEOUT
         while time.monotonic() < until:
             try:
                 async with self.lock:
                     reason = (await self.operation("control", {"renew_lease": True}, overdue=True)).get("reason")
-            except ServerError as error:
-                reason = error.reason()
+            except Exception as error:
+                if _unanswered(error):
+                    reason = None
+                elif isinstance(error, ServerError):
+                    reason = error.reason()
+                else:
+                    raise
             if reason == "stale_activity_attempt":
                 return True
             if reason not in {None, "local_activity_deadline_expired"}:
@@ -552,11 +596,14 @@ class PreparedLocalRunner:
             await asyncio.sleep(0.2)
         return False
 
+    async def _send_outcome(self, report: dict[str, Any]) -> dict[str, Any]:
+        return await self.operation("outcome", {"report": report}, overdue=self.attempt.overdue())
+
     async def _publish(self, report: dict[str, Any]) -> dict[str, Any] | None:
         while True:
-            overdue = self.attempt.overdue()
+            send = functools.partial(self._send_outcome, report)
             try:
-                receipt = await self.operation("outcome", {"report": report}, overdue=overdue)
+                receipt = await self._until_answered(send)
             except (ExternalPayloadOversized, ServerError) as error:
                 # Imported here because worker imports this module.
                 from .worker import ACTIVITY_RESULT_TOO_LARGE, _activity_result_too_large_message
@@ -585,11 +632,9 @@ class PreparedLocalRunner:
             return
         # A physical join, or the absence of any spawned callback, is proved
         # before this diagnostic receipt. It grants no execution authority.
-        receipt = await self.client.prepared_local_activity_operation(
-            task_id=self.attempt.task_id, lease_owner=self.attempt.owner,
-            workflow_task_attempt=self.attempt.epoch, activity_attempt_id=self.attempt.attempt_id,
-            operation="acknowledge-cancellation", body={"request_id": self.stop_request.request_id},
-        )
+        body = {"request_id": self.stop_request.request_id}
+        receipt = await self._until_answered(
+            lambda: self.operation("acknowledge-cancellation", body, overdue=True))
         _require(receipt.get("acknowledged") is True and type(receipt.get("duplicate")) is bool
                  and "reason" in receipt and receipt["reason"] is None,
                  "joined prepared callback stop was not acknowledged")

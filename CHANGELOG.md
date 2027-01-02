@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list of local activities alone if one of them has a `cancellation_policy`. Until now both waited for all their members.
   A local activity that is running then still runs to its end first. One that waits for its next attempt doesn't get it
   any more.
+- **A heartbeat no longer raises an error while the Server can't be reached.** `heartbeat()` and `heartbeat_sync()` return
+  after a second at most, and the worker sends the newest heartbeat again until the Server answers. Code that caught
+  `ActivityHeartbeatUnavailable` to do that itself can go.
+
+### Removed
+
+- `ActivityHeartbeatUnavailable`, because nothing raises it any more.
 
 ### Fixed
 
@@ -20,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity ran twice, and an activity in a worker session, or a local one with a single attempt, failed while it was
   still running. Now the worker reports until its last task has ended, and says that it takes no new ones. Only then it
   signs off.
+- **An activity outlasts a short outage of the Server.** An activity that sent a heartbeat while the Server was away for a
+  few seconds failed, unless it caught the error. With a `heartbeat_timeout`, a single lost heartbeat could end the attempt.
+  A local activity with a `cancellation_policy` or in a list was stopped, and the workflow task began again, so an activity
+  with one attempt failed and others ran twice. Now all kinds of activities go on, and the worker repeats its requests
+  until the Server answers or the lease is over.
 - **Clocks that differ no longer cost a step.** With several Servers behind one address, or on a worker machine whose clock
   is wrong, the worker took a lease or a time limit for over that wasn't. An activity with a `heartbeat_timeout` or in a
   worker session was then dropped before its function ran, and its run waited until the lease of several minutes was over
