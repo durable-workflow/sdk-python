@@ -43,6 +43,8 @@ class Asked:
 
     @workflow.update("ask")
     def ask(self, text: str) -> str:
+        if text == "fail":
+            raise RuntimeError("no")
         self.asked.append(text)
         if text == "stop":
             self.ctx.request_scope_cancellation(self.scope_id, "stop")
@@ -63,7 +65,7 @@ async def test_updates_are_answered_before_the_next_attempt(server_url: str, ser
                     break
                 await asyncio.sleep(0.1)
             texts = ["first", "stop" if form == "beside a scope" else "second"]
-            for text in texts:
+            for text in ["fail", *texts]:
                 await client.update_workflow(queue, "ask", args=[text], wait_for="accepted")
             assert await handle.result(timeout=60) == [2, texts]
         finally:
@@ -72,6 +74,6 @@ async def test_updates_are_answered_before_the_next_attempt(server_url: str, ser
         kinds = [event["event_type"] async for event in handle.iter_history()]
     starts = [index for index, kind in enumerate(kinds) if kind == "ActivityStarted"]
     assert len(starts) == 2
-    assert kinds[starts[0]:starts[1]].count("UpdateCompleted") == 2, kinds
+    assert kinds[starts[0]:starts[1]].count("UpdateCompleted") == 3, kinds
     requests = kinds[starts[0]:starts[1]].count("CancellationScopeRequested")
     assert requests == (form == "beside a scope"), kinds
