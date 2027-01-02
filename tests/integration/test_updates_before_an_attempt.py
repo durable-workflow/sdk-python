@@ -73,3 +73,5 @@ async def test_updates_are_answered_before_the_next_attempt(server_url: str, ser
     starts = [index for index, kind in enumerate(kinds) if kind == "ActivityStarted"]
     assert len(starts) == 2
     assert kinds[starts[0]:starts[1]].count("UpdateCompleted") == 2, kinds
+    requests = kinds[starts[0]:starts[1]].count("CancellationScopeRequested")
+    assert requests == (form == "beside a scope"), kinds
