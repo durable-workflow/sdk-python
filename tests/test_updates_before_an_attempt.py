@@ -8,8 +8,9 @@ from typing import Any
 import pytest
 
 from durable_workflow import serializer, workflow
-from durable_workflow.errors import ServerError
+from durable_workflow.errors import ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
+from tests.test_cancellation_context import delivery, request
 from tests.test_prepared_local_activity_groups import GroupServer, local_event
 
 ENTRIES = serializer.envelope({"before": "them"}, codec="avro")
@@ -36,8 +37,19 @@ class Asked:
         return f"{text}?"
 
 
+@workflow.defn(name="prepared.cleans")
+class Cleans(Asked):
+    def run(self, ctx: workflow.WorkflowContext, members: int, step_before: bool):  # type: ignore[no-untyped-def]
+        try:
+            yield [ctx.schedule_activity("work", []) for _ in range(members)]
+        except WorkflowCancelled:
+            yield ctx.local_activity("prepared.group", [], cancellation_policy="try_cancel")
+
+
 class AskedServer(GroupServer):
     """It has two updates for the first task, and records how everything arrives."""
+
+    workflow = Asked
 
     def __init__(self, members: int, *, step_before: bool, retry: bool) -> None:
         super().__init__(())  # type: ignore[arg-type]
@@ -63,7 +75,8 @@ class AskedServer(GroupServer):
         return event
 
     async def checkpoint(self, **kwargs: Any) -> dict[str, Any]:
-        steps = [event["payload"]["sequence"] for event in self.history if "sequence" in event["payload"]]
+        steps = [event["payload"]["sequence"] + event["payload"].get("sequence_span", 1) - 1
+                 for event in self.history if "sequence" in event["payload"]]
         if kwargs["start_sequence"] != max(steps, default=0) + 1:
             raise ServerError(409, {"reason": "cancellation_scope_checkpoint_sequence_mismatch"})
         for command in kwargs["commands"]:
@@ -82,12 +95,13 @@ class AskedServer(GroupServer):
         raise ServerError(409, {"reason": "local_activity_retry_not_due"})
 
     async def run(self) -> Any:
-        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[Asked])
+        worker = Worker(self.client, task_queue="queue", worker_id="owner", workflows=[self.workflow])
         await worker._register()
         worker.activities["prepared.group"] = lambda: None
         return await worker._run_workflow_task({
-            "task_id": "task", "workflow_type": "prepared.asked", "workflow_id": "workflow-1", "run_id": "run-1",
-            "workflow_task_attempt": 3, "payload_codec": "avro", "history_events": deepcopy(self.history),
+            "task_id": "task", "workflow_type": self.workflow.__workflow_name__, "workflow_id": "workflow-1",
+            "run_id": "run-1", "workflow_task_attempt": 3, "payload_codec": "avro",
+            "history_events": deepcopy(self.history),
             "arguments": serializer.envelope([self.members, self.step_before]),
         })
 
@@ -102,6 +116,19 @@ async def test_updates_are_answered_before_an_attempt_starts(members: int, step_
     assert sorted(server.said[:asks]) == sorted([
         "complete_update one", "fail_update fail", *["upsert_memo"] * (step_before and not retry)])
     assert not [said for said in server.said[asks:] if "update" in said]
+
+
+@pytest.mark.parametrize("members", [1, 2, 3])
+async def test_updates_are_answered_after_a_cancelled_list(members: int) -> None:
+    """The list takes as many numbers as it has members, although none of them has begun."""
+    server = AskedServer(1, step_before=False, retry=False)
+    server.workflow, server.members = Cleans, members
+    delivered = delivery() | {"id": "delivery"}
+    delivered["payload"] |= {"call_kind": "parallel", "sequence_span": members}
+    server.history[:0] = [request(), delivered]
+    await server.run()
+    assert sorted(server.said[:2]) == ["complete_update one", "fail_update fail"]
+    assert server.said[2:] == ["prepare"]
 
 
 async def test_an_answer_that_the_history_omits_is_not_sent_again_and_again() -> None:

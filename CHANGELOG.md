@@ -4,7 +4,9 @@ All notable changes to the `durable-workflow` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.76.0]
+
+This version needs Durable Workflow Server 3.85.0 or later.
 
 ### Changed
 
@@ -22,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A local activity that returns in time no longer counts as timed out because another one blocks the event loop.** If an
+  `async` activity called `time.sleep()`, for example, the worker saw the end of the others only afterwards, and compared
+  their time limits with that time. So an activity that had its result ran again. Now the time at which the function
+  returned decides.
 - **A workflow that opens or cancels a scope gets on while the Server's answers take 2.5 seconds or longer.** The worker
   gave the request and the reading of the history after it 5 seconds together, and each repeat had the same 5 seconds. So
   the run stood still until the Server was faster. Now each repeat gets twice the time, also when the worker asks the

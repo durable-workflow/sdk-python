@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -176,6 +177,37 @@ async def test_the_members_run_at_the_same_time_and_keep_their_order() -> None:
     results, commands, _ = await in_worker(["a", "b", "c"], member)
     assert results == ["a", "b", "c"]
     assert all(command.outcome["outcome"] == "completed" for command in commands)
+
+
+@pytest.mark.parametrize("in_a_thread", [False, True])
+async def test_a_member_that_returns_in_time_completes_although_another_one_blocks_the_loop(
+    in_a_thread: bool,
+) -> None:
+    began = threading.Event()
+
+    def quick(name: str) -> str:
+        began.wait(5)
+        return name
+
+    async def quick_coroutine(name: str) -> str:
+        return name
+
+    async def slow() -> None:
+        began.set()
+        time.sleep(1.2)
+
+    async with Client("http://test", worker_token="worker") as client:
+        worker = Worker(client, task_queue="queue", activities=[
+            activity.defn(name="tests.quick")(quick if in_a_thread else quick_coroutine),
+            activity.defn(name="tests.slow")(slow),
+        ])
+        worker._renew_local_workflow_lease = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        commands = [RecordLocalActivity("tests.quick", ["in time"], start_to_close_timeout=1),
+                    RecordLocalActivity("tests.slow", [], start_to_close_timeout=1)]
+        results = await worker._execute_local_group(
+            {"task_id": "task", "workflow_task_attempt": 1}, commands, payload_codec="avro")
+    assert results[0] == "in time"
+    assert [command.outcome["outcome"] for command in commands] == ["completed", "timed_out"]
 
 
 async def test_more_members_than_slots_all_run() -> None:
