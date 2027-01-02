@@ -2372,7 +2372,14 @@ class Worker:
                 body=body,
             )
 
+        def renewed(receipt: Mapping[str, Any], asked: float) -> None:
+            _hold_lease(task, {**receipt, "lease_expires_at": receipt["workflow_lease_expires_at"]}, asked)
+
         try:
+            # Only a running attempt renews the lease, once a second. Many short ones in a row wouldn't.
+            left = _lease_seconds_left(task.get("_lease_until"))
+            if left is not None and left < task["_lease_seconds"] / 2:
+                await self._renew_local_workflow_lease(task)  # The Server admits nothing in a cancelled run.
             # If only the answer was lost, the Server gives the same attempt again.
             started, receipt = await self._while_leased(task, "local activity", prepare)
         except ServerError as error:
@@ -2394,6 +2401,7 @@ class Worker:
             task["_prepared_cancellation_context"] = dict(value)
 
         runner = PreparedLocalRunner(self.client, attempt, shutdown=self._local_activity_shutdown, observe=observe,
+                                     renewed=renewed,
                                      attempts=(call.command.retry_policy or {}).get("max_attempts", 1),
                                      activity_type=call.command.activity_type)
         info = ActivityInfo(

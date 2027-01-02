@@ -373,13 +373,15 @@ class LocalCallback:
 class PreparedLocalRunner:
     def __init__(
         self, client: Client, attempt: PreparedAttempt, *, observe: Callable[[Mapping[str, Any]], Any],
-        shutdown: asyncio.Event, attempts: int = 1, activity_type: str = "",
+        renewed: Callable[[Mapping[str, Any], float], None], shutdown: asyncio.Event, attempts: int = 1,
+        activity_type: str = "",
     ) -> None:
         self.client = client
         self.activity_type = activity_type
         self.attempts = attempts  # how many the activity may have
         self.attempt = attempt
         self.observe = observe
+        self.renewed = renewed
         self.shutdown = shutdown
         self.stop_request: CancellationContext | None = None
         self.stop_acknowledged = False
@@ -438,6 +440,8 @@ class PreparedLocalRunner:
             if receipt["active"]:
                 self.attempt.accept_budget(receipt, started)
                 self.attempt.remaining()
+                if receipt["renewed"]:  # A heartbeat only says how long it still lasts.
+                    self.renewed(receipt, started)
                 return
             if receipt["reason"] in _ENDED:
                 raise AttemptOverdue("a time limit of the prepared local activity has passed")

@@ -458,6 +458,66 @@ async def test_a_task_before_the_retry_is_due_ends_as_a_wait(tmp_path: Path) -> 
     assert not (tmp_path / "callback").exists()
 
 
+@pytest.mark.parametrize("left, renewals", [(20, 0), (14, 1)])
+async def test_a_task_whose_lease_is_half_over_renews_it_before_the_next_activity(
+    tmp_path: Path, left: int, renewals: int,
+) -> None:
+    """Short activities end before they renew it, so many in a row would lose the task."""
+    server = PreparedServer()
+    server.client.heartbeat_workflow_task.side_effect = lambda **claim: {**claim, "renewed": True}
+    worker = await server.worker()
+    task = {**server.task(tmp_path / "callback"), "_lease_until": time.monotonic() + left, "_lease_seconds": 30.0}
+    assert await worker._run_workflow_task(task) is not None
+    assert server.trace == ["prepare", "outcome", "history"]
+    assert server.client.heartbeat_workflow_task.await_count == renewals
+    assert (task["_lease_until"] > time.monotonic() + 25) is bool(renewals)
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+async def test_the_next_activity_waits_for_the_renewal(tmp_path: Path, renewed: bool) -> None:
+    """One without an answer is repeated. If the Server refuses it, no other activity starts."""
+    server = PreparedServer()
+    claim = {"task_id": "task", "lease_owner": "owner", "workflow_task_attempt": 3, "renewed": renewed}
+    server.client.heartbeat_workflow_task.side_effect = [httpx.ConnectError("connection refused"), claim]
+    worker = await server.worker()
+    task = {**server.task(tmp_path / "callback"), "_lease_until": time.monotonic() + 14, "_lease_seconds": 30.0}
+    assert (await worker._run_workflow_task(task) is not None) is renewed
+    assert server.client.heartbeat_workflow_task.await_count == 2
+    assert server.trace == (["prepare", "outcome", "history"] if renewed else [])
+
+
+async def test_a_heartbeat_does_not_count_as_a_renewal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def beats(marker: str) -> str:
+        await activity.context().heartbeat()
+        return "done"
+
+    monkeypatch.setattr("tests.test_prepared_local_activity_worker.admission", functools.partial(
+        admission, lease_expires_at=timestamp(10)))
+    server = PreparedServer()
+    worker = await server.worker(handler=beats)
+    held = time.monotonic() + 20
+    task = {**server.task(tmp_path / "callback"), "_lease_until": held, "_lease_seconds": 30.0}
+    assert await worker._run_workflow_task(task) is not None
+    assert "heartbeat" in server.trace and "control" not in server.trace
+    assert (task["_lease_until"], task["_lease_seconds"]) == (held, 30.0)
+
+
+async def test_a_running_activity_renews_the_lease_of_its_task(tmp_path: Path) -> None:
+    """The worker once took the task for lost after a minute, although the Server had renewed the lease all the time."""
+    async def longer(marker: str) -> str:
+        while "control" not in server.trace:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)
+        return "done"
+
+    server = PreparedServer()
+    worker = await server.worker(handler=longer)
+    task = {**server.task(tmp_path / "callback"), "_lease_until": time.monotonic() + 20, "_lease_seconds": 30.0}
+    assert await worker._run_workflow_task(task) is not None
+    assert task["_lease_until"] > time.monotonic() + 25
+    server.client.heartbeat_workflow_task.assert_not_awaited()
+
+
 async def test_without_a_policy_it_runs_with_the_task_and_costs_no_request(tmp_path: Path) -> None:
     server = PreparedServer()
     worker = await server.worker()
