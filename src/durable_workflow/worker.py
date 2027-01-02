@@ -6338,10 +6338,12 @@ class Worker:
             return
         try:
             options = WorkerSessionOptions.from_wire(raw)
+            for name in [name for name, held in self._worker_sessions.items() if held._over]:
+                del self._worker_sessions[name]
             session = self._worker_sessions.get(options.session_id)
             if session is None:
                 session = self.worker_session(options)
-            session._track_leased_task()
+            session._track_leased_task(task)
         except (ValueError, TypeError) as error:
             log.warning("worker session metadata is invalid: %s", error)
 
@@ -6486,6 +6488,7 @@ class Worker:
             )
 
         for session in self._worker_sessions.values():
+            session._stop_keeping()
             if not session.active:
                 continue
             try:

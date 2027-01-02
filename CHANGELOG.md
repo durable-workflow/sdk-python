@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
   the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
   the Server alone decides whether the time is up, and the workflow gets the timeout.
+- **A worker session outlasts a pause between two activities.** The worker renewed the session's lease only while an
+  activity ran in it. After a pause longer than `lease_seconds`, 120 by default, another worker could get the next
+  activity, without the file or the model that the first one holds. With `allow_reacquire_after_failure=False`, the
+  activity never started. Now the worker renews the lease until the workflow ends, the session is closed or its
+  `ttl_seconds` are over.
 - **A local activity whose time is up at the Server a little earlier than at the worker no longer stops the others in its
   list.** If the worker asked in that short time, it took the whole workflow task as lost, and the others ran again. Now
   only this one has ended.
