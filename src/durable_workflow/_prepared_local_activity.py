@@ -39,6 +39,7 @@ _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at
 # The Server says this about an attempt that isn't running any more, mostly because its time was up. Whether the
 # workflow task is lost, too, is in its next answer.
 _ENDED = {"local_activity_deadline_expired", "stale_activity_attempt"}
+_CANCELLED = {"cancellation_requested", "cancellation_deadline_expired"}
 
 
 def _require(condition: bool, message: str) -> None:
@@ -434,7 +435,7 @@ class PreparedLocalRunner:
                 return
             if receipt["reason"] in _ENDED:
                 raise AttemptOverdue("a time limit of the prepared local activity has passed")
-            if receipt["reason"] not in {"cancellation_requested", "cancellation_deadline_expired"}:
+            if receipt["reason"] not in _CANCELLED:
                 raise WorkflowClaimLost("prepared local callback lost its original authority")
             try:
                 context = CancellationContext.from_dict(receipt.get("cancellation_request", {}))
@@ -475,25 +476,30 @@ class PreparedLocalRunner:
             if shutdown.done():
                 raise WorkflowClaimLost("worker shutdown abandoned its prepared local claim")
 
+        async def publish(report: dict[str, Any]) -> dict[str, Any] | None:
+            # No renewal goes on beside the report: it could take the attempt that has just ended for a lost one.
+            heartbeats.stop()
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
+            return await self._publish(report)
+
         try:
             shutdown = asyncio.create_task(self.shutdown.wait())
-            background = [shutdown]
+            observer = asyncio.create_task(observe())
+            background = [shutdown, observer]
             report: dict[str, Any]
             timed_out = False
             try:
-                try:
-                    await self.control()  # If the time is up or the run cancelled, the function doesn't run.
-                finally:
-                    observer = asyncio.create_task(observe())
-                    background.append(observer)
+                # The Server has just admitted the attempt, and its time runs. So the worker asks nothing else first.
+                if self.attempt.overdue():
+                    await self.control()
                 result = asyncio.create_task(callback.result(heartbeats.send))
                 background.append(result)
                 await first_of(result, observer)
-                if observer.done():
+                if not result.done():
                     await observer
                     raise WorkflowClaimLost("prepared local authority observer stopped")
                 outcome = await result
-                await self.control()
                 if outcome.failure is None:
                     report = {"outcome": "completed", "result": serializer.envelope(outcome.value),
                               "payload_codec": serializer.AVRO_CODEC}
@@ -501,6 +507,12 @@ class PreparedLocalRunner:
                     failure = outcome.failure
                     report = {"outcome": "failed", "message": failure.message, "exception_type": failure.failure_type,
                               "non_retryable": failure.non_retryable or failure.cancelled}
+                if self.attempt.overdue():
+                    await self.control()  # With a report that came too late, the Server would take back the whole task.
+                if not self._may_retry(report):
+                    receipt = await publish(report)
+                    together.ended(False)
+                    return receipt
             except AttemptOverdue:
                 callback.give_up()
                 timed_out = True
@@ -531,13 +543,7 @@ class PreparedLocalRunner:
                     if not turn.done():
                         await observer
                 await first_of(turn)
-            # Cancel the observer before publication. No control may race a
-            # committed result and mistake its closed attempt for lost authority.
-            heartbeats.stop()
-            observer.cancel()
-            await asyncio.gather(observer, return_exceptions=True)
-            async with self.lock:
-                receipt = await self._publish(report)
+            receipt = await publish(report)
             if not waits:
                 together.ended(timed_out)
             elif receipt is None or not receipt["claim_released"]:
@@ -597,7 +603,8 @@ class PreparedLocalRunner:
         return False
 
     async def _send_outcome(self, report: dict[str, Any]) -> dict[str, Any]:
-        return await self.operation("outcome", {"report": report}, overdue=self.attempt.overdue())
+        async with self.lock:
+            return await self.operation("outcome", {"report": report}, overdue=self.attempt.overdue())
 
     async def _publish(self, report: dict[str, Any]) -> dict[str, Any] | None:
         while True:
@@ -614,6 +621,10 @@ class PreparedLocalRunner:
                     continue
                 if reason in {"stale_activity_attempt", "local_activity_outcome_mismatch"}:
                     return None
+                if reason in _CANCELLED:
+                    with contextlib.suppress(AttemptOverdue):
+                        await self.control()  # This answer has all about the cancellation.
+                    raise
                 message = _activity_result_too_large_message(error)
                 if message is None or report["outcome"] != "completed":
                     raise

@@ -2479,18 +2479,23 @@ class Worker:
                     return await self._execute_prepared_local_activity(
                         task, history, ReplayOutcome([], prepared_local_activity=call),
                     )
+            together = RunningTogether(len(group.calls))
             for call in group.calls:
+                for execution in executions:
+                    if execution.done():
+                        execution.result()  # If one has lost the claim, or learned of a cancellation, no other starts.
                 try:
-                    members.append(await self._prepare_local_callback(task, history, call, codec))
+                    runner, callback = await self._prepare_local_callback(task, history, call, codec)
                 except _LocalRetryNotDue:
+                    together.ended(False)
                     continue  # The others run. After that, the Server is asked again for this one.
                 admitted.append(call)
+                members.append((runner, callback))
+                # The time of the attempt runs from here on, so it doesn't wait for the other members.
+                execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks, together))
+                executions[execution] = len(members) - 1
             if not members:
                 raise _LocalRetryNotDue
-            together = RunningTogether(len(members))
-            for index, (runner, callback) in enumerate(members):
-                execution = asyncio.create_task(runner.execute(callback, self._prepared_local_callbacks, together))
-                executions[execution] = index
             pending = set(executions)
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -2506,30 +2511,12 @@ class Worker:
             # Stop every sibling first, including admitted members that did not
             # spawn. Only then report their canonical cancellation fences.
             await self._join_prepared_group(executions, members, task)
-            for execution, index in executions.items():
-                if not execution.cancelled() and execution.exception() is None:
-                    receipts[index] = execution.result()
-            for index, (runner, _) in enumerate(members):
-                if index in receipts or runner.stop_acknowledged:
-                    continue
-                try:
-                    await runner.control()
-                except PreparedCancellationObserved:
-                    await runner.acknowledge_stop()
-                    continue
-                raise LocalActivityExecutionAborted(
-                    "joined group member lacks its canonical cancellation fence",
-                ) from None
+            await self._acknowledge_stopped_group(executions, members)
             raise
         except (ServerError, InvalidArgument) as error:
             await self._join_prepared_group(executions, members, task)
             if isinstance(error, ServerError) and error.reason() == "cancellation_requested":
-                # No group process can start until all admissions have validated.
-                for runner, _ in members:
-                    try:
-                        await runner.control()
-                    except PreparedCancellationObserved:
-                        await runner.acknowledge_stop()
+                await self._acknowledge_stopped_group(executions, members)
                 await self._renew_before_local_activity(task)
             raise LocalActivityExecutionAborted(
                 f"the Server refused a list with local activities in this workflow task: {_refusal(error)}",
@@ -2554,6 +2541,24 @@ class Worker:
         if any(runner.holds(self._prepared_local_callbacks) for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
+
+    @staticmethod
+    async def _acknowledge_stopped_group(
+        executions: Mapping[asyncio.Task[dict[str, Any] | None], int],
+        members: list[tuple[PreparedLocalRunner, LocalCallback]],
+    ) -> None:
+        """Acknowledge the cancellation for each member that has no reported end."""
+        reported = {index for execution, index in executions.items()
+                    if not execution.cancelled() and execution.exception() is None}
+        for index, (runner, _) in enumerate(members):
+            if index in reported or runner.stop_acknowledged:
+                continue
+            try:
+                await runner.control()
+            except PreparedCancellationObserved:
+                await runner.acknowledge_stop()
+                continue
+            raise LocalActivityExecutionAborted("joined group member lacks its canonical cancellation fence")
 
     async def _wait_local_retry_backoff(self, task: dict[str, Any], seconds: float, *, shielded: bool = False) -> None:
         """Wait a local retry backoff while keeping the workflow task leased.

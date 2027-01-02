@@ -440,7 +440,7 @@ async def test_worker_runs_only_an_admitted_callback_then_replays_canonical_resu
     commands = await worker._run_workflow_task(task)
     assert commands is not None and [command["type"] for command in commands] == ["complete_workflow"]
     assert serializer.decode_envelope(commands[0]["result"]) == {"value": b"\x00\xff", "attempt": "attempt"}
-    assert server.trace == ["prepare", "control", "control", "outcome", "history"]
+    assert server.trace == ["prepare", "outcome", "history"]
     assert server.history[0]["payload"].get("activity", {}).get("cancellation_policy") == policy
     assert not worker._prepared_local_callbacks
     server.client.fail_workflow_task.assert_not_awaited()
