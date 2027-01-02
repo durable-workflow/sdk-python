@@ -98,7 +98,7 @@ def test_it_is_a_second() -> None:
     assert _heartbeats.HOLD_SECONDS == 1.0
 
 
-@pytest.mark.parametrize(("left", "waits"), [(60, 10), (8, 4), (1.5, 1), (0.1, 1)])
+@pytest.mark.parametrize(("left", "waits"), [(60, 10), (8, 4), (1.5, 3), (0.1, 3)])
 def test_a_silent_request_leaves_time_for_another(left: float, waits: float) -> None:
     assert _heartbeats.patience(left, 10.0) == waits
 

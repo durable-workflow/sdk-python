@@ -5,7 +5,6 @@ import os
 import shutil
 import signal
 import time
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -226,22 +225,17 @@ async def test_supervised_worker_preserves_received_context(owner: Any, configur
     assert not worker._remote_activity_processes
 
 
-@pytest.mark.parametrize("field", ["lease", "session"])
-async def test_a_claim_that_another_worker_has_prevents_the_callback_start(owner: Any, field: str) -> None:
+async def test_the_function_starts_without_another_question(owner: Any, tmp_path: Path) -> None:
+    """Its time limits run from the admission, so a slow Server must not cost it more of them than it has to."""
     worker, client = owner
-    reply = deepcopy(status())
-    if field == "lease":
-        reply["lease_owner"] = "another"
-    else:
-        reply["worker_session"] = {"status": "active", "lease_owner": "another"}
-    client.activity_task_status.return_value = reply
-    callback = AsyncMock()
-    worker.activities["remote"] = callback
-    assert await worker._run_activity_task(task()) == "claim_aborted"
-    callback.assert_not_awaited()
-    client.acknowledge_activity_cancellation.assert_not_awaited()
-    client.complete_activity_task.assert_not_awaited()
-    client.fail_activity_task.assert_not_awaited()
+    marker = tmp_path / "callback"
+    worker.activities["remote"] = blocked_async
+    client.activity_task_status.side_effect = lambda **_: asyncio.sleep(30)
+    execution = asyncio.create_task(worker._run_activity_task(task(str(marker))))
+    await wait_for_file(marker)
+    execution.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await execution
 
 
 @pytest.mark.parametrize("kind", ["ValueError", "NonRetryableError", "ActivityCancelled"])

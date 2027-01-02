@@ -2483,7 +2483,7 @@ class Worker:
             for call in group.calls:
                 for execution in executions:
                     if execution.done():
-                        execution.result()  # If one has lost the claim, or learned of a cancellation, no other starts.
+                        self._end_in_this_task(execution)  # If the task is lost or the run cancelled, no other starts.
                 try:
                     runner, callback = await self._prepare_local_callback(task, history, call, codec)
                 except _LocalRetryNotDue:
@@ -2500,10 +2500,7 @@ class Worker:
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for execution in done:
-                    ended = await execution
-                    if ended is not None and ended["claim_released"]:
-                        raise _WorkflowClaimDeferred("Native released the group claim for a durable local retry")
-                    receipts[executions[execution]] = ended
+                    receipts[executions[execution]] = self._end_in_this_task(execution)
             return await self._history_with_ends(task, [
                 (admitted[index], members[index][0].attempt, ended) for index, ended in receipts.items()
             ])
@@ -2541,6 +2538,14 @@ class Worker:
         if any(runner.holds(self._prepared_local_callbacks) for runner, _ in members):
             self._abandoned_prepared_local_claims.add(task["task_id"])
             raise WorkflowClaimLost("prepared group callback stop remains unconfirmed")
+
+    @staticmethod
+    def _end_in_this_task(execution: asyncio.Task[dict[str, Any] | None]) -> dict[str, Any] | None:
+        """How a member has ended, if the workflow task goes on after that."""
+        ended = execution.result()
+        if ended is not None and ended["claim_released"]:
+            raise _WorkflowClaimDeferred("Native released the group claim for a durable local retry")
+        return ended
 
     @staticmethod
     async def _acknowledge_stopped_group(
@@ -3634,7 +3639,6 @@ class Worker:
                 await asyncio.sleep(1.0)
                 await confirm_claim()
 
-        await confirm_claim()
         heartbeats = Heartbeats(send_heartbeat)
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
@@ -3671,7 +3675,6 @@ class Worker:
                 outcome = await invocation
             except CallbackProcessLost as error:
                 raise _RemoteActivityExecutionAborted("remote callback supervisor lost stop authority") from error
-            await confirm_claim()
             if outcome.failure is not None:
                 raise _RemoteActivityApplicationFailure(outcome.failure)
             return outcome.value

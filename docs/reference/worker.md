@@ -308,7 +308,7 @@ holds for every kind of activity: ordinary ones, those with `activity_processes=
   call raises it: `ActivityCancelled`, `ActivityWorkerLost` or the error of a refused request.
 
 A single request can also stay without any answer. The worker then gives it up after half of the time that's left until the
-lease or a limit is over, and sends it again: a heartbeat after 1 to 10 seconds, other requests after the client's `timeout`
+lease or a limit is over, and sends it again: a heartbeat after 3 to 10 seconds, other requests after the client's `timeout`
 at the latest. So an attempt can be lost if its lease or its `heartbeat_timeout` is hardly longer than the outage.
 
 ## Changed arguments

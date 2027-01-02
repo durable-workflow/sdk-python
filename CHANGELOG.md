@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A slow Server no longer costs a local activity its result.** In a list or with a `cancellation_policy`, the worker
+  asked the Server again between the admission of an attempt and its start, and once more between its end and the report.
+  In a list, no member started before the last one was admitted. All of that counted towards the activity's time limits. So
+  with answers that took a second or more, an activity that ended in time was counted as timed out and ran again, or never
+  started at all. Now each one starts as soon as it's admitted, and its end is reported at once. With
+  `activity_processes=True`, an ordinary activity starts without a further question too. Every request also waits at least
+  3 seconds for its answer, even if less time is left.
 - **A worker that takes longer than 30 seconds to stop keeps its tasks.** Once it was asked to stop, it no longer told the
   Server that it's alive. After 30 seconds the Server took it for dead and gave its tasks to another worker: a local
   activity ran twice, and an activity in a worker session, or a local one with a single attempt, failed while it was
