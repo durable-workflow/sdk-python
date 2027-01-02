@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
   while it waited, and the workflow's next step was such a list, every workflow task failed with
   `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.
+- **An update is answered before the next attempt of a local activity starts, not after it.** This was so for a local
+  activity with a `cancellation_policy` or in a list. An update that arrived before an attempt got its answer only when
+  the attempt was over, and if the worker died in it, the update's handler ran again. Now the worker sends the answers
+  first, before the first attempt too. If the update cancels a scope, a run on Server 3.84.0 can stand still, so update
+  the Server to 3.85.0 first.
 - **A single local activity right after an update runs at once again**, without asking the Server first. In
   `ctx.cancellation_shield()`, the Server stopped it if the run was cancelled meanwhile.
 - **Another step's end no longer makes a healthy workflow task fail** while a local activity waits for its next attempt.
