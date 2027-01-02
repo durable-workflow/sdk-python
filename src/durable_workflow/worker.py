@@ -34,7 +34,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import wraps
@@ -5783,10 +5783,13 @@ class Worker:
         """Send one heartbeat; return its acknowledgement, or ``None`` after a logged failure."""
         self._status.request_started("heartbeat")
         asked_at = time.perf_counter()
+        slots = self._current_task_slots()
+        if self._stop.is_set():
+            slots = dict.fromkeys(slots, 0)
         try:
             ack = await asyncio.wait_for(self.client.heartbeat_worker(
                 worker_id=self.worker_id,
-                task_slots=self._current_task_slots(),
+                task_slots=slots,
                 process_metrics=self._current_process_metrics(),
             ), timeout=HEARTBEAT_TIMEOUT_SECONDS)
         except asyncio.CancelledError:
@@ -5810,6 +5813,26 @@ class Worker:
             return None
         self._status.request_succeeded("heartbeat")
         return ack
+
+    @contextlib.asynccontextmanager
+    async def _alive_while_stopping(self) -> AsyncIterator[None]:
+        """Go on with the heartbeats while the worker stops, because it can still run tasks.
+
+        Without them, the Server takes the worker for dead after 30 s, and gives its tasks to others.
+        """
+        async def report() -> None:
+            pause = min(1.0, self._heartbeat_interval)  # A worker that runs nothing signs off at once.
+            while self._registered:
+                await asyncio.sleep(pause)
+                await self._send_heartbeat()
+                pause = self._heartbeat_interval
+
+        reports = asyncio.create_task(report())
+        try:
+            yield
+        finally:
+            reports.cancel()
+            await asyncio.gather(reports, return_exceptions=True)
 
     def _current_task_slots(self) -> dict[str, int]:
         return {
@@ -6157,7 +6180,8 @@ class Worker:
         finally:
             state["closed"] = 1
             self._stop.set()  # stop() follows.
-            await self._finish_running_work(asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout))
+            async with self._alive_while_stopping():
+                await self._finish_running_work(asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout))
             for lane in lanes:
                 lane.cancel()
             if lanes:
@@ -6426,6 +6450,23 @@ class Worker:
         if self._run_started and not self._registration_done.is_set():
             await self._registration_done.wait()
 
+        async with self._alive_while_stopping():
+            deadline = await self._end_work()
+        if self._registered:
+            if not self._worker_id_taken:  # Else the registration belongs to the other process.
+                await self._deregister_before_deadline(deadline)
+                log.info("worker %s deregistered", self.worker_id)
+            self._registered = False
+            self._clear_client_lease_token(self._registration_token)
+            self._registration_token = None
+        self._sticky_cache.clear()
+        payload_observers = getattr(self.client, "_workflow_payload_observers", None)
+        if (isinstance(payload_observers, dict)
+                and payload_observers.get(self.worker_id) == self._renew_workflow_payload_lease):
+            payload_observers.pop(self.worker_id)
+
+    async def _end_work(self) -> float:
+        """Finish the running tasks, or stop them when the time is up. Returns by when the worker has to sign off."""
         deadline = asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout)
         self._query_thread_stop.set()
         current_task = asyncio.current_task()
@@ -6519,19 +6560,7 @@ class Worker:
                 )
             except Exception as error:
                 log.warning("worker session %s close failed: %s", session.options.session_id, error)
-
-        if self._registered:
-            if not self._worker_id_taken:  # Else the registration belongs to the other process.
-                await self._deregister_before_deadline(deadline)
-                log.info("worker %s deregistered", self.worker_id)
-            self._registered = False
-            self._clear_client_lease_token(self._registration_token)
-            self._registration_token = None
-        self._sticky_cache.clear()
-        payload_observers = getattr(self.client, "_workflow_payload_observers", None)
-        if (isinstance(payload_observers, dict)
-                and payload_observers.get(self.worker_id) == self._renew_workflow_payload_lease):
-            payload_observers.pop(self.worker_id)
+        return deadline
 
     @staticmethod
     def _remaining_shutdown_time(deadline: float) -> float:

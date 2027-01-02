@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker that takes longer than 30 seconds to stop keeps its tasks.** Once it was asked to stop, it no longer told the
+  Server that it's alive. After 30 seconds the Server took it for dead and gave its tasks to another worker: a local
+  activity ran twice, and an activity in a worker session, or a local one with a single attempt, failed while it was
+  still running. Now the worker reports until its last task has ended, and says that it takes no new ones. Only then it
+  signs off.
 - **An activity outlasts a short outage of the Server.** An activity that sent a heartbeat while the Server was away for a
   few seconds failed, unless it caught the error. With a `heartbeat_timeout`, a single lost heartbeat could end the attempt.
   A local activity with a `cancellation_policy` or in a list was stopped, and the workflow task began again, so an activity
