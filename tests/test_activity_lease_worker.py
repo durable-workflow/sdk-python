@@ -508,7 +508,7 @@ async def test_thread_that_will_not_stop_is_left_to_lease_expiry(
     assert server.publications() == []
 
 
-async def test_a_lease_is_measured_from_the_answer() -> None:
+async def test_a_lease_counts_from_the_request() -> None:
     server = LeaseServer(lease=1.0)
     server.delay_before_claim = 0.5
     async with Client("http://lease.invalid", namespace="17", worker_token="synthetic-worker-token") as client:
@@ -518,9 +518,33 @@ async def test_a_lease_is_measured_from_the_answer() -> None:
         await client.poll_activity_task(worker_id="worker-1", task_queue="queue-1")
         authority = current_activity_authority.get()
         assert authority is not None and server.renewals == 0
-        # The Server measured the lease when it answered, 0.5 s after the poll arrived.
-        assert server.monotonic_started + 1.0 <= authority.lease_until < server.monotonic_started + 1.2
+        # The Server gave it 0.5 s after the poll arrived. The worker can't tell how long the answer was under way.
+        assert server.monotonic_started + 0.4 <= authority.lease_until <= server.monotonic_started + 0.5
         current_activity_authority.set(None)
+
+
+@pytest.mark.parametrize("renewal", ["refused", "timeout"])
+async def test_an_answer_that_was_under_way_for_longer_than_the_lease_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch, renewal: str,
+) -> None:
+    # The Server may have given the activity to another worker since.
+    fast_retries(monkeypatch)
+    server = LeaseServer(lease=0.06)
+    server.delay_poll = 0.1
+    if renewal == "timeout":
+        server.renewal_faults = ["timeout"] * 100
+    called = False
+
+    @activity.defn(name="maintained")
+    async def handler() -> str:
+        nonlocal called
+        called = True
+        return "must not run"
+
+    with pytest.raises(Exception, match="activity_(renewal|lease_renewal)_unavailable"):
+        await execute(server, handler)
+    assert called is False
+    assert server.renewals > 0 and server.publications() == []
 
 
 @pytest.mark.parametrize("limits", [{"lease": 0.6}, {"lease": 5.0, "deadline": 0.6}])

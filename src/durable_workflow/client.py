@@ -2906,18 +2906,21 @@ class Client:
                     and path.endswith("/heartbeat") and isinstance(result, dict)
                     and result.get("heartbeat_recorded") is True):
                 activity_authority.acknowledge_progress(result, request_started)
+            asked = request_started
             if activity_poll and _activity_delivery.required(result):
+                asked = answered  # The lease is from the admission, which the worker asks for now.
                 result = await self._settle_activity_delivery(result, request_json["worker_id"])
                 if result is None:
                     outcome = "ok"
                     return None
             if activity_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):
-                # The lease counts from the answer: the poll may have been open for longer than that.
+                # Its time limits count from the answer: the poll may have been open for longer than that.
                 activity_authority = ActivityLeaseAuthority.delivery(
                     self, self.namespace, result["task"], owner=request_json["worker_id"],
                     task_queue=request_json["task_queue"], server_time=result.get("server_time"),
                     request_started=answered,
                 )
+                await activity_authority.count_from(asked)
                 current_activity_authority.set(activity_authority)
             query_authority = None
             if query_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):

@@ -183,6 +183,22 @@ class ActivityLeaseAuthority:
     # at its next heartbeat, and runs until then without a lease.
     cancelled: bool = field(default=False, init=False)
 
+    async def count_from(self, asked: float) -> None:
+        """Count the lease from ``asked``, when the worker asked for the activity.
+
+        Its answer may have been under way for so long that the Server has given the activity to another worker since.
+        If that leaves too little of the lease, the Server has to renew it before the function may start.
+        """
+        until = self.lease_until
+        self.lease_until -= self.asked_at - asked
+        if self.lease_until - time.monotonic() > self.report_reserve():
+            return
+        self.lease_until = until
+        while not await self.renew():
+            if self.cancelled or self.renewal_exhausted():
+                raise ActivityWorkerLost(self.task_id, ACTIVITY_LEASE_RENEWAL_EXHAUSTED)
+            await asyncio.sleep(renewal_retry_delay(self.renewal_failures))
+
     @classmethod
     def delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
                  task_queue: str, server_time: Any, request_started: float) -> ActivityLeaseAuthority:
