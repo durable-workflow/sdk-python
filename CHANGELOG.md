@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Clocks that differ no longer cost a step.** With several Servers behind one address, or on a worker machine whose clock
+  is wrong, the worker took a lease or a time limit for over that wasn't. An activity with a `heartbeat_timeout` or in a
+  worker session was then dropped before its function ran, and its run waited until the lease of several minutes was over
+  or failed. With `activity_processes=True` on a machine whose clock was ahead by more than the lease, no activity ran at
+  all. Local activities with a `heartbeat_timeout` were affected too. Now the worker measures each lease and limit only
+  against the Server's time in the same answer, and counts it down on its own monotonic clock. Differences of a few
+  seconds still count against start-to-close limits that come from the namespace's default.
 - **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
   happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
   The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the

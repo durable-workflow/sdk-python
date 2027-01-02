@@ -134,22 +134,16 @@ class Delivery:
         return str(expires), deadlines
 
     def lease_reference(self, task: Mapping[str, Any], deadlines: Mapping[str, Any]) -> str | None:
-        """The server time the admitted lease's clock is measured from.
+        """The Server's time when it admitted the activity, which its lease and time limits are measured from.
 
-        The activity lease authority charges a grant from the poll's send
-        time against a server time no later than the grant, and every later
-        renewal must carry a server time no earlier than it. The poll's
-        ``server_time`` meets both: it was stamped before admission. An
-        admitted heartbeat deadline is the admission instant plus the
-        recorded heartbeat interval, and the authority refuses a deadline
-        more than one interval after its reference, so with a heartbeat the
-        reference is that admission instant.
+        The admission doesn't name it, and the poll's ``server_time`` can be
+        another Server's. A heartbeat or start-to-close limit begins at the
+        admission, so its deadline tells it. Without one the poll has to do.
         """
-        reference = self.server_time
-        heartbeat = deadlines.get("heartbeat")
         policy = task.get("retry_policy")
-        interval = policy.get("heartbeat_timeout") if isinstance(policy, Mapping) else None
-        if heartbeat is not None and type(interval) is int and interval > 0:
-            admitted = _instant(heartbeat) - timedelta(seconds=interval)
-            reference = admitted if reference is None else max(reference, admitted)
-        return wire_time(reference) if reference is not None else None
+        for limit in ("heartbeat", "start_to_close"):
+            deadline = deadlines.get(limit)
+            seconds = policy.get(f"{limit}_timeout") if isinstance(policy, Mapping) else None
+            if deadline is not None and type(seconds) is int and seconds > 0:
+                return wire_time(_instant(deadline) - timedelta(seconds=seconds))
+        return wire_time(self.server_time) if self.server_time is not None else None

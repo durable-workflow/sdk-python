@@ -68,13 +68,13 @@ async def test_denied_observation_never_starts_operation(reason: str) -> None:
     operation.assert_not_called()
 
 
-async def test_observation_never_extends_original_budget_or_accepts_changed_deadline() -> None:
+async def test_an_observation_keeps_the_original_deadline_and_accepts_no_other_one() -> None:
     task = delivery()
     budget = authority(task)
     original_until = budget.until
     budget.observer = AsyncMock(return_value=observation(task))
     await budget.confirm()
-    assert budget.until <= original_until
+    assert budget.until == pytest.approx(original_until, abs=0.05)
     budget.observer.return_value = observation(task, query_deadline_at=timestamp(
         datetime.now(timezone.utc) + timedelta(seconds=60)))
     with pytest.raises(QueryTaskAuthorityLost):
