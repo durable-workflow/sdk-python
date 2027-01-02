@@ -90,8 +90,9 @@ In a function without `async`, use `heartbeat_sync`. A heartbeat raises:
 - `ActivityCancelled`, if the run or the activity was cancelled.
 - `ActivityWorkerLost`, if this attempt no longer counts, for example because its
   deadline has passed. `reason` says why. Stop then. The Server takes no result.
-- `ActivityHeartbeatUnavailable`, if the Server can't be reached right now. The attempt
-  still counts, so go on working and try again later.
+
+If the Server can't be reached, `heartbeat` returns after a second at most, and the activity
+goes on. The worker sends the newest heartbeat again until the Server answers.
 
 `ActivityCancelled` isn't an `Exception`, so `except Exception` doesn't swallow it by
 accident.

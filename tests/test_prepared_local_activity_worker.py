@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import time
 from copy import deepcopy
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from durable_workflow import _prepared_local_activity, activity, serializer, workflow
@@ -314,7 +316,8 @@ class PreparedServer:
         self.context: dict[str, Any] | None = None
         self.bad_admission = False
         self.omit_outcome_history = False
-        self.fail_outcome = False
+        self.outage: dict[str, list[str]] = {}
+        self.answers: dict[str, dict[str, Any]] = {}
         self.marker: Path | None = None
         self.client.get_cluster_info.return_value = compatible_cluster_info(worker_protocol={
             "version": "1.20", "server_capabilities": {
@@ -341,6 +344,23 @@ class PreparedServer:
         return {"history_events": deepcopy(self.history), "next_history_page_token": None}
 
     async def operation(self, **kwargs: Any) -> dict[str, Any]:
+        """Answer, unless the outage says for this request that it was ``refused`` or its answer ``lost``."""
+        name = kwargs["operation"]
+        step = self.outage[name].pop(0) if self.outage.get(name) else "answered"
+        if step == "refused":
+            self.trace.append(f"{name} refused")
+            raise httpx.ConnectError("connection refused")
+        identity = json.dumps([name, kwargs["body"]], sort_keys=True, default=repr)
+        if name in ("prepare", "outcome") and identity in self.answers:
+            self.trace.append(f"{name} again")
+            answer = {**self.answers[identity], "duplicate": True}
+        else:
+            answer = self.answers[identity] = await self.handle(**kwargs)
+        if step == "lost":
+            raise TimeoutError("the answer was lost")
+        return answer
+
+    async def handle(self, **kwargs: Any) -> dict[str, Any]:
         assert kwargs["task_id"] == "task" and kwargs["lease_owner"] == "owner"
         assert kwargs["workflow_task_attempt"] == 3
         name = kwargs["operation"]
@@ -386,8 +406,6 @@ class PreparedServer:
                            heartbeat_history_event_id="progress")
         assert name == "outcome"
         self.reports.append(body["report"])
-        if self.fail_outcome:
-            raise TimeoutError("outcome acknowledgment lost")
         if not self.omit_outcome_history:
             payload = {**self.history[-1]["payload"], "result": body["report"]["result"]}
             self.history.append({"id": "completed", "event_type": "ActivityCompleted", "payload": payload})
@@ -514,17 +532,50 @@ async def test_application_heartbeat_preserves_progress_in_canonical_history(
     server.client.fail_workflow_task.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", ["fail_outcome", "omit_outcome_history"])
-async def test_lost_or_noncanonical_outcome_abandons_without_reexecuting_callback(
-    tmp_path: Path, failure: str,
-) -> None:
+async def test_an_outcome_that_history_lacks_abandons_without_reexecuting_callback(tmp_path: Path) -> None:
     server = PreparedServer()
-    setattr(server, failure, True)
+    server.omit_outcome_history = True
     worker = await server.worker()
     assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
     assert server.trace.count("prepare") == 1 and server.trace.count("outcome") == 1
     server.client.complete_workflow_task.assert_not_awaited()
     assert server.client.fail_workflow_task.await_args.kwargs["failure_reason"] == "workflow_task_aborted"
+    assert not worker._prepared_local_callbacks
+
+
+@pytest.mark.parametrize("step", ["refused", "lost"])
+@pytest.mark.parametrize("operation", ["prepare", "control", "heartbeat", "outcome"])
+async def test_a_request_without_an_answer_is_repeated_and_the_function_runs_once(
+    tmp_path: Path, operation: str, step: str,
+) -> None:
+    ran: list[str] = []
+
+    async def beats(marker: str) -> str:
+        ran.append(marker)
+        await activity.context().heartbeat()
+        return "done"
+
+    server = PreparedServer()
+    server.outage = {operation: [step, step]}
+    worker = await server.worker(handler=beats)
+    commands = await worker._run_workflow_task(server.task(tmp_path / "callback"))
+    assert commands is not None and serializer.decode_envelope(commands[0]["result"]) == "done"
+    assert len(ran) == 1 and len(server.reports) == 1
+    assert server.trace.count("prepare") == 1, "a repeated admission is the same attempt"
+    server.client.fail_workflow_task.assert_not_awaited()
+
+
+async def test_an_outage_that_outlasts_the_lease_ends_the_workflow_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = PreparedServer()
+    server.outage = {"outcome": ["refused"] * 1000}
+    monkeypatch.setattr("tests.test_prepared_local_activity_worker.admission", functools.partial(
+        admission, lease_expires_at=timestamp(2)))
+    worker = await server.worker()
+    assert await worker._run_workflow_task(server.task(tmp_path / "callback")) is None
+    assert server.trace.count("outcome refused") > 1 and not server.reports
+    server.client.complete_workflow_task.assert_not_awaited()
     assert not worker._prepared_local_callbacks
 
 
