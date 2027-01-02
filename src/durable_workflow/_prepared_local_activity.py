@@ -263,6 +263,7 @@ class PreparedAttempt:
             return min((ends_at(_timestamp(value), server_time, started) for value in values if value is not None),
                        default=math.inf)
 
+        self.heartbeats = receipt.get("heartbeat_deadline_at") is not None
         self.limit = earliest(*(receipt.get(field) for field in (*_FIXED_DEADLINES, "heartbeat_deadline_at")))
         self.authority_deadline = earliest(
             receipt.get("lease_expires_at"), receipt.get("workflow_lease_expires_at"),
@@ -275,9 +276,14 @@ class PreparedAttempt:
         _require(remaining > 0, "prepared local original authority budget expired")
         return min(5.0, remaining)
 
-    def patience(self) -> float:
-        """How long one request waits for its answer. A silent one leaves time for another before the limit."""
-        return min(self.remaining(), patience(self.limit - time.monotonic(), 5.0))
+    def patience(self, operation: str) -> float:
+        """How long one request waits for its answer. A silent one leaves time for another before the limit.
+
+        A slow Server would never be heard, and never hear of the end, if each request was given up after a second.
+        Only a heartbeat limit needs the next one that soon.
+        """
+        soon = self.heartbeats and operation != "outcome"
+        return min(self.remaining(), patience(self.limit - time.monotonic(), 5.0, 1.0 if soon else 3.0))
 
     def overdue(self) -> bool:
         """Whether a time limit may have passed. The Server decides whether it has."""
@@ -386,7 +392,7 @@ class PreparedLocalRunner:
         return await self.client.prepared_local_activity_operation(
             task_id=self.attempt.task_id, lease_owner=self.attempt.owner, workflow_task_attempt=self.attempt.epoch,
             activity_attempt_id=self.attempt.attempt_id, operation=operation, body=body,
-            timeout_seconds=_STOP_TIMEOUT if overdue else self.attempt.patience(),
+            timeout_seconds=_STOP_TIMEOUT if overdue else self.attempt.patience(operation),
         )
 
     async def _until_answered(self, request: Callable[[], Awaitable[_T]]) -> _T:

@@ -103,6 +103,11 @@ def test_a_silent_request_leaves_time_for_another(left: float, waits: float) -> 
     assert _heartbeats.patience(left, 10.0) == waits
 
 
+def test_an_end_waits_for_a_slow_server() -> None:
+    """It was given up after a second near the limit, sent again, and then it was too late."""
+    assert _heartbeats.patience(1.5, 5.0, at_least=3.0) == 3.0
+
+
 async def test_a_newer_one_takes_its_place(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_heartbeats, "HOLD_SECONDS", 0.01)
     server = HeartbeatServer(*[OUTAGE] * 1000)
