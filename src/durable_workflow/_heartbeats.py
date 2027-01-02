@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 # How long a heartbeat holds the activity up at most. The worker goes on sending it after that.
 HOLD_SECONDS = 1.0
 # The longest pause between two tries, unless the Server asks for a longer one.
 _PAUSE_SECONDS = 1.0
+
+
+# How many seconds the worker still has the workflow task that its requests are about, if the Server said that.
+workflow_lease_left: ContextVar[Callable[[], float | None]] = ContextVar("workflow_lease_left", default=lambda: None)
 
 
 def patience(seconds_left: float, at_most: float) -> float:

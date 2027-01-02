@@ -104,7 +104,7 @@ from ._failure_reporting import (
     normalize_local_failure,
     require_matching_arguments,
 )
-from ._heartbeats import Heartbeats, patience
+from ._heartbeats import Heartbeats, patience, workflow_lease_left
 from ._payload_protection import (
     BoundPayloadProtection,
     NamespacePayloadProtection,
@@ -3397,6 +3397,7 @@ class Worker:
         """Repeat a request about a workflow task while the Server is unavailable and the lease lasts."""
         started, failures = time.monotonic(), 0
         while True:
+            inside = workflow_lease_left.set(lambda: _lease_seconds_left(lease()))
             try:
                 return await send()
             except Exception as error:
@@ -3416,6 +3417,8 @@ class Worker:
                     raise
                 log.warning("workflow task %s %s failed transiently (%s); retrying in %.2f s",
                             task_id, what, _poll_error_summary(error), delay)
+            finally:
+                workflow_lease_left.reset(inside)
             await self._sleep_before_retry(delay)
 
     async def _report_workflow_task_after_completion_error(
@@ -3583,11 +3586,12 @@ class Worker:
                     unanswered_since = None
 
         async def send_heartbeat(details: dict[str, Any] | None) -> None:
+            timeout = HEARTBEAT_TIMEOUT_SECONDS if claim is None else claim.patience()
             try:
                 reply = await asyncio.wait_for(self.client.heartbeat_activity_task(
                     task_id=info.task_id, activity_attempt_id=info.activity_attempt_id,
                     lease_owner=self.worker_id, details=heartbeat_details(self.client, details),
-                ), timeout=HEARTBEAT_TIMEOUT_SECONDS if claim is None else claim.patience())
+                ), timeout=timeout)
                 if (not isinstance(reply, Mapping) or reply.get("task_id") != info.task_id
                         or reply.get("activity_attempt_id") != info.activity_attempt_id
                         or reply.get("lease_owner") != self.worker_id or reply.get("can_continue") is not True
@@ -5780,11 +5784,11 @@ class Worker:
         self._status.request_started("heartbeat")
         asked_at = time.perf_counter()
         try:
-            ack = await self.client.heartbeat_worker(
+            ack = await asyncio.wait_for(self.client.heartbeat_worker(
                 worker_id=self.worker_id,
                 task_slots=self._current_task_slots(),
                 process_metrics=self._current_process_metrics(),
-            )
+            ), timeout=HEARTBEAT_TIMEOUT_SECONDS)
         except asyncio.CancelledError:
             self._status.request_abandoned("heartbeat")
             raise

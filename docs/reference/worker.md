@@ -307,10 +307,9 @@ holds for every kind of activity: ordinary ones, those with `activity_processes=
 - **What the Server says against the attempt** still counts at once. If it's the answer to a repeated heartbeat, the next
   call raises it: `ActivityCancelled`, `ActivityWorkerLost` or the error of a refused request.
 
-A single request can also stay without any answer. A heartbeat then waits for half of the time that's left until the lease
-or a limit is over, at least 1 and at most 10 seconds, before the worker sends it again. The renewal of an activity's lease
-waits 5 seconds at most, and other requests, such as an activity's result, as long as the client's `timeout`. So an attempt
-can be lost if its lease or its `heartbeat_timeout` is shorter than the outage and this time together.
+A single request can also stay without any answer. The worker then gives it up after half of the time that's left until the
+lease or a limit is over, and sends it again: a heartbeat after 1 to 10 seconds, other requests after the client's `timeout`
+at the latest. So an attempt can be lost if its lease or its `heartbeat_timeout` is hardly longer than the outage.
 
 ## Changed arguments
 

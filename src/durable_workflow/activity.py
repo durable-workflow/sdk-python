@@ -287,13 +287,14 @@ class ActivityContext:
 
     async def _send_heartbeat(self, details: dict[str, Any] | None) -> None:
         authority = self._authority()
+        timeout = HEARTBEAT_TIMEOUT_SECONDS if authority is None else authority.patience()
         try:
             resp = await asyncio.wait_for(self._client.heartbeat_activity_task(
                 task_id=self._info.task_id,
                 activity_attempt_id=self._info.activity_attempt_id,
                 lease_owner=self._info.worker_id,
                 details=heartbeat_details(self._client, details),
-            ), timeout=HEARTBEAT_TIMEOUT_SECONDS if authority is None else authority.patience())
+            ), timeout=timeout)
         except Exception as error:
             # Imported here because worker imports this module.
             from .worker import _payload_too_large

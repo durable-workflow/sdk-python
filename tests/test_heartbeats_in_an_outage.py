@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 import durable_workflow
-from durable_workflow import Client, _heartbeats, activity, serializer
+from durable_workflow import Client, Worker, _heartbeats, activity, serializer
 from durable_workflow.activity import ActivityContext, ActivityInfo
 from durable_workflow.errors import ActivityCancelled, ActivityFailure, ActivityWorkerLost, ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy
@@ -271,3 +271,23 @@ async def test_an_activity_in_a_process_goes_on_while_the_server_is_away() -> No
         await worker.stop()
     assert sent == [{"step": 0}, {"step": 0}, {"step": 0}, {"step": 1}]
     client.fail_activity_task.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("left", "waits"), [(60.0, 30.0), (200.0, 60.0), (None, 60.0)])
+async def test_a_silent_completion_leaves_half_of_the_lease_for_another(left: float | None, waits: float) -> None:
+    timeouts: list[float] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) == 1:
+            raise httpx.ReadTimeout("no answer")
+        return httpx.Response(200, json={"outcome": "completed"})
+
+    client = Client("http://runtime.invalid", token="t", retry_policy=TransportRetryPolicy(max_attempts=1), timeout=60)
+    client._http = httpx.AsyncClient(base_url="http://runtime.invalid", transport=httpx.MockTransport(respond))
+    worker = Worker(client, task_queue="q", workflows=[], activities=[])
+    until = None if left is None else time.monotonic() + left
+    await worker._send_while_leased("t1", "completion", lambda: until, lambda: client.complete_workflow_task(
+        task_id="t1", lease_owner="w1", workflow_task_attempt=1, commands=[]))
+    await client.heartbeat_worker(worker_id="w1")
+    assert timeouts == pytest.approx([waits, waits, 60.0], abs=1)
