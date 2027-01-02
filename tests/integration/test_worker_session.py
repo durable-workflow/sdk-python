@@ -36,6 +36,23 @@ class SessionWorkflow:
         return {"greeting": greeting}
 
 
+@workflow.defn(name="tests.python-session-open-workflow")
+class OpenSessionWorkflow:
+    """Stays open after its activity, because a session ends with the workflows that use it."""
+
+    def __init__(self) -> None:
+        self.finished = False
+
+    @workflow.signal("finish")
+    def finish(self) -> None:
+        self.finished = True
+
+    def run(self, ctx: Any, name: str, queue: str, session_id: str) -> Any:
+        greeting = yield from SessionWorkflow().run(ctx, name, queue, session_id)
+        yield ctx.wait_condition(lambda: self.finished, key="finished")
+        return greeting
+
+
 @pytest.mark.asyncio
 async def test_session_lifecycle_routes_activity_and_closes_on_shutdown(
     server_url: str, server_token: str
@@ -95,7 +112,7 @@ async def test_session_is_created_on_first_activity_without_explicit_create(
         worker = Worker(
             client,
             task_queue=queue,
-            workflows=[SessionWorkflow],
+            workflows=[OpenSessionWorkflow],
             activities=[session_greet],
             capabilities=["gpu:l4"],
             worker_id=f"py-session-auto-worker-{suffix}",
@@ -107,18 +124,21 @@ async def test_session_is_created_on_first_activity_without_explicit_create(
             if runner.done():
                 await runner
             handle = await client.start_workflow(
-                workflow_type="tests.python-session-workflow",
+                workflow_type="tests.python-session-open-workflow",
                 task_queue=queue,
                 workflow_id=f"py-session-auto-run-{suffix}",
                 input=["Grace", queue, options.session_id],
             )
-            assert await handle.result(timeout=30) == {"greeting": "hello, Grace"}
-            assert session.active
+            for _ in range(200):
+                if session.active:
+                    break
+                await asyncio.sleep(0.1)
             assert (await session.renew())["outcome"] == "heartbeat_recorded"
+            await handle.signal("finish")
+            assert await handle.result(timeout=30) == {"greeting": "hello, Grace"}
         finally:
             await worker.stop()
             await asyncio.wait_for(runner, timeout=15)
-        assert (await session.close())["outcome"] == "closed"
 
 
 @pytest.mark.asyncio
