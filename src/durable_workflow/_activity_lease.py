@@ -21,6 +21,7 @@ from typing import Any, TypeVar
 import httpx
 
 from ._request_path import path_segment
+from ._server_time import ends_at
 from .errors import WORKER_LOST_FAILURE_TYPE, ActivityWorkerLost, ServerError, Unauthorized
 
 _T = TypeVar("_T")
@@ -165,11 +166,7 @@ class ActivityLeaseAuthority:
     business_until: float | None
     heartbeat_until: float | None
     heartbeat_timeout: int | None
-    server_time: datetime
-    lease_expiry: datetime
-    heartbeat_time: datetime | None
-    heartbeat_deadline: datetime | None
-    last_renewal: tuple[datetime, datetime, float] | None = None
+    asked_at: float  # when the request began whose answer gave this lease
     lost_reason: str | None = field(default=None, init=False)
     # Length of the latest confirmed grant, and consecutive transient renewal
     # failures since it. Neither changes recorded history.
@@ -217,14 +214,7 @@ class ActivityLeaseAuthority:
             raise ActivityWorkerLost(
                 provisional.task_id, reason or "activity_initial_lease_unavailable",
             ) from error
-        observed = dict(task)
-        observed["lease_expires_at"] = reply["lease_expires_at"]
-        if provisional.heartbeat_deadline is not None:
-            observed["deadlines"] = {**dict(task.get("deadlines", {})),
-                                     "heartbeat": provisional.heartbeat_deadline.isoformat(
-                                         timespec="microseconds").replace("+00:00", "Z")}
-        return cls.delivery(client, namespace, observed, owner=owner, task_queue=task_queue,
-                            server_time=reply["server_time"], request_started=started)
+        return provisional
 
     @staticmethod
     async def _unconfirmed_delivery(grant: ActivityLeaseAuthority, client: Any, owner: str,
@@ -266,7 +256,7 @@ class ActivityLeaseAuthority:
                 raise ValueError("invalid activity deadlines")
             bounds = [_timestamp(deadlines[key]) for key in ("start_to_close", "schedule_to_close", "run", "execution")
                       if deadlines.get(key) is not None]
-            business = request_started + (min(bounds) - reference).total_seconds() if bounds else None
+            business = ends_at(min(bounds), reference, request_started) if bounds else None
             heartbeat, interval = _heartbeat_terms(task, deadlines, reference)
             result = cls(
                 client, namespace,
@@ -275,11 +265,9 @@ class ActivityLeaseAuthority:
                  "activity_attempt_id": task["activity_attempt_id"], "attempt_number": task["attempt_number"],
                  "lease_owner": owner},
                 {key: task[key] for key in (*keys, "attempt_number")},
-                request_started, request_started + duration, business,
-                request_started + (heartbeat - reference).total_seconds() if heartbeat is not None else None,
-                interval, reference, expiry,
-                heartbeat - timedelta(seconds=interval) if heartbeat is not None and interval is not None else None,
-                heartbeat,
+                request_started, ends_at(expiry, reference, request_started), business,
+                ends_at(heartbeat, reference, request_started) if heartbeat is not None else None,
+                interval, request_started,
             )
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise ActivityWorkerLost(task_id, "invalid_activity_claim") from error
@@ -324,24 +312,12 @@ class ActivityLeaseAuthority:
                     or any(reply.get(key) != value for key, value in expected.items())
                     or not self.captured_at <= request_started <= received):
                 raise ValueError("heartbeat did not confirm the original activity")
+            # The Server recorded the heartbeat at this time of its clock.
             progress = _timestamp(reply.get("last_heartbeat_at"))
-            expiry = _timestamp(reply.get("lease_expires_at"))
-            duration = (expiry - progress).total_seconds()
-            if not 0 < duration <= 86400:
-                raise ValueError("invalid heartbeat lease grant")
-            if self.heartbeat_time is not None and progress <= self.heartbeat_time:
-                return
-            if request_started + duration <= received:
-                raise ValueError("heartbeat lease grant was consumed in transport")
+            self._accept_lease(_timestamp(reply.get("lease_expires_at")), progress, request_started, received)
             if self.heartbeat_timeout is not None:
                 until = request_started + self.heartbeat_timeout
-                if until <= received:
-                    raise ValueError("heartbeat progress window was consumed in transport")
                 self.heartbeat_until = max(self.heartbeat_until or until, until)
-                self.heartbeat_deadline = progress + timedelta(seconds=self.heartbeat_timeout)
-            self.heartbeat_time = progress
-            self.lease_until = max(self.lease_until, request_started + duration)
-            self.lease_expiry = max(self.lease_expiry, expiry)
         except (TypeError, ValueError, OverflowError) as error:
             self.lost_reason = "invalid_activity_heartbeat"
             raise ActivityWorkerLost(self.task_id, self.lost_reason) from error
@@ -416,30 +392,23 @@ class ActivityLeaseAuthority:
                     or not self.captured_at <= request_started <= received):
                 raise ValueError("renewal did not preserve the original activity claim")
             server = _timestamp(reply.get("server_time"))
-            expiry = _timestamp(reply.get("lease_expires_at"))
-            duration = (expiry - server).total_seconds()
-            if not 0 < duration <= 86400 or request_started + duration <= received:
-                raise ValueError("renewal did not prove a live grant")
-            if (self.heartbeat_time is not None and server < self.heartbeat_time and expiry <= self.lease_expiry):
-                # An independently acknowledged application heartbeat can
-                # overtake an in-flight renewal. Its older reply grants nothing.
-                return
-            if expiry < self.lease_expiry or server < self.server_time:
-                raise ValueError("renewal predates the confirmed grant")
-            confirmation = (server, expiry, request_started)
-            if self.last_renewal is not None and server <= self.last_renewal[0]:
-                if confirmation == self.last_renewal:
-                    return
-                raise ValueError("replayed activity renewal")
-            self.lease_until = max(self.lease_until, request_started + duration)
-            self.lease_seconds = duration
+            self._accept_lease(_timestamp(reply.get("lease_expires_at")), server, request_started, received)
+            self.lease_seconds = self.lease_until - self.asked_at
             self._observe_progress(reply, server, request_started, received)
-            self.server_time, self.lease_expiry, self.last_renewal = server, expiry, confirmation
         except (TypeError, ValueError, OverflowError) as error:
             self.lost_reason = "invalid_activity_renewal"
             raise ActivityWorkerLost(self.task_id, self.lost_reason) from error
 
+    def _accept_lease(self, expiry: datetime, server: datetime, request_started: float, received: float) -> None:
+        if request_started < self.asked_at:
+            return  # A later request has been answered already.
+        until = ends_at(expiry, server, request_started)
+        if not 0 < until - request_started <= 86400 or until <= received:
+            raise ValueError("the answer doesn't grant a live lease")
+        self.asked_at, self.lease_until = request_started, until
+
     def _observe_progress(self, reply: Mapping[str, Any], server: datetime, started: float, received: float) -> None:
+        """A heartbeat counts although its own answer was lost."""
         if self.heartbeat_until is None or self.heartbeat_timeout is None:
             return
         try:
@@ -447,13 +416,8 @@ class ActivityLeaseAuthority:
             deadline = _timestamp(reply.get("heartbeat_deadline_at"))
         except (TypeError, ValueError):
             return
-        until = started + (deadline - server).total_seconds()
-        if (progress <= server < deadline and until > received
-                and (self.heartbeat_time is None or progress > self.heartbeat_time)
-                and (self.heartbeat_deadline is None or deadline > self.heartbeat_deadline)
-                and deadline - progress == timedelta(seconds=self.heartbeat_timeout)):
-            self.heartbeat_until = max(self.heartbeat_until, until)
-            self.heartbeat_time, self.heartbeat_deadline = progress, deadline
+        if deadline - progress == timedelta(seconds=self.heartbeat_timeout):
+            self.heartbeat_until = max(self.heartbeat_until, ends_at(deadline, server, started))
 
     async def renew(self) -> bool:
         started = time.monotonic()

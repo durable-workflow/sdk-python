@@ -349,13 +349,15 @@ async def test_a_delivery_without_a_negotiated_registration_is_never_admitted() 
     assert server.bodies(ADMIT) == []
 
 
-def test_the_admitted_lease_is_measured_from_a_server_time_no_later_than_admission() -> None:
+def test_the_admitted_lease_is_measured_from_the_time_of_the_admission() -> None:
     delivery = _activity_delivery.Delivery.from_answer(reserved(), "worker")
-    # Without a heartbeat: the poll's server time, stamped before admission.
+    # Without the length of a limit, the poll's server time is the nearest one before the admission.
     assert delivery.lease_reference({}, {"start_to_close": at(600)}) == SERVER_TIME
-    # With one: the admission instant, the heartbeat deadline less its interval.
-    task = {"retry_policy": {"heartbeat_timeout": 30}}
-    assert delivery.lease_reference(task, {"heartbeat": at(30.25)}) == at(0.25)
+    # The admitting Server's clock can be behind the one that answered the poll.
+    for admitted in (-2, 0.25):
+        for limit in ("heartbeat", "start_to_close"):
+            task = {"retry_policy": {f"{limit}_timeout": 30}}
+            assert delivery.lease_reference(task, {limit: at(admitted + 30)}) == at(admitted)
 
 
 async def test_an_admitted_heartbeat_activity_confirms_its_lease_from_the_admission_instant() -> None:

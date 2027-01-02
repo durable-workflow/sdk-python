@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TypeVar
 
+from ._server_time import ends_at
 from .errors import QueryTaskAuthorityLost
 
 _T = TypeVar("_T")
@@ -56,7 +57,7 @@ class QueryTaskAuthority:
                 raise ValueError("inconsistent original query timing")
             timing = {name: task[name] for name in ("lease_expires_at", "query_admitted_at", "query_deadline_at")}
             reference = _timestamp(task.get("server_time"))
-            until = time.monotonic() + (lease - reference).total_seconds()
+            until = ends_at(lease, reference, time.monotonic())
         except (ValueError, TypeError, OverflowError) as error:
             raise QueryTaskAuthorityLost(task_id, "invalid_query_timing") from error
         result = cls(client, namespace, task_id, attempt, owner, timing, until,
@@ -96,9 +97,7 @@ class QueryTaskAuthority:
             server_time = _timestamp(reply.get("server_time"))
             bound = min(_timestamp(value) for key, value in self.timing.items()
                         if key != "query_admitted_at")
-            # Charging the entire observation round trip is conservative. A
-            # later observation may shorten this bound but can never reset it.
-            self.until = min(self.until, started + (bound - server_time).total_seconds())
+            self.until = ends_at(bound, server_time, started)
         except QueryTaskAuthorityLost:
             raise
         except Exception as error:

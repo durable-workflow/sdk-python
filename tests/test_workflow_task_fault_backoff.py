@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -20,6 +21,7 @@ import pytest
 from durable_workflow import Client, Worker, serializer, workflow
 from durable_workflow.worker import (
     _WORKFLOW_TASK_REPORT,
+    _hold_lease,
     _WorkflowTaskFaultBackoff,
     _WorkflowTaskReport,
 )
@@ -97,7 +99,7 @@ class FakeServer:
         if self.lease_seconds is None:
             return {}
         expires = datetime.now(timezone.utc) + timedelta(seconds=self.lease_seconds)
-        return {"lease_expires_at": expires.isoformat()}
+        return {"lease_expires_at": expires.isoformat(), "server_time": datetime.now(timezone.utc).isoformat()}
 
     async def poll(self, **_: object) -> dict[str, Any] | None:
         if not self.ready:
@@ -401,8 +403,7 @@ async def test_a_refused_lease_renewal_runs_the_held_task_at_once() -> None:
         clock.now += delay
 
     worker._task_fault_backoff_sleep = sleep
-    lease = (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat()
-    task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run", "lease_expires_at": lease}
+    task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run", "_lease_until": time.monotonic() + 4}
     await worker._hold_workflow_task_through_backoff(task, "run")
     # A 4 s hold under a 4 s lease renews at 2 s; the refusal ends the hold.
     assert holds == pytest.approx([2.0], abs=0.1)
@@ -412,16 +413,16 @@ async def test_a_refused_lease_renewal_runs_the_held_task_at_once() -> None:
 @pytest.mark.parametrize(("lease_seconds", "faults", "holds", "renewals"), [
     (60.0, 10, [5.0], 0),  # The capped 5 s hold fits in a 60 s lease without renewal.
     (6.0, 4, [3.0, 2.0], 1),  # A 6 s lease is renewed halfway through.
-    (-30.0, 2, [1.0, 1.0], 1),  # A lease already past by the local clock: at most once a second.
-], ids=["native-lease", "short-lease", "clock-skew"])
+], ids=["native-lease", "short-lease"])
 async def test_the_held_lease_is_renewed_before_it_expires(
     lease_seconds: float, faults: int, holds: list[float], renewals: int,
 ) -> None:
     clock = Clock()
-    lease = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)).isoformat()
+    now = datetime.now(timezone.utc)
     client = AsyncMock(spec=Client)
     client.heartbeat_workflow_task.return_value = {
-        "task_id": "t", "lease_owner": "w", "workflow_task_attempt": 1, "renewed": True, "lease_expires_at": lease,
+        "task_id": "t", "lease_owner": "w", "workflow_task_attempt": 1, "renewed": True,
+        "server_time": now.isoformat(), "lease_expires_at": (now + timedelta(seconds=lease_seconds)).isoformat(),
     }
     worker = Worker(client, task_queue="q", worker_id="w")
     worker._task_fault_backoff = _WorkflowTaskFaultBackoff(clock=clock, jitter=lambda: 0.0)
@@ -434,7 +435,8 @@ async def test_the_held_lease_is_renewed_before_it_expires(
         clock.now += delay
 
     worker._task_fault_backoff_sleep = sleep
-    task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run", "lease_expires_at": lease}
+    task = {"task_id": "t", "workflow_task_attempt": 1, "run_id": "run",
+            "_lease_until": time.monotonic() + lease_seconds}
     await worker._hold_workflow_task_through_backoff(task, "run")
     assert slept == pytest.approx(holds, abs=0.5)
     assert client.heartbeat_workflow_task.await_count == renewals
@@ -488,3 +490,21 @@ def test_streaks_expire_and_are_capped() -> None:
     assert backoff.faults("d") == 1 and backoff.faults("e") == 1
     clock.now += 600
     assert backoff.record_fault("d", ("x", None)) == 1.0
+
+
+def test_a_workflow_tasks_lease_counts_by_the_server_that_answers_and_the_later_request() -> None:
+    def answer(server_time: float, lease: float) -> dict[str, str]:
+        at = datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=server_time)
+        return {"server_time": at.isoformat(), "lease_expires_at": (at + timedelta(seconds=lease)).isoformat()}
+
+    task: dict[str, Any] = {}
+    _hold_lease(task, answer(0, 300), 100.0)
+    assert task["_lease_until"] == 400
+    # Another Server, whose clock is an hour behind, shortens the lease.
+    _hold_lease(task, answer(-3600, 50), 120.0)
+    assert task["_lease_until"] == 170
+    _hold_lease(task, answer(0, 300), 110.0)
+    assert task["_lease_until"] == 170
+    # This renewal doesn't name the Server's time.
+    _hold_lease(task, {"lease_expires_at": answer(7200, 0)["lease_expires_at"]}, 130.0)
+    assert task["_lease_until"] == 180
