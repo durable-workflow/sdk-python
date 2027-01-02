@@ -6789,12 +6789,22 @@ def _replay_state(
         return (recorded is not None and recorded.details.get("cancellation_scope_id") == scope
                 and recorded.details.get("cancellation_cleanup") is None)
 
+    def _delivered_at_await(member: DurableOperationHandle) -> bool:
+        """Whether history delivers a scope's cancellation where the workflow awaits this member now."""
+        _skip_update_requests()
+        delivery = committed_scopes.deliveries.get(authored_sequence)
+        return (delivery is not None and authored_sequence not in consumed_scope_deliveries
+                and delivery.boundary.call_kind == "selection_handle"
+                and delivery.boundary.operation_sequence == member.base_sequence)
+
     def _cancelled_while_left_open(command: Any) -> ScopeBoundary | None:
         """The cancellation of the awaited member's scope, if it began at a step that the workflow had left open.
 
         A member that ended before that still has its own result. One that starts only now, because its race
         didn't start it or ended its wait, can't start any more, unless history has it.
         """
+        if isinstance(command, DurableOperationHandle) and _delivered_at_await(command):
+            return None  # the cancellation that history has here came first
         membership = _scope_call_membership(command)
         prepared = next((
             prepared for prepared in began_left_open.values()
