@@ -14,7 +14,7 @@ import pytest
 
 from durable_workflow import WorkflowStreamAppendItem, activity, serializer, workflow
 from durable_workflow._cancellation_scope_history import (
-    CancellationScopeBudgetExceeded,
+    CancellationScopeBudget,
     CancellationScopeDeliveryReceipt,
 )
 from durable_workflow.client import Client
@@ -338,7 +338,7 @@ async def test_a_refused_request_before_the_scope_retries_the_task(request_name:
     assert_retried(client)
 
 
-@pytest.mark.parametrize("lost", [*LOST, CancellationScopeBudgetExceeded("over")], ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("lost", LOST, ids=lambda e: type(e).__name__)
 @pytest.mark.parametrize("phase", ["prepare", "deliver"])
 async def test_an_unanswered_delivery_retries_the_task(phase: str, lost: Exception) -> None:
     value = recorded("open")
@@ -406,6 +406,40 @@ async def test_a_request_before_the_scope_is_repeated_while_the_lease_lasts(
     checkpoints = client.checkpoint_cancellation_scope_prefix_on_claim.await_count
     openings = client.open_cancellation_scope_on_claim.await_count
     assert (checkpoints, openings) == ((6, 1) if request_name == "checkpoint" else (0, 6))
+    times = [call.kwargs["timeout_seconds"] for call in client.open_cancellation_scope_on_claim.await_args_list]
+    assert times == [5, 10, 20, 40, 40, 40][:openings]
+
+
+async def test_each_repeat_of_a_delivery_has_more_time() -> None:
+    """Otherwise a Server whose answers take longer than the first limit could never deliver the cancellation."""
+    value = recorded("open")
+    history = value["history"]
+    prepared = next(index for index, item in enumerate(history)
+                    if item["event_type"] == "CancellationScopeDeliveryPrepared")
+    worker, client = scope_worker(CancelledGroupWorkflow)
+    client.namespace = "default"
+    worker._retry_sleep = AsyncMock()
+    after = history[:prepared + 1]
+    intent = replay(value, after).cancellation_scope_delivery
+    assert intent is not None and intent.preparation is not None
+    receipt = CancellationScopeDeliveryReceipt(intent.preparation, None, tuple(after))
+    times: list[float] = []
+
+    async def deliver(*, budget: CancellationScopeBudget, **_: Any) -> CancellationScopeDeliveryReceipt:
+        times.append(round(budget.remaining()))
+        if times[-1] < 20:
+            raise TimeoutError
+        return receipt
+
+    client.cancellation_scope_boundary_on_claim.side_effect = deliver
+    run = value["workflow"]
+    await worker._run_workflow_task({
+        **task(history[:prepared]), "workflow_type": run["type"], "workflow_id": run["workflow_id"],
+        "run_id": run["run_id"], "arguments": serializer.encode(run["input"], codec="avro"),
+        "_lease_until": time.monotonic() + 300,
+    })
+    assert times == [5, 10, 20, 5, 10, 20]
+    client.fail_workflow_task.assert_not_awaited()
 
 
 def respond(change: dict[str, Any]) -> Callable[..., Awaitable[dict[str, Any]]]:

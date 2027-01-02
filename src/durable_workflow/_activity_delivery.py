@@ -26,7 +26,7 @@ from typing import Any
 CAPABILITY = "activity_delivery_release_v1"
 
 _TOKEN = re.compile(r"[a-f0-9]{32}")
-# How long one request to admit or release a delivery may take.
+# How long the first request to admit or release a delivery may take. Each repeat gets more.
 ADMIT_TIMEOUT_SECONDS = 10.0
 
 

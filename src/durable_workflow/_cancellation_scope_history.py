@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -597,24 +598,20 @@ class CancellationScopeDeliveryIntent:
     preparation: ScopeBoundary | None = None
 
 
-class CancellationScopeBudgetExceeded(TimeoutError):
-    """The Server gave no answer in time."""
-
-
 @dataclass
 class CancellationScopeBudget:
     expires_at: float
 
     @classmethod
     def start(cls, seconds: float = 5.0) -> CancellationScopeBudget:
-        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 < seconds <= 5:
-            raise ValueError("scope request budget must be positive, finite and at most five seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 < seconds < math.inf:
+            raise ValueError("scope request budget must be positive and finite")
         return cls(asyncio.get_running_loop().time() + seconds)
 
     def remaining(self) -> float:
         remaining = self.expires_at - asyncio.get_running_loop().time()
         if remaining <= 0:
-            raise CancellationScopeBudgetExceeded("scope boundary exceeded its original request budget")
+            raise TimeoutError("scope boundary exceeded its original request budget")
         return remaining
 
 
