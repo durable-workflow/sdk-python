@@ -165,7 +165,7 @@ async def test_remote_activity_uses_real_attempt_and_task_parent_without_extra_a
         assert observed[0][0]['activity_attempt_number'] == 3
         assert not observed[0][1]
         assert [request.url.path.rsplit("/", 1)[1] for request in requests] == [
-            "info", "poll", "renew-lease", "complete",
+            "info", "poll", "complete",
         ]
         assert serializer.decode_envelope(json.loads(requests[-1].content)["result"]) == "original-activity-result"
         assert current_log_context() == {}
