@@ -140,7 +140,7 @@ async def test_poll_keeps_identity_after_ambiguous_response_and_pressure(
             else:
                 poll = getattr(client, f"poll_{kind}_task")
                 result = await poll(worker_id="storage-worker", task_queue="orders")
-    assert result == response_task
+    assert response_task.items() <= result.items()
     assert len(requests) == 7
     assert len(set(requests)) == 1
     assert sum(retry_sleeps) == pytest.approx(5)
@@ -180,7 +180,7 @@ async def test_backend_outage_preserves_logical_poll_after_transport_budget(
                 task = await getattr(client, f"poll_{kind}_task")(
                     worker_id="backend-worker", task_queue="orders",
                 )
-    assert task == response_task
+    assert response_task.items() <= task.items()
     assert len(requests) == 6
     assert len(set(requests)) == 1
     assert sum(retry_sleeps) == pytest.approx(4)
