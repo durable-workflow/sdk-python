@@ -183,59 +183,21 @@ class ActivityLeaseAuthority:
     # at its next heartbeat, and runs until then without a lease.
     cancelled: bool = field(default=False, init=False)
 
-    @classmethod
-    async def confirm_delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,
-                               task_queue: str, server_time: Any, answered: float) -> ActivityLeaseAuthority:
-        # A long poll may wait before a task or its lease exists. Establish the
-        # first execution budget with a separate, original-claim confirmation;
-        # its entire round trip is charged and it cannot revive an expired lease.
-        # `server_time` is from when the poll was answered, and the admission can
-        # have taken long since then.
-        provisional = cls.delivery(client, namespace, task, owner=owner, task_queue=task_queue,
-                                   server_time=server_time, request_started=answered)
-        started = time.monotonic()
-        try:
-            budget = provisional.renewal_budget()
-            if budget <= 0:
-                raise asyncio.TimeoutError("no time left to confirm the claim outside the report reserve")
-            reply = await client.renew_activity_task_lease(
-                task_id=provisional.task_id, activity_attempt_id=provisional.identity["activity_attempt_id"],
-                lease_owner=owner, timeout=budget,
-            )
-            provisional.acknowledge(reply, started)
-        except ActivityWorkerLost:
-            raise
-        except Exception as error:
-            if _transient(error):
-                # A slow or flaky link is not a lost claim (sdk-php#445). Keep
-                # the claim under the delivered grant and let maintenance retry
-                # the confirmation with backoff. That grant counts from the
-                # answer: its server_time is from then, and the poll can have
-                # been open for longer than the whole lease.
-                return await cls._unconfirmed_delivery(provisional, client, owner, error)
-            reason = error.reason() if isinstance(error, ServerError) else None
-            raise ActivityWorkerLost(
-                provisional.task_id, reason or "activity_initial_lease_unavailable",
-            ) from error
-        return provisional
+    async def count_from(self, asked: float) -> None:
+        """Count the lease from ``asked``, when the worker asked for the activity.
 
-    @staticmethod
-    async def _unconfirmed_delivery(grant: ActivityLeaseAuthority, client: Any, owner: str,
-                                    error: BaseException) -> ActivityLeaseAuthority:
-        if grant.lease_until - time.monotonic() <= grant.report_reserve():
-            # Nothing has run, so releasing cannot cause a second concurrent
-            # execution; a stale release is refused by the Server.
-            log.warning("activity task %s initial lease confirmation failed (%r) and its lease is nearly over; "
-                        "releasing the unstarted claim", grant.task_id, error)
-            await release_worker_lost(
-                client, task_id=grant.task_id, activity_attempt_id=grant.identity["activity_attempt_id"],
-                lease_owner=owner, cause=ACTIVITY_LEASE_RENEWAL_EXHAUSTED, timeout=_RENEWAL_TIMEOUT_SECONDS,
-            )
-            raise ActivityWorkerLost(grant.task_id, ACTIVITY_LEASE_RENEWAL_EXHAUSTED) from error
-        grant.renewal_failures = 1
-        log.warning("activity task %s initial lease confirmation failed (%r); continuing under the claimed "
-                    "lease and retrying", grant.task_id, error)
-        return grant
+        Its answer may have been under way for so long that the Server has given the activity to another worker since.
+        If that leaves too little of the lease, the Server has to renew it before the function may start.
+        """
+        until = self.lease_until
+        self.lease_until -= self.asked_at - asked
+        if self.lease_until - time.monotonic() > self.report_reserve():
+            return
+        self.lease_until = until
+        while not await self.renew():
+            if self.cancelled or self.renewal_exhausted():
+                raise ActivityWorkerLost(self.task_id, ACTIVITY_LEASE_RENEWAL_EXHAUSTED)
+            await asyncio.sleep(renewal_retry_delay(self.renewal_failures))
 
     @classmethod
     def delivery(cls, client: Any, namespace: str, task: Mapping[str, Any], *, owner: str,

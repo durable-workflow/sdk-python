@@ -33,16 +33,18 @@ class TwoThatFail:
 class RetryServer(GroupServer):
     """It takes the task back with a retry, or only if no other attempt runs (``keeps``).
 
-    The last activity has the time limit. When it has passed, the Server ends the attempt by itself at the second look
-    and keeps the task. A request takes ``slow`` seconds to the Server, and its answer as long again.
+    The last activity has the time limit, or each of them (``all_limited``). When it has passed, the Server ends the
+    attempt by itself at the second look and keeps the task. A request takes ``slow`` seconds to the Server, and its
+    answer as long again.
     """
 
     def __init__(
         self, attempts: tuple[int, ...], *, keeps: bool = False, lease: float = 30, limit: float = 0, slow: float = 0,
+        all_limited: bool = False,
     ) -> None:
         super().__init__(())  # type: ignore[arg-type]
         self.attempts_allowed, self.keeps, self.lease, self.limit = attempts, keeps, lease, limit
-        self.slow = slow
+        self.slow, self.all_limited = slow, all_limited
         self.stopped = 0.0
         self.running: dict[int, float] = {}  # when the lease of each attempt ends
         self.released = False
@@ -52,7 +54,7 @@ class RetryServer(GroupServer):
         self.reports: list[tuple[int, str]] = []
 
     def limited(self, sequence: int) -> bool:
-        return bool(self.limit) and sequence == len(self.attempts_allowed)
+        return bool(self.limit) and (self.all_limited or sequence == len(self.attempts_allowed))
 
     def event(self, kind: str, sequence: int, **said: Any) -> dict[str, Any]:
         event = local_event(kind, sequence, **said)
@@ -276,15 +278,45 @@ async def test_one_whose_time_limit_passes_while_its_failure_waits_is_still_repo
     assert server.reports == [(1, "completed"), (2, "failed")]
 
 
-@pytest.mark.parametrize(("seconds", "kind"), [(0.55, "ActivityCompleted"), (0.85, "ActivityTimedOut")])
+@pytest.mark.parametrize(("seconds", "kind"), [(1.7, "ActivityCompleted"), (2.1, "ActivityTimedOut")])
 async def test_the_server_decides_whether_a_result_was_in_time(seconds: float, kind: str) -> None:
     """The result arrives shortly before the time limit, or shortly after it. The answer comes after the limit."""
     server = RetryServer((1,), limit=2.5, slow=0.3)
     commands = await server.run(seconds)
-    assert server.reports == [(1, "completed")] and server.ended == {1: 1}
+    assert server.reports == [(1, "completed" if kind == "ActivityCompleted" else "ended by the Server")]
+    assert server.ended == {1: 1}
     assert server.history[-1]["event_type"] == kind
     assert [command["type"] for command in commands or []] == [
         "complete_workflow" if kind == "ActivityCompleted" else "fail_workflow"]
+
+
+@pytest.mark.parametrize("fails", [(), (1, 2)])
+async def test_with_slow_answers_each_one_starts_and_ends_within_its_time(fails: tuple[int, ...]) -> None:
+    """Each answer takes almost half of the time limit. Nothing but the admission comes before the function, and
+    nothing between its end and the report."""
+    server = RetryServer((2, 2), limit=2.2, slow=0.5, all_limited=True)
+    commands = await server.run(0.9, 0.9, fails=fails, final=fails)
+    assert server.ran == server.ended == {1: 1, 2: 1}
+    assert server.reports == [(number, "failed" if fails else "completed") for number in (1, 2)]
+    assert [command["type"] for command in commands or []] == ["fail_workflow" if fails else "complete_workflow"]
+
+
+@pytest.mark.parametrize("seconds", [0, 30])
+async def test_a_refused_member_stops_the_ones_that_run_already(seconds: float) -> None:
+    server = RetryServer((1, 1), slow=0.1)
+    admit = server.answer
+
+    async def refuse_the_second(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["operation"] == "prepare" and kwargs["body"]["sequence"] == 2:
+            await asyncio.sleep(0.5)
+            raise ServerError(409, {"reason": "workflow_claim_mismatch"})
+        return await admit(**kwargs)
+
+    server.answer = refuse_the_second  # type: ignore[method-assign]
+    assert not await server.run(seconds, 0)
+    assert server.ran == {1: 1}
+    assert server.reports == ([] if seconds else [(1, "completed")])
+    assert bool(server.stopped) is bool(seconds)
 
 
 @pytest.mark.parametrize("attempts", [(1,), (2,), (1, 1)])

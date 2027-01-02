@@ -17,9 +17,9 @@ _PAUSE_SECONDS = 1.0
 workflow_lease_left: ContextVar[Callable[[], float | None]] = ContextVar("workflow_lease_left", default=lambda: None)
 
 
-def patience(seconds_left: float, at_most: float) -> float:
+def patience(seconds_left: float, at_most: float, at_least: float = 1.0) -> float:
     """How long one request waits for its answer, so that a silent one leaves time for another."""
-    return min(at_most, max(1.0, seconds_left / 2))
+    return min(at_most, max(at_least, seconds_left / 2))
 
 
 def pause_before(failures: int, error: BaseException) -> float:
