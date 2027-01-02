@@ -117,6 +117,7 @@ from ._prepared_local_activity import (
     RunningTogether,
 )
 from ._query_task_authority import QueryTaskAuthority, current_query_authority
+from ._server_time import ends_at
 from ._sticky_workflow_cache import CacheKey, StickyWorkflowCache, complete_history, gapless
 from ._stop_signals import stop_signals
 from ._typed_values import diagnostics_protected, protected_diagnostics, to_payload_value
@@ -597,15 +598,28 @@ def _transient_backoff(failures: int, error: BaseException) -> float:
     return max(_transient_retry_delay(failures), _retry_after_delay(error))
 
 
-def _lease_seconds_left(expires: object) -> float | None:
-    """Seconds until an ISO-8601 ``lease_expires_at``, or ``None`` when it is unknown."""
-    try:
-        deadline = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if deadline.tzinfo is None:
-        return None
-    return (deadline - datetime.now(timezone.utc)).total_seconds()
+def _hold_lease(task: dict[str, Any], answer: Mapping[str, Any], asked: float) -> None:
+    """Note until when this worker has the workflow task. The request that ``answer`` belongs to began at ``asked``."""
+    if asked < task.get("_lease_asked", -math.inf):
+        return  # A later request has been answered already.
+    task["_lease_asked"] = asked
+    expires, server_time = (_server_instant(answer.get(name)) for name in ("lease_expires_at", "server_time"))
+    if expires is not None and server_time is not None:
+        task["_lease_until"] = ends_at(expires, server_time, asked)
+        task["_lease_seconds"] = task["_lease_until"] - asked
+    elif "_lease_seconds" in task:  # A renewal doesn't name the Server's time. Its lease is as long as the first one.
+        task["_lease_until"] = asked + task["_lease_seconds"]
+
+
+def _server_instant(value: object) -> datetime | None:
+    with contextlib.suppress(ValueError):
+        instant = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return instant if instant.tzinfo is not None else None
+    return None
+
+
+def _lease_seconds_left(until: float | None) -> float | None:
+    return None if until is None else until - time.monotonic()
 
 
 def _positive_seconds(value: object) -> bool:
@@ -1660,9 +1674,7 @@ class Worker:
         if self._local_activity_shutdown.is_set():
             raise WorkflowClaimLost("worker shutdown stopped its workflow payload transfer")
         response = await self._while_leased(task, "lease renewal", functools.partial(
-            self.client.heartbeat_workflow_task,
-            task_id=task["task_id"], lease_owner=self.worker_id,
-            workflow_task_attempt=task["workflow_task_attempt"],
+            self._ask_to_renew_workflow_lease, task,
         ))
         if self._local_activity_shutdown.is_set():
             raise WorkflowClaimLost("worker shutdown stopped its workflow payload transfer")
@@ -1673,27 +1685,26 @@ class Worker:
             response.get("renewed") is not True,
         )):
             raise WorkflowClaimLost("workflow payload lease was not fenced and acknowledged")
-        self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
             # Preserve the observation for the normal canonical delivery path.
             # Hydrating a payload does not deliver or acknowledge cancellation.
             self._observe_workflow_cancellation(task, observation)
 
-    @staticmethod
-    def _note_renewed_lease(task: dict[str, Any], response: Mapping[str, Any]) -> None:
-        # The task's report is repeated until this time.
-        expires = response.get("lease_expires_at")
-        if isinstance(expires, str) and expires:
-            task["lease_expires_at"] = expires
+    async def _ask_to_renew_workflow_lease(self, task: dict[str, Any]) -> Any:
+        asked = time.monotonic()
+        response = await self.client.heartbeat_workflow_task(
+            task_id=str(task["task_id"]), lease_owner=self.worker_id,
+            workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
+        )
+        if isinstance(response, Mapping) and response.get("renewed") is True:
+            _hold_lease(task, response, asked)
+        return response
 
     async def _local_heartbeat(self, task: dict[str, Any]) -> Any:
         if self._local_activity_shutdown.is_set():
             raise WorkflowClaimLost("worker shutdown abandoned its local workflow claim")
-        return await self.client.heartbeat_workflow_task(
-            task_id=str(task["task_id"]), lease_owner=self.worker_id,
-            workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
-        )
+        return await self._ask_to_renew_workflow_lease(task)
 
     async def _renew_local_workflow_lease(self, task: dict[str, Any]) -> bool:
         """Renew the lease, and return whether a cancellation that this replay doesn't know has come."""
@@ -1714,7 +1725,6 @@ class Worker:
             response.get("renewed") is not True,
         )):
             raise WorkflowClaimLost("workflow task lease renewal was not fenced and acknowledged")
-        self._note_renewed_lease(task, response)
         observation = response.get("cancellation_request")
         if observation is not None:
             self._observe_workflow_cancellation(task, observation)
@@ -1736,7 +1746,7 @@ class Worker:
 
         Renewals during an activity don't count, so the worker always asks after one that took longer than a second.
         """
-        now, lease = time.monotonic(), _lease_seconds_left(task.get("lease_expires_at"))
+        now, lease = time.monotonic(), _lease_seconds_left(task.get("_lease_until"))
         if (now < task.get("_asked_between_activities", -math.inf) + 1
                 and not self._local_activity_shutdown.is_set() and (lease is None or lease > 0)):
             return self._newly_cancelled(task)
@@ -1823,7 +1833,7 @@ class Worker:
 
         async def fetch_page(token: str) -> Any:
             return await self._send_while_leased(
-                str(task[f"{kind}_task_id"]), "history request", lambda: task.get("lease_expires_at"),
+                str(task[f"{kind}_task_id"]), "history request", lambda: task.get("_lease_until"),
                 functools.partial((client or self.client).observed_task_history, kind, task, token),
             )
 
@@ -2919,24 +2929,13 @@ class Worker:
             return False
         if "build_id" in task and task["build_id"] != self.build_id:
             return False
-        return self._observability_registered(task, kind) and self._observability_deadline(task)
+        return self._observability_registered(task, kind)
 
     def _observability_registered(self, task: dict[str, Any], kind: str) -> bool:
         if kind == "activity":
             return (isinstance(task.get("activity_type"), str) and task["activity_type"] in self.activities
                     and observability_identity(task.get("activity_attempt_id") or task.get("attempt_id")))
         return isinstance(task.get("workflow_type"), str) and task["workflow_type"] in self.workflows
-
-    @staticmethod
-    def _observability_deadline(task: dict[str, Any]) -> bool:
-        # Preserve any original delivery deadline. Telemetry never renews it.
-        if "lease_expires_at" not in task:
-            return True
-        try:
-            deadline = datetime.fromisoformat(task["lease_expires_at"].replace("Z", "+00:00"))
-            return deadline.tzinfo is not None and deadline > datetime.now(timezone.utc)
-        except (AttributeError, TypeError, ValueError):
-            return False
 
     def _argument_check(
         self, task: Mapping[str, Any], payload_protection: NamespacePayloadProtection | None,
@@ -3206,7 +3205,7 @@ class Worker:
                 message_stream_waits=outcome.message_stream_waits if commands else None,
                 recorded_message_streams=outcome.recorded_message_streams,
                 sticky_cache=self._sticky_cache_claim(task, history, commands),
-                lease_expires_at=task.get("lease_expires_at"),
+                lease_until=task.get("_lease_until"),
                 payload_protection=payload_protection,
             )
         except Exception as e:
@@ -3281,7 +3280,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         recorded_message_streams: frozenset[str] = frozenset(),
         sticky_cache: dict[str, Any] | None = None,
-        lease_expires_at: object = None,
+        lease_until: float | None = None,
         payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         send = functools.partial(
@@ -3293,7 +3292,7 @@ class Worker:
             message_stream_waits=message_stream_waits,
             recorded_message_streams=recorded_message_streams,
             sticky_cache=sticky_cache,
-            lease_expires_at=lease_expires_at,
+            lease_until=lease_until,
             payload_protection=payload_protection,
         )
         try:
@@ -3315,7 +3314,7 @@ class Worker:
         message_stream_waits: list[dict[str, Any]] | None = None,
         recorded_message_streams: frozenset[str] = frozenset(),
         sticky_cache: dict[str, Any] | None = None,
-        lease_expires_at: object = None,
+        lease_until: float | None = None,
         payload_protection: NamespacePayloadProtection | None = None,
     ) -> None:
         """Send a workflow-task completion, resending it through Server failures.
@@ -3328,9 +3327,8 @@ class Worker:
         A transient runtime failure (``_transient_runtime_error``, such as
         an HTTP 500 or 503 during a database failover) is resent with the
         shared backoff, honouring a bounded ``Retry-After``, while the task's
-        ``lease_expires_at`` still covers the next wait (60 seconds when the
-        lease is unknown). Other retryable failures keep the short
-        three-attempt budget.
+        lease still covers the next wait (60 seconds when it is unknown).
+        Other retryable failures keep the short three-attempt budget.
         """
         other_failures = 0
         protected_completion = _ProtectedWorkerCompletion(
@@ -3341,7 +3339,7 @@ class Worker:
                 completion_kwargs: dict[str, Any] = {"sticky_cache": sticky_cache} if sticky_cache is not None else {}
                 if protected_completion is not None:
                     completion_kwargs["_protected_completion"] = protected_completion
-                await self._send_while_leased(task_id, "completion", lambda: lease_expires_at, functools.partial(
+                await self._send_while_leased(task_id, "completion", lambda: lease_until, functools.partial(
                     self.client.complete_workflow_task,
                     task_id=task_id,
                     lease_owner=self.worker_id,
@@ -3375,10 +3373,10 @@ class Worker:
 
     async def _while_leased(self, task: Mapping[str, Any], what: str, send: Callable[[], Awaitable[_R]]) -> _R:
         """Repeat a request in the middle of a task: without its answer, the local activities before it run again."""
-        return await self._send_while_leased(str(task["task_id"]), what, lambda: task.get("lease_expires_at"), send)
+        return await self._send_while_leased(str(task["task_id"]), what, lambda: task.get("_lease_until"), send)
 
     async def _send_while_leased(
-        self, task_id: str, what: str, lease: Callable[[], object], send: Callable[[], Awaitable[_R]],
+        self, task_id: str, what: str, lease: Callable[[], float | None], send: Callable[[], Awaitable[_R]],
     ) -> _R:
         """Repeat a request about a workflow task while the Server is unavailable and the lease lasts."""
         started, failures = time.monotonic(), 0
@@ -3470,12 +3468,10 @@ class Worker:
             for field in ("request_id", "root_request_id", "cleanup_deadline_at", "cancellation_history_event_id"):
                 if not isinstance(receipt.get(field), str) or not receipt[field].strip():
                     return
-            # The run waits for this confirmation until its cleanup time is over.
-            cleanup = datetime.fromisoformat(receipt["cleanup_deadline_at"].replace("Z", "+00:00"))
             reply = await self._until_answered(lambda: asyncio.wait_for(self.client.acknowledge_activity_cancellation(
                 task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id,
                 request_id=receipt["request_id"],
-            ), timeout=5.0), (cleanup - datetime.now(timezone.utc)).total_seconds())
+            ), timeout=5.0), _STOP_CONFIRMATION_SECONDS)
             if (not isinstance(reply, Mapping) or reply.get("task_id") != task_id
                     or reply.get("activity_attempt_id") != attempt_id or reply.get("lease_owner") != self.worker_id
                     or reply.get("request_id") != receipt["request_id"] or reply.get("acknowledged") is not True
@@ -3505,8 +3501,9 @@ class Worker:
                 await asyncio.wait_for(self._local_activity_shutdown.wait(), timeout=delay)
             delay = min(delay * 2, 5.0)
 
-    async def _assert_remote_activity_claim(self, task: dict[str, Any]) -> datetime:
-        """Confirm the claim, and return when it ends if nothing renews it."""
+    async def _assert_remote_activity_claim(self, task: dict[str, Any]) -> None:
+        """Ask the Server whether this worker still has the activity. Its lease and limits are
+        :class:`ActivityLeaseAuthority`'s matter."""
         try:
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
@@ -3525,30 +3522,14 @@ class Worker:
                     or reply.get("heartbeat_recorded") is not False
                     or reply.get("reason") is not None):
                 raise _RemoteActivityExecutionAborted("remote activity observation refused its ownership fence")
-            bounds = [reply.get("lease_expires_at")]
-            deadlines = reply.get("deadlines")
-            if deadlines is not None:
-                if not isinstance(deadlines, Mapping):
-                    raise _RemoteActivityExecutionAborted("remote activity observation returned invalid deadlines")
-                bounds.extend(deadlines[kind] for kind in ("heartbeat", "start_to_close", "schedule_to_close")
-                              if deadlines.get(kind) is not None)
             session = reply.get("worker_session")
-            if session is not None:
-                if (not isinstance(session, Mapping) or session.get("status") != "active"
-                        or session.get("lease_owner") != self.worker_id):
-                    raise _RemoteActivityExecutionAborted("remote activity observation lost its worker session")
-                bounds.extend([session.get("lease_expires_at"), session.get("ttl_expires_at")])
-            deadlines_at = []
-            for bound in bounds:
-                if not isinstance(bound, str) or "T" not in bound:
-                    raise _RemoteActivityExecutionAborted("remote activity observation returned an invalid deadline")
-                deadline = datetime.fromisoformat(bound.replace("Z", "+00:00"))
-                if deadline.tzinfo is None or deadline <= datetime.now(timezone.utc):
-                    raise _RemoteActivityExecutionAborted("remote activity ownership or execution deadline elapsed")
-                deadlines_at.append(deadline)
+            if session is not None and (
+                not isinstance(session, Mapping) or session.get("status") != "active"
+                or session.get("lease_owner") != self.worker_id
+            ):
+                raise _RemoteActivityExecutionAborted("remote activity observation lost its worker session")
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
-            return min(deadlines_at)
         except _RemoteActivityExecutionAborted:
             raise
         except Exception as error:
@@ -3559,26 +3540,26 @@ class Worker:
     async def _execute_activity_in_process(
         self, task: dict[str, Any], handler: Callable[..., Any], args: tuple[Any, ...], info: ActivityInfo,
     ) -> Any:
-        claimed_until: datetime | None = None
-        with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
-            granted = datetime.fromisoformat(task["lease_expires_at"].replace("Z", "+00:00"))
-            claimed_until = granted if granted.tzinfo is not None else None
+        claim = current_activity_authority.get()
         unanswered_since: float | None = None
 
         async def confirm_claim() -> None:
             # An outage of the Server says nothing about the claim, which holds
-            # until the last confirmed lease or deadline ends.
-            nonlocal claimed_until, unanswered_since
+            # until its lease or a time limit ends.
+            nonlocal unanswered_since
             try:
-                claimed_until = await self._assert_remote_activity_claim(task)
+                await self._assert_remote_activity_claim(task)
             except _RemoteActivityClaimUnanswered as error:
-                if (self._local_activity_shutdown.is_set() or claimed_until is None
-                        or claimed_until <= datetime.now(timezone.utc)):
+                if self._local_activity_shutdown.is_set() or claim is None:
                     raise
+                try:
+                    left = claim.remaining()
+                except ActivityWorkerLost as lost:
+                    raise _RemoteActivityExecutionAborted(str(lost)) from error
                 if unanswered_since is None:
                     unanswered_since = time.monotonic()
                     log.warning("the Server doesn't answer for remote activity %s, which goes on while its claim "
-                                "lasts, until %s: %s", info.task_id, claimed_until.isoformat(), error.__cause__)
+                                "lasts, for %.0f s: %s", info.task_id, left, error.__cause__)
             else:
                 if unanswered_since is not None:
                     log.info("the Server answers for remote activity %s again after %.0f s",
@@ -3616,7 +3597,6 @@ class Worker:
             observability_supported=self._observability_claim(task, "activity"), remote=True,
         ), readiness_timeout=self.activity_spawn_timeout)
         self._remote_activity_processes.add(callback)
-        claim = current_activity_authority.get()
         if claim is not None:
             claim.track(callback)
         invocation: asyncio.Task[Any] | None = None
@@ -4013,9 +3993,7 @@ class Worker:
                 return None if authority.cancelled else authority.remaining()
             except ActivityWorkerLost:
                 return 0.0
-        claim = _current_activity_claim.get()
-        expires = claim.get("lease_expires_at") if claim is not None and claim.get("task_id") == task_id else None
-        return _lease_seconds_left(expires)
+        return None
 
     async def _deliver_activity_outcome(self, task_id: str, attempt_id: str, outcome: str,
                                         publish: Callable[[], Awaitable[Any]], *,
@@ -4719,7 +4697,7 @@ class Worker:
             await record()
         response = await self._send_while_leased(
             report["task_id"], "failure report",
-            lambda: dispatch.task.get("lease_expires_at") if dispatch is not None else None,
+            lambda: dispatch.task.get("_lease_until") if dispatch is not None else None,
             lambda: self.client.fail_workflow_task(failure_reason=failure_reason, **report),
         )
         # Without its unfit signal, the run goes on at once.
@@ -4753,6 +4731,8 @@ class Worker:
         ``max_concurrent_workflow_tasks`` and the task runs as soon as its
         hold ends, with no unrenewed wait for a slot.
         """
+        # Not from the start of the poll, which can have been open for longer than the whole lease.
+        _hold_lease(task, task, time.monotonic())
         run_id = _string_or_none(task.get("run_id")) if task_kind == "workflow" else None
         delay = self._task_fault_backoff.remaining(run_id) if run_id is not None else 0.0
         if run_id is None or delay <= 0:
@@ -4783,9 +4763,9 @@ class Worker:
             if remaining <= 0:
                 return
             # Renew at least every 20 s, earlier for a shorter lease, but never
-            # more often than once a second, even when clocks disagree.
+            # more often than once a second.
             renew_in = _TASK_FAULT_BACKOFF_RENEW_SECONDS
-            lease_left = _lease_seconds_left(task["lease_expires_at"]) if task.get("lease_expires_at") else None
+            lease_left = _lease_seconds_left(task.get("_lease_until"))
             if lease_left is not None:
                 margin = min(_TASK_FAULT_BACKOFF_LEASE_MARGIN_SECONDS, lease_left / 2)
                 renew_in = min(renew_in, max(1.0, lease_left - margin))
@@ -4815,9 +4795,7 @@ class Worker:
         task_id = task.get("task_id")
         attempt = task.get("workflow_task_attempt", 1)
         try:
-            response = await self.client.heartbeat_workflow_task(
-                task_id=str(task_id), lease_owner=self.worker_id, workflow_task_attempt=attempt,
-            )
+            response = await self._ask_to_renew_workflow_lease(task)
         except Exception as error:
             log.warning("workflow task %s lease renewal failed during its fault backoff (%s); running it now",
                         task_id, _poll_error_summary(error))
@@ -4831,11 +4809,8 @@ class Worker:
             log.warning("workflow task %s lease renewal was not acknowledged during its fault backoff; "
                         "running it now", task_id)
             return False
-        if response.get("cancellation_request") is not None:
-            # A cancellation is delivered by running the task, not after the backoff.
-            return False
-        self._note_renewed_lease(task, response)
-        return True
+        # A cancellation is delivered by running the task, not after the backoff.
+        return response.get("cancellation_request") is None
 
     async def _sleep_before_retry(self, delay: float) -> None:
         """Wait out a retry backoff; tests inject ``_retry_sleep`` to observe it."""
@@ -6363,10 +6338,12 @@ class Worker:
             return
         try:
             options = WorkerSessionOptions.from_wire(raw)
+            for name in [name for name, held in self._worker_sessions.items() if held._over]:
+                del self._worker_sessions[name]
             session = self._worker_sessions.get(options.session_id)
             if session is None:
                 session = self.worker_session(options)
-            session._track_leased_task()
+            session._track_leased_task(task)
         except (ValueError, TypeError) as error:
             log.warning("worker session metadata is invalid: %s", error)
 
@@ -6511,6 +6488,7 @@ class Worker:
             )
 
         for session in self._worker_sessions.values():
+            session._stop_keeping()
             if not session.active:
                 continue
             try:

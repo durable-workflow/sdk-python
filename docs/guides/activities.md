@@ -168,7 +168,8 @@ class InspectFile:
         return (yield ctx.schedule_activity("inspect", [url], queue="files", worker_session=session))
 ```
 
-Start the worker with `capabilities=["local-disk"]`. If it stops or
+Start the worker with `capabilities=["local-disk"]`. It keeps the session until the workflow
+ends, also while no activity runs in it, but for no longer than `ttl_seconds` (30 minutes by default). If it stops or
 dies, another worker takes the session over, but it doesn't have the file. So the second
 activity must be able to fetch it again. More about this: [worker sessions](https://durable-workflow.com/docs/features/worker-sessions/).
 

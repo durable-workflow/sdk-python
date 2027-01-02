@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Clocks that differ no longer cost a step.** With several Servers behind one address, or on a worker machine whose clock
+  is wrong, the worker took a lease or a time limit for over that wasn't. An activity with a `heartbeat_timeout` or in a
+  worker session was then dropped before its function ran, and its run waited until the lease of several minutes was over
+  or failed. With `activity_processes=True` on a machine whose clock was ahead by more than the lease, no activity ran at
+  all. Local activities with a `heartbeat_timeout` were affected too. Now the worker measures each lease and limit only
+  against the Server's time in the same answer, and counts it down on its own monotonic clock. Differences of a few
+  seconds still count against start-to-close limits that come from the namespace's default.
 - **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
   happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
   The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the
@@ -24,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
   the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
   the Server alone decides whether the time is up, and the workflow gets the timeout.
+- **A worker session outlasts a pause between two activities.** The worker renewed the session's lease only while an
+  activity ran in it. After a pause longer than `lease_seconds`, 120 by default, another worker could get the next
+  activity, without the file or the model that the first one holds. With `allow_reacquire_after_failure=False`, the
+  activity never started. Now the worker renews the lease until the workflow ends, the session is closed or its
+  `ttl_seconds` are over.
 - **A local activity whose time is up at the Server a little earlier than at the worker no longer stops the others in its
   list.** If the worker asked in that short time, it took the whole workflow task as lost, and the others ran again. Now
   only this one has ended.

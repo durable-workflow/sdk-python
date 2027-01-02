@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ._activity_lease import _transient
+from .errors import ServerError
+
 if TYPE_CHECKING:
     from .client import Client
+
+log = logging.getLogger("durable_workflow.worker")
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,9 @@ class WorkerSession:
         self._active = False
         self._close_response: dict[str, Any] | None = None
         self._lock = asyncio.Lock()
+        # Each workflow that has used the session, with the task and the attempt of its latest activity there.
+        self._workflows: dict[str, tuple[str, str]] = {}
+        self._keeper: asyncio.Task[None] | None = None
 
     @property
     def active(self) -> bool:
@@ -111,6 +121,63 @@ class WorkerSession:
     def rebuild_required_after_holder_loss(self) -> bool:
         return True
 
-    def _track_leased_task(self) -> None:
+    def _track_leased_task(self, task: Mapping[str, Any]) -> None:
         self._active = True
         self._close_response = None
+        workflow, attempt = task.get("workflow_id"), task.get("activity_attempt_id")
+        if isinstance(workflow, str) and isinstance(attempt, str):
+            self._workflows[workflow] = (task["task_id"], attempt)
+            if self._keeper is None or self._keeper.done():
+                self._keeper = asyncio.create_task(self._keep())
+
+    async def _keep(self) -> None:
+        """Renew the lease while a workflow that has used the session is open, also between its activities.
+
+        A request without an answer is repeated. Only the Server says that the session is over.
+        """
+        period = max(0.25, (self.options.lease_seconds - 1) / 2)  # The Server cuts the end of a lease to whole seconds.
+        pause = period
+        while self._active:
+            await asyncio.sleep(pause)
+            pause = min(period, 1.0)
+            try:
+                if not await self._is_used() or not self._active:
+                    break
+                await self.renew()
+                pause = period
+            except Exception as error:
+                if not _transient(error):
+                    reason = error.reason() if isinstance(error, ServerError) else None
+                    over = reason in ("session_not_active", "session_not_found")
+                    log.log(logging.DEBUG if over else logging.WARNING, "worker %s no longer holds session %s: %s",
+                            self.worker_id, self.options.session_id, error)
+                    break
+                log.debug("worker session %s was not renewed yet: %s", self.options.session_id, error)
+        self._active = False
+
+    async def _is_used(self) -> bool:
+        """Whether a workflow that has used the session is still open."""
+        for workflow, activity in list(self._workflows.items()):
+            if not await self._has_ended(*activity):
+                return True
+            if self._workflows.get(workflow) == activity:
+                del self._workflows[workflow]
+        return bool(self._workflows)
+
+    async def _has_ended(self, task_id: str, attempt_id: str) -> bool:
+        """Whether the workflow of this activity has ended, or the Server doesn't know the activity any more."""
+        try:
+            status = await self.client.activity_task_status(
+                task_id=task_id, activity_attempt_id=attempt_id, lease_owner=self.worker_id,
+            )
+        except Exception as error:
+            return isinstance(error, ServerError) and error.status == 404
+        return status.get("run_closed_at") is not None and status.get("run_closed_reason") != "continued"
+
+    @property
+    def _over(self) -> bool:
+        return self._keeper is not None and not self._active
+
+    def _stop_keeping(self) -> None:
+        if self._keeper is not None:
+            self._keeper.cancel()
