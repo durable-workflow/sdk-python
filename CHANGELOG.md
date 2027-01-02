@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
   cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
   since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.
+- **A cancelled scope no longer waits for a step from outside.** If a workflow kept the loser of a race, opened a scope
+  and awaited the loser in it, it got the scope's cancellation only when the loser had ended. Now it arrives at once, at
+  that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end. If a
+  scope with `shield_parent=True` awaits the step, the cancellation of a scope around it or of the run comes after that
+  scope, and the await gives the step's own end.
 - **Half an emoji in a local activity's error no longer makes the run stand still.** Cutting a text, as in `text[:100]` on
   text that came as UTF-16, can leave half a character, which a request can't hold. If such an attempt failed, a later one
   succeeded and the workflow then opened a cancellation scope, the worker couldn't record the activity. Each new try of the

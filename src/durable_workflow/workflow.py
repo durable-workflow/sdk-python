@@ -9071,6 +9071,44 @@ def _replay_state(
             )
         return memberships.pop()
 
+    def _waits_in(command: Any, sequence: int) -> str:
+        """The scope whose cancellation reaches the workflow at this step.
+
+        If the workflow awaits a step from outside in a scope, that scope's cancellation ends the await, and the
+        step goes on. A cancellation that stops the step itself comes first.
+        """
+        membership, current = _scope_call_membership(command), ctx._cancellation_scope_id
+        if membership == current or not isinstance(command, DurableOperationHandle):
+            return membership
+        reached = next((scope_states[scope_id] for scope_id, prepared in committed_scopes.preparations.items()
+                        if prepared.boundary.sequence == sequence), None)
+        if reached is not None:
+            return current if current in reached and membership not in reached else membership
+        run_comes_first = (
+            cancellation.request is not None and not cancellation_consumed and ctx._cancellation_shield_depth == 0
+            and _takes_run_cancellation(command)
+        )
+        stopped = committed_scopes.pending_request_for_scope(membership, scope_history)
+        if stopped is not None and _held_back(command, stopped.context):
+            stopped = committed_scopes.pending_request_of_the_workflow(membership, scope_history, asked_scopes, current)
+        if run_comes_first or stopped is not None and stopped.context.scope_id not in ctx._scope_cancellation_states:
+            return membership
+        return current
+
+    def _held_back(command: Any, context: ScopedCancellationContext) -> bool:
+        """Whether a scope with shield_parent=True around the code holds this cancellation back.
+
+        It comes from outside that scope, so it arrives after it. Until then the step from outside goes on.
+        """
+        scope_id, shielded = ctx._cancellation_scope_id, False
+        openings = {opening["scope_id"]: opening for opening in scope_history.openings.values()}
+        while isinstance(command, DurableOperationHandle) and scope_id in openings:
+            shielded = shielded or openings[scope_id]["shield_parent"]
+            scope_id = openings[scope_id]["parent_scope_id"]
+            if shielded and scope_id == context.root_scope_id:
+                return True
+        return False
+
     def _takes_run_cancellation(command: Any) -> bool:
         """Whether the run's cancellation can end the wait for this step, outside of a shield.
 
@@ -9211,7 +9249,7 @@ def _replay_state(
     def _pending_scope_delivery(cmd: Any, boundary: CancellationDelivery) -> bool:
         """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
         nonlocal scope_intent
-        membership = _scope_call_membership(cmd)
+        membership = _waits_in(cmd, boundary.sequence)
         # A selection resolves with its first winner; its losers
         # stay open in the scope and are fenced at a later call.
         settled = any if isinstance(cmd, SelectGroup) else all
@@ -9267,7 +9305,8 @@ def _replay_state(
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
                 # The cleanup of a cancelled scope goes on when a scope around it is cancelled (sdk-python#733).
                 return False
-            if (ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+            if ((ctx._cancellation_shield_depth > ctx._cancellation_scope_shield_depth
+                 or _held_back(cmd, request.context))
                     and (preparation is None or not _same_call(preparation.boundary, boundary))):
                 # A cancellation from outside the shield waits until the shield ends (sdk-python#756). But if the
                 # workflow has left a scope and cancels it, that reaches its steps in a shield, too.
@@ -9305,7 +9344,7 @@ def _replay_state(
         nonlocal advanced_cmd, wait_yield_count, authored_sequence
         boundary = delivery.boundary
         _assert_cancellation_call_matches(command, boundary)
-        membership = _scope_call_membership(command)
+        membership = _waits_in(command, boundary.sequence)
         states = scope_states[delivery.context.scope_id]
         # A shield doesn't matter here: the Server recorded this delivery, so replay follows it (sdk-python#652).
         shielded_from_inner = (
