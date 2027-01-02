@@ -63,6 +63,7 @@ from . import (
 )
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
+    HEARTBEAT_TIMEOUT_SECONDS,
     ActivityLeaseAuthority,
     current_activity_authority,
     release_worker_lost,
@@ -103,6 +104,7 @@ from ._failure_reporting import (
     normalize_local_failure,
     require_matching_arguments,
 )
+from ._heartbeats import Heartbeats, patience
 from ._payload_protection import (
     BoundPayloadProtection,
     NamespacePayloadProtection,
@@ -1692,11 +1694,11 @@ class Worker:
             self._observe_workflow_cancellation(task, observation)
 
     async def _ask_to_renew_workflow_lease(self, task: dict[str, Any]) -> Any:
-        asked = time.monotonic()
-        response = await self.client.heartbeat_workflow_task(
+        asked, left = time.monotonic(), _lease_seconds_left(task.get("_lease_until"))
+        response = await asyncio.wait_for(self.client.heartbeat_workflow_task(
             task_id=str(task["task_id"]), lease_owner=self.worker_id,
             workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
-        )
+        ), timeout=patience(math.inf if left is None else left, HEARTBEAT_TIMEOUT_SECONDS))
         if isinstance(response, Mapping) and response.get("renewed") is True:
             _hold_lease(task, response, asked)
         return response
@@ -2170,10 +2172,11 @@ class Worker:
                                  if event.get("event_type", event.get("type")) == "ActivityStarted"
                                  and event.get("payload", {}).get("sequence", event.get("payload", {}).get(
                                      "workflow_sequence")) == call.sequence), None)
-                receipt = await self.client.prepared_local_activity_operation(
+                receipt = await self._while_leased(task, "recovery", functools.partial(
+                    self.client.prepared_local_activity_operation,
                     task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
                     operation="recover", body={"sequence": call.sequence, "descriptor": descriptor},
-                )
+                ))
                 kind = receipt.get("event_type")
                 retry = bool(kind == "ActivityRetryScheduled")
                 created = receipt.get("created_task_ids")
@@ -2315,11 +2318,12 @@ class Worker:
         if start < 1:
             raise LocalActivityExecutionAborted("prepared checkpoint has no authored sequence range")
         checkpoint = checkpoint_identity(task_id, self.worker_id, epoch, start, commands)
-        receipt = await self.client.prepared_local_activity_operation(
+        receipt = await self._while_leased(task, "checkpoint", functools.partial(
+            self.client.prepared_local_activity_operation,
             task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
             operation="checkpoint-group",
             body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
-        )
+        ))
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -2343,12 +2347,17 @@ class Worker:
         nonce = hashlib.sha256(json.dumps(
             [task_id, task["run_id"], self.worker_id, epoch, call.sequence, before],
         ).encode()).hexdigest()
-        started = time.monotonic()
-        try:
-            receipt = await self.client.prepared_local_activity_operation(
+        body = {"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)}
+
+        async def prepare() -> tuple[float, dict[str, Any]]:
+            return time.monotonic(), await self.client.prepared_local_activity_operation(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
-                body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
+                body=body,
             )
+
+        try:
+            # If only the answer was lost, the Server gives the same attempt again.
+            started, receipt = await self._while_leased(task, "local activity", prepare)
         except ServerError as error:
             if error.reason() == "local_activity_retry_not_due":
                 raise _LocalRetryNotDue from error
@@ -2751,11 +2760,23 @@ class Worker:
                 ):
                     raise _LocalActivityTimedOut("schedule_to_close")
 
+            async def renew(_: dict[str, Any] | None, state: dict[str, Any] = attempt_state) -> None:
+                try:
+                    cancelled = await self._renew_local_workflow_lease(task)
+                except LocalActivityExecutionAborted:
+                    state["lease_aborted"] = True
+                    raise
+                if cancelled and not command._shielded:
+                    raise ActivityCancelled("local activity cancelled")
+
+            renewals = Heartbeats(renew)
+
             async def heartbeat(
                 details: dict[str, Any] | None,
                 state: dict[str, Any] = attempt_state,
                 started: float = attempt_started_at,
                 boundary: Callable[[], None] = check_boundary,
+                renewals: Heartbeats = renewals,
             ) -> None:
                 nonlocal total_heartbeats, heartbeat_bytes
                 boundary()
@@ -2777,13 +2798,7 @@ class Worker:
                         raise heartbeat_too_large(
                             f"the heartbeats of a local activity can't hold more than {limit} bytes in all"
                         )
-                try:
-                    cancelled = await self._renew_local_workflow_lease(task)
-                except LocalActivityExecutionAborted:
-                    state["lease_aborted"] = True
-                    raise
-                if cancelled and not command._shielded:
-                    raise ActivityCancelled("local activity cancelled")
+                await renewals.send(None)
                 now = time.monotonic()
                 elapsed_ms = max(0, round((now - started) * 1000))
                 state["last_heartbeat_at"] = now
@@ -2819,6 +2834,7 @@ class Worker:
                 try:
                     result = await self._execute_local_callable(task, command, handler, attempt_state)
                 finally:
+                    renewals.stop()
                     _set_context(None)
                 check_boundary()
                 attempts.append({
@@ -3507,11 +3523,11 @@ class Worker:
         try:
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
-            reply = await self.client.activity_task_status(
+            reply = await asyncio.wait_for(self.client.activity_task_status(
                 task_id=task["task_id"],
                 activity_attempt_id=task.get("activity_attempt_id") or task.get("attempt_id", ""),
                 lease_owner=self.worker_id,
-            )
+            ), timeout=5.0)
             if (not isinstance(reply, Mapping)
                     or reply.get("task_id") != task["task_id"]
                     or reply.get("activity_attempt_id") != (
@@ -3567,12 +3583,11 @@ class Worker:
                     unanswered_since = None
 
         async def send_heartbeat(details: dict[str, Any] | None) -> None:
-            await confirm_claim()
             try:
                 reply = await asyncio.wait_for(self.client.heartbeat_activity_task(
                     task_id=info.task_id, activity_attempt_id=info.activity_attempt_id,
                     lease_owner=self.worker_id, details=heartbeat_details(self.client, details),
-                ), timeout=5.0)
+                ), timeout=HEARTBEAT_TIMEOUT_SECONDS if claim is None else claim.patience())
                 if (not isinstance(reply, Mapping) or reply.get("task_id") != info.task_id
                         or reply.get("activity_attempt_id") != info.activity_attempt_id
                         or reply.get("lease_owner") != self.worker_id or reply.get("can_continue") is not True
@@ -3581,10 +3596,9 @@ class Worker:
             except Exception as error:
                 if _payload_too_large(error):
                     raise heartbeat_too_large() from error
-                if not _unanswered(error):
-                    raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
-                log.warning("a heartbeat of remote activity %s was lost: %s", info.task_id, error)
-            await confirm_claim()
+                if _unanswered(error):
+                    raise
+                raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
 
         async def observe_ownership() -> None:
             while True:
@@ -3592,6 +3606,7 @@ class Worker:
                 await confirm_claim()
 
         await confirm_claim()
+        heartbeats = Heartbeats(send_heartbeat)
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
             observability_supported=self._observability_claim(task, "activity"), remote=True,
@@ -3616,7 +3631,7 @@ class Worker:
                 await observation
                 raise _RemoteActivityExecutionAborted("remote ownership observer stopped without a response")
             await starting
-            invocation = asyncio.create_task(callback.result(send_heartbeat))
+            invocation = asyncio.create_task(callback.result(heartbeats.send))
             done, _ = await asyncio.wait([invocation, observation, shutdown], return_when=asyncio.FIRST_COMPLETED)
             if shutdown in done:
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
@@ -3635,6 +3650,7 @@ class Worker:
             abandoned = True
             raise
         finally:
+            heartbeats.stop()
             backgrounds = [background for background in (starting, invocation, observation, shutdown)
                            if background is not None]
             for background in backgrounds:
@@ -3775,6 +3791,7 @@ class Worker:
             finally:
                 # A caught heartbeat refusal cannot restore outcome authority,
                 # including when user code subsequently raises another error.
+                act_ctx._stop_heartbeats()
                 act_ctx._raise_if_cannot_continue()
         except ActivityWorkerLost as error:
             log.warning("activity %s cannot continue after heartbeat: %s", task_id, error.reason)

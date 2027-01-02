@@ -11,10 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 from . import serializer
 from ._activity_checkpoint import ActivityHeartbeatCheckpoint, _HeartbeatResume, claim_resume
-from ._activity_lease import ActivityLeaseAuthority, current_activity_authority
+from ._activity_lease import HEARTBEAT_TIMEOUT_SECONDS, ActivityLeaseAuthority, current_activity_authority
+from ._heartbeats import Heartbeats
 from ._payload_protection import PayloadProtection
 from ._typed_values import to_payload_value
-from .errors import ActivityCancelled, ActivityFailure, ActivityHeartbeatUnavailable, ActivityWorkerLost
+from .errors import ActivityCancelled, ActivityFailure, ActivityWorkerLost
 
 if TYPE_CHECKING:
     from .client import Client
@@ -165,6 +166,8 @@ class ActivityContext:
     ) -> None:
         self._info = info
         self._client = client
+        # The worker repeats the heartbeats of a local activity and of one in a process of its own by itself.
+        self._heartbeats = Heartbeats(self._send_heartbeat) if heartbeat_callback is None else None
         self._heartbeat_callback = heartbeat_callback
         self._cancel_requested = False
         self._cannot_continue_reason: str | None = None
@@ -211,8 +214,8 @@ class ActivityContext:
 
         The request runs on the worker's event loop using the original attempt
         and client. Async handlers must use ``await heartbeat()`` instead.
-        It raises the same errors as :meth:`heartbeat`, including
-        :class:`~durable_workflow.errors.ActivityHeartbeatUnavailable`.
+        It raises the same errors as :meth:`heartbeat`, and takes a second at
+        most, too, while the Server can't be reached.
         """
         loop = self._event_loop
         if loop is None or not loop.is_running():
@@ -247,11 +250,10 @@ class ActivityContext:
         with the original Server reason when the attempt cannot continue,
         including an elapsed deadline, closed attempt or closed run.
 
-        Raises :class:`~durable_workflow.errors.ActivityHeartbeatUnavailable`
-        when a transient outage, such as a Server failover, outlasts the
-        client's transport retries. The heartbeat is not retried further, so
-        the activity can choose to keep working and heartbeat again later,
-        waiting at least its ``retry_after`` when set.
+        If the Server can't be reached, this returns after a second at most.
+        The worker then sends the newest heartbeat again, with its ``details``,
+        until the Server answers it, and the activity goes on meanwhile. What
+        the Server then says against the attempt, the next heartbeat raises.
 
         Raises :class:`~durable_workflow.errors.ActivityFailure` with the type
         ``ActivityCodecError`` before anything is sent if ``details`` can't be
@@ -271,33 +273,35 @@ class ActivityContext:
             raise ActivityCancelled()
         if details is not None:
             details = _readable_details(details)
-        if self._heartbeat_callback is not None:
-            try:
-                await self._heartbeat_callback(details)
-            except ActivityCancelled:
-                self._cancel_requested = True
-                raise
-            return
+        send = self._heartbeat_callback if self._heartbeats is None else self._heartbeats.send
+        assert send is not None
         try:
-            resp = await self._client.heartbeat_activity_task(
+            await send(details)
+        except ActivityCancelled:
+            self._cancel_requested = True
+            raise
+
+    def _stop_heartbeats(self) -> None:
+        if self._heartbeats is not None:
+            self._heartbeats.stop()
+
+    async def _send_heartbeat(self, details: dict[str, Any] | None) -> None:
+        authority = self._authority()
+        try:
+            resp = await asyncio.wait_for(self._client.heartbeat_activity_task(
                 task_id=self._info.task_id,
                 activity_attempt_id=self._info.activity_attempt_id,
                 lease_owner=self._info.worker_id,
                 details=heartbeat_details(self._client, details),
-            )
+            ), timeout=HEARTBEAT_TIMEOUT_SECONDS if authority is None else authority.patience())
         except Exception as error:
-            # The worker's classification; imported here because worker imports this module.
-            from .worker import _payload_too_large, _transient_runtime_error
+            # Imported here because worker imports this module.
+            from .worker import _payload_too_large
 
-            # Not retried here: the activity decides whether to keep working
-            # through an outage. Definitive refusals keep their own errors.
-            if _transient_runtime_error(error):
-                raise ActivityHeartbeatUnavailable(self._info.task_id, error) from error
             if _payload_too_large(error):
                 raise heartbeat_too_large() from error
             raise
         if isinstance(resp, dict) and resp.get("cancel_requested"):
-            self._cancel_requested = True
             if authority is not None:
                 authority.cancelled = True
             raise ActivityCancelled()

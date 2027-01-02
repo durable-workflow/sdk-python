@@ -294,60 +294,23 @@ exposes the parsed value as `retry_after` on the raised error. The client's
 own `TransportRetryPolicy` also honours the header between its quick
 attempts, capped at its `max_backoff_seconds`.
 
-### Activity heartbeats during a failover
+### Activities while the Server can't be reached
 
-`await activity.context().heartbeat(details)` and `heartbeat_sync(details)`
-are not retried beyond the client's quick transport attempts. They run inside
-your activity code, so a long hidden retry would block the activity. When a
-transient failure from the list above outlasts those attempts, the call raises
-`ActivityHeartbeatUnavailable`. Its `retry_after` is the Server's
-`Retry-After` in seconds, or `None`, and its `cause` is the underlying error.
-It subclasses `ServerError`, so existing `except ServerError` handlers still
-catch it.
+An activity goes on during an outage, and its attempt isn't lost as long as its lease and its own time limits allow. That
+holds for every kind of activity: ordinary ones, those with `activity_processes=True` and local ones.
 
-The heartbeat was not confirmed, but the attempt still holds its claim. The
-activity can keep working, or wait and heartbeat again:
+- **Heartbeats:** `await activity.context().heartbeat(details)` and `heartbeat_sync(details)` return after a second at most.
+  The worker then sends the newest heartbeat again, with its `details`, until the Server answers it. A newer one takes its
+  place.
+- **The result:** the worker sends it again until the Server has it or the lease is over. If only the answer was lost, the
+  Server recognises the attempt, and nothing runs twice.
+- **What the Server says against the attempt** still counts at once. If it's the answer to a repeated heartbeat, the next
+  call raises it: `ActivityCancelled`, `ActivityWorkerLost` or the error of a refused request.
 
-```python
-import asyncio
-import random
-
-from durable_workflow import ActivityHeartbeatUnavailable, activity
-
-
-async def heartbeat_through_outage(details: dict, *, attempts: int = 6) -> None:
-    ctx = activity.context()
-    delay = 0.5
-    for attempt in range(1, attempts + 1):
-        try:
-            await ctx.heartbeat(details)
-            return
-        except ActivityHeartbeatUnavailable as outage:
-            if attempt == attempts:
-                raise
-            wait = random.uniform(0, delay)
-            await asyncio.sleep(max(wait, outage.retry_after or 0.0))
-            delay = min(delay * 2, 8.0)
-
-
-@activity.defn(name="export_rows")
-async def export_rows(batch: list[str]) -> int:
-    for index, row in enumerate(batch):
-        await write_row(row)  # your application's work
-        await heartbeat_through_outage({"row": index})
-    return len(batch)
-```
-
-Keep the total wait well inside the activity's heartbeat timeout. After that
-the Server times out the attempt, and the activity's retry policy applies. The
-example re-raises on its last attempt, which fails this attempt. Only
-transient failures raise `ActivityHeartbeatUnavailable`. Cancellation still
-raises `ActivityCancelled`, a lost lease or closed attempt still raises
-`ActivityWorkerLost`, and other refusals, such as a 4xx or a 5xx with a typed
-reason, raise their usual errors. Don't retry those.
-
-With `activity_processes=True`, a failed heartbeat abandons the claim instead,
-and the error does not reach activity code.
+A single request can also stay without any answer. A heartbeat then waits for half of the time that's left until the lease
+or a limit is over, at least 1 and at most 10 seconds, before the worker sends it again. The renewal of an activity's lease
+waits 5 seconds at most, and other requests, such as an activity's result, as long as the client's `timeout`. So an attempt
+can be lost if its lease or its `heartbeat_timeout` is shorter than the outage and this time together.
 
 ## Changed arguments
 
