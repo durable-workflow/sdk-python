@@ -2262,9 +2262,9 @@ class Worker:
         would wait forever (sdk-python#638). ``None`` means that these commands
         belong to a completion, whose own follow-up task goes on.
         """
-        # The next attempt belongs to a step that history has. Others can follow it, such as the rest of its list.
-        start = (next_sequence - _steps_of(outcome.commands) if outcome.commands
-                 else outcome.last_recorded_sequence + 1)
+        # Replay gives the number of the next step. If a local activity only gets its next attempt, history already has
+        # that step, and maybe others behind it, such as the rest of its list.
+        start = max(next_sequence, outcome.last_recorded_sequence + 1) - _steps_of(outcome.commands)
         try:
             answers = serialize_answers() if serialize_answers is not None else []
             token = await self._checkpoint_steps(
@@ -2605,9 +2605,13 @@ class Worker:
             while not (await asyncio.wait({shutdown}, timeout=min(5.0, self._heartbeat_interval)))[0]:
                 await self._renew_local_workflow_lease(task)
 
+        def returned() -> None:
+            # Its time limits end here. Another activity can block the event loop before the worker sees the end.
+            attempt_state["returned_at"] = time.monotonic()
+
         shutdown = asyncio.create_task(self._local_activity_shutdown.wait())
         invocation = asyncio.create_task(self._execute_activity_callable(
-            task, command.activity_type, tuple(command.arguments), handler,
+            task, command.activity_type, tuple(command.arguments), handler, returned=returned,
         ))
         observation = asyncio.create_task(keep_lease())
         try:
@@ -2777,8 +2781,9 @@ class Worker:
             def check_boundary(
                 state: dict[str, Any] = attempt_state,
                 started: float = attempt_started_at,
+                returned_at: float | None = None,
             ) -> None:
-                now = time.monotonic()
+                now = time.monotonic() if returned_at is None else returned_at
                 if state["lease_aborted"]:
                     raise WorkflowClaimLost("local activity lost its workflow task lease")
                 if self._local_activity_shutdown.is_set():
@@ -2877,7 +2882,7 @@ class Worker:
                 finally:
                     renewals.stop()
                     _set_context(None)
-                check_boundary()
+                check_boundary(returned_at=attempt_state.get("returned_at"))
                 attempts.append({
                     "attempt_id": attempt_id,
                     "attempt_number": attempt_number,
@@ -4280,8 +4285,9 @@ class Worker:
         activity_type: str,
         args: tuple[Any, ...],
         fn: Callable[..., Any],
-        *, remote: bool = False,
+        *, remote: bool = False, returned: Callable[[], None] = lambda: None,
     ) -> Any:
+        """Run the activity's function. ``returned`` is called as soon as it ends, in the thread it ran in."""
         context = ActivityInterceptorContext(
             worker_id=self.worker_id,
             task_queue=self.task_queue,
@@ -4333,11 +4339,15 @@ class Worker:
                     future = self._local_activity_executor.submit(contextvars.copy_context().run, fn, *ctx.args)
                     self._local_activity_threads.add(future)
                     future.add_done_callback(self._local_activity_threads.discard)
+                    future.add_done_callback(lambda _: returned())
                     result = await asyncio.wrap_future(future)
             else:
                 result = fn(*ctx.args)
             if asyncio.iscoroutine(result):
-                return await result
+                try:
+                    return await result
+                finally:
+                    returned()
             return result
 
         handler = call_activity
