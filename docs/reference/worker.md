@@ -376,7 +376,8 @@ Use them to find a change before you deploy it.
 `Worker.run()` and `Worker.run_until()` register through the worker protocol
 before polling. After registration succeeds, shutdown stops every poller and
 waits for accepted work within the shared `shutdown_timeout` deadline before
-removing that worker-plane registration. Work still running at the deadline is
+removing that worker-plane registration. Until then its heartbeats go on and say
+that it takes no new work, so the Server leaves it the tasks that it runs. Work still running at the deadline is
 cancelled, and the worker then has up to five seconds more to remove the
 registration. Calling `stop()` more than once shares the same shutdown operation
 and result. No deregistration is sent if registration failed.

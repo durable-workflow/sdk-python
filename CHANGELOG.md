@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker that takes longer than 30 seconds to stop keeps its tasks.** Once it was asked to stop, it no longer told the
+  Server that it's alive. After 30 seconds the Server took it for dead and gave its tasks to another worker: a local
+  activity ran twice, and an activity in a worker session, or a local one with a single attempt, failed while it was
+  still running. Now the worker reports until its last task has ended, and says that it takes no new ones. Only then it
+  signs off.
 - **Clocks that differ no longer cost a step.** With several Servers behind one address, or on a worker machine whose clock
   is wrong, the worker took a lease or a time limit for over that wasn't. An activity with a `heartbeat_timeout` or in a
   worker session was then dropped before its function ran, and its run waited until the lease of several minutes was over
