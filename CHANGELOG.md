@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A run that is cancelled while a local activity in a list waits for its next attempt no longer stands still.** If one
   of these lists had a member that had failed, every workflow task failed with "prepared cleanup requires
   the canonical cancellation delivery".
+- **A history whose times aren't in order no longer makes a cancelled run stand still.** With several Servers behind one
+  address, an event can have an earlier time than the one before it. If that was a step of a scope's or the run's
+  cancellation, every workflow task failed. The events' sequence numbers already say what came first, so the worker no
+  longer compares their times.
 
 ## [2.75.0]
 
