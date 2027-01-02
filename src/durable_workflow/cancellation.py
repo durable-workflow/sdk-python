@@ -360,7 +360,7 @@ class ScopedCancellationContext:
         self, clock: Callable[[], datetime], authority_deadline: datetime | None = None,
         cleanup_ends_at: datetime | None = None,
     ) -> ScopedCancellationContext:
-        if authority_deadline is not None and not self.requested_at <= authority_deadline <= self.deadline:
+        if authority_deadline is not None and authority_deadline > self.deadline:
             raise ValueError("scope replay cannot extend its original authority ceiling")
         return replace(
             self, _replay_clock=clock, _authority_deadline=authority_deadline, _cleanup_ends_at=cleanup_ends_at,

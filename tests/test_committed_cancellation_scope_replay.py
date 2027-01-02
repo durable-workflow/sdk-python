@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -122,6 +123,15 @@ def test_scoped_cleanup_timer_carries_original_delivery_and_replays_without_exte
         assert run(Probe, value).commands == [workflow.CompleteWorkflow({
             "request": snapshot["request_id"], "remaining": 20,
         })]
+    # Two Servers wrote this history in turn, and the clock of one of them is two seconds behind.
+    for behind in (0, 1):
+        mixed = deepcopy(value)
+        for event in mixed["history"][behind::2]:
+            written = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")) - timedelta(seconds=2)
+            event["timestamp"] = written.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        [completed] = run(Probe, mixed).commands
+        assert isinstance(completed, workflow.CompleteWorkflow)
+        assert completed.result["request"] == snapshot["request_id"]
 
 
 @pytest.mark.parametrize("field", ["request_id", "delivery_history_event_id", "cleanup_deadline_at",
