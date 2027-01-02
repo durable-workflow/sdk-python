@@ -235,7 +235,7 @@ async def test_a_session_is_kept_if_the_workflow_goes_on_or_the_answer_does_not_
 
 
 @pytest.mark.parametrize("no_answer", [
-    ServerError(503, {"reason": "storage_unavailable"}), httpx.ConnectError("refused"), TimeoutError(),
+    ServerError(503, {"reason": "storage_unavailable"}), httpx.ConnectError("refused"), httpx.ReadTimeout("late"),
 ], ids=["503", "refused", "timeout"])
 async def test_a_renewal_without_an_answer_is_repeated(
     kept: tuple[Worker, SessionServer], no_answer: Exception,
