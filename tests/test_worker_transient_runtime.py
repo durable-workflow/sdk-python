@@ -13,7 +13,7 @@ from durable_workflow.errors import ServerError, Unauthorized
 from durable_workflow.retry_policy import TransportRetryPolicy
 from durable_workflow.worker import _outlasted_by_the_lease, _transient_retry_delay, _transient_runtime_error
 
-from .fake_server import lifecycle_answer
+from .fake_server import lifecycle_answer, server_time
 from .test_worker import compatible_cluster_info
 
 STORAGE_UNAVAILABLE = {"reason": "storage_unavailable", "message": "storage_unavailable"}
@@ -202,18 +202,15 @@ async def test_shutdown_interrupts_a_transient_retry() -> None:
 
 # ── Activity outcomes through transients ──────────────────────────────────
 
-def activity_task(lease_seconds: float = 300.0) -> dict[str, Any]:
-    from datetime import datetime, timedelta, timezone
-
+def activity_task() -> dict[str, Any]:
     from durable_workflow import serializer
 
-    expires = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
     return {
         "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
         "activity_execution_id": "execution-1", "activity_type": "transient.echo",
         "workflow_id": "wf-1", "run_id": "run-1",
         "lease_owner": "worker-1", "task_queue": "q",
-        "lease_expires_at": expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "server_time": server_time(), "lease_expires_at": server_time(300),
         "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",
     }
 
@@ -313,8 +310,9 @@ async def test_completion_retries_stop_and_log_when_the_lease_runs_out(
 ) -> None:
     client, worker, delays = outcome_worker(monkeypatch)
     client.complete_activity_task.side_effect = ServerError(503, STORAGE_UNAVAILABLE)
+    monkeypatch.setattr(worker, "_activity_outcome_window", lambda task_id: 0.9)
     with caplog.at_level(logging.ERROR, logger="durable_workflow.worker"):
-        assert await run_activity(worker, activity_task(lease_seconds=0.9)) == "complete_error"
+        assert await run_activity(worker, activity_task()) == "complete_error"
     assert delays == [0.25, 0.5], "retried only while the lease covered the next wait"
     assert client.complete_activity_task.await_count == 3
     assert "completed outcome not delivered after 3 transient failures" in caplog.text
