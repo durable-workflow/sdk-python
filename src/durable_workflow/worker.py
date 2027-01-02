@@ -2262,9 +2262,9 @@ class Worker:
         would wait forever (sdk-python#638). ``None`` means that these commands
         belong to a completion, whose own follow-up task goes on.
         """
-        # The next attempt belongs to a step that history has. Others can follow it, such as the rest of its list.
-        start = (next_sequence - _steps_of(outcome.commands) if outcome.commands
-                 else outcome.last_recorded_sequence + 1)
+        # Replay gives the number of the next step. If a local activity only gets its next attempt, history already has
+        # that step, and maybe others behind it, such as the rest of its list.
+        start = max(next_sequence, outcome.last_recorded_sequence + 1) - _steps_of(outcome.commands)
         try:
             answers = serialize_answers() if serialize_answers is not None else []
             token = await self._checkpoint_steps(
