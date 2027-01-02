@@ -24,7 +24,6 @@ from durable_workflow import (
 )
 from durable_workflow._activity_checkpoint import capture_poll
 from durable_workflow._activity_process import CallbackInvocation, SupervisedCallback
-from tests.fake_server import lease_renewal
 
 AT = "2026-11-14T09:00:00.123456789Z"
 
@@ -186,10 +185,6 @@ async def test_real_client_poll_delivers_snapshot_to_handler_without_changing_ta
         requests.append(request.url.path)
         if request.url.path.endswith("/poll"):
             return httpx.Response(200, json=wire)
-        if request.url.path.endswith("/renew-lease"):
-            return httpx.Response(200, json=lease_renewal(
-                wire["task"], server_time="2026-11-14T09:00:01.000000Z",
-            ))
         assert request.url.path.endswith("/complete")
         return httpx.Response(200, json={"recorded": True})
 
@@ -213,7 +208,7 @@ async def test_real_client_poll_delivers_snapshot_to_handler_without_changing_ta
         finally:
             await worker.stop()
     assert seen == [({"cursor": 7}, AT, {"max_attempts": 3, "backoff_seconds": [1, 2]})]
-    assert len(requests) == 3
+    assert len(requests) == 2
 
 
 def checkpoint_in_cold_callback() -> dict[str, Any]:

@@ -11,7 +11,6 @@ from typing import Any
 HOLD_SECONDS = 1.0
 # The longest pause between two tries, unless the Server asks for a longer one.
 _PAUSE_SECONDS = 1.0
-_SLOW_SECONDS = 3.0
 
 
 # How many seconds the worker still has the workflow task that its requests are about, if the Server said that.
@@ -19,12 +18,8 @@ workflow_lease_left: ContextVar[Callable[[], float | None]] = ContextVar("workfl
 
 
 def patience(seconds_left: float, at_most: float) -> float:
-    """How long one request waits for its answer, so that a silent one leaves time for another.
-
-    A slow Server needs up to ``_SLOW_SECONDS``. If the worker gave up before that, it would never hear the answer,
-    however often it asked.
-    """
-    return min(at_most, max(_SLOW_SECONDS, seconds_left / 2))
+    """How long one request waits for its answer, so that a silent one leaves time for another."""
+    return min(at_most, max(1.0, seconds_left / 2))
 
 
 def pause_before(failures: int, error: BaseException) -> float:

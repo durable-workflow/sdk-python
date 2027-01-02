@@ -124,9 +124,9 @@ class LeaseServer:
                 raise httpx.ConnectError("connection reset by peer", request=request)
             if fault == "503":
                 return httpx.Response(503, json={"reason": "temporary_failure"})
-            await asyncio.sleep(self.delay_renewal if self.renewals > 1 else 0)
+            await asyncio.sleep(self.delay_renewal)
             now = utc_now()
-            denied = (self.deny and self.renewals > 1 or self.cancelled
+            denied = (self.deny or self.cancelled
                       or now >= datetime.fromisoformat(self.task["lease_expires_at"].replace("Z", "+00:00")))
             if not denied:
                 self.task["lease_expires_at"] = timestamp(now + timedelta(seconds=self.lease))
@@ -378,23 +378,6 @@ async def test_actual_application_heartbeat_acknowledges_recorded_progress_befor
     assert len([path for path in server.paths if path.endswith("/heartbeat")]) == 1
 
 
-async def test_poll_round_trip_consumes_the_original_delivery_budget() -> None:
-    server = LeaseServer(lease=0.06)
-    server.delay_poll = 0.1
-    called = False
-
-    @activity.defn(name="maintained")
-    async def handler() -> str:
-        nonlocal called
-        called = True
-        return "must not run"
-
-    with pytest.raises(Exception, match="activity.*(expired|budget)"):
-        await execute(server, handler)
-    assert called is False
-    assert server.publications() == []
-
-
 async def test_waiting_for_a_new_task_does_not_consume_its_not_yet_created_lease() -> None:
     server = LeaseServer()
     server.delay_before_claim = 0.25
@@ -473,7 +456,7 @@ async def test_thread_that_stops_at_its_next_heartbeat_is_released(
 ) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=0.6)
-    server.renewal_faults = [None] + ["503"] * 100
+    server.renewal_faults = ["503"] * 100
     server.heartbeat_extends = False
     stopped_at: list[float] = []
 
@@ -497,7 +480,7 @@ async def test_thread_that_will_not_stop_is_left_to_lease_expiry(
 ) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=0.6)
-    server.renewal_faults = [None] + ["503"] * 100
+    server.renewal_faults = ["503"] * 100
     started, release = threading.Event(), threading.Event()
 
     @activity.defn(name="maintained")
@@ -525,18 +508,16 @@ async def test_thread_that_will_not_stop_is_left_to_lease_expiry(
     assert server.publications() == []
 
 
-async def test_unconfirmed_grant_is_measured_from_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    fast_retries(monkeypatch)
+async def test_a_lease_is_measured_from_the_answer() -> None:
     server = LeaseServer(lease=1.0)
     server.delay_before_claim = 0.5
-    server.renewal_faults = ["503"]
     async with Client("http://lease.invalid", namespace="17", worker_token="synthetic-worker-token") as client:
         await client._http.aclose()
         client._http = httpx.AsyncClient(base_url="http://lease.invalid", transport=httpx.MockTransport(server.respond))
         client._cluster_info = {"worker_protocol": {"server_capabilities": {"activity_lease_renewal": True}}}
         await client.poll_activity_task(worker_id="worker-1", task_queue="queue-1")
         authority = current_activity_authority.get()
-        assert authority is not None and authority.renewal_failures == 1
+        assert authority is not None and server.renewals == 0
         # The Server measured the lease when it answered, 0.5 s after the poll arrived.
         assert server.monotonic_started + 1.0 <= authority.lease_until < server.monotonic_started + 1.2
         current_activity_authority.set(None)
@@ -560,34 +541,15 @@ async def test_a_poll_open_for_longer_than_the_lease_costs_no_attempt(
     assert server.publications() == ["/api/worker/activity-tasks/task/17/complete"]
 
 
-async def test_unstarted_claim_with_a_spent_lease_is_released() -> None:
-    # The confirmation got no answer until the lease was nearly over.
-    # Nothing ran, so the claim is released rather than dropped.
-    server = LeaseServer(lease=0.25)
-    server.renewal_faults = ["timeout"]
-    called = False
-
-    @activity.defn(name="maintained")
-    async def handler() -> str:
-        nonlocal called
-        called = True
-        return "must not run"
-
-    with pytest.raises(Exception, match="activity_lease_renewal_unavailable"):
-        await execute(server, handler)
-    assert called is False
-    assert_retryable_renewal_failure(server)
-
-
 @pytest.mark.parametrize("faults", [
     ["timeout"], ["reset"], ["503"], ["timeout", "reset", "503", "timeout"],
 ])
-async def test_transient_initial_confirmation_failure_keeps_the_claim(
+async def test_a_first_renewal_that_fails_keeps_the_claim(
     monkeypatch: pytest.MonkeyPatch, faults: list[str],
 ) -> None:
-    # sdk-php#445: one stalled renewal at activity start must not drop the
-    # claim. The activity runs under the claimed lease while confirmation is
-    # retried, and its completion is accepted.
+    # sdk-php#445: one stalled renewal must not drop the claim.
+    # The activity runs under the claimed lease while the renewal is retried,
+    # and its completion is accepted.
     fast_retries(monkeypatch)
     server = LeaseServer(lease=1.0)
     server.renewal_faults = list(faults)
@@ -597,12 +559,12 @@ async def test_transient_initial_confirmation_failure_keeps_the_claim(
     async def handler() -> str:
         nonlocal started
         started = True
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.9)
         return "completed despite a flaky start"
 
     assert await execute(server, handler) == "completed"
     assert started is True
-    assert server.renewals > len(faults), "confirmation must be retried until it succeeds"
+    assert server.renewals > len(faults), "the renewal must be retried until it succeeds"
     assert server.publications() == ["/api/worker/activity-tasks/task/17/complete"]
 
 
@@ -611,7 +573,7 @@ async def test_flaky_renewal_mid_execution_keeps_the_claim_beyond_the_original_l
 ) -> None:
     fast_retries(monkeypatch)
     server = LeaseServer(lease=0.6)
-    server.renewal_faults = [None, "503", "timeout", "reset"]
+    server.renewal_faults = ["503", "timeout", "reset"]
 
     @activity.defn(name="maintained")
     async def handler() -> str:
@@ -641,16 +603,3 @@ async def test_renewal_that_never_recovers_fails_the_claim_through_the_server(
     assert_retryable_renewal_failure(server)
 
 
-async def test_initial_confirmation_refused_by_the_server_still_raises() -> None:
-    # A typed refusal is the Server's own decision about the claim, not a
-    # transient failure, so the claim is not kept.
-    server = LeaseServer(lease=0.06)
-    server.delay_poll = 0.1
-
-    @activity.defn(name="maintained")
-    async def handler() -> str:
-        return "must not run"
-
-    with pytest.raises(Exception, match="lease_expired"):
-        await execute(server, handler)
-    assert server.publications() == []

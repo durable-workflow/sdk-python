@@ -2912,10 +2912,11 @@ class Client:
                     outcome = "ok"
                     return None
             if activity_poll and isinstance(result, dict) and isinstance(result.get("task"), dict):
-                activity_authority = await ActivityLeaseAuthority.confirm_delivery(
+                # The lease counts from the answer: the poll may have been open for longer than that.
+                activity_authority = ActivityLeaseAuthority.delivery(
                     self, self.namespace, result["task"], owner=request_json["worker_id"],
                     task_queue=request_json["task_queue"], server_time=result.get("server_time"),
-                    answered=answered,
+                    request_started=answered,
                 )
                 current_activity_authority.set(activity_authority)
             query_authority = None
