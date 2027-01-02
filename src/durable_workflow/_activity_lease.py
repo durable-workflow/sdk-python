@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 
 import httpx
 
+from ._heartbeats import patience
 from ._request_path import path_segment
 from ._server_time import ends_at
 from .errors import WORKER_LOST_FAILURE_TYPE, ActivityWorkerLost, ServerError, Unauthorized
@@ -46,6 +47,8 @@ _RETRY_MAX_SECONDS = 4.0
 _STOP_POLL_SECONDS = 0.02
 # Upper bound of one renewal exchange (the client accepts at most five).
 _RENEWAL_TIMEOUT_SECONDS = 5.0
+# Upper bound of one heartbeat.
+HEARTBEAT_TIMEOUT_SECONDS = 10.0
 
 
 def renewal_retry_delay(failures: int) -> float:
@@ -347,9 +350,13 @@ class ActivityLeaseAuthority:
         """Lease time kept back to fail the attempt if renewal keeps failing."""
         return min(_REPORT_RESERVE_SECONDS, self.lease_seconds * _REPORT_RESERVE_FRACTION)
 
+    def patience(self) -> float:
+        """How long one heartbeat waits for its answer."""
+        return patience(self.remaining(), HEARTBEAT_TIMEOUT_SECONDS)
+
     def renewal_budget(self) -> float:
         """Bound one renewal so a timeout still leaves the report reserve."""
-        return min(_RENEWAL_TIMEOUT_SECONDS, self.remaining(),
+        return min(patience(self.remaining(), _RENEWAL_TIMEOUT_SECONDS),
                    self.lease_until - time.monotonic() - self.report_reserve())
 
     def track(self, execution: Any) -> None:

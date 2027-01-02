@@ -90,6 +90,7 @@ class Native(DeliveryServer):
         if path.endswith("/status"):
             return httpx.Response(200, json=observation(self.lease["task"]))
         if path.endswith("/deregister"):
+            self.requests.append((request.method, path, None))
             return httpx.Response(200, json=deregistration("worker", TOKEN))
         if path.rsplit("/", 1)[1] in {"complete", "approve", "release", "fail", "reject"}:
             self.settled.append(path)
@@ -240,3 +241,30 @@ async def test_a_running_query_is_answered() -> None:
         await asyncio.to_thread(running.wait)
         await worker.stop()
         assert native.settled == ["/worker/query-tasks/query-1/complete"]
+
+
+async def test_a_busy_worker_says_until_its_end_that_it_is_alive_and_takes_nothing() -> None:
+    """Else the Server takes it for dead after 30 s, and gives its tasks to another worker."""
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    @activity.defn(name="greet")
+    async def slow() -> str:
+        started.set()
+        await finish.wait()
+        return "hello"
+
+    async with working(workflows=[Order], activities=[slow]) as (native, worker):
+        native.ready[ACTIVITY] = reserved()
+        await started.wait()
+        worker._heartbeat_interval = 0.1
+        before = len(native.requests)
+        stopping = asyncio.ensure_future(worker.stop())
+        await asyncio.sleep(0.8)
+        finish.set()
+        await stopping
+        after = [(path, body) for _, path, body in native.requests[before:]]
+        beats = [body for path, body in after if path.endswith("/worker/heartbeat")]
+        assert len(beats) >= 3
+        nothing = {"workflow_available": 0, "activity_available": 0, "session_available": 0}
+        assert all(body["task_slots"] == nothing for body in beats)
+        assert after[-1][0].endswith("/deregister")

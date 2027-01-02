@@ -34,7 +34,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import wraps
@@ -63,6 +63,7 @@ from . import (
 )
 from ._activity_lease import (
     ACTIVITY_LEASE_RENEWAL_EXHAUSTED,
+    HEARTBEAT_TIMEOUT_SECONDS,
     ActivityLeaseAuthority,
     current_activity_authority,
     release_worker_lost,
@@ -103,6 +104,7 @@ from ._failure_reporting import (
     normalize_local_failure,
     require_matching_arguments,
 )
+from ._heartbeats import Heartbeats, patience, workflow_lease_left
 from ._payload_protection import (
     BoundPayloadProtection,
     NamespacePayloadProtection,
@@ -1692,11 +1694,11 @@ class Worker:
             self._observe_workflow_cancellation(task, observation)
 
     async def _ask_to_renew_workflow_lease(self, task: dict[str, Any]) -> Any:
-        asked = time.monotonic()
-        response = await self.client.heartbeat_workflow_task(
+        asked, left = time.monotonic(), _lease_seconds_left(task.get("_lease_until"))
+        response = await asyncio.wait_for(self.client.heartbeat_workflow_task(
             task_id=str(task["task_id"]), lease_owner=self.worker_id,
             workflow_task_attempt=int(task.get("workflow_task_attempt", 1)),
-        )
+        ), timeout=patience(math.inf if left is None else left, HEARTBEAT_TIMEOUT_SECONDS))
         if isinstance(response, Mapping) and response.get("renewed") is True:
             _hold_lease(task, response, asked)
         return response
@@ -2177,10 +2179,11 @@ class Worker:
                                  if event.get("event_type", event.get("type")) == "ActivityStarted"
                                  and event.get("payload", {}).get("sequence", event.get("payload", {}).get(
                                      "workflow_sequence")) == call.sequence), None)
-                receipt = await self.client.prepared_local_activity_operation(
+                receipt = await self._while_leased(task, "recovery", functools.partial(
+                    self.client.prepared_local_activity_operation,
                     task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
                     operation="recover", body={"sequence": call.sequence, "descriptor": descriptor},
-                )
+                ))
                 kind = receipt.get("event_type")
                 retry = bool(kind == "ActivityRetryScheduled")
                 created = receipt.get("created_task_ids")
@@ -2332,11 +2335,12 @@ class Worker:
         if start < 1:
             raise LocalActivityExecutionAborted("prepared checkpoint has no authored sequence range")
         checkpoint = checkpoint_identity(task_id, self.worker_id, epoch, start, commands)
-        receipt = await self.client.prepared_local_activity_operation(
+        receipt = await self._while_leased(task, "checkpoint", functools.partial(
+            self.client.prepared_local_activity_operation,
             task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch,
             operation="checkpoint-group",
             body={"checkpoint_id": checkpoint, "start_sequence": start, "commands": commands},
-        )
+        ))
         if (receipt.get("checkpointed") is not True or type(receipt.get("duplicate")) is not bool
                 or receipt.get("checkpoint_id") != checkpoint
                 or receipt.get("task_id") != task_id or receipt.get("workflow_run_id") != task["run_id"]
@@ -2360,12 +2364,17 @@ class Worker:
         nonce = hashlib.sha256(json.dumps(
             [task_id, task["run_id"], self.worker_id, epoch, call.sequence, before],
         ).encode()).hexdigest()
-        started = time.monotonic()
-        try:
-            receipt = await self.client.prepared_local_activity_operation(
+        body = {"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)}
+
+        async def prepare() -> tuple[float, dict[str, Any]]:
+            return time.monotonic(), await self.client.prepared_local_activity_operation(
                 task_id=task_id, lease_owner=self.worker_id, workflow_task_attempt=epoch, operation="prepare",
-                body={"sequence": call.sequence, "worker_attempt_id": nonce, "descriptor": call.descriptor(codec)},
+                body=body,
             )
+
+        try:
+            # If only the answer was lost, the Server gives the same attempt again.
+            started, receipt = await self._while_leased(task, "local activity", prepare)
         except ServerError as error:
             if error.reason() == "local_activity_retry_not_due":
                 raise _LocalRetryNotDue from error
@@ -2768,11 +2777,23 @@ class Worker:
                 ):
                     raise _LocalActivityTimedOut("schedule_to_close")
 
+            async def renew(_: dict[str, Any] | None, state: dict[str, Any] = attempt_state) -> None:
+                try:
+                    cancelled = await self._renew_local_workflow_lease(task)
+                except LocalActivityExecutionAborted:
+                    state["lease_aborted"] = True
+                    raise
+                if cancelled and not command._shielded:
+                    raise ActivityCancelled("local activity cancelled")
+
+            renewals = Heartbeats(renew)
+
             async def heartbeat(
                 details: dict[str, Any] | None,
                 state: dict[str, Any] = attempt_state,
                 started: float = attempt_started_at,
                 boundary: Callable[[], None] = check_boundary,
+                renewals: Heartbeats = renewals,
             ) -> None:
                 nonlocal total_heartbeats, heartbeat_bytes
                 boundary()
@@ -2794,13 +2815,7 @@ class Worker:
                         raise heartbeat_too_large(
                             f"the heartbeats of a local activity can't hold more than {limit} bytes in all"
                         )
-                try:
-                    cancelled = await self._renew_local_workflow_lease(task)
-                except LocalActivityExecutionAborted:
-                    state["lease_aborted"] = True
-                    raise
-                if cancelled and not command._shielded:
-                    raise ActivityCancelled("local activity cancelled")
+                await renewals.send(None)
                 now = time.monotonic()
                 elapsed_ms = max(0, round((now - started) * 1000))
                 state["last_heartbeat_at"] = now
@@ -2836,6 +2851,7 @@ class Worker:
                 try:
                     result = await self._execute_local_callable(task, command, handler, attempt_state)
                 finally:
+                    renewals.stop()
                     _set_context(None)
                 check_boundary()
                 attempts.append({
@@ -3401,6 +3417,7 @@ class Worker:
         """Repeat a request about a workflow task while the Server is unavailable and the lease lasts."""
         started, failures = time.monotonic(), 0
         while True:
+            inside = workflow_lease_left.set(lambda: _lease_seconds_left(lease()))
             try:
                 return await send()
             except Exception as error:
@@ -3420,6 +3437,8 @@ class Worker:
                     raise
                 log.warning("workflow task %s %s failed transiently (%s); retrying in %.2f s",
                             task_id, what, _poll_error_summary(error), delay)
+            finally:
+                workflow_lease_left.reset(inside)
             await self._sleep_before_retry(delay)
 
     async def _report_workflow_task_after_completion_error(
@@ -3527,11 +3546,11 @@ class Worker:
         try:
             if self._local_activity_shutdown.is_set():
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
-            reply = await self.client.activity_task_status(
+            reply = await asyncio.wait_for(self.client.activity_task_status(
                 task_id=task["task_id"],
                 activity_attempt_id=task.get("activity_attempt_id") or task.get("attempt_id", ""),
                 lease_owner=self.worker_id,
-            )
+            ), timeout=5.0)
             if (not isinstance(reply, Mapping)
                     or reply.get("task_id") != task["task_id"]
                     or reply.get("activity_attempt_id") != (
@@ -3587,12 +3606,12 @@ class Worker:
                     unanswered_since = None
 
         async def send_heartbeat(details: dict[str, Any] | None) -> None:
-            await confirm_claim()
+            timeout = HEARTBEAT_TIMEOUT_SECONDS if claim is None else claim.patience()
             try:
                 reply = await asyncio.wait_for(self.client.heartbeat_activity_task(
                     task_id=info.task_id, activity_attempt_id=info.activity_attempt_id,
                     lease_owner=self.worker_id, details=heartbeat_details(self.client, details),
-                ), timeout=5.0)
+                ), timeout=timeout)
                 if (not isinstance(reply, Mapping) or reply.get("task_id") != info.task_id
                         or reply.get("activity_attempt_id") != info.activity_attempt_id
                         or reply.get("lease_owner") != self.worker_id or reply.get("can_continue") is not True
@@ -3601,10 +3620,9 @@ class Worker:
             except Exception as error:
                 if _payload_too_large(error):
                     raise heartbeat_too_large() from error
-                if not _unanswered(error):
-                    raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
-                log.warning("a heartbeat of remote activity %s was lost: %s", info.task_id, error)
-            await confirm_claim()
+                if _unanswered(error):
+                    raise
+                raise _RemoteActivityExecutionAborted("remote activity user heartbeat failed") from error
 
         async def observe_ownership() -> None:
             while True:
@@ -3612,6 +3630,7 @@ class Worker:
                 await confirm_claim()
 
         await confirm_claim()
+        heartbeats = Heartbeats(send_heartbeat)
         callback = SupervisedCallback(CallbackInvocation(
             handler, args, info, task, self.interceptors, namespace=getattr(self.client, "namespace", None),
             observability_supported=self._observability_claim(task, "activity"), remote=True,
@@ -3636,7 +3655,7 @@ class Worker:
                 await observation
                 raise _RemoteActivityExecutionAborted("remote ownership observer stopped without a response")
             await starting
-            invocation = asyncio.create_task(callback.result(send_heartbeat))
+            invocation = asyncio.create_task(callback.result(heartbeats.send))
             done, _ = await asyncio.wait([invocation, observation, shutdown], return_when=asyncio.FIRST_COMPLETED)
             if shutdown in done:
                 raise _RemoteActivityExecutionAborted("worker shutdown abandoned its remote activity claim")
@@ -3655,6 +3674,7 @@ class Worker:
             abandoned = True
             raise
         finally:
+            heartbeats.stop()
             backgrounds = [background for background in (starting, invocation, observation, shutdown)
                            if background is not None]
             for background in backgrounds:
@@ -3795,6 +3815,7 @@ class Worker:
             finally:
                 # A caught heartbeat refusal cannot restore outcome authority,
                 # including when user code subsequently raises another error.
+                act_ctx._stop_heartbeats()
                 act_ctx._raise_if_cannot_continue()
         except ActivityWorkerLost as error:
             log.warning("activity %s cannot continue after heartbeat: %s", task_id, error.reason)
@@ -5782,12 +5803,15 @@ class Worker:
         """Send one heartbeat; return its acknowledgement, or ``None`` after a logged failure."""
         self._status.request_started("heartbeat")
         asked_at = time.perf_counter()
+        slots = self._current_task_slots()
+        if self._stop.is_set():
+            slots = dict.fromkeys(slots, 0)
         try:
-            ack = await self.client.heartbeat_worker(
+            ack = await asyncio.wait_for(self.client.heartbeat_worker(
                 worker_id=self.worker_id,
-                task_slots=self._current_task_slots(),
+                task_slots=slots,
                 process_metrics=self._current_process_metrics(),
-            )
+            ), timeout=HEARTBEAT_TIMEOUT_SECONDS)
         except asyncio.CancelledError:
             self._status.request_abandoned("heartbeat")
             raise
@@ -5809,6 +5833,26 @@ class Worker:
             return None
         self._status.request_succeeded("heartbeat")
         return ack
+
+    @contextlib.asynccontextmanager
+    async def _alive_while_stopping(self) -> AsyncIterator[None]:
+        """Go on with the heartbeats while the worker stops, because it can still run tasks.
+
+        Without them, the Server takes the worker for dead after 30 s, and gives its tasks to others.
+        """
+        async def report() -> None:
+            pause = min(1.0, self._heartbeat_interval)  # A worker that runs nothing signs off at once.
+            while self._registered:
+                await asyncio.sleep(pause)
+                await self._send_heartbeat()
+                pause = self._heartbeat_interval
+
+        reports = asyncio.create_task(report())
+        try:
+            yield
+        finally:
+            reports.cancel()
+            await asyncio.gather(reports, return_exceptions=True)
 
     def _current_task_slots(self) -> dict[str, int]:
         return {
@@ -6156,7 +6200,8 @@ class Worker:
         finally:
             state["closed"] = 1
             self._stop.set()  # stop() follows.
-            await self._finish_running_work(asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout))
+            async with self._alive_while_stopping():
+                await self._finish_running_work(asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout))
             for lane in lanes:
                 lane.cancel()
             if lanes:
@@ -6425,6 +6470,23 @@ class Worker:
         if self._run_started and not self._registration_done.is_set():
             await self._registration_done.wait()
 
+        async with self._alive_while_stopping():
+            deadline = await self._end_work()
+        if self._registered:
+            if not self._worker_id_taken:  # Else the registration belongs to the other process.
+                await self._deregister_before_deadline(deadline)
+                log.info("worker %s deregistered", self.worker_id)
+            self._registered = False
+            self._clear_client_lease_token(self._registration_token)
+            self._registration_token = None
+        self._sticky_cache.clear()
+        payload_observers = getattr(self.client, "_workflow_payload_observers", None)
+        if (isinstance(payload_observers, dict)
+                and payload_observers.get(self.worker_id) == self._renew_workflow_payload_lease):
+            payload_observers.pop(self.worker_id)
+
+    async def _end_work(self) -> float:
+        """Finish the running tasks, or stop them when the time is up. Returns by when the worker has to sign off."""
         deadline = asyncio.get_running_loop().time() + max(0.0, self._shutdown_timeout)
         self._query_thread_stop.set()
         current_task = asyncio.current_task()
@@ -6518,19 +6580,7 @@ class Worker:
                 )
             except Exception as error:
                 log.warning("worker session %s close failed: %s", session.options.session_id, error)
-
-        if self._registered:
-            if not self._worker_id_taken:  # Else the registration belongs to the other process.
-                await self._deregister_before_deadline(deadline)
-                log.info("worker %s deregistered", self.worker_id)
-            self._registered = False
-            self._clear_client_lease_token(self._registration_token)
-            self._registration_token = None
-        self._sticky_cache.clear()
-        payload_observers = getattr(self.client, "_workflow_payload_observers", None)
-        if (isinstance(payload_observers, dict)
-                and payload_observers.get(self.worker_id) == self._renew_workflow_payload_lease):
-            payload_observers.pop(self.worker_id)
+        return deadline
 
     @staticmethod
     def _remaining_shutdown_time(deadline: float) -> float:
