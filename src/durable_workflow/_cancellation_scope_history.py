@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -924,7 +924,14 @@ class CommittedCancellationScopeHistory:
             scope_id = addresses[scope_id]["parent_scope_id"]
         return found
 
-    def pending_request_for_scope(self, scope_id: str, scopes: CancellationScopeHistory) -> ScopeRequest | None:
+    def pending_request_for_scope(
+        self, scope_id: str, scopes: CancellationScopeHistory,
+        settled_before: Callable[[int], bool] = lambda _place: False,
+    ) -> ScopeRequest | None:
+        """The request to deliver at a step in this scope.
+
+        ``settled_before`` tells whether that step had ended by a place in history.
+        """
         addresses = {opening["scope_id"]: opening for opening in scopes.openings.values()}
         request = self.pending_requests.get(scope_id)
         while scope_id in addresses and not addresses[scope_id]["shield_parent"]:
@@ -939,7 +946,9 @@ class CommittedCancellationScopeHistory:
                 request.context.lineage[:len(ancestor.context.lineage)] != ancestor.context.lineage
             ):
                 raise _invalid("pending scope selection changes its original ancestor lineage")
-            request = ancestor
+            # If the step had ended before the outer one was requested, only the inner one can be delivered there.
+            if request is None or not settled_before(ancestor.history_index):
+                request = ancestor
         return request
 
 

@@ -229,6 +229,47 @@ async def test_one_that_exceeds_its_time_limit_does_not_stop_the_others(allowed:
     assert kind in {event["event_type"] for event in server.history}
 
 
+class EarlyServer(RetryServer):
+    """It ends the last activity's attempt by itself although the worker's clock doesn't say so yet, and says so at the
+    first ``at``. ``taken`` means that another worker has the workflow task by then."""
+
+    def __init__(self, attempts: tuple[int, ...], *, at: str, taken: bool = False) -> None:
+        super().__init__(attempts)
+        self.at, self.taken = at, taken
+
+    async def answer(self, **kwargs: Any) -> dict[str, Any]:
+        last = len(self.attempts_allowed)
+        if kwargs.get("activity_attempt_id") != f"attempt-{last}" or not self.ran[last]:
+            return await super().answer(**kwargs)
+        if kwargs["operation"] == self.at and last in self.running:
+            del self.running[last]
+            self.history.append(self.event("ActivityTimedOut", last, message="late"))
+            self.released = self.taken
+        if last in self.running:
+            return await super().answer(**kwargs)
+        raise ServerError(409, {"reason": "stale_activity_attempt"})
+
+
+@pytest.mark.parametrize(("at", "seconds"), [("control", 30), ("outcome", 0)])
+@pytest.mark.parametrize("attempts", [(1,), (1, 1)])
+async def test_an_attempt_that_the_server_has_ended_leaves_the_others(
+    attempts: tuple[int, ...], at: str, seconds: float,
+) -> None:
+    server = EarlyServer(attempts, at=at)
+    commands = await server.run(*[1.5, seconds][-len(attempts):])
+    assert server.ran == dict.fromkeys(range(1, len(attempts) + 1), 1)
+    assert server.reports == [(1, "completed")][:len(attempts) - 1]
+    assert [command["type"] for command in commands or []] == ["fail_workflow"]
+    server.client.fail_workflow_task.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("at", "seconds"), [("control", 30), ("outcome", 0)])
+async def test_a_task_that_another_worker_has_is_given_up_at_the_next_answer(at: str, seconds: float) -> None:
+    server = EarlyServer((1, 1), at=at, taken=True)
+    assert not await server.run(1.5, seconds)
+    assert server.reports == []
+
+
 async def test_one_whose_time_limit_passes_while_its_failure_waits_is_still_reported() -> None:
     server = RetryServer((1, 2), limit=0.5)
     assert not await server.run(1.5, 0, fails=(2,))

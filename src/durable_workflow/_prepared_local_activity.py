@@ -31,6 +31,9 @@ log = logging.getLogger("durable_workflow.worker")
 _STOP_TIMEOUT = 5.0
 Heartbeat = Callable[[dict[str, Any] | None], Awaitable[None]]
 _FIXED_DEADLINES = ("start_to_close_deadline_at", "schedule_to_close_deadline_at")
+# The Server says this about an attempt that isn't running any more, mostly because its time was up. Whether the
+# workflow task is lost, too, is in its next answer.
+_ENDED = {"local_activity_deadline_expired", "stale_activity_attempt"}
 
 
 def _require(condition: bool, message: str) -> None:
@@ -394,7 +397,8 @@ class PreparedLocalRunner:
                                                {"progress": {"details": details} if details else {}}
                                                if heartbeat else {"renew_lease": True})
             except Exception as error:
-                if self.attempt.overdue():  # The time is up, whatever the answer would have been.
+                ended = isinstance(error, ServerError) and error.reason() in _ENDED
+                if ended or self.attempt.overdue():  # Whatever the answer would have been.
                     raise AttemptOverdue("a time limit of the prepared local activity has passed") from error
                 raise
             self.attempt.validate_control(receipt, heartbeat=heartbeat)
@@ -402,10 +406,7 @@ class PreparedLocalRunner:
                 self.attempt.accept_budget(receipt, started)
                 self.attempt.remaining()
                 return
-            # The Server may have ended the attempt already.
-            if receipt["reason"] == "local_activity_deadline_expired" or (
-                receipt["reason"] == "stale_activity_attempt" and self.attempt.overdue()
-            ):
+            if receipt["reason"] in _ENDED:
                 raise AttemptOverdue("a time limit of the prepared local activity has passed")
             if receipt["reason"] not in {"cancellation_requested", "cancellation_deadline_expired"}:
                 raise WorkflowClaimLost("prepared local callback lost its original authority")
@@ -571,7 +572,7 @@ class PreparedLocalRunner:
                 if reason == "local_activity_timeout_not_due":
                     await asyncio.sleep(0.1)  # The Server's clock decides.
                     continue
-                if self.attempt.overdue() and reason in {"stale_activity_attempt", "local_activity_outcome_mismatch"}:
+                if reason in {"stale_activity_attempt", "local_activity_outcome_mismatch"}:
                     return None
                 message = _activity_result_too_large_message(error)
                 if message is None or report["outcome"] != "completed":

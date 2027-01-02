@@ -20,6 +20,9 @@ from tests.recorded_workflows import WORKFLOWS
 
 FOLDER = Path(__file__).parent / "fixtures" / "recorded_runs"
 RUNS = sorted(path.relative_to(FOLDER).with_suffix("").as_posix() for path in FOLDER.glob("*.json"))
+# In these runs, a scope was cancelled, the step in it ended, and only then the scope around it was cancelled.
+# SDK 2.75.0 gave the workflow the step's own end. A cold worker gives the inner cancellation until history shows it.
+ENDED_INSTEAD = {"overtaken-by-a-scope-2-75", "overtaken-by-the-run-2-75"}
 CLASSES = {cls.__workflow_name__: cls for cls in WORKFLOWS}  # type: ignore[attr-defined]
 
 
@@ -53,7 +56,7 @@ def test_a_finished_run_replays_to_what_it_did(name: str) -> None:
         assert isinstance(last, FailWorkflow)
 
 
-@pytest.mark.parametrize("name", RUNS)
+@pytest.mark.parametrize("name", [name for name in RUNS if name not in ENDED_INSTEAD])
 def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
     run = recorded(name)
     assert run["tasks"]
@@ -70,6 +73,8 @@ def test_a_cold_worker_answers_each_task_as_the_live_one_did(name: str) -> None:
 def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did() -> None:
     found = 0
     for name in RUNS:
+        if name in ENDED_INSTEAD:
+            continue
         run = recorded(name)
         kinds = [event["event_type"] for event in run["history"]]
         for index, event in enumerate(run["history"]):
@@ -89,6 +94,29 @@ def test_a_cold_worker_delivers_each_scope_cancellation_where_the_live_one_did()
                 assert getattr(delivery.boundary, key) == event["payload"][key], (name, index)
             found += 1
     assert found
+
+
+@pytest.mark.parametrize(("name", "scopes"), [
+    ("not-overtaken", [2]),  # Both were requested before the step ended.
+    ("overtaken-by-a-scope", [1, 2]),
+    ("overtaken-by-the-run", [1, 2]),
+    ("overtaken-after-an-update", [1, 2]),
+    ("overtaken-in-a-group", [1, 2]),
+    ("overtaken-with-a-shield", [1, 2]),
+    ("overtaken-with-an-abandoned-step", [1, 2]),
+    ("overtaken-three-deep", [1, 3]),  # 2 and 3 were requested after the step's end, and only the outer one counts.
+    ("overtaken-by-a-scope-2-75", [2]),
+    ("overtaken-by-the-run-2-75", []),
+])
+def test_an_inner_cancellation_is_not_lost_to_a_later_outer_one(name: str, scopes: list[int]) -> None:
+    """Scope 1 is the innermost. The step in it ended after its request and before the outer one."""
+    run = recorded(name)
+    opened = [event["payload"]["scope_id"] for event in run["history"]
+              if event["event_type"] == "CancellationScopeOpened"][::-1]
+    assert [opened.index(event["payload"]["scope_id"]) + 1 for event in run["history"]
+            if event["event_type"] == "CancellationScopeDelivered"] == scopes
+    for events in range(2, len(run["history"]) + 1):
+        cold(run, events)  # doesn't find another program in history
 
 
 def test_a_step_gets_only_one_cancellation() -> None:

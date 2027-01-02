@@ -15,11 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
+  happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
+  The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the
+  inner cancellation at that step, and the outer one at its next step.
 - **A local activity that ends shortly before its time limit keeps its result.** This is about local activities with a
   `cancellation_policy` or in a list. If the limit passed while the worker was still reporting the end, the workflow task
   failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
   the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
   the Server alone decides whether the time is up, and the workflow gets the timeout.
+- **A local activity whose time is up at the Server a little earlier than at the worker no longer stops the others in its
+  list.** If the worker asked in that short time, it took the whole workflow task as lost, and the others ran again. Now
+  only this one has ended.
 - **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
   while it waited, and the workflow's next step was such a list, every workflow task failed with
   `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.

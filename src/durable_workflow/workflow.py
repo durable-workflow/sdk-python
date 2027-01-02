@@ -9215,7 +9215,53 @@ def _replay_state(
         """Whether a requested scope cancellation is delivered at this call. Sets the intent if so."""
         nonlocal scope_intent
         membership = _scope_call_membership(cmd)
-        request = committed_scopes.pending_request_for_scope(membership, scope_history)
+        # A selection resolves with its first winner; its losers
+        # stay open in the scope and are fenced at a later call.
+        settled = any if isinstance(cmd, SelectGroup) else all
+        # A selection handle names its member's range below the
+        # next sequence (Server #1808).
+        range_start = boundary.operation_sequence or boundary.sequence
+        range_span = (
+            boundary.operation_sequence_span if boundary.operation_sequence is not None
+            else boundary.sequence_span
+        )
+        awaited_group = isinstance(cmd, DurableOperationHandle) and isinstance(cmd.operation, list)
+
+        def settled_before(place: int) -> bool:
+            """Whether the step had ended for the workflow by this place in history."""
+            if settled(any(
+                (_workflow_sequence(event.get("payload") or {}) == member_sequence
+                 and _history_event_type(event) in {
+                     "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
+                     "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
+                     "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+                 }) or _selection_operation_cancelled(event, member_sequence)
+                for event in events[:place]
+            ) or member_sequence in cancellation.passed.sequences
+                for member_sequence in range(range_start, range_start + range_span)):
+                return True
+            if not awaited_group and not (isinstance(cmd, list) and requested_parallel_policy != "settle"):
+                return False
+            # A failed member ends an ordinary group for the workflow, also
+            # one that ran in a race. Its other members stay open in the
+            # scope, and the cancellation is delivered at the call the
+            # workflow waits for now.
+            return any(
+                _history_event_type(event) in {
+                    "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
+                    "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
+                } and boundary.interrupts(_workflow_sequence(event.get("payload") or {}) or 0)
+                for event in events[:place]
+            ) or any(map(boundary.interrupts, cancellation.passed.failed))
+
+        # An earlier SDK version delivered only the outer cancellation, and its workflow went on with the
+        # step's own end. If history shows that, it stays so. An awaited handle takes no sequence.
+        following = boundary.sequence + (0 if boundary.call_kind == "selection_handle" else boundary.sequence_span)
+        went_on = has_terminal_history or any(sequence >= following for sequence in (
+            last_recorded_sequence, *(each.boundary.sequence for each in committed_scopes.preparations.values())))
+        request = committed_scopes.pending_request_for_scope(
+            membership, scope_history, lambda place: not went_on and settled_before(place),
+        )
         if request is not None and request.context.scope_id not in ctx._scope_cancellation_states:
             preparation = committed_scopes.preparations.get(request.context.scope_id)
             if preparation is not None and preparation.boundary.sequence in began_left_open:
@@ -9234,40 +9280,7 @@ def _replay_state(
                 if request is None or request.context.scope_id in ctx._scope_cancellation_states:
                     return False
                 preparation = committed_scopes.preparations.get(request.context.scope_id)
-            # A selection resolves with its first winner; its losers
-            # stay open in the scope and are fenced at a later call.
-            settled = any if isinstance(cmd, SelectGroup) else all
-            # A selection handle names its member's range below the
-            # next sequence (Server #1808).
-            range_start = boundary.operation_sequence or boundary.sequence
-            range_span = (
-                boundary.operation_sequence_span if boundary.operation_sequence is not None
-                else boundary.sequence_span
-            )
-            resolved_before_request = settled(any(
-                (_workflow_sequence(event.get("payload") or {}) == member_sequence
-                 and _history_event_type(event) in {
-                     "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
-                     "TimerFired", "TimerCancelled", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
-                     "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
-                 }) or _selection_operation_cancelled(event, member_sequence)
-                for event in events[:request.history_index]
-            ) or member_sequence in cancellation.passed.sequences
-                for member_sequence in range(range_start, range_start + range_span))
-            awaited_group = isinstance(cmd, DurableOperationHandle) and isinstance(cmd.operation, list)
-            if awaited_group or isinstance(cmd, list) and requested_parallel_policy != "settle":
-                # A failed member ends an ordinary group for the workflow, also
-                # one that ran in a race. Its other members stay open in the
-                # scope, and the cancellation is delivered at the call the
-                # workflow waits for now.
-                resolved_before_request = resolved_before_request or any(
-                    _history_event_type(event) in {
-                        "ActivityFailed", "ActivityCancelled", "ActivityTimedOut",
-                        "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated",
-                    } and boundary.interrupts(_workflow_sequence(event.get("payload") or {}) or 0)
-                    for event in events[:request.history_index]
-                ) or any(map(boundary.interrupts, cancellation.passed.failed))
-            if not resolved_before_request:
+            if not settled_before(request.history_index):
                 if boundary.call_kind not in {
                     "activity", "timer", "condition", "child", "parallel", "selection_handle",
                 }:
