@@ -5797,10 +5797,11 @@ class Worker:
         Without them, the Server takes the worker for dead after 30 s, and gives its tasks to others.
         """
         async def report() -> None:
-            await asyncio.sleep(min(1.0, self._heartbeat_interval))  # A worker that runs nothing signs off at once.
-            while True:
+            pause = min(1.0, self._heartbeat_interval)  # A worker that runs nothing signs off at once.
+            while self._registered:
+                await asyncio.sleep(pause)
                 await self._send_heartbeat()
-                await asyncio.sleep(self._heartbeat_interval)
+                pause = self._heartbeat_interval
 
         reports = asyncio.create_task(report())
         try:
