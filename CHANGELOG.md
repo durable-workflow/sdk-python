@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Clocks that differ no longer cost a step.** With several Servers behind one address, or on a worker machine whose clock
+  is wrong, the worker took a lease or a time limit for over that wasn't. An activity with a `heartbeat_timeout` or in a
+  worker session was then dropped before its function ran, and its run waited until the lease of several minutes was over
+  or failed. With `activity_processes=True` on a machine whose clock was ahead by more than the lease, no activity ran at
+  all. Local activities with a `heartbeat_timeout` were affected too. Now the worker measures each lease and limit only
+  against the Server's time in the same answer, and counts it down on its own monotonic clock. Differences of a few
+  seconds still count against start-to-close limits that come from the namespace's default.
 - **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
   happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
   The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the
@@ -24,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
   the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
   the Server alone decides whether the time is up, and the workflow gets the timeout.
+- **A worker session outlasts a pause between two activities.** The worker renewed the session's lease only while an
+  activity ran in it. After a pause longer than `lease_seconds`, 120 by default, another worker could get the next
+  activity, without the file or the model that the first one holds. With `allow_reacquire_after_failure=False`, the
+  activity never started. Now the worker renews the lease until the workflow ends, the session is closed or its
+  `ttl_seconds` are over.
 - **A local activity whose time is up at the Server a little earlier than at the worker no longer stops the others in its
   list.** If the worker asked in that short time, it took the whole workflow task as lost, and the others ran again. Now
   only this one has ended.
@@ -43,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
   cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
   since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.
+- **A cancelled scope no longer waits for a step from outside.** If a workflow kept the loser of a race, opened a scope
+  and awaited the loser in it, it got the scope's cancellation only when the loser had ended. Now it arrives at once, at
+  that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end. If a
+  scope with `shield_parent=True` awaits the step, the cancellation of a scope around it or of the run comes after that
+  scope, and the await gives the step's own end.
 - **Half an emoji in a local activity's error no longer makes the run stand still.** Cutting a text, as in `text[:100]` on
   text that came as UTF-16, can leave half a character, which a request can't hold. If such an attempt failed, a later one
   succeeded and the workflow then opened a cancellation scope, the worker couldn't record the activity. Each new try of the
@@ -61,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A run that is cancelled while a local activity in a list waits for its next attempt no longer stands still.** If one
   of these lists had a member that had failed, every workflow task failed with "prepared cleanup requires
   the canonical cancellation delivery".
+- **A history whose times aren't in order no longer makes a cancelled run stand still.** With several Servers behind one
+  address, an event can have an earlier time than the one before it. If that was a step of a scope's or the run's
+  cancellation, every workflow task failed. The events' sequence numbers already say what came first, so the worker no
+  longer compares their times.
 
 ## [2.75.0]
 

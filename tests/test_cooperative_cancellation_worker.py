@@ -78,7 +78,7 @@ def claimed_task(kind: str = "timer", *, observed: bool = True) -> dict[str, Any
 
 
 # Then no request is repeated.
-LEASE_OVER = {"lease_expires_at": "2026-01-01T00:00:00Z"}
+LEASE_OVER = {"_lease_until": 0.0}
 
 
 def lease_ack(*, observed: bool = False) -> dict[str, Any]:

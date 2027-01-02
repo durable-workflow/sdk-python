@@ -241,7 +241,6 @@ def read_cancellation_history(
                 except ValueError as error:
                     raise _invalid(str(error)) from error
                 local = context.lineage[-1]
-                recorded_at = _timestamp(event.get("recorded_at", event.get("timestamp")), "recorded_at")
                 if (
                     context.request_id != request_id or local.workflow_run_id != event_run
                     or ("workflow_instance_id" in payload
@@ -249,7 +248,6 @@ def read_cancellation_history(
                     or context.deadline != datetime.fromisoformat(
                         _timestamp(payload.get("cleanup_deadline_at"), "cleanup_deadline_at").replace("Z", "+00:00"),
                     )
-                    or context.requested_at > datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
                     or "reason" in payload and context.reason != payload["reason"]
                 ):
                     raise _invalid("canonical cancellation context does not match its request event")

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -71,7 +71,7 @@ def task(history: list[dict[str, Any]]) -> dict[str, Any]:
         "run_id": "run-one", "workflow_task_attempt": 1, "history_events": history,
         "arguments": serializer.encode([], codec="avro"), "payload_codec": "avro",
         # Nothing is repeated once the lease is over.
-        "lease_expires_at": "2026-01-01T00:00:00Z",
+        "_lease_until": 0.0,
     }
 
 
@@ -401,8 +401,7 @@ async def test_a_request_before_the_scope_is_repeated_while_the_lease_lasts(
     client.open_cancellation_scope_on_claim.side_effect = [*away, refusal] if request_name == "open" else refusal
     history = [started()] if request_name == "checkpoint" else [started(), side_effect()]
     histories(worker, monkeypatch, history, [started(), side_effect()])
-    lease = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-    await worker._run_workflow_task({**task(history), "lease_expires_at": lease})
+    await worker._run_workflow_task({**task(history), "_lease_until": time.monotonic() + 300})
     assert sleeps.await_count == 5
     checkpoints = client.checkpoint_cancellation_scope_prefix_on_claim.await_count
     openings = client.open_cancellation_scope_on_claim.await_count

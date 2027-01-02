@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -23,6 +24,7 @@ import pytest
 from durable_workflow import Client, Worker, activity, serializer, workflow
 from durable_workflow.errors import ServerError
 from durable_workflow.retry_policy import TransportRetryPolicy, parse_retry_after
+from durable_workflow.worker import _hold_lease
 from durable_workflow.workflow import WorkflowContext
 
 from .fake_server import lifecycle_answer, server_time
@@ -120,7 +122,7 @@ class FailoverServer:
             "task_id": "task-1", "activity_attempt_id": "attempt-1", "attempt_number": 1,
             "activity_execution_id": "execution-1", "activity_type": "failover.echo",
             "workflow_id": "wf-1", "run_id": "run-1",
-            "lease_owner": "worker-1", "task_queue": "q", "lease_expires_at": lease(300),
+            "lease_owner": "worker-1", "task_queue": "q", "lease_expires_at": lease(300), "server_time": lease(0),
             "arguments": serializer.envelope(["value"], codec="avro"), "payload_codec": "avro",
         }
 
@@ -195,7 +197,7 @@ async def test_workflow_task_completion_survives_500_then_503_with_retry_after()
     client, worker, sleeps = failover_worker(server, workflows=[], activities=[])
     try:
         await worker._complete_workflow_task_with_retry(
-            task_id="wt-1", attempt=2, commands=COMMANDS, lease_expires_at=lease(60),
+            task_id="wt-1", attempt=2, commands=COMMANDS, lease_until=time.monotonic() + 60,
         )
     finally:
         await client.aclose()
@@ -214,7 +216,7 @@ async def test_replayed_workflow_task_completion_is_resent_unchanged_through_a_f
     })
     client, worker, sleeps = failover_worker(server, workflows=[FailoverCompletionWorkflow], activities=[])
     task = {
-        "task_id": "wt-1", "workflow_task_attempt": 4, "lease_expires_at": lease(60),
+        "task_id": "wt-1", "workflow_task_attempt": 4, "lease_expires_at": lease(60), "server_time": lease(0),
         "workflow_type": fixture["workflow"]["type"], "workflow_id": "order-088",
         "run_id": fixture["workflow"]["run_id"], "payload_codec": "avro",
         "arguments": serializer.encode(fixture["workflow"]["input"]), "history_events": fixture["history"],
@@ -257,7 +259,7 @@ async def test_retry_waits_are_bounded_even_when_retry_after_is_huge() -> None:
 
         sleeps.clear()
         await worker._complete_workflow_task_with_retry(
-            task_id="wt-1", attempt=1, commands=COMMANDS, lease_expires_at=lease(300),
+            task_id="wt-1", attempt=1, commands=COMMANDS, lease_until=time.monotonic() + 300,
         )
         # Workflow-task completions use the 4 s cap of the shared schedule.
         assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0, 4.0, 4.0, 60.0]
@@ -277,7 +279,7 @@ async def test_workflow_task_completion_stops_resending_when_the_lease_runs_out(
         with caplog.at_level(logging.ERROR, logger="durable_workflow.worker"), \
                 pytest.raises(ServerError) as raised:
             await worker._complete_workflow_task_with_retry(
-                task_id="wt-1", attempt=1, commands=COMMANDS, lease_expires_at=lease(0.9),
+                task_id="wt-1", attempt=1, commands=COMMANDS, lease_until=time.monotonic() + 0.9,
             )
     finally:
         await client.aclose()
@@ -292,7 +294,7 @@ async def test_workflow_task_completion_keeps_its_short_budget_for_typed_5xx() -
     try:
         with pytest.raises(ServerError):
             await worker._complete_workflow_task_with_retry(
-                task_id="wt-1", attempt=1, commands=COMMANDS, lease_expires_at=lease(300),
+                task_id="wt-1", attempt=1, commands=COMMANDS, lease_until=time.monotonic() + 300,
             )
     finally:
         await client.aclose()
@@ -306,7 +308,7 @@ async def test_definitive_4xx_completion_refusal_is_not_resent() -> None:
     try:
         with pytest.raises(ServerError) as raised:
             await worker._complete_workflow_task_with_retry(
-                task_id="wt-1", attempt=1, commands=COMMANDS, lease_expires_at=lease(300),
+                task_id="wt-1", attempt=1, commands=COMMANDS, lease_until=time.monotonic() + 300,
             )
     finally:
         await client.aclose()
@@ -378,7 +380,7 @@ class LocalActivityServer(FailoverServer):
         path = request.url.path
         for call, answer in (
             ("heartbeat", {"renewed": True, "lease_owner": "worker-1", "workflow_task_attempt": 1,
-                           "lease_expires_at": lease(60), "cancellation_request": None}),
+                           "lease_expires_at": lease(60), "server_time": lease(0), "cancellation_request": None}),
             ("fail", {"recorded": True}),
         ):
             if path.endswith(f"/workflow-tasks/wt-1/{call}"):
@@ -406,11 +408,13 @@ async def dispatch(server: LocalActivityServer, name: str, seconds: float) -> tu
     client, worker, sleeps = failover_worker(server, workflows=[ChargeOnce], activities=[charge])
     started = {"sequence": 1, "event_type": "WorkflowStarted", "payload": {"workflow_type": name}}
     try:
-        await worker._dispatch_workflow_task({
-            "task_id": "wt-1", "workflow_task_attempt": 1, "lease_expires_at": lease(seconds),
+        task = {
+            "task_id": "wt-1", "workflow_task_attempt": 1, "lease_expires_at": lease(seconds), "server_time": lease(0),
             "workflow_type": name, "workflow_id": "wf", "run_id": "run", "payload_codec": "avro",
             "arguments": serializer.envelope([], codec="avro"), "history_events": [started],
-        })
+        }
+        _hold_lease(task, task, time.monotonic())
+        await worker._dispatch_workflow_task(task)
     finally:
         await client.aclose()
     return charged, sleeps

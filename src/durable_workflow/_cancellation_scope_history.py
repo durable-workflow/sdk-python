@@ -145,15 +145,10 @@ def _cleanup_operation(
     span = 1 if recorded.get("sequence_span") is None else recorded["sequence_span"]
     if not _positive(span) or not _positive(recorded.get("sequence")):
         raise _invalid(operation + " follows a delivery without a canonical sequence span")
-    timestamp = scope_timestamp(event.get("timestamp", event.get("recorded_at")))
     if (snapshot != expected or scope_id != context.scope_id
         or not _positive(sequence) or sequence < recorded["sequence"] + span
         or not _positive(event.get("sequence")) or delivery["sequence"] >= event["sequence"]
-        or timestamp < scope_timestamp(delivery.get("timestamp", delivery.get("recorded_at")))
-        or not local and (
-            # The Server also takes a step that begins or ends after the cleanup time (server#2054).
-            timestamp > scope_timestamp(payload.get("fire_at")) or payload.get("timer_kind") is not None
-        )):
+        or not local and payload.get("timer_kind") is not None):
         raise _invalid(operation + " changes its original delivery or authority ceiling")
     return True
 
@@ -582,7 +577,6 @@ def assert_wait_receipts(receipts: Any, preparation: dict[str, Any], history: Se
 @dataclass(frozen=True)
 class ScopeRequest:
     context: ScopedCancellationContext
-    timestamp: datetime
     history_index: int
 
 
@@ -652,7 +646,7 @@ class CancellationScopeDeliveryReceipt:
         if (context.workflow_run_id != expected["workflow_run_id"]
             or context.workflow_instance_id != expected["workflow_instance_id"]
             or context.scope_id != expected["scope_id"] or context.request_id != expected["request_id"]
-            or not context.requested_at <= scope_timestamp(receipt.get("authority_deadline_at")) <= context.deadline):
+            or scope_timestamp(receipt.get("authority_deadline_at")) > context.deadline):
             raise _invalid("scope acknowledgement changes its original cancellation authority")
         return str(receipt["history_refresh_page_token"])
 
@@ -776,9 +770,6 @@ class CommittedCancellationScopeHistory:
                 or payload.get("workflow_run_id") != run_id or payload.get("scope_id") != identity
                 or payload.get("request_id") != context.request_id):
                 raise _invalid("scope cancellation changes its original run, request or address")
-            timestamp = scope_timestamp(event.get("timestamp", event.get("recorded_at")))
-            if timestamp < context.requested_at:
-                raise _invalid("scope boundary predates the original request")
             if kind == "CancellationScopeRequested":
                 if (payload.get("schema") != "durable-workflow.cancellation-scope-request/v1"
                     or "parent_scope_id" not in payload or identity in requests or context.request_id in request_ids):
@@ -797,11 +788,11 @@ class CommittedCancellationScopeHistory:
                         or context.root_context != parent.root_context or context.lineage[:-1] != parent.lineage
                         or context.deadline != parent.deadline):
                         raise _invalid("inherited scope request changes its accepted parent or crosses a shield")
-                requests[identity] = ScopeRequest(context, timestamp, index)
+                requests[identity] = ScopeRequest(context, index)
                 request_ids.add(context.request_id)
                 continue
             request = requests.get(identity)
-            if request is None or context != request.context or timestamp < request.timestamp:
+            if request is None or context != request.context:
                 raise _invalid("scope boundary lacks its earlier immutable accepted request")
             if any(field not in payload for field in (
                 "sequence_span", "operation_sequence", "operation_sequence_span",
@@ -809,8 +800,7 @@ class CommittedCancellationScopeHistory:
                 raise _invalid("scope boundary omits its original operation range")
             boundary = CancellationDelivery.from_payload({**payload, "workflow_command_id": context.request_id})
             deadline = scope_timestamp(payload.get("authority_deadline_at"))
-            if (boundary.sequence <= address["sequence"] or deadline < context.requested_at
-                or deadline > context.deadline):
+            if boundary.sequence <= address["sequence"] or deadline > context.deadline:
                 raise _invalid("scope boundary changes or exceeds its original authority ceiling")
             if kind == "CancellationScopeDeliveryPrepared":
                 if (payload.get("schema") != "durable-workflow.cancellation-scope-preparation/v5"
@@ -835,7 +825,7 @@ class CommittedCancellationScopeHistory:
                 if boundary.call_kind == "selection_handle":
                     # The handle sits at the next sequence; its member's
                     # range was admitted below it, in the frozen subtree.
-                    _assert_selection_handle(boundary, prefix, scopes, set(by_scope))
+                    _assert_selection_handle(boundary, prefix)
                 elif boundary.call_kind == "parallel":
                     _assert_complete_group(boundary, operation_scope, prefix, scopes)
                 elif boundary.call_kind not in {"activity", "local_activity", "timer", "condition", "child"}:
@@ -874,10 +864,7 @@ class CommittedCancellationScopeHistory:
             if (payload.get("schema") != "durable-workflow.cancellation-scope-delivery/v1"
                 or preparation is None or identity in delivered_scopes or boundary.sequence in deliveries
                 or payload.get("preparation_history_event_id") != preparation.event["id"]
-                or boundary != preparation.boundary or deadline != preparation.authority_deadline
-                or timestamp < scope_timestamp(preparation.event.get(
-                    "timestamp", preparation.event.get("recorded_at"),
-                ))):
+                or boundary != preparation.boundary or deadline != preparation.authority_deadline):
                 raise _invalid("scope delivery changes its original prepared boundary")
             # The prepared event can have the field too, but doesn't always (server#2054).
             ends = payload.get("cleanup_ends_at")
@@ -953,10 +940,9 @@ class CommittedCancellationScopeHistory:
 
 
 def _assert_selection_handle(
-    boundary: CancellationDelivery, prefix: Sequence[dict[str, Any]], scopes: CancellationScopeHistory,
-    subtree: set[str],
+    boundary: CancellationDelivery, prefix: Sequence[dict[str, Any]],
 ) -> None:
-    """A selection handle names one selection member admitted in the frozen subtree."""
+    """A selection handle names one admitted selection member, of any scope."""
     start = boundary.operation_sequence
     if start is None:
         raise _invalid("scope selection handle omits its member range")
@@ -967,8 +953,8 @@ def _assert_selection_handle(
         if (kind not in _ADMISSIONS or not _positive(sequence) or not boundary.interrupts(sequence)
             or kind == "TimerScheduled" and payload.get("timer_kind") in {"condition_timeout", "signal_timeout"}):
             continue
-        if scopes.memberships.get(sequence, "root") not in subtree or sequence in admitted:
-            raise _invalid("scope selection handle names an operation outside its frozen subtree")
+        if sequence in admitted:
+            raise _invalid("scope selection handle names a member operation twice")
         admitted[sequence] = payload
     if start not in admitted or len(admitted) != boundary.operation_sequence_span:
         raise _invalid("scope selection handle omits an admitted member operation")

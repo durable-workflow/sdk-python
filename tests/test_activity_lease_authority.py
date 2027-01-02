@@ -69,7 +69,6 @@ def test_invalid_original_delivery_never_authorizes_execution(clock: list[float]
     ("cancel_requested", True), ("heartbeat_recorded", True), ("reason", "lease_expired"),
     ("server_time", "2026-02-30T00:00:00.000000Z"), ("server_time", None),
     ("lease_expires_at", timestamp(0)), ("lease_expires_at", timestamp(90000)),
-    ("lease_expires_at", timestamp(4)),
 ])
 def test_wrong_or_unbounded_renewal_cannot_extend_the_grant(
     clock: list[float], field: str, value: Any,
@@ -102,17 +101,34 @@ def test_acknowledgement_arriving_after_expiry_cannot_revive_the_claim(clock: li
     assert authority.lease_until == 105
 
 
-def test_replaying_a_successful_reply_at_a_later_request_cannot_reset_latency(clock: list[float]) -> None:
-    authority = delivery(task(deadlines={}))
+@pytest.mark.parametrize("ahead", [-7200, -2, 2, 7200])
+def test_each_answer_counts_by_its_own_server_time(clock: list[float], ahead: float) -> None:
+    """The next Server's clock is ahead of the first one's, or behind it."""
+    authority = delivery(task(deadlines={"heartbeat": timestamp(20)}, retry_policy={"heartbeat_timeout": 20}))
     clock[0] = 101.1
-    authority.acknowledge(reply(), 101)
-    authority.acknowledge(reply(), 101)
-    assert authority.lease_until == 111
-    clock[0] = 101.2
-    replayed = reply()
-    with pytest.raises(ActivityWorkerLost, match="invalid_activity_renewal"):
-        authority.acknowledge(replayed, 101.15)
-    assert authority.lease_until == 111
+    authority.acknowledge(reply(server_time=timestamp(ahead + 1), lease_expires_at=timestamp(ahead + 11)), 101)
+    assert (authority.lease_until, authority.heartbeat_until) == (111, 120)
+    clock[0] = 102.1
+    authority.acknowledge_progress(reply(heartbeat_recorded=True, last_heartbeat_at=timestamp(ahead + 2),
+                                         lease_expires_at=timestamp(ahead + 12)), 102)
+    assert (authority.lease_until, authority.heartbeat_until) == (112, 122)
+    clock[0] = 103.1
+    authority.acknowledge(reply(server_time=timestamp(3), lease_expires_at=timestamp(13)), 103)
+    assert authority.lease_until == 113
+
+
+def test_the_answer_to_the_later_request_counts(clock: list[float]) -> None:
+    authority = delivery(task(deadlines={}))
+    clock[0] = 102.5
+    authority.acknowledge(reply(server_time=timestamp(2), lease_expires_at=timestamp(6)), 102)
+    assert authority.lease_until == 106
+    # This one was under way for longer, and its lease would even have ended by now.
+    authority.acknowledge(reply(server_time=timestamp(1), lease_expires_at=timestamp(2)), 101)
+    authority.acknowledge(reply(server_time=timestamp(1), lease_expires_at=timestamp(50)), 101)
+    assert authority.lease_until == 106
+    # The Server can also shorten a lease.
+    authority.acknowledge(reply(server_time=timestamp(2.2), lease_expires_at=timestamp(4.2)), 102.2)
+    assert authority.lease_until == pytest.approx(104.2)
 
 
 def test_only_confirmed_progress_with_the_original_interval_moves_heartbeat_budget(clock: list[float]) -> None:
@@ -136,7 +152,7 @@ def test_an_expired_budget_says_which_timeout_it_was(clock: list[float], deadlin
     assert lost.value.reason == "activity_execution_budget_expired"
 
 
-@pytest.mark.parametrize(("progress", "deadline"), [(1.1, 3.1), (0.8, 3.8), (0, 2), (None, None)])
+@pytest.mark.parametrize(("progress", "deadline"), [(0.8, 3.8), (0, 2), (None, None)])
 def test_runtime_renewal_cannot_fabricate_application_progress(
     clock: list[float], progress: float | None, deadline: float | None,
 ) -> None:

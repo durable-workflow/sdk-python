@@ -171,18 +171,20 @@ def test_supervisor_control_cannot_change_authority_or_report_application_progre
         attempt.validate_control(control(receipt, **changes))
 
 
-def test_application_heartbeat_alone_advances_its_deadline() -> None:
+@pytest.mark.parametrize("ahead", [-3600, -2, 0, 2, 3600])
+def test_a_heartbeat_deadline_counts_by_the_clock_of_the_server_that_answers(ahead: float) -> None:
+    started = time.monotonic()
     receipt = admission(heartbeat_deadline_at=timestamp(9))
     attempt = PreparedAttempt.admitted(
         receipt, task_id="task", run_id="run-1", owner="owner", epoch=3, nonce="nonce",
-        heartbeat_timeout=10, cleanup=None, request_started=time.monotonic(),
+        heartbeat_timeout=10, cleanup=None, request_started=started,
     )
     refreshed = control(receipt, renewed=False, heartbeat_recorded=True, heartbeat_history_event_id="heartbeat",
-                        server_time=timestamp(1), heartbeat_deadline_at=timestamp(10))
+                        server_time=timestamp(ahead + 1), heartbeat_deadline_at=timestamp(ahead + 11),
+                        lease_expires_at=timestamp(ahead + 301), workflow_lease_expires_at=timestamp(ahead + 301))
     attempt.validate_control(refreshed, heartbeat=True)
-    assert attempt.deadlines["heartbeat_deadline_at"] == refreshed["heartbeat_deadline_at"]
-    attempt.validate_control(control(refreshed, renewed=True, heartbeat_recorded=False,
-                                     heartbeat_history_event_id=None))
+    attempt.accept_budget(refreshed, started + 1)
+    assert attempt.limit == pytest.approx(started + 11, abs=0.01)
 
 
 @pytest.mark.parametrize("heartbeat", [False, True])

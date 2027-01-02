@@ -7422,7 +7422,10 @@ class Client:
             task_kinds=task_kinds,
         )
 
-        return data.get("task")
+        task = data.get("task")
+        if isinstance(task, dict) and "server_time" in data:
+            task.setdefault("server_time", data["server_time"])  # The lease is measured from it.
+        return task
 
     async def complete_workflow_task(
         self,

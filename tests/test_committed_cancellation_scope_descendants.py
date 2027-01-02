@@ -288,7 +288,6 @@ def test_changed_options_in_the_subtree_keep_the_recorded_run(change: str) -> No
         "authority_deadline_at",
         "omitted",
         "null",
-        "retrograde",
     ],
 )
 def test_descendant_cleanup_cannot_borrow_or_change_authority_before_workflow_construction(field: str) -> None:
@@ -305,14 +304,13 @@ def test_descendant_cleanup_cannot_borrow_or_change_authority_before_workflow_co
         "cleanup_deadline_at": "2026-10-04T00:00:30.123456Z",
         "authority_deadline_at": "2026-10-04T00:00:26.123456Z",
     }
-    if field not in {"omitted", "null", "retrograde"}:
+    if field not in {"omitted", "null"}:
         snapshot[field] = "changed"
     payload: dict[str, Any] = {
         "sequence": 9,
         "timer_id": "descendant-cleanup",
         "delay_seconds": 1,
-        "fire_at": "2026-10-04T00:00:09.123456Z" if field == "retrograde"
-        else "2026-10-04T00:00:11.123456Z",
+        "fire_at": "2026-10-04T00:00:11.123456Z",
         "cancellation_scope_id": context.scope_id,
     }
     if field != "omitted":
