@@ -23,6 +23,7 @@ import dataclasses
 import functools
 import hashlib
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -84,7 +85,6 @@ from ._activity_process import (
 from ._cancellation_scope import checkpoint_identity
 from ._cancellation_scope_history import (
     CancellationScopeBudget,
-    CancellationScopeBudgetExceeded,
     CancellationScopeDeliveryIntent,
     CancellationScopeDeliveryReceipt,
 )
@@ -429,6 +429,12 @@ def _refusal_hint(error: Exception) -> str:
             "Two activities or two timers aren't among them."
         )
     return ""
+
+
+def _longer_each_time(send: Callable[..., Awaitable[_R]]) -> Callable[[], Awaitable[_R]]:
+    """Give each repeat twice the time of the one before, or a slow Server would never get to answer."""
+    tries = itertools.count()
+    return lambda: send(timeout_seconds=5.0 * 2 ** min(next(tries), 3))
 
 
 async def _claim_request(request: Awaitable[_R]) -> _R:
@@ -2001,7 +2007,8 @@ class Worker:
                     try:
                         receipt = await _claim_request(self._while_leased(
                             task, "scope delivery",
-                            functools.partial(self._send_scope_boundary, task, scope_intent, prepared),
+                            _longer_each_time(functools.partial(
+                                self._send_scope_boundary, task, scope_intent, prepared)),
                         ))
                     except ServerError as error:
                         if prepared is None or error.status != 409 or error.reason() not in _SCOPE_DELIVERY_WAITS:
@@ -2025,12 +2032,14 @@ class Worker:
                     continue
                 if outcome.cancellation_scope_opening is not None:
                     opening = outcome.cancellation_scope_opening
-                    opening_receipt = await _claim_request(self._while_leased(task, "scope opening", functools.partial(
+                    opening_request = functools.partial(
                         self.client.open_cancellation_scope_on_claim,
                         task_id=task["task_id"], run_id=task["run_id"], lease_owner=self.worker_id,
                         workflow_task_attempt=task.get("workflow_task_attempt", 1), sequence=opening.sequence,
                         parent_scope_id=opening.parent_scope_id, shield_parent=opening.shield_parent,
-                    )))
+                    )
+                    opening_receipt = await _claim_request(
+                        self._while_leased(task, "scope opening", _longer_each_time(opening_request)))
                     history = list(opening_receipt.history)
                     continue
                 if outcome.prepared_local_activity_group is not None:
@@ -2121,18 +2130,15 @@ class Worker:
 
     async def _send_scope_boundary(
         self, task: dict[str, Any], intent: CancellationScopeDeliveryIntent,
-        prepared: CancellationScopeDeliveryReceipt | None,
+        prepared: CancellationScopeDeliveryReceipt | None, *, timeout_seconds: float,
     ) -> CancellationScopeDeliveryReceipt:
-        try:
-            return await self.client.cancellation_scope_boundary_on_claim(
-                task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
-                lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
-                scope_id=intent.context.scope_id, boundary=intent.boundary,
-                phase="prepare" if prepared is None else "deliver", preparation=prepared,
-                budget=CancellationScopeBudget.start(),
-            )
-        except (TimeoutError, asyncio.TimeoutError) as error:
-            raise CancellationScopeBudgetExceeded("the scope's delivery got no answer in time") from error
+        return await self.client.cancellation_scope_boundary_on_claim(
+            task_id=task["task_id"], run_id=task["run_id"], workflow_id=task["workflow_id"],
+            lease_owner=self.worker_id, workflow_task_attempt=task.get("workflow_task_attempt", 1),
+            scope_id=intent.context.scope_id, boundary=intent.boundary,
+            phase="prepare" if prepared is None else "deliver", preparation=prepared,
+            budget=CancellationScopeBudget.start(timeout_seconds),
+        )
 
     async def _refresh_prepared_local_history(
         self, task: dict[str, Any], receipt: Mapping[str, Any],
@@ -3149,7 +3155,7 @@ class Worker:
             oversized = e.__cause__ if isinstance(e.__cause__, ExternalPayloadOversized) else None
             await self._give_up_workflow_task(task_id, attempt, oversized or e)
             return None
-        except (_WorkflowClaimRequestFailed, CancellationScopeBudgetExceeded) as e:
+        except _WorkflowClaimRequestFailed as e:
             # Not a replay failure, which would mark the run as blocked.
             # If this report is lost too, the task's lease ends into a retry.
             log.warning("workflow task %s will be retried: %s: %r", task_id, e, e.__cause__)
@@ -3440,8 +3446,7 @@ class Worker:
                 return await send()
             except Exception as error:
                 # The client itself waits while the Server's storage is full.
-                if (_is_storage_admission_error(error) or isinstance(error, CancellationScopeBudgetExceeded)
-                        or not _unanswered(error)):
+                if _is_storage_admission_error(error) or not _unanswered(error):
                     raise
                 failures += 1
                 delay = _transient_backoff(failures, error)

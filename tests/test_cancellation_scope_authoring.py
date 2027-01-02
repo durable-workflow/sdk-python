@@ -271,7 +271,7 @@ async def test_worker_replays_proved_opening_on_same_claim_before_body() -> None
     assert history == canonical
     client.open_cancellation_scope_on_claim.assert_awaited_once_with(
         task_id="task-one", run_id="run-one", lease_owner="original", workflow_task_attempt=4,
-        sequence=1, parent_scope_id="root", shield_parent=False,
+        sequence=1, parent_scope_id="root", shield_parent=False, timeout_seconds=5.0,
     )
     client.complete_workflow_task.assert_not_awaited()
     client.heartbeat_workflow_task.assert_not_awaited()

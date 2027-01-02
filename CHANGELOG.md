@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A workflow that opens or cancels a scope gets on while the Server's answers take 2.5 seconds or longer.** The worker
+  gave the request and the reading of the history after it 5 seconds together, and each repeat had the same 5 seconds. So
+  the run stood still until the Server was faster. Now each repeat gets twice the time, also when the worker asks the
+  Server whether an activity may start.
 - **A slow Server no longer costs a local activity its result.** In a list or with a `cancellation_policy`, the worker
   asked the Server again between the admission of an attempt and its start, and once more between its end and the report.
   In a list, no member started before the last one was admitted. All of that counted towards the activity's time limits. So

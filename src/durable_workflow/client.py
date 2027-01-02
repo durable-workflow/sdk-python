@@ -7685,9 +7685,9 @@ class Client:
             raise ValueError("scope shielding must be boolean")
         if (
             isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int | float)
-            or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 5
+            or not 0 < timeout_seconds < math.inf
         ):
-            raise ValueError("scope opening budget must be positive, finite and at most five seconds")
+            raise ValueError("scope opening budget must be positive and finite")
         expected = {
             "task_id": task_id, "workflow_run_id": run_id, "lease_owner": lease_owner,
             "workflow_task_attempt": workflow_task_attempt, "sequence": sequence,
@@ -8285,8 +8285,8 @@ class Client:
             try:
                 return await self._request(
                     "POST", f"/worker/activity-tasks/{_path_segment(delivery.task_id)}/{operation}",
-                    worker=True, json=delivery.body(token), timeout=_activity_delivery.ADMIT_TIMEOUT_SECONDS,
-                    retry=False, raise_for_status=refused,
+                    worker=True, json=delivery.body(token), retry=False, raise_for_status=refused,
+                    timeout=_activity_delivery.ADMIT_TIMEOUT_SECONDS * min(tries, 3),
                 )
             except (ServerError, httpx.TransportError, asyncio.TimeoutError) as error:
                 if isinstance(error, ServerError) and error.status < 500 and error.status != 429:

@@ -137,7 +137,7 @@ async def test_incomplete_original_history_cannot_authorize_body_entry(history_t
 @pytest.mark.parametrize("change", [
     {"task_id": ""}, {"run_id": " "}, {"lease_owner": "x" * 256}, {"parent_scope_id": "\ud800"},
     {"workflow_task_attempt": True}, {"sequence": 0}, {"sequence": 2**63}, {"shield_parent": 1},
-    {"timeout_seconds": 0}, {"timeout_seconds": 6}, {"timeout_seconds": float("nan")},
+    {"timeout_seconds": 0}, {"timeout_seconds": float("inf")}, {"timeout_seconds": float("nan")},
 ])
 async def test_invalid_authority_fails_before_io(change: dict[str, Any]) -> None:
     async with Client("http://server", namespace="tenant") as client:
