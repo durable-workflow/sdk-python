@@ -2195,7 +2195,9 @@ _SESSION_DELETE_PATH = re.compile(r"^/worker/sessions/[^/]+$")
 
 
 # Commands about an earlier step, which they name. They take no sequence of their own.
-_COMMANDS_WITHOUT_A_SEQUENCE = frozenset({"resolve_condition_wait", "cancel_selection_operation"})
+_COMMANDS_WITHOUT_A_SEQUENCE = frozenset({
+    "resolve_condition_wait", "cancel_selection_operation", "complete_update", "fail_update",
+})
 
 
 def _takes_sequence(command: Mapping[str, Any]) -> bool:
