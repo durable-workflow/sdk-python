@@ -15,7 +15,7 @@ import pytest
 from durable_workflow import _prepared_local_activity, activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedAttempt, PreparedCancellationObserved
 from durable_workflow.client import Client
-from durable_workflow.errors import WorkflowCancelled
+from durable_workflow.errors import ServerError, WorkflowCancelled
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
@@ -183,6 +183,20 @@ def test_application_heartbeat_alone_advances_its_deadline() -> None:
     assert attempt.deadlines["heartbeat_deadline_at"] == refreshed["heartbeat_deadline_at"]
     attempt.validate_control(control(refreshed, renewed=True, heartbeat_recorded=False,
                                      heartbeat_history_event_id=None))
+
+
+@pytest.mark.parametrize("heartbeat", [False, True])
+def test_a_request_may_arrive_before_a_time_limit_and_be_answered_after_it(heartbeat: bool) -> None:
+    receipt = admission(start_to_close_deadline_at=timestamp(5),
+                        heartbeat_deadline_at=timestamp(5) if heartbeat else None)
+    attempt = PreparedAttempt.admitted(
+        receipt, task_id="task", run_id="run-1", owner="owner", epoch=3, nonce="nonce",
+        heartbeat_timeout=5 if heartbeat else None, cleanup=None, request_started=time.monotonic(),
+    )
+    late = {"server_time": timestamp(5.1)}
+    if heartbeat:
+        late |= {"renewed": False, "heartbeat_recorded": True, "heartbeat_history_event_id": "heartbeat"}
+    attempt.validate_control(control(receipt, **late), heartbeat=heartbeat)
 
 
 def test_transport_elapsed_time_cannot_restart_an_authority_budget() -> None:
@@ -410,6 +424,18 @@ async def test_worker_runs_only_an_admitted_callback_then_replays_canonical_resu
     assert server.history[0]["payload"].get("activity", {}).get("cancellation_policy") == policy
     assert not worker._prepared_local_callbacks
     server.client.fail_workflow_task.assert_not_awaited()
+
+
+async def test_a_task_before_the_retry_is_due_ends_as_a_wait(tmp_path: Path) -> None:
+    server = PreparedServer()
+    worker = await server.worker()
+    server.client.prepared_local_activity_operation.side_effect = ServerError(
+        409, {"reason": "local_activity_retry_not_due"},
+    )
+    assert await worker._run_workflow_task(server.task(tmp_path / "callback")) == []
+    assert server.client.complete_workflow_task.await_args.kwargs["commands"] == []
+    server.client.fail_workflow_task.assert_not_awaited()
+    assert not (tmp_path / "callback").exists()
 
 
 async def test_without_a_policy_it_runs_with_the_task_and_costs_no_request(tmp_path: Path) -> None:

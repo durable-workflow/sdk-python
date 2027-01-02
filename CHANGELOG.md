@@ -6,13 +6,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A list with a local activity and other steps ends with its first failure**, like every other list. The same goes for a
+  list of local activities alone if one of them has a `cancellation_policy`. Until now both waited for all their members.
+  A local activity that is running then still runs to its end first. One that waits for its next attempt doesn't get it
+  any more.
+
 ### Fixed
 
+- **The cleanup of a cancelled scope no longer gets lost if the scope around it, or the run, is cancelled soon after.** It
+  happened if the step that the workflow waited for had ended between the two requests, for example while no worker ran.
+  The workflow then got only the outer cancellation, and the inner scope went on with the step's own end. Now it gets the
+  inner cancellation at that step, and the outer one at its next step.
+- **A local activity that ends shortly before its time limit keeps its result.** This is about local activities with a
+  `cancellation_policy` or in a list. If the limit passed while the worker was still reporting the end, the workflow task
+  failed, and the result was lost, also for the others in the list. The function was also stopped early by the time that
+  the worker's requests took. And if the limit passed before the function had even begun, the workflow task failed too. Now
+  the Server alone decides whether the time is up, and the workflow gets the timeout.
+- **A local activity whose time is up at the Server a little earlier than at the worker no longer stops the others in its
+  list.** If the worker asked in that short time, it took the whole workflow task as lost, and the others ran again. Now
+  only this one has ended.
 - **A list with local activities right after an update no longer makes the run stand still.** If a run handled an update
   while it waited, and the workflow's next step was such a list, every workflow task failed with
   `NonDeterministicReplayError`. Runs that stand still for this reason go on with this version.
 - **A single local activity right after an update runs at once again**, without asking the Server first. In
   `ctx.cancellation_shield()`, the Server stopped it if the run was cancelled meanwhile.
+- **Another step's end no longer makes a healthy workflow task fail** while a local activity waits for its next attempt.
+  This is about local activities with a `cancellation_policy` or in a list. The worker now reports that the workflow
+  waits, and the attempt starts when it's due. In a list, the other local activities run meanwhile.
 - **A race with a wait that has no time left takes the run's cancellation while that wait is open.** If the run was
   cancelled at that moment, every workflow task failed, and the run stood still. A scope's cancellation did arrive there
   since 2.75.0. Server 3.84.0 ends such a wait as soon as it's open, so no run has been seen in this state.
@@ -21,6 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that await. The step goes on, and a later await outside the scope, or in a shield in its cleanup, gives its own end. If a
   scope with `shield_parent=True` awaits the step, the cancellation of a scope around it or of the run comes after that
   scope, and the await gives the step's own end.
+- **Half an emoji in a local activity's error no longer makes the run stand still.** Cutting a text, as in `text[:100]` on
+  text that came as UTF-16, can leave half a character, which a request can't hold. If such an attempt failed, a later one
+  succeeded and the workflow then opened a cancellation scope, the worker couldn't record the activity. Each new try of the
+  workflow task ran it again. Now a question mark takes the place of that half, in each report of an error.
+- **A failing local activity no longer stops the others in its list.** This is about lists that also hold other steps or
+  a local activity with a `cancellation_policy`. If a member failed and was to get another attempt, or if its time was up,
+  the worker stopped the members that were still running. They ran a second time after more than a minute, and one with
+  a single attempt counted as failed, although nothing was wrong with it. Now the worker lets them end and records them
+  first. So the next attempt of the one that failed also begins only after that.
+  If two members get another attempt at the same time, the second one still loses its error and waits for more than a
+  minute, or the run stands still. That needs a change in the Server, which this version is ready for.
+- **A local activity whose function hangs past its time limit no longer keeps the workflow waiting for its lease.** This
+  is about local activities with a `cancellation_policy` or in a list with other steps. Python can't stop such a
+  function, unless it's a coroutine. The worker gives it five more seconds, writes a line to the log, and goes on without
+  it.
+- **A run that is cancelled while a local activity in a list waits for its next attempt no longer stands still.** If one
+  of these lists had a member that had failed, every workflow task failed with "prepared cleanup requires
+  the canonical cancellation delivery".
 
 ## [2.75.0]
 

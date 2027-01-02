@@ -12,7 +12,13 @@ import pytest
 from durable_workflow import activity, serializer, workflow
 from durable_workflow._prepared_local_activity import PreparedCancellationObserved
 from durable_workflow.client import Client
-from durable_workflow.errors import InvalidArgument, NonDeterministicReplayError, ServerError, WorkflowCancelled
+from durable_workflow.errors import (
+    ActivityFailed,
+    InvalidArgument,
+    NonDeterministicReplayError,
+    ServerError,
+    WorkflowCancelled,
+)
 from durable_workflow.worker import Worker
 from durable_workflow.workflow import LocalActivityExecutionAborted, replay
 from tests.fake_server import accepts_registration
@@ -131,6 +137,31 @@ def test_partial_cold_replay_skips_a_completed_member_and_recovers_only_the_star
     assert outcome.prepared_local_activity_group is None and outcome.commands[0].result == ["first", "second"]
 
 
+@workflow.defn(name="prepared.goes-on-after-a-failure")
+class GoesOnAfterAFailure:
+    def run(self, ctx: workflow.WorkflowContext):  # type: ignore[no-untyped-def]
+        try:
+            yield [ctx.local_activity("prepared.group", [], cancellation_policy="try_cancel"),
+                   ctx.local_activity("prepared.group", [])]
+        except ActivityFailed as failed:
+            yield ctx.upsert_memo({"failed": str(failed)})
+            yield ctx.start_timer(60)
+
+
+def test_a_group_ends_with_its_first_failed_member_while_another_one_waits_for_its_retry() -> None:
+    history = [
+        local_event("ActivityScheduled", 1), local_event("ActivityScheduled", 2), local_event("ActivityStarted", 1),
+        local_event("ActivityStarted", 2), local_event("ActivityRetryScheduled", 1),
+        local_event("ActivityFailed", 2, message="boom", exception_type="RuntimeError"),
+    ]
+    # The run is cancelled while the other member waits, and nothing of the group has to be admitted again for that.
+    for cancelled in ([], [request()]):
+        outcome = capture(GoesOnAfterAFailure, [*history, *cancelled], inputs=[])
+        assert outcome.prepared_local_activity_group is None
+        memo = next(command for command in outcome.commands if isinstance(command, workflow.UpsertMemo))
+        assert "boom" in memo.entries["failed"]
+
+
 def test_reverse_completion_order_replays_results_at_the_authored_positions() -> None:
     history = [local_event("ActivityScheduled", 1), local_event("ActivityScheduled", 2),
                local_event("ActivityCompleted", 2, result=serializer.envelope("second")),
@@ -174,6 +205,7 @@ class GroupServer:
         self.partial_checkpoint_history = False
         self.lost_outcome = False
         self.admission_cancelled = False
+        self.not_due: dict[int, int] = {}  # how often the Server refuses the next attempt of a member
         self.omit_second_outcome = False
         self.client.get_cluster_info.return_value = compatible_cluster_info(worker_protocol={
             "version": "1.20", "server_capabilities": {
@@ -211,8 +243,11 @@ class GroupServer:
                     "workflow_task_attempt": 3, "lease_owner": "owner", "start_sequence": 1, "next_sequence": 3,
                     "local_activities": locals_, "history_refresh_page_token": "canonical-page"}
         if name == "prepare":
-            assert all(not path.exists() for path in self.markers)
             sequence = body["sequence"]
+            if self.not_due.get(sequence):
+                self.not_due[sequence] -= 1
+                raise ServerError(409, {"reason": "local_activity_retry_not_due"})
+            assert self.not_due or all(not path.exists() for path in self.markers)
             if sequence == 2 and self.admission_cancelled:
                 self.stop = True
                 raise ServerError(409, {"reason": "cancellation_requested"})
@@ -251,7 +286,7 @@ class GroupServer:
             return {"acknowledged": True, "duplicate": False, "reason": None,
                     "history_event_id": "joined-" + attempt_id}
         assert name == "outcome"
-        assert len(self.attempts) == 2
+        assert self.not_due or len(self.attempts) == 2
         if self.lost_outcome:
             raise TimeoutError("canonical acknowledgment lost")
         if sequence != 2 or not self.omit_second_outcome:
@@ -319,6 +354,29 @@ async def test_a_refused_group_reports_the_reason_of_the_server_and_runs_nothing
     assert all(not marker.exists() for marker in fixture.markers)
     message = fixture.client.fail_workflow_task.await_args.kwargs["message"]
     assert message == f"the Server refused a list with local activities in this workflow task: {reason}"
+
+
+async def one_callback(mine: str, other: str) -> dict[str, Any]:
+    Path(mine).write_text("once")
+    return {"attempt": activity.context().info.activity_attempt_id}
+
+
+async def test_a_member_whose_retry_is_not_due_lets_the_others_run(tmp_path: Path) -> None:
+    fixture = server(tmp_path)
+    worker = await fixture.worker(handler=one_callback)
+    fixture.not_due = {2: 5}
+    assert await worker._run_workflow_task(fixture.task()) == []
+    # The first member was admitted, so it ran. Otherwise its attempt would be lost.
+    assert [name for name, _ in fixture.trace if name != "control"] == [
+        "checkpoint-group", "history", "prepare", "prepare", "outcome", "history", "prepare",
+    ]
+    assert fixture.markers[0].exists() and not fixture.markers[1].exists()
+    fixture.client.fail_workflow_task.assert_not_awaited()
+
+    fixture.not_due = {2: 0}
+    commands = await worker._run_workflow_task(fixture.task())
+    assert commands is not None and [command["type"] for command in commands] == ["complete_workflow"]
+    assert [one["attempt"] for one in serializer.decode_envelope(commands[0]["result"])] == ["attempt-1", "attempt-2"]
 
 
 @pytest.mark.parametrize("failure", ["lost_outcome", "omit_second_outcome"])

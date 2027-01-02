@@ -678,6 +678,69 @@ class LeftOpen(Recorded):
             raise
 
 
+@workflow.defn(name="recorded.overtaken")
+class Overtaken(Recorded):
+    """Scopes inside each other, 1 is the innermost. It is cancelled, and the workflow waits for a step in it.
+
+    Each "stop" cancels the next ones of ``stops``, as in ``Nested``. Without one for scope 1, the workflow cancels
+    that itself.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scopes: dict[int, str] = {}
+        self.stops: list[list[int]] = []
+
+    @workflow.update("stop")
+    def stop(self) -> str:
+        for number in self.stops.pop(0):
+            self.ctx.request_scope_cancellation(self.scopes[number], f"stop {number}")
+        return "stopping"
+
+    def step(self, ctx: WorkflowContext, kind: str, seconds: int) -> Any:
+        if kind == "timer":
+            return ctx.start_timer(seconds)
+        if kind == "group":
+            return [ctx.start_timer(seconds), ctx.start_timer(seconds)]
+        return ctx.schedule_activity(  # No worker takes it, so the Server ends it.
+            "recorded.work", [], queue="nobody", schedule_to_close_timeout=seconds,
+            cancellation_policy="abandon" if kind == "abandon" else "try_cancel",
+        )
+
+    def run(  # type: ignore[no-untyped-def]
+        self, ctx: WorkflowContext, kind: str, depth: int, stops: list[list[int]], shield: bool, seconds: int,
+    ):
+        self.ctx, self.stops = ctx, list(stops)
+
+        def scope(number: int):  # type: ignore[no-untyped-def]
+            def body(opened: Any):  # type: ignore[no-untyped-def]
+                self.scopes[number] = opened.scope_id
+                if number > 1:
+                    yield from scope(number - 1)
+                    yield ctx.start_timer(600)
+                    return
+                if not any(1 in numbers for numbers in stops):
+                    yield opened.cancel("enough")
+                yield self.step(ctx, kind, seconds)
+                self.mark(ctx, "the step's own end")
+
+            try:
+                yield from ctx.cancellation_scope(body, shield_parent=shield and number == 1)
+            except CancellationScopeCancelled:
+                self.mark(ctx, f"{number} cancelled")
+                if ctx.is_cancellation_requested and number == depth:
+                    raise
+
+        try:
+            yield from scope(depth)
+        except WorkflowCancelled:
+            self.mark(ctx, "run cancelled")
+            with ctx.cancellation_shield():
+                yield ctx.schedule_activity("recorded.work", [0, list(self.log)])
+            raise
+        return (yield from self.finish(ctx))
+
+
 @workflow.defn(name="recorded.failing-child")
 class FailingChild:
     def run(self, ctx: WorkflowContext):  # type: ignore[no-untyped-def]
@@ -750,7 +813,7 @@ WORKFLOWS = [
     Wait, Race, Scope, ScopeGoesOn, ScopeCancelsItself, AlreadyTrue, Steps, Timer, Child, Cleanup, Loser, Passed,
     ThenScope, Stream, Approval, LimitedRace,
     CancelledBefore, AfterItsCancel, HeldRace, StepAfterAHandle, LimitedCleanup, Nested, Winner, TwoGroups, LeftOpen,
-    AwaitedLater,
+    Overtaken, AwaitedLater,
     FailingChild, FailedGroup,
     LateMembers,
 ]
